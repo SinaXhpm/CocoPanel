@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/adios-agent-core",
+    "cmd/adios-quota-agent",
+    "cmd/adios-agent",
+]

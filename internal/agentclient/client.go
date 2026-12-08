@@ -1,0 +1,493 @@
+// Package agentclient submits typed provisioning requests to the root adios-agent Unix socket.
+package agentclient
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/adios-panel/adiospanel/internal/quotaclient"
+)
+
+const (
+	DomainKindMain      = "main"
+	DomainKindAddon     = "addon"
+	DomainKindSubdomain = "subdomain"
+	DomainKindAlias     = "alias"
+	DomainKindRedirect  = "redirect"
+
+	ShellNone   = "none"
+	ShellSFTP   = "sftp"
+	ShellJailed = "jailed"
+
+	DbEngineMariaDB    = "mariadb"
+	DbEnginePostgreSQL = "postgresql"
+)
+
+type AccountSummary struct {
+	Account    string `json:"account"`
+	Owner      string `json:"owner"`
+	UID        uint32 `json:"uid"`
+	Project    uint32 `json:"project"`
+	Plan       string `json:"plan"`
+	Status     string `json:"status"`
+	Generation int64  `json:"generation"`
+}
+
+type Response struct {
+	OK      bool            `json:"ok"`
+	Error   string          `json:"error,omitempty"`
+	Account *AccountSummary `json:"account,omitempty"`
+	Details json.RawMessage `json:"details,omitempty"`
+}
+
+type CreateAccountRequest struct {
+	Action       string               `json:"Action"`
+	Account      string               `json:"Account"`
+	Owner        string               `json:"Owner"`
+	UID          uint32               `json:"UID"`
+	Project      uint32               `json:"Project"`
+	Domain       string               `json:"Domain"`
+	Plan         string               `json:"Plan"`
+	Shell        string               `json:"Shell,omitempty"`
+	PhpVersion   string               `json:"PhpVersion,omitempty"`
+	DocrootRel   string               `json:"DocrootRel,omitempty"`
+	SSHKeys      []string             `json:"SSHKeys,omitempty"`
+	PasswordHash string               `json:"PasswordHash,omitempty"`
+	Htaccess     string               `json:"Htaccess,omitempty"`
+	Generation   int64                `json:"Generation"`
+	Billing      *quotaclient.Binding `json:"Billing,omitempty"`
+}
+
+type SuspendAccountRequest struct {
+	Action     string `json:"Action"`
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Reason     string `json:"Reason,omitempty"`
+	Generation int64  `json:"Generation"`
+}
+
+type ResumeAccountRequest struct {
+	Action     string `json:"Action"`
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Generation int64  `json:"Generation"`
+}
+
+type TerminateAccountRequest struct {
+	Action     string `json:"Action"`
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	KeepDNS    bool   `json:"KeepDNS,omitempty"`
+	Generation int64  `json:"Generation"`
+}
+
+type ChangePlanRequest struct {
+	Action     string               `json:"Action"`
+	Account    string               `json:"Account"`
+	Owner      string               `json:"Owner"`
+	Plan       string               `json:"Plan"`
+	Generation int64                `json:"Generation"`
+	Billing    *quotaclient.Binding `json:"Billing,omitempty"`
+}
+
+type SetPasswordRequest struct {
+	Action       string `json:"Action"`
+	Account      string `json:"Account"`
+	Owner        string `json:"Owner"`
+	PasswordHash string `json:"PasswordHash"`
+	Generation   int64  `json:"Generation"`
+}
+
+type CreateSnapshotRequest struct {
+	Action           string `json:"Action"`
+	Account          string `json:"Account,omitempty"`
+	Owner            string `json:"Owner"`
+	SnapshotID       string `json:"SnapshotId"`
+	Reason           string `json:"Reason"`
+	IncludeDatabases bool   `json:"IncludeDatabases,omitempty"`
+	IncludeDNS       bool   `json:"IncludeDns,omitempty"`
+	Generation       int64  `json:"Generation"`
+}
+
+type ConfigureWebRequest struct {
+	Action     string `json:"Action"`
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Domain     string `json:"Domain"`
+	DocrootRel string `json:"DocrootRel,omitempty"`
+	PhpVersion string `json:"PhpVersion,omitempty"`
+	Htaccess   string `json:"Htaccess,omitempty"`
+	Generation int64  `json:"Generation"`
+}
+
+type AddDomainRequest struct {
+	Action         string `json:"Action"`
+	Account        string `json:"Account"`
+	Owner          string `json:"Owner"`
+	Domain         string `json:"Domain"`
+	Kind           string `json:"Kind,omitempty"`
+	DocrootRel     string `json:"DocrootRel,omitempty"`
+	PhpVersion     string `json:"PhpVersion,omitempty"`
+	Htaccess       string `json:"Htaccess,omitempty"`
+	ForceHTTPS     bool   `json:"ForceHttps,omitempty"`
+	RedirectTarget string `json:"RedirectTarget,omitempty"`
+	RedirectStatus uint16 `json:"RedirectStatus,omitempty"`
+	Generation     int64  `json:"Generation"`
+}
+
+type RemoveDomainRequest struct {
+	Action     string `json:"Action"`
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Domain     string `json:"Domain"`
+	Generation int64  `json:"Generation"`
+}
+
+type InstallTLSRequest struct {
+	Action     string `json:"Action"`
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Domain     string `json:"Domain"`
+	CertPEM    string `json:"CertPem"`
+	KeyPEM     string `json:"KeyPem"`
+	ForceHTTPS bool   `json:"ForceHttps,omitempty"`
+	Generation int64  `json:"Generation"`
+}
+
+type ProvisionDatabaseRequest struct {
+	Action       string `json:"Action"`
+	Account      string `json:"Account"`
+	Owner        string `json:"Owner"`
+	Engine       string `json:"Engine"`
+	DbName       string `json:"DbName"`
+	DbUser       string `json:"DbUser"`
+	Host         string `json:"Host"`
+	Secret       string `json:"Secret,omitempty"`
+	PasswordHash string `json:"PasswordHash,omitempty"`
+	Generation   int64  `json:"Generation"`
+}
+
+type DropDatabaseRequest struct {
+	Action     string `json:"Action"`
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Engine     string `json:"Engine"`
+	DbName     string `json:"DbName"`
+	DbUser     string `json:"DbUser"`
+	Host       string `json:"Host"`
+	Generation int64  `json:"Generation"`
+}
+
+type CronJobSpec struct {
+	Name     string   `json:"Name"`
+	Schedule string   `json:"Schedule"`
+	Command  string   `json:"Command"`
+	Args     []string `json:"Args,omitempty"`
+}
+
+type ConfigureCronRequest struct {
+	Action     string        `json:"Action"`
+	Account    string        `json:"Account"`
+	Owner      string        `json:"Owner"`
+	Jobs       []CronJobSpec `json:"Jobs"`
+	Generation int64         `json:"Generation"`
+}
+
+type ConfigureSSHRequest struct {
+	Action     string   `json:"Action"`
+	Account    string   `json:"Account"`
+	Owner      string   `json:"Owner"`
+	Shell      string   `json:"Shell,omitempty"`
+	SSHKeys    []string `json:"SSHKeys,omitempty"`
+	KeysOnly   bool     `json:"KeysOnly,omitempty"`
+	Generation int64    `json:"Generation"`
+}
+
+type FirewallSpec struct {
+	SSHPort              uint16   `json:"SshPort,omitempty"`
+	UserPanelPort        uint16   `json:"UserPanelPort,omitempty"`
+	AdminPanelPort       uint16   `json:"AdminPanelPort,omitempty"`
+	WebmailPort          uint16   `json:"WebmailPort,omitempty"`
+	AdminAllowCIDRs      []string `json:"AdminAllowCidrs,omitempty"`
+	TCPPorts             []uint16 `json:"TcpPorts,omitempty"`
+	UDPPorts             []uint16 `json:"UdpPorts,omitempty"`
+	EnableFTPPassive     bool     `json:"EnableFtpPassive,omitempty"`
+	RestrictOutboundSMTP bool     `json:"RestrictOutboundSmtp,omitempty"`
+}
+
+type ApplyFirewallRequest struct {
+	Action     string       `json:"Action"`
+	Owner      string       `json:"Owner"`
+	Spec       FirewallSpec `json:"Spec"`
+	Generation int64        `json:"Generation"`
+}
+
+type FTPAccountSpec struct {
+	Username     string `json:"Username"`
+	PasswordHash string `json:"PasswordHash"`
+	RelHome      string `json:"RelHome,omitempty"`
+	QuotaMiB     uint32 `json:"QuotaMiB,omitempty"`
+}
+
+type ConfigureFTPRequest struct {
+	Action     string           `json:"Action"`
+	Account    string           `json:"Account"`
+	Owner      string           `json:"Owner"`
+	Accounts   []FTPAccountSpec `json:"Accounts"`
+	Generation int64            `json:"Generation"`
+}
+
+type MailboxSpec struct {
+	Email        string `json:"Email"`
+	PasswordHash string `json:"PasswordHash"`
+	QuotaMiB     uint32 `json:"QuotaMiB,omitempty"`
+}
+
+type MailForwarderSpec struct {
+	Source       string   `json:"Source"`
+	Destinations []string `json:"Destinations"`
+}
+
+type ConfigureMailRequest struct {
+	Action     string              `json:"Action"`
+	Account    string              `json:"Account"`
+	Owner      string              `json:"Owner"`
+	Mailboxes  []MailboxSpec       `json:"Mailboxes,omitempty"`
+	Forwarders []MailForwarderSpec `json:"Forwarders,omitempty"`
+	Generation int64               `json:"Generation"`
+}
+
+type ManageMailEntryRequest struct {
+	Action       string              `json:"Action"`
+	Account      string              `json:"Account"`
+	Owner        string              `json:"Owner"`
+	EntryAction  string              `json:"EntryAction"` // upsert-mailbox, delete-mailbox, sync-forwarders
+	Email        string              `json:"Email,omitempty"`
+	PasswordHash string              `json:"PasswordHash,omitempty"`
+	QuotaMiB     uint32              `json:"QuotaMiB,omitempty"`
+	Forwarders   []MailForwarderSpec `json:"Forwarders,omitempty"`
+	Generation   int64               `json:"Generation"`
+}
+
+type MailSecurityPolicy struct {
+	Preset              string   `json:"Preset,omitempty"`
+	GreylistEnabled     bool     `json:"GreylistEnabled"`
+	QuarantineTenths    uint16   `json:"QuarantineTenths"`
+	RejectTenths        uint16   `json:"RejectTenths"`
+	OutboundHourlyLimit uint32   `json:"OutboundHourlyLimit"`
+	OutboundSpamHold    bool     `json:"OutboundSpamHold"`
+	DkimSelector        string   `json:"DkimSelector,omitempty"`
+	AllowlistSenders    []string `json:"AllowlistSenders,omitempty"`
+	BlocklistSenders    []string `json:"BlocklistSenders,omitempty"`
+}
+
+type ConfigureMailPolicyRequest struct {
+	Action     string             `json:"Action"`
+	Account    string             `json:"Account"`
+	Owner      string             `json:"Owner"`
+	Policy     MailSecurityPolicy `json:"Policy"`
+	Generation int64              `json:"Generation"`
+}
+
+type DiagnoseMailRequest struct {
+	Action         string `json:"Action"`
+	Account        string `json:"Account"`
+	Owner          string `json:"Owner"`
+	Domain         string `json:"Domain"`
+	ServerHostname string `json:"ServerHostname"`
+	ServerIPv4     string `json:"ServerIpv4,omitempty"`
+	ServerIPv6     string `json:"ServerIpv6,omitempty"`
+	ZoneText       string `json:"ZoneText,omitempty"`
+	PTRHostname    string `json:"PtrHostname,omitempty"`
+	Scenario       string `json:"Scenario,omitempty"`
+	AutoFixDNS     bool   `json:"AutoFixDns,omitempty"`
+	Generation     int64  `json:"Generation"`
+}
+
+type MailQueueActionRequest struct {
+	Action     string `json:"Action"`
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	MailAction string `json:"MailAction"`
+	QueueID    string `json:"QueueId,omitempty"`
+	Domain     string `json:"Domain,omitempty"`
+	Generation int64  `json:"Generation"`
+}
+
+type DNSRecord struct {
+	Name     string  `json:"name"`
+	TTL      uint32  `json:"ttl"`
+	Kind     string  `json:"kind"`
+	Value    string  `json:"value"`
+	Priority *uint16 `json:"priority,omitempty"`
+}
+
+type DNSZone struct {
+	Origin     string      `json:"origin"`
+	DefaultTTL uint32      `json:"default_ttl"`
+	Records    []DNSRecord `json:"records"`
+}
+
+type IPRewritePlan struct {
+	OldIPv4                      []string `json:"old_ipv4,omitempty"`
+	NewIPv4                      string   `json:"new_ipv4,omitempty"`
+	OldIPv6                      []string `json:"old_ipv6,omitempty"`
+	NewIPv6                      string   `json:"new_ipv6,omitempty"`
+	CutoverTTL                   *uint32  `json:"cutover_ttl,omitempty"`
+	EnsureServiceSubdomains      bool     `json:"ensure_service_subdomains,omitempty"`
+	IncludeLegacyPanelSubdomains bool     `json:"include_legacy_panel_subdomains,omitempty"`
+}
+
+type ConfigureDNSZoneRequest struct {
+	Action     string         `json:"Action"`
+	Account    string         `json:"Account"`
+	Owner      string         `json:"Owner"`
+	Domain     string         `json:"Domain"`
+	ZoneText   string         `json:"ZoneText,omitempty"`
+	Zone       *DNSZone       `json:"Zone,omitempty"`
+	IPRewrite  *IPRewritePlan `json:"IpRewrite,omitempty"`
+	Generation int64          `json:"Generation"`
+}
+
+type ContainerMountSpec struct {
+	SourceRel string `json:"SourceRel"`
+	Target    string `json:"Target"`
+	ReadOnly  bool   `json:"ReadOnly,omitempty"`
+}
+
+type ContainerPortSpec struct {
+	HostPort      uint16 `json:"HostPort"`
+	ContainerPort uint16 `json:"ContainerPort"`
+	UDP           bool   `json:"Udp,omitempty"`
+}
+
+type ContainerWorkloadSpec struct {
+	Name            string               `json:"Name"`
+	Image           string               `json:"Image"`
+	MemoryMaxMiB    uint32               `json:"MemoryMaxMiB"`
+	CPUQuotaPercent uint32               `json:"CPUQuotaPercent"`
+	PidsLimit       uint32               `json:"PidsLimit"`
+	StorageMiB      uint32               `json:"StorageMiB"`
+	LogMaxBytes     uint64               `json:"LogMaxBytes,omitempty"`
+	ReadOnlyRoot    bool                 `json:"ReadOnlyRoot,omitempty"`
+	Restart         string               `json:"Restart,omitempty"`
+	Mounts          []ContainerMountSpec `json:"Mounts,omitempty"`
+	Ports           []ContainerPortSpec  `json:"Ports,omitempty"`
+	Env             map[string]string    `json:"Env,omitempty"`
+}
+
+type ConfigureContainersRequest struct {
+	Action     string                  `json:"Action"`
+	Account    string                  `json:"Account"`
+	Owner      string                  `json:"Owner"`
+	Workloads  []ContainerWorkloadSpec `json:"Workloads"`
+	Generation int64                   `json:"Generation"`
+}
+
+type EnforceDbQuotaRequest struct {
+	Action     string `json:"Action"`
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	ReadOnly   bool   `json:"ReadOnly"`
+	Generation int64  `json:"Generation"`
+}
+
+type HostHardwareProfile struct {
+	CPUCores       uint32 `json:"cpu_cores"`
+	TotalRAMMiB    uint64 `json:"total_ram_mib"`
+	DiskKind       string `json:"disk_kind"` // nvme, ssd, hdd
+	ActiveAccounts uint32 `json:"active_accounts"`
+	EnableClamAV   bool   `json:"enable_clamav"`
+	HostDatabases  bool   `json:"host_databases"`
+}
+
+type PinnedOverrides struct {
+	NginxWorkerProcesses       *uint32 `json:"nginx_worker_processes,omitempty"`
+	MariaDBInnoDBBufferPoolMiB *uint64 `json:"mariadb_innodb_buffer_pool_mib,omitempty"`
+	PostgresSharedBuffersMiB   *uint64 `json:"postgres_shared_buffers_mib,omitempty"`
+	PHPTotalBudgetMiB          *uint64 `json:"php_total_budget_mib,omitempty"`
+}
+
+type ApplyHostTuningRequest struct {
+	Action                 string              `json:"Action"`
+	Owner                  string              `json:"Owner"`
+	Profile                HostHardwareProfile `json:"Profile"`
+	Pins                   *PinnedOverrides    `json:"Pins,omitempty"`
+	MariadbMaxConnections  *uint32             `json:"MariadbMaxConnections,omitempty"`
+	PostgresMaxConnections *uint32             `json:"PostgresMaxConnections,omitempty"`
+	SystemMemMinMiB        *uint32             `json:"SystemMemMinMib,omitempty"`
+	ApplyDatabases         bool                `json:"ApplyDatabases,omitempty"`
+	ApplySysctl            bool                `json:"ApplySysctl,omitempty"`
+	Generation             int64               `json:"Generation"`
+}
+
+// IsAbsPath checks clean absolute filesystem/socket paths across Linux and Windows unit mocks.
+func IsAbsPath(p string) bool {
+	if p == "" || strings.Contains(p, "..") || strings.ContainsAny(p, "\x00\n\r") {
+		return false
+	}
+	if filepath.IsAbs(p) {
+		return true
+	}
+	return runtime.GOOS == "windows" && strings.HasPrefix(p, "/")
+}
+
+// Apply dispatches one typed request over the root agent's socket-activated Unix stream.
+func Apply(ctx context.Context, socket string, req any) (Response, error) {
+	if !IsAbsPath(socket) || req == nil {
+		return Response{}, errors.New("absolute agent socket path and non-nil request required")
+	}
+	return applyDial(ctx, func(dctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(dctx, "unix", socket)
+	}, req)
+}
+
+func applyDial(ctx context.Context, dial func(context.Context) (net.Conn, error), req any) (Response, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	conn, err := dial(ctx)
+	if err != nil {
+		return Response{}, err
+	}
+	defer conn.Close()
+
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		return Response{}, err
+	}
+	if uc, ok := conn.(*net.UnixConn); ok {
+		if err := uc.CloseWrite(); err != nil {
+			return Response{}, err
+		}
+	}
+
+	const maxReply = 64 << 10
+	data, err := io.ReadAll(io.LimitReader(conn, maxReply+1))
+	if err != nil {
+		return Response{}, err
+	}
+	if len(data) > maxReply {
+		return Response{}, errors.New("agent response exceeds safety limit")
+	}
+	var reply Response
+	if err := json.Unmarshal(data, &reply); err != nil {
+		return Response{}, errors.New("malformed agent response")
+	}
+	if !reply.OK {
+		if reply.Error != "" {
+			return reply, errors.New("agent operation rejected")
+		}
+		return reply, errors.New("agent did not confirm operation")
+	}
+	return reply, nil
+}

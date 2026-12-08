@@ -1,0 +1,79 @@
+# Migration compatibility map
+
+Phase 0 design, reviewed December 3, 2026. Target fields below describe the proposed AdiosPanel model. The nginx preview has a Debian test. Archive import, export, and billing compatibility still need implementation and source-panel round trips.
+
+## What counts as a complete backup
+
+Record the source product, build, archive format revision, account, owner, backup options and capture time. Give each data category a separate status for present, explicitly empty, omitted or unknown. A missing database dump in a partial backup must hold a database migration. Reimporting a partial backup must preserve existing target data outside its scope.
+
+cPanel documents its archive members and warns that their layout can change. DirectAdmin exposes selectable data categories at all three backup levels. An administrator can omit website files, mail or databases from an otherwise valid archive. Use the embedded account metadata and the authorized migration scope when assigning ownership. A filename alone cannot grant reseller or admin rights. [cPanel archive reference](https://docs.cpanel.net/knowledge-base/backup/backup-tarball-contents/) · [DirectAdmin backup options](https://docs.directadmin.com/directadmin/backup-restore-migration/) · [DirectAdmin restore behavior](https://docs.directadmin.com/directadmin/backup-restore-migration/restore.html)
+
+## Account data and verification
+
+The cPanel column uses archive-relative names. The DirectAdmin column identifies logical backup categories or documented source settings. DirectAdmin member paths and encodings require confirmation against versioned test archives. [DirectAdmin account fields](https://docs.directadmin.com/developer/config_files/) · [DirectAdmin service configuration locations](https://docs.directadmin.com/directadmin/general-usage/directories-and-locations.html)
+
+| Target data | cPanel input | DirectAdmin input | Acceptance check |
+|---|---|---|---|
+| Account name, parent, role, enabled state and reason | `cp`, `suspended`, `suspendinfo`, `resellerconfig` | `username`, `creator`, `usertype`, `suspended`, `suspended_reason` | Resolve the parent first. Verify both effective access and reseller ownership after restore. |
+| Plan, reseller limits, feature grants, overrides | `resellerpackages`, `resellerfeatures`, `quota`, account settings | Package name, account limits, reseller settings | Preserve units and distinguish unlimited, inherited and explicit zero. Check tenant overrides and reseller pools. Collect CloudLinux limits separately if absent. |
+| Account password, shell mode, SSH public keys | `shadow`, `shell`, account home | Account credentials, SSH setting and selected home data | Verify a synthetic credential and key within the target jail. Hold unsupported hash schemes and shell permissions for review. |
+| Home tree, ownership and document roots | `homedir`, `homedir_paths`, `nobodyfiles`, `userconfig`, `userdata` | Domains Directory selection and per-domain root settings | Compare relative paths, types, safe link targets, checksums and effective ownership. Verify both public and private roots. |
+| Main, addon, alias and child domains | `addons`, `pds`, `sds`, `sds2`, `userdata` | Default domain, domains list, subdomain lists and pointers | Verify domain type, destination root and redirect behavior. Reject cross-account collisions before writing. |
+| PHP runtime and web behavior | Domain metadata, `.htaccess`, per-directory ini, `httpfiles` | Domain PHP selector, per-directory settings, custom vhost rules | Resolve version and extensions. Check redirects, access restrictions, index order and PHP execution for each affected directory. Hold unsupported rules. |
+| Mailboxes, credentials, quotas and message state | Account home mail tree and mailbox metadata | E-mail Accounts, E-mail Data and E-mail Settings | Compare folders, message counts, flags, UIDVALIDITY, UIDs and quotas. Authenticate an existing synthetic mailbox after restore. |
+| Mail routing, filtering and signing | `va`, `vad`, `vf`, `domainkeys`, account spam preferences | Forwarders, filters, catch-all, autoresponders, vacation settings and domain keys where available | Exercise alias, discard, reject, vacation and sandboxed pipe behavior separately. Check translated spam preferences and verify a DKIM signature. |
+| DNS records, TTLs and signing keys | `dnszones`, `dnssec_keys`, `ips` | Source authoritative zones and signing material if included | Compare canonical record sets after approved address changes. Confirm DNSSEC validation against the existing delegation before cutover. |
+| Database objects, accounts, host grants and credentials | `mysql`, `mysql.sql`, `psql`, `mysql_host_notes.json` | Database Settings and Database Data | Test both selections independently. Compare schema, rows and privileges. Exercise login from an allowed host. Flag incompatible authentication plugins, collations, routines and unsupported engines. |
+| TLS certificate, private key, chain and renewal policy | `apache_tls`, `ssl`, `sslcerts`, `sslkeys`, `has_sslstorage`, `autossl.json` | Per-domain certificate material | Match key and certificate, validate names and chain, and probe the site and mail listeners by hostname. Keep private values out of the report. |
+| Scheduled jobs and FTP identities | `cron`, `proftpdpasswd`, account home | Cron configuration, FTP Accounts and FTP Settings | Compare schedules, commands and runtime paths. Verify FTP login and directory confinement independently of the main account. |
+| Webmail address books and sender identities | Locate Roundcube data in the source build | Webmail data included in selected mail backup | Compare contact fields, groups and sender identities using synthetic records. Record absence separately from an empty address book. |
+
+### Remaining documented cPanel members
+
+Classify these before reporting archive coverage. Keep the original backup available through verification. [cPanel archive reference](https://docs.cpanel.net/knowledge-base/backup/backup-tarball-contents/)
+
+| Members | Proposed treatment |
+|---|---|
+| `version` | Select a supported reader and bind its version to the migration report. |
+| `bandwidth`, `bandwidth_db`, `bandwidth_db.json`, `bandwidth_db.data.json` | Reconcile historical usage with the current billing period. Import a given period once. |
+| `logs`, `mysql-timestamps` | Inventory retained history and metadata separately from active service settings. |
+| `customizations`, `locale` | Review supported reseller branding and language preferences. Report unmapped settings. |
+| `ccs`, `authnlinks`, `digestshadow`, `webcalls.json` | Report calendar/contact service data, external identity links, Web Disk credentials and web calls individually. Require a supported target feature before claiming equivalence. |
+| `counters`, `mm`, `mma`, `mms` | Report legacy counters and mailing list content as unsupported with affected accounts and sizes. |
+
+## Billing API contracts
+
+Use the native account model behind both adapters. Preserve reseller scoping, input names, response encoding, error indicators and retry behavior. An HTTP success code can carry an application error. Repeat create, plan-change and termination requests against synthetic accounts to check for duplicate work or effects on neighboring accounts. [WHM ACL and function reference](https://api.docs.cpanel.net/guides/guide-to-whm-plugins/guide-to-whm-plugins-acl-reference-chart) · [WHM account list response](https://api.docs.cpanel.net/specifications/whm.openapi/account-management/accounts-listaccts) · [DirectAdmin legacy API](https://docs.directadmin.com/developer/api/legacy-api.html)
+
+| Operation | WHM API 1 candidate | DirectAdmin legacy candidate |
+|---|---|---|
+| Create account | `createacct` | `CMD_API_ACCOUNT_USER` or the appropriate reseller operation |
+| Suspend, resume, terminate | `suspendacct`, `unsuspendacct`, `removeacct` | `CMD_API_SELECT_USERS` with the explicit operation and selected account |
+| Change plan or password | `changepackage`, `passwd` | `CMD_API_MODIFY_USER`, `CMD_API_USER_PASSWD` |
+| List accounts and plans | `listaccts`, `listpkgs` | `CMD_API_SHOW_USERS`, `CMD_API_PACKAGES_USER` |
+| Account login handoff | `create_user_session` | `CMD_API_LOGIN_KEYS` plus the login URL flow used by the client |
+
+The FOSSBilling DirectAdmin adapter also checks connectivity, queries reseller IPs, and fetches individual user configuration. Its package-list and user-config requests use GET. The adapter parses URL-encoded responses and checks the application error field. A JSON-only implementation would fail this client. This is a source review of one pinned adapter. [FOSSBilling DirectAdmin adapter](https://github.com/FOSSBilling/FOSSBilling/blob/e487aea9d7fdab52088a8a888886754a00a68ef6/src/library/Server/Manager/Directadmin.php)
+
+## Evidence required to enable migration
+
+### WHMCS adapter implementation
+
+The Go package in `billing/` provides separate HTTP handlers for WHM API 1 and DirectAdmin legacy requests. The implemented subset accepts named-plan creation, explicit suspend and resume, a plan or password change, single-account termination, package names, account names and basic account details. WHM termination carries the keep-DNS flag to the account service. DirectAdmin deletion requires confirmation. Unsupported options fail before dispatch.
+
+The standalone Go billing service checks credential expiry, source address and operation grants. It serves SQLite-backed inventory (hardened with WAL, `synchronous=NORMAL`, `cache_size=-8192`, `secure_delete=ON`, and `VACUUM INTO` backups) through opt-in listeners. Extended compatibility handlers cover `version`, `resellerstats`, `domainuserdata`, `listzones`, `dumpzone`, and `create_user_session` for WHM plus `API_SYSTEM_INFO`, `API_DOMAIN`, and `API_DNS_CONTROL` for DirectAdmin. `WHMCSConnector` (`whmcs-connect` CLI) issues least-privilege tokens and synchronizes `GetServers`/`UpdateServer`/`AddServer` over HTTPS using official WHMCS External API credentials, while `migrate.rs` flags docroot WHMCS installs without reading PHP secrets.
+
+The pure-Rust migration engine (`adios-agent-core::{migrate,export,db,dns,ftp,mail,snapshot,backup}`) supports cPanel (`version`, `cp/`, `shadow`, `shell`, `addons`, `pds`, `sds`, `sds2`, `userdata/`, `proftpdpasswd`, `etc/<domain>/{shadow,quota}`, `va/`, `dnszones/`, `mysql_grants.txt`, `sslcerts/`, `cron/`) and DirectAdmin (`user.conf`, `user.passwd`, `domains.list`, `domain.conf`, `subdomains.list`, `pointers.list`, `email.passwd`, `ftp.passwd`, `domain.db`, `crontab.conf`) imports and secret-free round-trip exports (`export_account_layout`), compiles validated migration plans into generation-ordered `AgentRequest` sequences (`MigratedAccountPlan::to_agent_requests`), preserves strong and legacy password hashes (emitting upgrade warnings for `$1$`/`$5$` and holds for incompatible MySQL 8 `caching_sha2_password` hashes), rewrites BIND DNS zones & cutover TTLs, sanitizes MySQL 8 collations for MariaDB 11.8, and captures `CreateSnapshot`/`-snapshot` pre-migration backups before applying changes. Debian tests exercise the base lifecycle protocols; Go compilation/tests of `internal/agentclient`, `internal/billingstore` lifecycle orchestration, and the WHMCS extensions—plus live licensed source-panel/WHMCS round trips—remain open. [Running the billing service](billing/README.md)
+
+The current reference target is WHMCS 9.1. Its stock cPanel module checks for a licensed cPanel & WHM server with the Standard profile. WHMCS also documents operations beyond the initial adapter, including usage updates, sessions, reseller products and configurable packages. Additional DirectAdmin inventory and usage fields, system info, DNS, FTP, reseller operations, modern JSON variants and exact client handling of selection responses still need coverage. Validation requires the actual target WHMCS module version and redacted request/response pairs from a licensed test setup. [WHMCS cPanel module](https://docs.whmcs.com/9-1/servers/server-modules/cpanel/) · [WHMCS DirectAdmin module](https://docs.whmcs.com/9-1/servers/server-modules/directadmin/)
+
+WHM account listings now support selected fields, exact matches and the Go regular-expression subset of the documented search syntax. Disk usage is emitted when measured. The bandwidth adapter accepts a requested month and year, filters scoped accounts, and returns account and domain byte counts. The DirectAdmin adapter lists resellers, filters users by owner and returns current disk and bandwidth usage. Missing measurements cause the usage request to fail. Synthetic Debian tests cover these representations and the original lifecycle calls. Production metering, complete field coverage and live WHMCS validation remain open. [WHM bandwidth reference](https://api.docs.cpanel.net/specifications/whm.openapi/bandwidth-and-disk-quotas/bandwidth-showbw) · [DirectAdmin legacy API](https://docs.directadmin.com/developer/api/legacy-api.html)
+
+### Source-panel and billing-module acceptance
+
+1. Capture full and deliberately partial synthetic backups from each supported source build. Include a reseller with two users, overlapping local names under different accounts, nested web rules, a suspended account and a mailbox with stable IMAP identifiers.
+2. Record archive members and field types alongside the source version and backup selections. Compare the observed manifest with this map. An unknown member needs a reported disposition. Keep passwords, private keys and message bodies out of manifests.
+3. Import twice, export, restore through the source panel and compare the results at the service level. Test a partial reimport against an existing target account with mail and a database.
+4. Run WHMCS, Blesta, HostBill, Paymenter and FOSSBilling modules against their original panel and AdiosPanel. Record redacted request and response shapes, including UAPI and modern DirectAdmin JSON calls actually used by each version. Record the authenticated role, resulting state, error cases and retry results.
+
+No licensed source-panel round trip or live billing-module run has been recorded. The member inventory establishes documentation coverage. Nested fields, build-specific extensions and module compatibility remain open until exercised.

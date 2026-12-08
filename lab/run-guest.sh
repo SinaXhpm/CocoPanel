@@ -1,0 +1,35 @@
+#!/bin/bash
+set -euo pipefail
+exec > >(tee /dev/console >/var/log/adios-web-lab.log) 2>&1
+trap 'rc=$?; echo ADIOS_LAB_EXIT=$rc' EXIT
+cd /opt/web-lab
+runuser -u nobody -- python3 -m unittest discover -v -s .
+export DEBIAN_FRONTEND=noninteractive
+apt-get -o Acquire::Retries=2 update
+apt-get install -y --no-install-recommends nginx php8.4-fpm openssl quota xfsprogs e2fsprogs libsqlite3-0
+dpkg-query -W nginx php8.4-fpm
+if (( $# )); then
+    mkdir -p /run/adios-agent-media
+    mount -o ro LABEL=ADIOS_AGENT /run/adios-agent-media
+    for binary in "$@"; do
+        install -m 0755 "/run/adios-agent-media/$binary" "./$binary"
+    done
+    umount /run/adios-agent-media
+fi
+if [[ -x ./adios-web-access ]]; then
+    export ADIOS_WEB_ACCESS="$PWD/adios-web-access"
+fi
+if [[ -x ./adios-fpm-plan ]]; then
+    export ADIOS_FPM_PLAN="$PWD/adios-fpm-plan"
+fi
+python3 web_smoke.py -v
+python3 quota_smoke.py
+if [[ -x ./adios-quota-agent ]]; then
+    panel=()
+    if [[ -x ./adios-billing ]]; then panel=(./adios-billing); fi
+    python3 quota_agent_live.py ./adios-quota-agent "${panel[@]}"
+fi
+if [[ -x ./adios-agent ]]; then
+    python3 agent_live.py ./adios-agent
+    python3 agent_systemd_live.py ./adios-agent
+fi

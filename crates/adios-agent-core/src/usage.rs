@@ -1,0 +1,348 @@
+use crate::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProjectQuotaUsage {
+    pub project: u32,
+    pub block_used_bytes: u64,
+    pub block_hard_bytes: u64,
+    pub inodes_used: u64,
+    pub inodes_hard: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CgroupSliceUsage {
+    pub cpu_usage_usec: u64,
+    pub cpu_nr_throttled: u64,
+    pub memory_current_bytes: u64,
+    pub memory_peak_bytes: u64,
+    pub oom_kill_count: u64,
+    pub io_read_bytes: u64,
+    pub io_write_bytes: u64,
+    pub pids_current: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountUsageReport {
+    pub user: String,
+    pub owner: String,
+    pub domain: String,
+    pub plan: String,
+    pub project: u32,
+    pub disk_used_bytes: u64,
+    pub disk_limit_mib: u64,
+    pub db_used_bytes: u64,
+    pub db_limit_mib: u64,
+    pub db_exceeded: bool,
+    pub inodes_used: u64,
+    pub inodes_limit: u64,
+    pub quota_percent: u8,
+    pub warning_80: bool,
+    pub warning_95: bool,
+    pub exceeded_100: bool,
+    pub monthly_bandwidth_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup: Option<CgroupSliceUsage>,
+    #[serde(default)]
+    pub container_count: u32,
+    #[serde(default)]
+    pub container_storage_bytes: u64,
+}
+
+/// Parses Linux `repquota -P -O csv` output into a map keyed by numeric project ID.
+/// `BlockUsed` and `BlockHardLimit` columns are in 1 KiB units.
+pub fn parse_repquota_csv(csv_bytes: &[u8]) -> Result<HashMap<u32, ProjectQuotaUsage>> {
+    let text = std::str::from_utf8(csv_bytes).map_err(|_| "repquota output is not valid UTF-8")?;
+    let mut out = HashMap::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("Project,") || line.starts_with("***") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let id_str = cols[0].strip_prefix('#').unwrap_or(cols[0]);
+        let Ok(project) = id_str.parse::<u32>() else {
+            continue;
+        };
+        if project == 0 {
+            continue;
+        }
+        let block_used_kib: u64 = cols[3].parse().map_err(|_| "invalid repquota BlockUsed")?;
+        let block_hard_kib: u64 = cols[5]
+            .parse()
+            .map_err(|_| "invalid repquota BlockHardLimit")?;
+        let inodes_used: u64 = cols[7].parse().map_err(|_| "invalid repquota FileUsed")?;
+        let inodes_hard: u64 = cols[9]
+            .parse()
+            .map_err(|_| "invalid repquota FileHardLimit")?;
+
+        out.insert(
+            project,
+            ProjectQuotaUsage {
+                project,
+                block_used_bytes: block_used_kib.saturating_mul(1024),
+                block_hard_bytes: block_hard_kib.saturating_mul(1024),
+                inodes_used,
+                inodes_hard,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Sums response byte counts from standard nginx combined access log lines without regex overhead.
+pub fn sum_nginx_access_log_bytes(log_bytes: &[u8]) -> u64 {
+    let Ok(text) = std::str::from_utf8(log_bytes) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for line in text.lines() {
+        // Request string sits in the first quoted segment: `... "METHOD /path HTTP/1.1" STATUS BYTES ...`
+        let Some((_, after_open)) = line.split_once('"') else {
+            continue;
+        };
+        let Some((_, after_close)) = after_open.split_once('"') else {
+            continue;
+        };
+        let mut fields = after_close.split_ascii_whitespace();
+        let Some(_status) = fields.next() else {
+            continue;
+        };
+        let Some(bytes_str) = fields.next() else {
+            continue;
+        };
+        if let Ok(n) = bytes_str.parse::<u64>() {
+            total = total.saturating_add(n);
+        }
+    }
+    total
+}
+
+/// Parses single-integer cgroup v2 sysfs files (`memory.current`, `memory.peak`, `pids.current`).
+pub fn parse_cgroup_u64(bytes: &[u8]) -> Result<u64> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "cgroup metric is not UTF-8")?
+        .trim();
+    if text == "max" || text.is_empty() {
+        return Ok(0);
+    }
+    text.parse::<u64>()
+        .map_err(|_| "invalid unsigned integer in cgroup metric".into())
+}
+
+/// Parses Linux cgroup v2 `cpu.stat` (`usage_usec` and `nr_throttled`).
+pub fn parse_cgroup_cpu_stat(bytes: &[u8]) -> Result<(u64, u64)> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "cpu.stat is not UTF-8")?;
+    let mut usage_usec = 0u64;
+    let mut nr_throttled = 0u64;
+    for line in text.lines() {
+        let mut parts = line.split_ascii_whitespace();
+        let (Some(k), Some(v)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if k == "usage_usec" {
+            usage_usec = v.parse().unwrap_or(0);
+        } else if k == "nr_throttled" {
+            nr_throttled = v.parse().unwrap_or(0);
+        }
+    }
+    Ok((usage_usec, nr_throttled))
+}
+
+/// Parses Linux cgroup v2 `memory.events` (`oom_kill`).
+pub fn parse_cgroup_memory_events(bytes: &[u8]) -> Result<u64> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "memory.events is not UTF-8")?;
+    for line in text.lines() {
+        let mut parts = line.split_ascii_whitespace();
+        if let (Some("oom_kill"), Some(v)) = (parts.next(), parts.next()) {
+            return Ok(v.parse().unwrap_or(0));
+        }
+    }
+    Ok(0)
+}
+
+/// Sums `rbytes=` and `wbytes=` across all block devices in cgroup v2 `io.stat`.
+pub fn parse_cgroup_io_stat(bytes: &[u8]) -> Result<(u64, u64)> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "io.stat is not UTF-8")?;
+    let mut rbytes = 0u64;
+    let mut wbytes = 0u64;
+    for line in text.lines() {
+        for field in line.split_ascii_whitespace() {
+            if let Some(v) = field.strip_prefix("rbytes=") {
+                rbytes = rbytes.saturating_add(v.parse().unwrap_or(0));
+            } else if let Some(v) = field.strip_prefix("wbytes=") {
+                wbytes = wbytes.saturating_add(v.parse().unwrap_or(0));
+            }
+        }
+    }
+    Ok((rbytes, wbytes))
+}
+
+/// Input parameters for computing an [`AccountUsageReport`].
+#[derive(Debug, Clone, Copy)]
+pub struct AccountUsageInput<'a> {
+    pub user: &'a str,
+    pub owner: &'a str,
+    pub domain: &'a str,
+    pub plan: &'a str,
+    pub project: u32,
+    pub quota: ProjectQuotaUsage,
+    pub disk_limit_mib: u32,
+    pub inodes_limit: u32,
+    pub db_used_bytes: u64,
+    pub db_limit_mib: u32,
+    pub monthly_bandwidth_bytes: u64,
+    pub cgroup: Option<CgroupSliceUsage>,
+    pub container_count: u32,
+    pub container_storage_bytes: u64,
+}
+
+/// Computes usage thresholds (80% warning, 95% warning, 100% exceeded) across files, DB storage, and inodes.
+pub fn build_account_usage(input: AccountUsageInput<'_>) -> AccountUsageReport {
+    let pct = |used: u64, limit: u64| -> u8 {
+        if limit == 0 {
+            return 0;
+        }
+        let val = used.saturating_mul(100) / limit;
+        val.min(100) as u8
+    };
+    let block_limit_bytes = u64::from(input.disk_limit_mib).saturating_mul(1024 * 1024);
+    let combined_used_bytes = input
+        .quota
+        .block_used_bytes
+        .saturating_add(input.db_used_bytes);
+    let block_pct = pct(combined_used_bytes, block_limit_bytes);
+    let inode_pct = pct(input.quota.inodes_used, u64::from(input.inodes_limit));
+    let db_limit_bytes = u64::from(input.db_limit_mib).saturating_mul(1024 * 1024);
+    let db_pct = pct(input.db_used_bytes, db_limit_bytes);
+    let db_exceeded = db_limit_bytes > 0 && input.db_used_bytes >= db_limit_bytes;
+    let quota_percent = block_pct.max(inode_pct).max(db_pct);
+    let exceeded_100 = (block_limit_bytes > 0 && combined_used_bytes >= block_limit_bytes)
+        || (input.inodes_limit > 0 && input.quota.inodes_used >= u64::from(input.inodes_limit))
+        || db_exceeded;
+
+    AccountUsageReport {
+        user: input.user.to_string(),
+        owner: input.owner.to_string(),
+        domain: input.domain.to_string(),
+        plan: input.plan.to_string(),
+        project: input.project,
+        disk_used_bytes: input.quota.block_used_bytes,
+        disk_limit_mib: u64::from(input.disk_limit_mib),
+        db_used_bytes: input.db_used_bytes,
+        db_limit_mib: u64::from(input.db_limit_mib),
+        db_exceeded,
+        inodes_used: input.quota.inodes_used,
+        inodes_limit: u64::from(input.inodes_limit),
+        quota_percent,
+        warning_80: quota_percent >= 80,
+        warning_95: quota_percent >= 95,
+        exceeded_100,
+        monthly_bandwidth_bytes: input.monthly_bandwidth_bytes,
+        cgroup: input.cgroup,
+        container_count: input.container_count,
+        container_storage_bytes: input.container_storage_bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_repquota_csv_and_computes_thresholds() {
+        let csv = b"Project,BlockStatus,FileStatus,BlockUsed,BlockSoftLimit,BlockHardLimit,BlockGrace,FileUsed,FileSoftLimit,FileHardLimit,FileGrace\n\
+#0,ok,ok,100,0,0,,2,0,0,\n\
+#104000,ok,ok,3686,0,4096,,12,0,32,\n";
+        let map = parse_repquota_csv(csv).unwrap();
+        assert!(!map.contains_key(&0));
+        let q = map[&104000];
+        assert_eq!(q.block_used_bytes, 3686 * 1024);
+
+        let report = build_account_usage(AccountUsageInput {
+            user: "alice",
+            owner: "seller",
+            domain: "alice.example.test",
+            plan: "starter",
+            project: 104000,
+            quota: q,
+            disk_limit_mib: 4,
+            inodes_limit: 32,
+            db_used_bytes: 0,
+            db_limit_mib: 0,
+            monthly_bandwidth_bytes: 2048,
+            cgroup: None,
+            container_count: 0,
+            container_storage_bytes: 0,
+        });
+        assert!(report.warning_80);
+        assert!(!report.warning_95);
+        assert!(!report.exceeded_100);
+    }
+
+    #[test]
+    fn parses_cgroup_v2_cpu_ram_io_and_db_thresholds() {
+        let (usec, throttled) = parse_cgroup_cpu_stat(
+            b"usage_usec 1250000\nuser_usec 900000\nnr_throttled 3\nthrottled_usec 45000\n",
+        )
+        .unwrap();
+        assert_eq!(usec, 1_250_000);
+        assert_eq!(throttled, 3);
+        assert_eq!(
+            parse_cgroup_memory_events(b"low 0\nhigh 4\nmax 1\noom 0\noom_kill 2\n").unwrap(),
+            2
+        );
+        assert_eq!(
+            parse_cgroup_io_stat(b"8:0 rbytes=4096 wbytes=8192 rios=1 wios=2\n").unwrap(),
+            (4096, 8192)
+        );
+        assert_eq!(parse_cgroup_u64(b"67108864\n").unwrap(), 67_108_864);
+
+        let report = build_account_usage(AccountUsageInput {
+            user: "alice",
+            owner: "seller",
+            domain: "alice.example.test",
+            plan: "starter",
+            project: 104000,
+            quota: ProjectQuotaUsage {
+                project: 104000,
+                block_used_bytes: 512 * 1024,
+                block_hard_bytes: 4 * 1024 * 1024,
+                inodes_used: 5,
+                inodes_hard: 100,
+            },
+            disk_limit_mib: 10,
+            inodes_limit: 100,
+            db_used_bytes: 2 * 1024 * 1024,
+            db_limit_mib: 2,
+            monthly_bandwidth_bytes: 0,
+            cgroup: Some(CgroupSliceUsage {
+                cpu_usage_usec: usec,
+                cpu_nr_throttled: throttled,
+                memory_current_bytes: 67_108_864,
+                memory_peak_bytes: 100_000_000,
+                oom_kill_count: 2,
+                io_read_bytes: 4096,
+                io_write_bytes: 8192,
+                pids_current: 4,
+            }),
+            container_count: 1,
+            container_storage_bytes: 32 * 1024 * 1024,
+        });
+        assert!(report.db_exceeded);
+        assert!(report.exceeded_100);
+        assert_eq!(report.container_count, 1);
+    }
+
+    #[test]
+    fn sums_nginx_access_log_bytes_safely() {
+        let log = b"192.0.2.1 - - [05/Dec/2026:12:00:00 +0000] \"GET / HTTP/1.1\" 200 1500 \"-\" \"curl\"\n\
+192.0.2.1 - - [05/Dec/2026:12:00:01 +0000] \"GET /x HTTP/1.1\" 404 512 \"-\" \"curl\"\n\
+malformed line ignored\n";
+        assert_eq!(sum_nginx_access_log_bytes(log), 2012);
+    }
+}

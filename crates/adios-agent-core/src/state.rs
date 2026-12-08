@@ -1,0 +1,2578 @@
+use crate::containers::{render_rootless_container_service, validate_container_workloads};
+use crate::cron::{validate_cron_jobs, CronJobSpec};
+use crate::db::{
+    render_db_write_lock_sql, render_drop_sql, render_mariadb_tuning_cnf,
+    render_postgres_tuning_conf, render_provision_sql_with_options, validate_db_host,
+    validate_db_identifier, DbAuth, DbEngine, DbResourceLimits,
+};
+use crate::dns::{parse_bind_zone, render_bind_zone, rewrite_zone_for_migration};
+use crate::firewall::validate_and_render;
+use crate::ftp::render_pureftpd_passwd;
+use crate::htaccess::plan_htaccess;
+use crate::mail::{
+    normalize_and_split_email, render_dovecot_passwd, render_dovecot_passwd_line,
+    render_postfix_domains_and_vmailbox, render_postfix_sender_policy, render_postfix_valias_map,
+    render_postfix_virtual_maps, render_rspamd_account_conf, MailSecurityPolicy, MailboxSpec,
+};
+use crate::policy::{AgentPolicy, PlanPolicy, ShellMode};
+use crate::protocol::{
+    AccountSummary, AgentRequest, DomainKind, MailControlAction, MailEntryAction,
+};
+use crate::render::{
+    render_account_cron_units, render_account_nginx_conf_with_cap, render_account_nginx_service,
+    render_account_sshd_dropin, render_customer_vhost, render_host_system_slice_dropin,
+    render_php_fpm_pool_for_count, render_php_fpm_service, render_sandbox_manifest,
+    render_systemd_slice, render_user_slice_dropin, AccountPaths, CronUnitPaths, PhpPoolPaths,
+};
+use crate::snapshot::{plan_snapshot_paths, SnapshotScope};
+use crate::ssh::render_authorized_keys;
+use crate::tuning::{compute_host_tuning, render_tuned_sysctl_conf};
+use crate::validate::{
+    domains_overlap, is_valid_name, normalize_domain, validate_account_name,
+    validate_password_hash, validate_pem_cert_chain, validate_pem_private_key,
+    validate_php_version, validate_redirect_url, validate_rel_clean_path, validate_snapshot_id,
+    validate_ssh_key,
+};
+use crate::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccountStatus {
+    Active,
+    Suspended,
+    Terminated,
+}
+
+impl AccountStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccountStatus::Active => "active",
+            AccountStatus::Suspended => "suspended",
+            AccountStatus::Terminated => "terminated",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DomainEntry {
+    pub domain: String,
+    pub kind: DomainKind,
+    pub docroot_rel: String,
+    pub php_version: Option<String>,
+    pub htaccess: Option<String>,
+    #[serde(default)]
+    pub force_https: bool,
+    #[serde(default)]
+    pub has_tls: bool,
+    #[serde(default)]
+    pub redirect_target: Option<String>,
+    #[serde(default = "default_redirect_status")]
+    pub redirect_status: u16,
+}
+
+const fn default_redirect_status() -> u16 {
+    301
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DatabaseBinding {
+    pub engine: DbEngine,
+    pub db_name: String,
+    pub db_user: String,
+    pub host: String,
+}
+
+/// Durable account record persisted in `agent.sqlite3`. Never holds shadow hashes, TLS keys, or DB secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AccountRecord {
+    pub account: String,
+    pub owner: String,
+    pub uid: u32,
+    pub project: u32,
+    pub domain: String,
+    pub docroot_rel: String,
+    pub plan: String,
+    pub shell: ShellMode,
+    pub php_version: Option<String>,
+    pub htaccess: Option<String>,
+    #[serde(default)]
+    pub force_https: bool,
+    #[serde(default)]
+    pub has_tls: bool,
+    #[serde(default)]
+    pub extra_domains: Vec<DomainEntry>,
+    #[serde(default)]
+    pub databases: Vec<DatabaseBinding>,
+    #[serde(default)]
+    pub cron_jobs: Vec<CronJobSpec>,
+    #[serde(default)]
+    pub ssh_keys_only: bool,
+    #[serde(default)]
+    pub ftp_logins: Vec<String>,
+    #[serde(default)]
+    pub mailbox_addresses: Vec<String>,
+    #[serde(default)]
+    pub dns_zones: Vec<String>,
+    #[serde(default)]
+    pub container_names: Vec<String>,
+    #[serde(default)]
+    pub db_read_only: bool,
+    #[serde(default)]
+    pub mail_policy: MailSecurityPolicy,
+    pub status: AccountStatus,
+    pub suspend_reason: String,
+    pub keep_dns: bool,
+    pub generation: i64,
+}
+
+impl AccountRecord {
+    pub fn all_domains(&self) -> Vec<DomainEntry> {
+        let mut all = Vec::with_capacity(1 + self.extra_domains.len());
+        all.push(DomainEntry {
+            domain: self.domain.clone(),
+            kind: DomainKind::Main,
+            docroot_rel: self.docroot_rel.clone(),
+            php_version: self.php_version.clone(),
+            htaccess: self.htaccess.clone(),
+            force_https: self.force_https,
+            has_tls: self.has_tls,
+            redirect_target: None,
+            redirect_status: 301,
+        });
+        all.extend(self.extra_domains.iter().cloned());
+        all
+    }
+
+    pub fn summary(&self) -> AccountSummary {
+        AccountSummary {
+            account: self.account.clone(),
+            owner: self.owner.clone(),
+            uid: self.uid,
+            project: self.project,
+            plan: self.plan.clone(),
+            status: self.status.as_str().to_string(),
+            generation: self.generation,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetiredIdentity {
+    pub account: String,
+    pub owner: String,
+    pub uid: u32,
+    pub project: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedOp {
+    pub generation: i64,
+    pub op: String,
+    pub fingerprint: String,
+    pub completed: bool,
+}
+
+/// Read-only view of persisted state needed for policy and conflict planning.
+#[derive(Debug, Default)]
+pub struct StoreSnapshot {
+    pub accounts: HashMap<String, AccountRecord>,
+    pub last_ops: HashMap<String, RecordedOp>,
+    pub by_uid: HashMap<u32, RetiredIdentity>,
+    pub by_project: HashMap<u32, RetiredIdentity>,
+    pub domains: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedPhpPool {
+    pub paths: PhpPoolPaths,
+    pub pool_conf: String,
+    pub service_unit: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedContainerUnit {
+    pub name: String,
+    pub service_name: String,
+    pub service_path: String,
+    pub unit_body: String,
+    pub env_path: String,
+    pub env_body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedConfigs {
+    pub paths: AccountPaths,
+    pub slice_unit: String,
+    pub user_slice_dropin: String,
+    pub account_nginx_conf: String,
+    pub account_nginx_service: String,
+    pub customer_vhost: String,
+    pub php_pools: Vec<RenderedPhpPool>,
+    pub cron_units: Vec<(CronUnitPaths, String, String)>,
+    pub sshd_dropin: String,
+    pub sandbox_manifest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MutationKind {
+    Create {
+        ssh_keys: Vec<String>,
+        has_password: bool,
+    },
+    Suspend,
+    Resume,
+    Terminate,
+    ChangePlan,
+    SetPassword,
+    ConfigureWeb,
+    AddDomain,
+    RemoveDomain {
+        removed_domain: String,
+    },
+    InstallTls {
+        domain: String,
+    },
+    ProvisionDatabase {
+        engine: DbEngine,
+        sql: String,
+    },
+    DropDatabase {
+        engine: DbEngine,
+        sql: String,
+    },
+    ConfigureCron {
+        removed_units: Vec<CronUnitPaths>,
+    },
+    ConfigureSsh {
+        authorized_keys_body: String,
+    },
+    ApplyFirewall {
+        ruleset: String,
+    },
+    ConfigureFtp {
+        passwd_lines: String,
+    },
+    ConfigureMail {
+        dovecot_lines: String,
+        domains_map: String,
+        vmailbox_map: String,
+        valias_map: String,
+    },
+    ConfigureDnsZone {
+        domain: String,
+        rendered_zone: String,
+    },
+    CreateSnapshot {
+        snapshot_id: String,
+        scope: SnapshotScope,
+        reason: String,
+        include_databases: bool,
+        include_dns: bool,
+        root_rel: String,
+        required_subdirs: Vec<String>,
+    },
+    ConfigureContainers {
+        units: Vec<RenderedContainerUnit>,
+        removed_units: Vec<(String, String)>,
+    },
+    EnforceDbQuota {
+        sql_ops: Vec<(DbEngine, String)>,
+    },
+    ConfigureMailPolicy {
+        rspamd_conf: String,
+        postfix_hold_lines: String,
+    },
+    ManageMailEntry {
+        dovecot_upsert_addr: Option<String>,
+        dovecot_upsert_line: Option<String>,
+        dovecot_remove_addr: Option<String>,
+        domains_map: Option<String>,
+        vmailbox_map: Option<String>,
+        valias_map: Option<String>,
+    },
+    DiagnoseMail {
+        domain: String,
+        server_hostname: String,
+        server_ipv4: Option<String>,
+        server_ipv6: Option<String>,
+        zone_text: Option<String>,
+        ptr_hostname: Option<String>,
+        scenario: Option<String>,
+        dkim_selector: String,
+        auto_fix_dns: bool,
+        outbound_held: bool,
+    },
+    MailQueueAction {
+        mail_action: MailControlAction,
+        queue_id: Option<String>,
+        domain: Option<String>,
+        dkim_selector: String,
+        postfix_hold_lines: Option<String>,
+    },
+    ApplyHostTuning {
+        mariadb_cnf: Option<String>,
+        postgres_cnf: Option<String>,
+        sysctl_conf: Option<String>,
+        host_slice_dropin: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedMutation {
+    pub kind: MutationKind,
+    pub op_name: &'static str,
+    pub fingerprint: String,
+    pub is_idempotent_noop: bool,
+    pub next_record: AccountRecord,
+    pub disk_mib: u32,
+    pub inodes: u32,
+    pub configs: Option<RenderedConfigs>,
+    pub web_enabled: bool,
+}
+
+pub fn render_configs(
+    policy: &AgentPolicy,
+    rec: &AccountRecord,
+    plan: &PlanPolicy,
+) -> Result<RenderedConfigs> {
+    let paths = AccountPaths::for_account(policy, rec);
+    let pool_count = paths.php_pools.len();
+    let mut php_pools = Vec::with_capacity(pool_count);
+    for pool in &paths.php_pools {
+        php_pools.push(RenderedPhpPool {
+            pool_conf: render_php_fpm_pool_for_count(&paths, pool, rec, plan, pool_count)?,
+            service_unit: render_php_fpm_service(&paths, pool, rec),
+            paths: pool.clone(),
+        });
+    }
+    let cron_units = render_account_cron_units(&paths, rec)?;
+    let sshd_dropin = render_account_sshd_dropin(rec)?;
+    let entry_cap = plan.php_concurrency_cap.max(4) * 2;
+    Ok(RenderedConfigs {
+        slice_unit: render_systemd_slice(rec, plan),
+        user_slice_dropin: render_user_slice_dropin(rec, plan),
+        account_nginx_conf: render_account_nginx_conf_with_cap(&paths, rec, entry_cap)?,
+        account_nginx_service: render_account_nginx_service(&paths, rec),
+        customer_vhost: render_customer_vhost(&paths, rec),
+        php_pools,
+        cron_units,
+        sshd_dropin,
+        sandbox_manifest: render_sandbox_manifest(&paths, rec),
+        paths,
+    })
+}
+
+fn check_domain_ownership(
+    store: &StoreSnapshot,
+    account: &str,
+    normalized_domain: &str,
+) -> Result<()> {
+    for (existing_domain, owner_account) in &store.domains {
+        if owner_account != account && domains_overlap(existing_domain, normalized_domain) {
+            return Err("domain or parent/child domain belongs to another account".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_php_choice(policy: &AgentPolicy, php_version: Option<&str>) -> Result<Option<String>> {
+    match php_version {
+        None => Ok(None),
+        Some(ver) => {
+            validate_php_version(ver)?;
+            if !policy.php_versions.iter().any(|v| v == ver) {
+                return Err("requested PHP version is not enabled in root policy".into());
+            }
+            Ok(Some(ver.to_string()))
+        }
+    }
+}
+
+fn check_generation(
+    store: &StoreSnapshot,
+    key: &str,
+    generation: i64,
+    op_name: &str,
+    fingerprint: &str,
+) -> Result<bool> {
+    if generation < 1 {
+        return Err("generation must be positive".into());
+    }
+    if let Some(prev) = store.last_ops.get(key) {
+        if prev.generation > generation {
+            return Err("stale generation".into());
+        }
+        if prev.generation == generation {
+            if prev.op != op_name || prev.fingerprint != fingerprint {
+                return Err("conflicting operation at existing generation".into());
+            }
+            return Ok(prev.completed);
+        }
+    }
+    Ok(false)
+}
+
+fn build_fingerprint(parts: &[&str]) -> String {
+    serde_json::to_string(parts).unwrap_or_default()
+}
+
+fn active_account<'a>(
+    store: &'a StoreSnapshot,
+    account: &str,
+    owner: &str,
+) -> Result<&'a AccountRecord> {
+    let existing = store.accounts.get(account).ok_or("unknown account")?;
+    if existing.owner != owner || existing.status == AccountStatus::Terminated {
+        return Err("account unavailable or owner mismatch".into());
+    }
+    Ok(existing)
+}
+
+fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
+    AccountRecord {
+        account: key.to_string(),
+        owner: owner.to_string(),
+        uid: 0,
+        project: 0,
+        domain: String::new(),
+        docroot_rel: String::new(),
+        plan: String::new(),
+        shell: ShellMode::None,
+        php_version: None,
+        htaccess: None,
+        force_https: false,
+        has_tls: false,
+        extra_domains: Vec::new(),
+        databases: Vec::new(),
+        cron_jobs: Vec::new(),
+        ssh_keys_only: false,
+        ftp_logins: Vec::new(),
+        mailbox_addresses: Vec::new(),
+        dns_zones: Vec::new(),
+        container_names: Vec::new(),
+        db_read_only: false,
+        mail_policy: MailSecurityPolicy::default(),
+        status: AccountStatus::Active,
+        suspend_reason: String::new(),
+        keep_dns: false,
+        generation,
+    }
+}
+
+/// Validates policy, ownership, identity immutability, domain takeover rules,
+/// generation ordering, and renders deterministic configuration outputs before any host mutation.
+pub fn plan_mutation(
+    policy: &AgentPolicy,
+    store: &StoreSnapshot,
+    req: &AgentRequest,
+) -> Result<PlannedMutation> {
+    if !is_valid_name(req.owner()) {
+        return Err("invalid owner name".into());
+    }
+    let op_name = req.op_name();
+    let generation = req.generation();
+
+    if let AgentRequest::ApplyFirewall { owner, spec, .. } = req {
+        let ruleset = validate_and_render(spec, policy.postfix_uid)?;
+        let fp = build_fingerprint(&[owner, &ruleset]);
+        let completed = check_generation(store, "__host_firewall__", generation, op_name, &fp)?;
+        return Ok(PlannedMutation {
+            kind: MutationKind::ApplyFirewall { ruleset },
+            op_name,
+            fingerprint: fp,
+            is_idempotent_noop: completed,
+            next_record: dummy_host_record("__host_firewall__", owner, generation),
+            disk_mib: 0,
+            inodes: 0,
+            configs: None,
+            web_enabled: false,
+        });
+    }
+
+    if let AgentRequest::ApplyHostTuning {
+        owner,
+        profile,
+        pins,
+        mariadb_max_connections,
+        postgres_max_connections,
+        system_mem_min_mib,
+        apply_databases,
+        apply_sysctl,
+        ..
+    } = req
+    {
+        let tuned = compute_host_tuning(profile, pins.as_ref())?;
+        let ram_u32 = profile.total_ram_mib.min(u64::from(u32::MAX)) as u32;
+        let mariadb_cnf = if *apply_databases {
+            Some(render_mariadb_tuning_cnf(
+                ram_u32,
+                mariadb_max_connections.unwrap_or(tuned.mariadb_max_connections),
+            )?)
+        } else {
+            None
+        };
+        let postgres_cnf = if *apply_databases {
+            Some(render_postgres_tuning_conf(
+                ram_u32,
+                postgres_max_connections.unwrap_or(tuned.mariadb_max_connections.min(2048)),
+            )?)
+        } else {
+            None
+        };
+        let sysctl_conf = if *apply_sysctl {
+            Some(render_tuned_sysctl_conf(&tuned))
+        } else {
+            None
+        };
+        let mem_min = system_mem_min_mib.unwrap_or_else(|| {
+            if profile.total_ram_mib >= 8192 {
+                512
+            } else {
+                256
+            }
+        });
+        let host_slice_dropin = render_host_system_slice_dropin(mem_min, 500);
+        let fp = build_fingerprint(&[
+            owner,
+            mariadb_cnf.as_deref().unwrap_or(""),
+            postgres_cnf.as_deref().unwrap_or(""),
+            sysctl_conf.as_deref().unwrap_or(""),
+            &host_slice_dropin,
+        ]);
+        let completed = check_generation(store, "__host_tuning__", generation, op_name, &fp)?;
+        return Ok(PlannedMutation {
+            kind: MutationKind::ApplyHostTuning {
+                mariadb_cnf,
+                postgres_cnf,
+                sysctl_conf,
+                host_slice_dropin,
+            },
+            op_name,
+            fingerprint: fp,
+            is_idempotent_noop: completed,
+            next_record: dummy_host_record("__host_tuning__", owner, generation),
+            disk_mib: 0,
+            inodes: 0,
+            configs: None,
+            web_enabled: false,
+        });
+    }
+
+    if let AgentRequest::CreateSnapshot {
+        account,
+        owner,
+        snapshot_id,
+        reason,
+        include_databases,
+        include_dns,
+        ..
+    } = req
+    {
+        validate_snapshot_id(snapshot_id)?;
+        if reason.is_empty() || reason.len() > 256 || reason.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err("invalid snapshot reason".into());
+        }
+        let scope = if let Some(ref acct) = account {
+            let _ = active_account(store, acct, owner)?;
+            SnapshotScope::SingleAccount(acct.clone())
+        } else {
+            SnapshotScope::SystemAndAllAccounts
+        };
+        let (root_rel, required_subdirs) = plan_snapshot_paths(snapshot_id, &scope)?;
+        let key = account.as_deref().unwrap_or("__system_snapshot__");
+        let fp = build_fingerprint(&[
+            owner,
+            snapshot_id,
+            key,
+            reason,
+            if *include_databases { "1" } else { "0" },
+            if *include_dns { "1" } else { "0" },
+        ]);
+        let completed = check_generation(store, key, generation, op_name, &fp)?;
+        let next_record = if let Some(acct) = account.as_deref() {
+            let mut rec = store.accounts.get(acct).ok_or("unknown account")?.clone();
+            rec.generation = generation;
+            rec
+        } else {
+            dummy_host_record("__system_snapshot__", owner, generation)
+        };
+        return Ok(PlannedMutation {
+            kind: MutationKind::CreateSnapshot {
+                snapshot_id: snapshot_id.clone(),
+                scope,
+                reason: reason.clone(),
+                include_databases: *include_databases,
+                include_dns: *include_dns,
+                root_rel,
+                required_subdirs,
+            },
+            op_name,
+            fingerprint: fp,
+            is_idempotent_noop: completed,
+            next_record,
+            disk_mib: 0,
+            inodes: 0,
+            configs: None,
+            web_enabled: false,
+        });
+    }
+
+    validate_account_name(req.account())?;
+
+    match req {
+        AgentRequest::CreateAccount {
+            account,
+            owner,
+            uid,
+            project,
+            domain,
+            plan,
+            shell,
+            php_version,
+            docroot_rel,
+            ssh_keys,
+            password_hash,
+            htaccess,
+            billing,
+            ..
+        } => {
+            if !policy.uid_range.contains(*uid) {
+                return Err("UID outside policy UIDRange".into());
+            }
+            if !policy.project_range.contains(*project) {
+                return Err("project ID outside policy ProjectRange".into());
+            }
+            let plan_policy = policy.plans.get(plan).ok_or("unknown plan")?;
+            if *shell > plan_policy.max_shell {
+                return Err("requested shell exceeds plan MaxShell policy".into());
+            }
+            let normalized_domain = normalize_domain(domain)?;
+            validate_rel_clean_path(docroot_rel)?;
+            let php = validate_php_choice(policy, php_version.as_deref())?;
+            if ssh_keys.len() > 32 {
+                return Err("too many SSH keys".into());
+            }
+            for key in ssh_keys {
+                validate_ssh_key(key)?;
+            }
+            if let Some(hash) = password_hash.as_deref() {
+                validate_password_hash(hash)?;
+            }
+            if let Some(b) = billing {
+                if b.owner != *owner || b.disk != plan_policy.disk_mib {
+                    return Err("billing binding differs from create policy".into());
+                }
+            }
+            let _ = plan_htaccess(htaccess.as_deref().unwrap_or("").as_bytes())?;
+
+            let fp = build_fingerprint(&[
+                owner,
+                &uid.to_string(),
+                &project.to_string(),
+                &normalized_domain,
+                plan,
+                &format!("{shell:?}"),
+                php.as_deref().unwrap_or(""),
+                docroot_rel,
+            ]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+
+            if let Some(existing) = store.accounts.get(account) {
+                if existing.status == AccountStatus::Terminated {
+                    return Err("cannot recreate a terminated account with the same name".into());
+                }
+                if existing.owner != *owner || existing.uid != *uid || existing.project != *project
+                {
+                    return Err("existing account identity mismatch".into());
+                }
+                if !completed && existing.generation < generation {
+                    return Err("account already exists".into());
+                }
+            } else {
+                if store.by_uid.contains_key(uid) {
+                    return Err("UID is already bound or retired".into());
+                }
+                if store.by_project.contains_key(project) {
+                    return Err("project ID is already bound or retired".into());
+                }
+            }
+            check_domain_ownership(store, account, &normalized_domain)?;
+
+            let next_record = AccountRecord {
+                account: account.clone(),
+                owner: owner.clone(),
+                uid: *uid,
+                project: *project,
+                domain: normalized_domain,
+                docroot_rel: docroot_rel.clone(),
+                plan: plan.clone(),
+                shell: *shell,
+                php_version: php,
+                htaccess: htaccess.clone(),
+                force_https: false,
+                has_tls: false,
+                extra_domains: Vec::new(),
+                databases: Vec::new(),
+                cron_jobs: Vec::new(),
+                ssh_keys_only: false,
+                ftp_logins: Vec::new(),
+                mailbox_addresses: Vec::new(),
+                dns_zones: Vec::new(),
+                container_names: Vec::new(),
+                db_read_only: false,
+                mail_policy: MailSecurityPolicy::default(),
+                status: AccountStatus::Active,
+                suspend_reason: String::new(),
+                keep_dns: false,
+                generation,
+            };
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+            Ok(PlannedMutation {
+                kind: MutationKind::Create {
+                    ssh_keys: ssh_keys.clone(),
+                    has_password: password_hash.is_some(),
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                next_record,
+                configs: Some(configs),
+                web_enabled: true,
+            })
+        }
+
+        AgentRequest::SuspendAccount {
+            account,
+            owner,
+            reason,
+            ..
+        } => {
+            if reason.len() > 256 || reason.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err("invalid suspend reason".into());
+            }
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let fp = build_fingerprint(&[owner, reason]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.status = AccountStatus::Suspended;
+            next_record.suspend_reason = reason.clone();
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::Suspend,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                next_record,
+                configs: None,
+                web_enabled: false,
+            })
+        }
+
+        AgentRequest::ResumeAccount { account, owner, .. } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let fp = build_fingerprint(&[owner]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.status = AccountStatus::Active;
+            next_record.suspend_reason.clear();
+            next_record.generation = generation;
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+            Ok(PlannedMutation {
+                kind: MutationKind::Resume,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                next_record,
+                configs: Some(configs),
+                web_enabled: true,
+            })
+        }
+
+        AgentRequest::TerminateAccount {
+            account,
+            owner,
+            keep_dns,
+            ..
+        } => {
+            let existing = store.accounts.get(account).ok_or("unknown account")?;
+            if existing.owner != *owner {
+                return Err("account owner mismatch".into());
+            }
+            let fp = build_fingerprint(&[owner, if *keep_dns { "1" } else { "0" }]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            if existing.status == AccountStatus::Terminated && !completed {
+                return Err("account already terminated".into());
+            }
+            let mut next_record = existing.clone();
+            next_record.status = AccountStatus::Terminated;
+            next_record.keep_dns = *keep_dns;
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::Terminate,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: 0,
+                inodes: 0,
+                next_record,
+                configs: None,
+                web_enabled: false,
+            })
+        }
+
+        AgentRequest::ChangePlan {
+            account,
+            owner,
+            plan,
+            billing,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy.plans.get(plan).ok_or("unknown plan")?;
+            if existing.shell > plan_policy.max_shell {
+                return Err("existing account shell exceeds target plan MaxShell".into());
+            }
+            if existing.all_domains().len() > plan_policy.max_domains as usize
+                || existing.databases.len() > plan_policy.max_databases as usize
+                || existing.ftp_logins.len() > plan_policy.max_ftp_accounts as usize
+                || existing.mailbox_addresses.len() > plan_policy.max_mailboxes as usize
+                || existing.cron_jobs.len() > plan_policy.max_cron_jobs as usize
+                || existing.container_names.len() > plan_policy.max_containers as usize
+            {
+                return Err("existing usage exceeds target plan limits".into());
+            }
+            if let Some(b) = billing {
+                if b.owner != *owner || b.disk != plan_policy.disk_mib {
+                    return Err("billing binding differs from target plan policy".into());
+                }
+            }
+            let fp = build_fingerprint(&[owner, plan]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.plan = plan.clone();
+            next_record.generation = generation;
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+            Ok(PlannedMutation {
+                kind: MutationKind::ChangePlan,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: Some(configs),
+            })
+        }
+
+        AgentRequest::SetPassword {
+            account,
+            owner,
+            password_hash,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            validate_password_hash(password_hash)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let fp = build_fingerprint(&[owner, "password-update"]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::SetPassword,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+
+        AgentRequest::ConfigureWeb {
+            account,
+            owner,
+            domain,
+            docroot_rel,
+            php_version,
+            htaccess,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let normalized_domain = normalize_domain(domain)?;
+            validate_rel_clean_path(docroot_rel)?;
+            let php = validate_php_choice(policy, php_version.as_deref())?;
+            let _ = plan_htaccess(htaccess.as_deref().unwrap_or("").as_bytes())?;
+            check_domain_ownership(store, account, &normalized_domain)?;
+            if existing
+                .extra_domains
+                .iter()
+                .any(|d| d.domain == normalized_domain)
+            {
+                return Err("domain already configured as secondary domain".into());
+            }
+            let fp = build_fingerprint(&[
+                owner,
+                &normalized_domain,
+                docroot_rel,
+                php.as_deref().unwrap_or(""),
+                htaccess.as_deref().unwrap_or(""),
+            ]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            if next_record.domain != normalized_domain {
+                next_record.has_tls = false;
+                next_record.force_https = false;
+            }
+            next_record.domain = normalized_domain;
+            next_record.docroot_rel = docroot_rel.clone();
+            next_record.php_version = php;
+            next_record.htaccess = htaccess.clone();
+            next_record.generation = generation;
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureWeb,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: Some(configs),
+            })
+        }
+
+        AgentRequest::AddDomain {
+            account,
+            owner,
+            domain,
+            kind,
+            docroot_rel,
+            php_version,
+            htaccess,
+            force_https,
+            redirect_target,
+            redirect_status,
+            ..
+        } => {
+            if *kind == DomainKind::Main {
+                return Err("use configure-web to modify the main domain".into());
+            }
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let normalized = normalize_domain(domain)?;
+            check_domain_ownership(store, account, &normalized)?;
+            let fp = build_fingerprint(&[
+                owner,
+                &normalized,
+                &format!("{kind:?}"),
+                docroot_rel,
+                php_version.as_deref().unwrap_or(""),
+                redirect_target.as_deref().unwrap_or(""),
+            ]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+
+            if !completed
+                && existing
+                    .all_domains()
+                    .iter()
+                    .any(|d| d.domain == normalized)
+            {
+                return Err("domain already exists on account".into());
+            }
+            if !completed && existing.all_domains().len() >= plan_policy.max_domains as usize {
+                return Err("account exceeds plan MaxDomains".into());
+            }
+
+            let php = if *kind == DomainKind::Redirect {
+                let target = redirect_target
+                    .as_deref()
+                    .ok_or("redirect domain requires RedirectTarget")?;
+                validate_redirect_url(target)?;
+                if *redirect_status != 301 && *redirect_status != 302 {
+                    return Err("redirect status must be 301 or 302".into());
+                }
+                None
+            } else {
+                validate_rel_clean_path(docroot_rel)?;
+                let _ = plan_htaccess(htaccess.as_deref().unwrap_or("").as_bytes())?;
+                validate_php_choice(policy, php_version.as_deref())?
+            };
+
+            let mut next_record = existing.clone();
+            if !completed {
+                next_record.extra_domains.push(DomainEntry {
+                    domain: normalized,
+                    kind: *kind,
+                    docroot_rel: docroot_rel.clone(),
+                    php_version: php,
+                    htaccess: htaccess.clone(),
+                    force_https: *force_https,
+                    has_tls: false,
+                    redirect_target: redirect_target.clone(),
+                    redirect_status: *redirect_status,
+                });
+            }
+            next_record.generation = generation;
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+            Ok(PlannedMutation {
+                kind: MutationKind::AddDomain,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: Some(configs),
+            })
+        }
+
+        AgentRequest::RemoveDomain {
+            account,
+            owner,
+            domain,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let normalized = normalize_domain(domain)?;
+            if existing.domain == normalized {
+                return Err("cannot remove the account main domain".into());
+            }
+            let fp = build_fingerprint(&[owner, &normalized]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            let before = next_record.extra_domains.len();
+            next_record.extra_domains.retain(|d| d.domain != normalized);
+            if !completed && next_record.extra_domains.len() == before {
+                return Err("domain not found on account".into());
+            }
+            next_record.generation = generation;
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+            Ok(PlannedMutation {
+                kind: MutationKind::RemoveDomain {
+                    removed_domain: normalized,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: Some(configs),
+            })
+        }
+
+        AgentRequest::InstallTlsCertificate {
+            account,
+            owner,
+            domain,
+            cert_pem,
+            key_pem,
+            force_https,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let normalized = normalize_domain(domain)?;
+            validate_pem_cert_chain(cert_pem)?;
+            validate_pem_private_key(key_pem)?;
+            // Never record cert or private key contents in journal fingerprint.
+            let fp = build_fingerprint(&[owner, &normalized, if *force_https { "1" } else { "0" }]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+
+            let mut next_record = existing.clone();
+            if next_record.domain == normalized {
+                next_record.has_tls = true;
+                next_record.force_https = *force_https;
+            } else if let Some(entry) = next_record
+                .extra_domains
+                .iter_mut()
+                .find(|d| d.domain == normalized)
+            {
+                entry.has_tls = true;
+                entry.force_https = *force_https;
+            } else {
+                return Err("domain does not belong to account".into());
+            }
+            next_record.generation = generation;
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+            Ok(PlannedMutation {
+                kind: MutationKind::InstallTls { domain: normalized },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: Some(configs),
+            })
+        }
+
+        AgentRequest::ProvisionDatabase {
+            account,
+            owner,
+            engine,
+            db_name,
+            db_user,
+            host,
+            secret,
+            password_hash,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            validate_db_identifier(account, db_name)?;
+            validate_db_identifier(account, db_user)?;
+            let norm_host = validate_db_host(*engine, host)?;
+            let limits = DbResourceLimits {
+                max_connections: plan_policy.max_db_connections,
+                max_queries_per_hour: plan_policy.max_db_queries_per_hour,
+                max_updates_per_hour: 0,
+                max_statement_secs: plan_policy.max_db_statement_secs,
+                require_tls: plan_policy.require_db_tls,
+            };
+            let auth = DbAuth::from_parts(secret.as_deref(), password_hash.as_deref())?;
+            let sql = render_provision_sql_with_options(
+                *engine, account, db_name, db_user, &norm_host, auth, limits,
+            )?;
+            let mode = if password_hash.is_some() {
+                "hash"
+            } else {
+                "secret"
+            };
+            let fp =
+                build_fingerprint(&[owner, engine.as_str(), db_name, db_user, &norm_host, mode]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+
+            let binding = DatabaseBinding {
+                engine: *engine,
+                db_name: db_name.clone(),
+                db_user: db_user.clone(),
+                host: norm_host,
+            };
+            let mut next_record = existing.clone();
+            if !next_record.databases.contains(&binding) {
+                if next_record.databases.len() >= plan_policy.max_databases as usize {
+                    return Err("account exceeds plan MaxDatabases".into());
+                }
+                next_record.databases.push(binding);
+            }
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ProvisionDatabase {
+                    engine: *engine,
+                    sql,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+
+        AgentRequest::DropDatabase {
+            account,
+            owner,
+            engine,
+            db_name,
+            db_user,
+            host,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let norm_host = validate_db_host(*engine, host)?;
+            let sql = render_drop_sql(*engine, account, db_name, db_user, &norm_host)?;
+            let fp = build_fingerprint(&[owner, engine.as_str(), db_name, db_user, &norm_host]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+
+            let binding = DatabaseBinding {
+                engine: *engine,
+                db_name: db_name.clone(),
+                db_user: db_user.clone(),
+                host: norm_host,
+            };
+            let mut next_record = existing.clone();
+            let before = next_record.databases.len();
+            next_record.databases.retain(|d| d != &binding);
+            if !completed && next_record.databases.len() == before {
+                return Err("database binding not found on account".into());
+            }
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::DropDatabase {
+                    engine: *engine,
+                    sql,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+
+        AgentRequest::ConfigureCron {
+            account,
+            owner,
+            jobs,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            validate_cron_jobs(jobs, plan_policy.max_cron_jobs)?;
+            let jobs_json = serde_json::to_string(jobs).unwrap_or_default();
+            let fp = build_fingerprint(&[owner, &jobs_json]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+
+            let old_paths = AccountPaths::for_account(policy, existing);
+            let mut next_record = existing.clone();
+            next_record.cron_jobs = jobs.clone();
+            next_record.generation = generation;
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+
+            let new_names: std::collections::HashSet<&str> =
+                jobs.iter().map(|j| j.name.as_str()).collect();
+            let removed_units: Vec<CronUnitPaths> = old_paths
+                .cron_units
+                .into_iter()
+                .filter(|u| !new_names.contains(u.name.as_str()))
+                .collect();
+
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureCron { removed_units },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: Some(configs),
+            })
+        }
+
+        AgentRequest::ConfigureSsh {
+            account,
+            owner,
+            shell,
+            ssh_keys,
+            keys_only,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            if *shell > plan_policy.max_shell {
+                return Err("requested shell exceeds plan MaxShell policy".into());
+            }
+            let authorized_keys_body =
+                render_authorized_keys(ssh_keys, *shell != ShellMode::Jailed)?;
+            let keys_marker = ssh_keys.join("\n");
+            let fp = build_fingerprint(&[
+                owner,
+                &format!("{shell:?}"),
+                if *keys_only { "1" } else { "0" },
+                &keys_marker,
+            ]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+
+            let mut next_record = existing.clone();
+            next_record.shell = *shell;
+            next_record.ssh_keys_only = *keys_only;
+            next_record.generation = generation;
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureSsh {
+                    authorized_keys_body,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: Some(configs),
+            })
+        }
+
+        AgentRequest::ApplyFirewall { .. }
+        | AgentRequest::ApplyHostTuning { .. }
+        | AgentRequest::CreateSnapshot { .. } => unreachable!(),
+        AgentRequest::ConfigureFtp {
+            account,
+            owner,
+            accounts,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            if accounts.len() > plan_policy.max_ftp_accounts as usize {
+                return Err("FTP account count exceeds plan MaxFtpAccounts".into());
+            }
+            let passwd_lines =
+                render_pureftpd_passwd(account, existing.uid, &policy.home_base, accounts)?;
+            let login_list: Vec<String> = accounts
+                .iter()
+                .map(|a| format!("{}:{}", a.username, a.rel_home))
+                .collect();
+            let marker = login_list.join(",");
+            let fp = build_fingerprint(&[owner, &marker]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+
+            let mut next_record = existing.clone();
+            next_record.ftp_logins = accounts.iter().map(|a| a.username.clone()).collect();
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureFtp { passwd_lines },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+        AgentRequest::ConfigureMail {
+            account,
+            owner,
+            mailboxes,
+            forwarders,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            if mailboxes.len() > plan_policy.max_mailboxes as usize {
+                return Err("mailbox count exceeds plan MaxMailboxes".into());
+            }
+            let owned_domains: Vec<String> = existing
+                .all_domains()
+                .into_iter()
+                .filter(|d| d.kind != DomainKind::Redirect)
+                .map(|d| d.domain)
+                .collect();
+            let dovecot_lines = render_dovecot_passwd(
+                account,
+                existing.uid,
+                &policy.home_base,
+                &owned_domains,
+                mailboxes,
+            )?;
+            let (domains_map, vmailbox_map, valias_map) =
+                render_postfix_virtual_maps(&owned_domains, mailboxes, forwarders)?;
+            let mut mailbox_addresses = Vec::with_capacity(mailboxes.len());
+            for mb in mailboxes {
+                let (l, d) = normalize_and_split_email(&mb.email, &owned_domains)?;
+                mailbox_addresses.push(format!("{l}@{d}"));
+            }
+            let summary = format!(
+                "{}|{}",
+                mailbox_addresses.join(","),
+                valias_map.replace('\n', ";")
+            );
+            let fp = build_fingerprint(&[owner, &summary]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+
+            let mut next_record = existing.clone();
+            next_record.mailbox_addresses = mailbox_addresses;
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureMail {
+                    dovecot_lines,
+                    domains_map,
+                    vmailbox_map,
+                    valias_map,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+        AgentRequest::ConfigureDnsZone {
+            account,
+            owner,
+            domain,
+            zone_text,
+            zone,
+            ip_rewrite,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let norm_dom = normalize_domain(domain)?;
+            if !existing.all_domains().iter().any(|d| d.domain == norm_dom) {
+                return Err("DNS zone domain does not belong to account".into());
+            }
+            let parsed_zone = match (zone, zone_text.as_deref()) {
+                (Some(z), None) => {
+                    if z.origin != norm_dom {
+                        return Err("DNS zone origin mismatch".into());
+                    }
+                    z.clone()
+                }
+                (None, Some(txt)) => parse_bind_zone(&norm_dom, txt)?,
+                _ => return Err("configure-dns-zone requires either Zone or ZoneText".into()),
+            };
+            let migrated = if let Some(plan) = ip_rewrite {
+                rewrite_zone_for_migration(&parsed_zone, plan)?.zone
+            } else {
+                parsed_zone
+            };
+            let rendered_zone = render_bind_zone(&migrated);
+            let fp = build_fingerprint(&[owner, &norm_dom, &rendered_zone]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+
+            let mut next_record = existing.clone();
+            if !next_record.dns_zones.contains(&norm_dom) {
+                next_record.dns_zones.push(norm_dom.clone());
+            }
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureDnsZone {
+                    domain: norm_dom,
+                    rendered_zone,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+        AgentRequest::ConfigureContainers {
+            account,
+            owner,
+            workloads,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            validate_container_workloads(workloads, plan_policy)?;
+            // Never embed container Env values in SQLite fingerprints.
+            let non_secret_summary: Vec<String> = workloads
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{}:{}@{}m/{}%/{}p",
+                        w.name, w.image, w.memory_max_mib, w.cpu_quota_percent, w.pids_limit
+                    )
+                })
+                .collect();
+            let marker = non_secret_summary.join(",");
+            let fp = build_fingerprint(&[owner, &marker]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+
+            let old_paths = AccountPaths::for_account(policy, existing);
+            let mut next_record = existing.clone();
+            next_record.container_names = workloads.iter().map(|w| w.name.clone()).collect();
+            next_record.generation = generation;
+            let new_paths = AccountPaths::for_account(policy, &next_record);
+
+            let mut units = Vec::with_capacity(workloads.len());
+            for (spec, (svc_name, svc_path)) in workloads.iter().zip(new_paths.container_units) {
+                let (unit_body, env_body) = render_rootless_container_service(
+                    account,
+                    &new_paths.home_dir,
+                    &new_paths.run_dir,
+                    &new_paths.slice_name,
+                    spec,
+                )?;
+                let env_path = format!("{}/ctr-{}.env", new_paths.run_dir, spec.name);
+                units.push(RenderedContainerUnit {
+                    name: spec.name.clone(),
+                    service_name: svc_name,
+                    service_path: svc_path,
+                    unit_body,
+                    env_path,
+                    env_body,
+                });
+            }
+            let new_service_names: std::collections::HashSet<&str> =
+                units.iter().map(|u| u.service_name.as_str()).collect();
+            let removed_units = old_paths
+                .container_units
+                .into_iter()
+                .filter(|(svc_name, _)| !new_service_names.contains(svc_name.as_str()))
+                .collect();
+
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureContainers {
+                    units,
+                    removed_units,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+        AgentRequest::EnforceDbQuota {
+            account,
+            owner,
+            read_only,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let fp = build_fingerprint(&[owner, if *read_only { "ro" } else { "rw" }]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut sql_ops = Vec::with_capacity(existing.databases.len());
+            for b in &existing.databases {
+                let sql = render_db_write_lock_sql(
+                    b.engine, account, &b.db_name, &b.db_user, &b.host, *read_only,
+                )?;
+                sql_ops.push((b.engine, sql));
+            }
+            let mut next_record = existing.clone();
+            next_record.db_read_only = *read_only;
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::EnforceDbQuota { sql_ops },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+        AgentRequest::ConfigureMailPolicy {
+            account,
+            owner,
+            policy: mail_pol,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let validated_mail = mail_pol.validate(plan_policy)?;
+            let owned_domains: Vec<String> = existing
+                .all_domains()
+                .into_iter()
+                .filter(|d| d.kind != DomainKind::Redirect)
+                .map(|d| d.domain)
+                .collect();
+            let rspamd_conf = render_rspamd_account_conf(account, &owned_domains, &validated_mail)?;
+            let postfix_hold_lines = render_postfix_sender_policy(
+                account,
+                &owned_domains,
+                validated_mail.outbound_spam_hold,
+                &existing.mailbox_addresses,
+            )?;
+            let fp = build_fingerprint(&[owner, &rspamd_conf, &postfix_hold_lines]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.mail_policy = validated_mail;
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureMailPolicy {
+                    rspamd_conf,
+                    postfix_hold_lines,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+        AgentRequest::ManageMailEntry {
+            account,
+            owner,
+            entry_action,
+            email,
+            password_hash,
+            quota_mib,
+            forwarders,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let owned_domains: Vec<String> = existing
+                .all_domains()
+                .into_iter()
+                .filter(|d| d.kind != DomainKind::Redirect)
+                .map(|d| d.domain)
+                .collect();
+            let mut next_record = existing.clone();
+            let mut dovecot_upsert_addr = None;
+            let mut dovecot_upsert_line = None;
+            let mut dovecot_remove_addr = None;
+            let domains_map;
+            let mut vmailbox_map = None;
+            let mut valias_map = None;
+            let marker: String;
+
+            match entry_action {
+                MailEntryAction::UpsertMailbox => {
+                    let raw_email = email.as_deref().ok_or("email required")?;
+                    let hash = password_hash
+                        .as_deref()
+                        .ok_or("password_hash required for mailbox upsert")?;
+                    let mb = MailboxSpec {
+                        email: raw_email.to_string(),
+                        password_hash: hash.to_string(),
+                        quota_mib: *quota_mib,
+                    };
+                    let (addr, line) = render_dovecot_passwd_line(
+                        account,
+                        existing.uid,
+                        &policy.home_base,
+                        &owned_domains,
+                        &mb,
+                    )?;
+                    if !next_record.mailbox_addresses.contains(&addr) {
+                        if next_record.mailbox_addresses.len() >= plan_policy.max_mailboxes as usize
+                        {
+                            return Err("mailbox count exceeds plan MaxMailboxes".into());
+                        }
+                        next_record.mailbox_addresses.push(addr.clone());
+                    }
+                    let (dm, vmb) = render_postfix_domains_and_vmailbox(
+                        &owned_domains,
+                        &next_record.mailbox_addresses,
+                    )?;
+                    dovecot_upsert_addr = Some(addr.clone());
+                    dovecot_upsert_line = Some(line);
+                    domains_map = Some(dm);
+                    vmailbox_map = Some(vmb);
+                    marker = format!("upsert:{addr}:{quota_mib}");
+                }
+                MailEntryAction::DeleteMailbox => {
+                    let raw_email = email.as_deref().ok_or("email required")?;
+                    let (local, dom) = normalize_and_split_email(raw_email, &owned_domains)?;
+                    let addr = format!("{local}@{dom}");
+                    next_record.mailbox_addresses.retain(|a| a != &addr);
+                    let (dm, vmb) = render_postfix_domains_and_vmailbox(
+                        &owned_domains,
+                        &next_record.mailbox_addresses,
+                    )?;
+                    dovecot_remove_addr = Some(addr.clone());
+                    domains_map = Some(dm);
+                    vmailbox_map = Some(vmb);
+                    marker = format!("delete:{addr}");
+                }
+                MailEntryAction::SyncForwarders => {
+                    let (dm, _) = render_postfix_domains_and_vmailbox(
+                        &owned_domains,
+                        &next_record.mailbox_addresses,
+                    )?;
+                    let val = render_postfix_valias_map(&owned_domains, forwarders)?;
+                    marker = format!("forwarders:{}", val.replace('\n', ";"));
+                    domains_map = Some(dm);
+                    valias_map = Some(val);
+                }
+            }
+            let fp = build_fingerprint(&[owner, &marker]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ManageMailEntry {
+                    dovecot_upsert_addr,
+                    dovecot_upsert_line,
+                    dovecot_remove_addr,
+                    domains_map,
+                    vmailbox_map,
+                    valias_map,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+        AgentRequest::DiagnoseMail {
+            account,
+            owner,
+            domain,
+            server_hostname,
+            server_ipv4,
+            server_ipv6,
+            zone_text,
+            ptr_hostname,
+            scenario,
+            auto_fix_dns,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let norm_dom = normalize_domain(domain)?;
+            if !existing.all_domains().iter().any(|d| d.domain == norm_dom) {
+                return Err("diagnostic domain does not belong to account".into());
+            }
+            let norm_srv = normalize_domain(server_hostname)?;
+            let fp = build_fingerprint(&[
+                owner,
+                &norm_dom,
+                &norm_srv,
+                if *auto_fix_dns { "autofix" } else { "check" },
+            ]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            if *auto_fix_dns && !next_record.dns_zones.contains(&norm_dom) {
+                next_record.dns_zones.push(norm_dom.clone());
+            }
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::DiagnoseMail {
+                    domain: norm_dom,
+                    server_hostname: norm_srv,
+                    server_ipv4: server_ipv4.clone(),
+                    server_ipv6: server_ipv6.clone(),
+                    zone_text: zone_text.clone(),
+                    ptr_hostname: ptr_hostname.clone(),
+                    scenario: scenario.clone(),
+                    dkim_selector: existing.mail_policy.dkim_selector.clone(),
+                    auto_fix_dns: *auto_fix_dns,
+                    outbound_held: existing.mail_policy.outbound_spam_hold,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+        AgentRequest::MailQueueAction {
+            account,
+            owner,
+            mail_action,
+            queue_id,
+            domain,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            if let Some(ref qid) = queue_id {
+                if !(4..=20).contains(&qid.len()) || !qid.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    return Err("invalid Postfix queue ID".into());
+                }
+            }
+            let norm_dom = match domain {
+                Some(ref dom) => {
+                    let norm = normalize_domain(dom)?;
+                    if !existing.all_domains().iter().any(|d| d.domain == norm) {
+                        return Err("mail action domain does not belong to account".into());
+                    }
+                    Some(norm)
+                }
+                None => None,
+            };
+            let owned_domains: Vec<String> = existing
+                .all_domains()
+                .into_iter()
+                .filter(|d| d.kind != DomainKind::Redirect)
+                .map(|d| d.domain)
+                .collect();
+            let mut next_record = existing.clone();
+            let postfix_hold_lines = match mail_action {
+                MailControlAction::HoldAccountOutbound => {
+                    next_record.mail_policy.outbound_spam_hold = true;
+                    Some(render_postfix_sender_policy(
+                        account,
+                        &owned_domains,
+                        true,
+                        &existing.mailbox_addresses,
+                    )?)
+                }
+                MailControlAction::UnholdAccountOutbound => {
+                    next_record.mail_policy.outbound_spam_hold = false;
+                    Some(String::new())
+                }
+                _ => None,
+            };
+            let fp = build_fingerprint(&[
+                owner,
+                &format!("{mail_action:?}"),
+                queue_id.as_deref().unwrap_or(""),
+            ]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::MailQueueAction {
+                    mail_action: *mail_action,
+                    queue_id: queue_id.clone(),
+                    domain: norm_dom,
+                    dkim_selector: existing.mail_policy.dkim_selector.clone(),
+                    postfix_hold_lines,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::tests::sample_policy_json;
+
+    fn apply_to_snapshot(store: &mut StoreSnapshot, planned: &PlannedMutation) {
+        if matches!(planned.kind, MutationKind::ApplyFirewall { .. }) {
+            store.last_ops.insert(
+                "__host_firewall__".to_string(),
+                RecordedOp {
+                    generation: planned.next_record.generation,
+                    op: planned.op_name.to_string(),
+                    fingerprint: planned.fingerprint.clone(),
+                    completed: true,
+                },
+            );
+            return;
+        }
+        let rec = planned.next_record.clone();
+        store.last_ops.insert(
+            rec.account.clone(),
+            RecordedOp {
+                generation: rec.generation,
+                op: planned.op_name.to_string(),
+                fingerprint: planned.fingerprint.clone(),
+                completed: true,
+            },
+        );
+        store.domains.retain(|_, acct| acct != &rec.account);
+        if rec.status != AccountStatus::Terminated {
+            for dom in rec.all_domains() {
+                store.domains.insert(dom.domain, rec.account.clone());
+            }
+        }
+        let retired = RetiredIdentity {
+            account: rec.account.clone(),
+            owner: rec.owner.clone(),
+            uid: rec.uid,
+            project: rec.project,
+        };
+        store.by_uid.insert(rec.uid, retired.clone());
+        store.by_project.insert(rec.project, retired);
+        store.accounts.insert(rec.account.clone(), rec);
+    }
+
+    #[test]
+    fn enforces_lifecycle_generations_domain_takeover_and_id_retirement() {
+        let policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+
+        let create_alice = AgentRequest::parse(
+            br#"{
+                "Action": "create-account",
+                "Account": "alice",
+                "Owner": "seller",
+                "UID": 40000,
+                "Project": 100000,
+                "Domain": "alice.example.test",
+                "Plan": "starter",
+                "PhpVersion": "8.4",
+                "Generation": 1
+            }"#,
+        )
+        .unwrap();
+
+        let planned = plan_mutation(&policy, &store, &create_alice).unwrap();
+        assert!(!planned.is_idempotent_noop);
+        assert!(planned.configs.is_some());
+        apply_to_snapshot(&mut store, &planned);
+
+        let retry = plan_mutation(&policy, &store, &create_alice).unwrap();
+        assert!(retry.is_idempotent_noop);
+
+        // Addon domain, TLS installation, DB provisioning, and cron configuration.
+        let add_dom = AgentRequest::parse(
+            br#"{
+                "Action": "add-domain",
+                "Account": "alice",
+                "Owner": "seller",
+                "Domain": "shop.example.test",
+                "Kind": "addon",
+                "DocrootRel": "domains/shop/public_html",
+                "PhpVersion": "8.4",
+                "Generation": 2
+            }"#,
+        )
+        .unwrap();
+        let add_plan = plan_mutation(&policy, &store, &add_dom).unwrap();
+        apply_to_snapshot(&mut store, &add_plan);
+
+        let tls = AgentRequest::parse(
+            br#"{
+                "Action": "install-tls-certificate",
+                "Account": "alice",
+                "Owner": "seller",
+                "Domain": "shop.example.test",
+                "CertPem": "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n",
+                "KeyPem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49\n-----END PRIVATE KEY-----\n",
+                "ForceHttps": true,
+                "Generation": 3
+            }"#,
+        )
+        .unwrap();
+        let tls_plan = plan_mutation(&policy, &store, &tls).unwrap();
+        assert!(!tls_plan.fingerprint.contains("PRIVATE KEY"));
+        let vhost = &tls_plan.configs.as_ref().unwrap().customer_vhost;
+        assert!(vhost.contains("listen 443 ssl;"));
+        apply_to_snapshot(&mut store, &tls_plan);
+
+        // Subdomain takeover of alice's addon domain by bob must fail.
+        let takeover = AgentRequest::parse(
+            br#"{
+                "Action": "create-account",
+                "Account": "bob",
+                "Owner": "seller",
+                "UID": 40001,
+                "Project": 100001,
+                "Domain": "sub.shop.example.test",
+                "Plan": "starter",
+                "Generation": 1
+            }"#,
+        )
+        .unwrap();
+        assert!(plan_mutation(&policy, &store, &takeover).is_err());
+
+        let db_req = AgentRequest::parse(
+            br#"{
+                "Action": "provision-database",
+                "Account": "alice",
+                "Owner": "seller",
+                "Engine": "mariadb",
+                "DbName": "alice_wp",
+                "DbUser": "alice_wpuser",
+                "Host": "localhost",
+                "Secret": "StrongTokenValue1234",
+                "Generation": 4
+            }"#,
+        )
+        .unwrap();
+        let db_plan = plan_mutation(&policy, &store, &db_req).unwrap();
+        assert!(!db_plan.fingerprint.contains("StrongTokenValue1234"));
+        apply_to_snapshot(&mut store, &db_plan);
+
+        let cron_req = AgentRequest::parse(
+            br#"{
+                "Action": "configure-cron",
+                "Account": "alice",
+                "Owner": "seller",
+                "Jobs": [{"Name": "wp", "Schedule": "hourly", "Command": "/usr/bin/php8.4", "Args": ["/home/alice/public_html/wp-cron.php"]}],
+                "Generation": 5
+            }"#,
+        )
+        .unwrap();
+        let cron_plan = plan_mutation(&policy, &store, &cron_req).unwrap();
+        assert_eq!(cron_plan.configs.as_ref().unwrap().cron_units.len(), 1);
+        apply_to_snapshot(&mut store, &cron_plan);
+
+        // Host firewall update succeeds and tracks its own generation.
+        let fw = AgentRequest::parse(
+            br#"{
+                "Action": "apply-firewall",
+                "Owner": "admin",
+                "Spec": {"TcpPorts": [80, 443], "AdminAllowCidrs": ["192.0.2.0/24"]},
+                "Generation": 1
+            }"#,
+        )
+        .unwrap();
+        let fw_plan = plan_mutation(&policy, &store, &fw).unwrap();
+        apply_to_snapshot(&mut store, &fw_plan);
+
+        // ConfigureSsh enforces MaxShell and renders sshd drop-in.
+        let bad_ssh = AgentRequest::parse(
+            br#"{
+                "Action": "configure-ssh",
+                "Account": "alice",
+                "Owner": "seller",
+                "Shell": "jailed",
+                "KeysOnly": true,
+                "Generation": 6
+            }"#,
+        )
+        .unwrap();
+        assert!(plan_mutation(&policy, &store, &bad_ssh).is_err());
+
+        let ok_ssh = AgentRequest::parse(
+            br#"{
+                "Action": "configure-ssh",
+                "Account": "alice",
+                "Owner": "seller",
+                "Shell": "sftp",
+                "SSHKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyMaterialForTestingOnly user@host"],
+                "KeysOnly": true,
+                "Generation": 6
+            }"#,
+        )
+        .unwrap();
+        let ssh_plan = plan_mutation(&policy, &store, &ok_ssh).unwrap();
+        assert!(ssh_plan
+            .configs
+            .as_ref()
+            .unwrap()
+            .sshd_dropin
+            .contains("PasswordAuthentication no"));
+        apply_to_snapshot(&mut store, &ssh_plan);
+
+        // Password change does not leak password hash into fingerprint or record.
+        let pw = AgentRequest::parse(
+            br#"{
+                "Action": "set-password",
+                "Account": "alice",
+                "Owner": "seller",
+                "PasswordHash": "$argon2id$v=19$m=65536,t=3,p=1$saltsalt$hashhash",
+                "Generation": 7
+            }"#,
+        )
+        .unwrap();
+        let pw_plan = plan_mutation(&policy, &store, &pw).unwrap();
+        assert!(!pw_plan.fingerprint.contains("argon2id"));
+        apply_to_snapshot(&mut store, &pw_plan);
+
+        // Terminate alice, then verify her UID and project stay retired.
+        let term = AgentRequest::parse(
+            br#"{
+                "Action": "terminate-account",
+                "Account": "alice",
+                "Owner": "seller",
+                "KeepDNS": true,
+                "Generation": 8
+            }"#,
+        )
+        .unwrap();
+        let term_plan = plan_mutation(&policy, &store, &term).unwrap();
+        apply_to_snapshot(&mut store, &term_plan);
+
+        let reuse_uid = AgentRequest::parse(
+            br#"{
+                "Action": "create-account",
+                "Account": "charlie",
+                "Owner": "seller",
+                "UID": 40000,
+                "Project": 100002,
+                "Domain": "charlie.example.test",
+                "Plan": "starter",
+                "Generation": 1
+            }"#,
+        )
+        .unwrap();
+        assert!(plan_mutation(&policy, &store, &reuse_uid).is_err());
+    }
+
+    #[test]
+    fn plans_migrated_ftp_mail_dns_db_hash_and_pre_migration_snapshots() {
+        let policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+
+        let create = AgentRequest::parse(
+            br#"{
+                "Action": "create-account",
+                "Account": "alice",
+                "Owner": "seller",
+                "UID": 40000,
+                "Project": 100000,
+                "Domain": "alice.example.test",
+                "Plan": "starter",
+                "Generation": 1
+            }"#,
+        )
+        .unwrap();
+        let p1 = plan_mutation(&policy, &store, &create).unwrap();
+        apply_to_snapshot(&mut store, &p1);
+
+        let snap = AgentRequest::parse(
+            br#"{
+                "Action": "create-snapshot",
+                "Account": "alice",
+                "Owner": "seller",
+                "SnapshotId": "pre-mig-alice-01",
+                "Reason": "pre-migration backup",
+                "IncludeDatabases": true,
+                "IncludeDns": true,
+                "Generation": 2
+            }"#,
+        )
+        .unwrap();
+        let p_snap = plan_mutation(&policy, &store, &snap).unwrap();
+        apply_to_snapshot(&mut store, &p_snap);
+
+        let ftp_req = AgentRequest::parse(
+            br#"{
+                "Action": "configure-ftp",
+                "Account": "alice",
+                "Owner": "seller",
+                "Accounts": [{
+                    "Username": "deploy@alice.example.test",
+                    "PasswordHash": "$6$rounds=5000$saltsalt12345678$1234567890abcdef1234567890abcdef",
+                    "RelHome": "public_html",
+                    "QuotaMiB": 100
+                }],
+                "Generation": 3
+            }"#,
+        )
+        .unwrap();
+        let p_ftp = plan_mutation(&policy, &store, &ftp_req).unwrap();
+        assert!(!p_ftp.fingerprint.contains("$6$"));
+        apply_to_snapshot(&mut store, &p_ftp);
+
+        let mail_req = AgentRequest::parse(
+            br#"{
+                "Action": "configure-mail",
+                "Account": "alice",
+                "Owner": "seller",
+                "Mailboxes": [{
+                    "Email": "info@alice.example.test",
+                    "PasswordHash": "$6$rounds=5000$saltsalt12345678$1234567890abcdef1234567890abcdef",
+                    "QuotaMiB": 250
+                }],
+                "Forwarders": [{
+                    "Source": "sales@alice.example.test",
+                    "Destinations": ["info@alice.example.test"]
+                }],
+                "Generation": 4
+            }"#,
+        )
+        .unwrap();
+        let p_mail = plan_mutation(&policy, &store, &mail_req).unwrap();
+        assert!(!p_mail.fingerprint.contains("$6$"));
+        apply_to_snapshot(&mut store, &p_mail);
+
+        let dns_req = AgentRequest::parse(
+            br#"{
+                "Action": "configure-dns-zone",
+                "Account": "alice",
+                "Owner": "seller",
+                "Domain": "alice.example.test",
+                "ZoneText": "$TTL 3600\n@ IN SOA ns1.alice.example.test. hostmaster.alice.example.test. 1 3600 600 604800 300\n@ IN A 198.51.100.10\n",
+                "IpRewrite": {
+                    "old_ipv4": ["198.51.100.10"],
+                    "new_ipv4": "203.0.113.50",
+                    "old_ipv6": [],
+                    "ensure_service_subdomains": true,
+                    "include_legacy_panel_subdomains": false
+                },
+                "Generation": 5
+            }"#,
+        )
+        .unwrap();
+        let p_dns = plan_mutation(&policy, &store, &dns_req).unwrap();
+        match &p_dns.kind {
+            MutationKind::ConfigureDnsZone { rendered_zone, .. } => {
+                assert!(rendered_zone.contains("203.0.113.50"));
+                assert!(rendered_zone.contains("mail.alice.example.test."));
+            }
+            _ => panic!("expected ConfigureDnsZone"),
+        }
+        apply_to_snapshot(&mut store, &p_dns);
+
+        let db_hash_req = AgentRequest::parse(
+            br#"{
+                "Action": "provision-database",
+                "Account": "alice",
+                "Owner": "seller",
+                "Engine": "mariadb",
+                "DbName": "alice_migrated",
+                "DbUser": "alice_migrated",
+                "Host": "localhost",
+                "PasswordHash": "*6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9",
+                "Generation": 6
+            }"#,
+        )
+        .unwrap();
+        let p_db = plan_mutation(&policy, &store, &db_hash_req).unwrap();
+        match &p_db.kind {
+            MutationKind::ProvisionDatabase { sql, .. } => {
+                assert!(sql.contains("IDENTIFIED VIA mysql_native_password USING '*6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9'"));
+            }
+            _ => panic!("expected ProvisionDatabase"),
+        }
+        apply_to_snapshot(&mut store, &p_db);
+
+        // ConfigureContainers validates plan bounds and redacts Env secrets from fingerprint.
+        let ctr_req = AgentRequest::parse(
+            br#"{
+                "Action": "configure-containers",
+                "Account": "alice",
+                "Owner": "seller",
+                "Workloads": [{
+                    "Name": "worker",
+                    "Image": "docker.io/library/alpine:3.20",
+                    "MemoryMaxMiB": 128,
+                    "CPUQuotaPercent": 50,
+                    "PidsLimit": 16,
+                    "StorageMiB": 256,
+                    "Env": {"API_SECRET": "top-secret-never-logged"}
+                }],
+                "Generation": 7
+            }"#,
+        )
+        .unwrap();
+        // Sample policy starter plan defaults MaxContainers=0, so this rejects cleanly until enabled.
+        assert!(plan_mutation(&policy, &store, &ctr_req).is_err());
+
+        let mut ctr_policy = policy.clone();
+        ctr_policy.plans.get_mut("starter").unwrap().max_containers = 1;
+        let p_ctr = plan_mutation(&ctr_policy, &store, &ctr_req).unwrap();
+        assert!(!p_ctr.fingerprint.contains("top-secret-never-logged"));
+        match &p_ctr.kind {
+            MutationKind::ConfigureContainers { units, .. } => {
+                assert_eq!(units.len(), 1);
+                assert!(units[0].unit_body.contains("Slice=adios-acct-alice.slice"));
+            }
+            _ => panic!("expected ConfigureContainers"),
+        }
+
+        // Multi-PHP budget division prevents overcommit across concurrent PHP pools.
+        let starter_plan = &ctr_policy.plans["starter"];
+        assert_eq!(starter_plan.php_max_children().unwrap(), 3);
+        // 256 MiB budget across 2 pools = 128 MiB each - 64 MiB reserve = 64 MiB -> 1 worker per pool!
+        assert_eq!(starter_plan.php_max_children_for_pools(2).unwrap(), 1);
+
+        // EnforceDbQuota toggles read-only write locks across provisioned DBs.
+        let lock_req = AgentRequest::parse(
+            br#"{
+                "Action": "enforce-db-quota",
+                "Account": "alice",
+                "Owner": "seller",
+                "ReadOnly": true,
+                "Generation": 7
+            }"#,
+        )
+        .unwrap();
+        let p_lock = plan_mutation(&policy, &store, &lock_req).unwrap();
+        assert!(p_lock.next_record.db_read_only);
+        match &p_lock.kind {
+            MutationKind::EnforceDbQuota { sql_ops } => {
+                assert_eq!(sql_ops.len(), 1);
+                assert!(sql_ops[0].1.contains("REVOKE INSERT, UPDATE"));
+            }
+            _ => panic!("expected EnforceDbQuota"),
+        }
+
+        // ApplyHostTuning computes presets and renders DB, sysctl, and system slice drop-in configs.
+        let tune_req = AgentRequest::parse(
+            br#"{
+                "Action": "apply-host-tuning",
+                "Owner": "root",
+                "Profile": {
+                    "cpu_cores": 4,
+                    "total_ram_mib": 8192,
+                    "disk_kind": "nvme",
+                    "active_accounts": 40,
+                    "enable_clamav": false,
+                    "host_databases": true
+                },
+                "ApplyDatabases": true,
+                "ApplySysctl": true,
+                "Generation": 1
+            }"#,
+        )
+        .unwrap();
+        let p_tune = plan_mutation(&policy, &store, &tune_req).unwrap();
+        match &p_tune.kind {
+            MutationKind::ApplyHostTuning {
+                mariadb_cnf,
+                postgres_cnf,
+                sysctl_conf,
+                host_slice_dropin,
+            } => {
+                assert!(mariadb_cnf
+                    .as_ref()
+                    .unwrap()
+                    .contains("innodb_buffer_pool_size"));
+                assert!(postgres_cnf.as_ref().unwrap().contains("shared_buffers"));
+                assert!(sysctl_conf.as_ref().unwrap().contains("vm.swappiness"));
+                assert!(host_slice_dropin.contains("MemoryMin=512M"));
+            }
+            _ => panic!("expected ApplyHostTuning"),
+        }
+
+        // Central email policy, auto-diagnose, and outbound hold actions plan cleanly.
+        let mail_pol_req = AgentRequest::parse(
+            br#"{
+                "Action": "configure-mail-policy",
+                "Account": "alice",
+                "Owner": "seller",
+                "Policy": {
+                    "Preset": "strict",
+                    "GreylistEnabled": true,
+                    "QuarantineTenths": 55,
+                    "RejectTenths": 90,
+                    "OutboundHourlyLimit": 120,
+                    "OutboundSpamHold": true,
+                    "DkimSelector": "default",
+                    "AllowlistSenders": ["vip@partner.test"]
+                },
+                "Generation": 8
+            }"#,
+        )
+        .unwrap();
+        let p_mp = plan_mutation(&policy, &store, &mail_pol_req).unwrap();
+        assert!(p_mp.next_record.mail_policy.outbound_spam_hold);
+        match &p_mp.kind {
+            MutationKind::ConfigureMailPolicy {
+                rspamd_conf,
+                postfix_hold_lines,
+            } => {
+                assert!(rspamd_conf.contains("adios_acct_alice"));
+                assert!(rspamd_conf.contains("vip@partner.test"));
+                assert!(postfix_hold_lines.contains("HOLD Outbound mail held"));
+            }
+            _ => panic!("expected ConfigureMailPolicy"),
+        }
+        apply_to_snapshot(&mut store, &p_mp);
+
+        let diag_req = AgentRequest::parse(
+            br#"{
+                "Action": "diagnose-mail",
+                "Account": "alice",
+                "Owner": "seller",
+                "Domain": "alice.example.test",
+                "ServerHostname": "srv1.example.net",
+                "ServerIpv4": "203.0.113.25",
+                "AutoFixDns": true,
+                "Generation": 9
+            }"#,
+        )
+        .unwrap();
+        let p_diag = plan_mutation(&policy, &store, &diag_req).unwrap();
+        assert!(matches!(
+            p_diag.kind,
+            MutationKind::DiagnoseMail {
+                auto_fix_dns: true,
+                ..
+            }
+        ));
+        apply_to_snapshot(&mut store, &p_diag);
+
+        let unhold_req = AgentRequest::parse(
+            br#"{
+                "Action": "mail-queue-action",
+                "Account": "alice",
+                "Owner": "seller",
+                "MailAction": "unhold-account-outbound",
+                "Generation": 10
+            }"#,
+        )
+        .unwrap();
+        let p_unhold = plan_mutation(&policy, &store, &unhold_req).unwrap();
+        assert!(!p_unhold.next_record.mail_policy.outbound_spam_hold);
+        apply_to_snapshot(&mut store, &p_unhold);
+
+        // Incremental mailbox add/delete & forwarder sync keep earlier mailboxes intact.
+        let mb1_req = AgentRequest::parse(
+            br#"{
+                "Action": "manage-mail-entry",
+                "Account": "alice",
+                "Owner": "seller",
+                "EntryAction": "upsert-mailbox",
+                "Email": "info@alice.example.test",
+                "PasswordHash": "$6$rounds=5000$saltsalt$1234567890abcdef1234567890abcdef",
+                "QuotaMiB": 512,
+                "Generation": 11
+            }"#,
+        )
+        .unwrap();
+        let p_mb1 = plan_mutation(&policy, &store, &mb1_req).unwrap();
+        assert_eq!(
+            p_mb1.next_record.mailbox_addresses,
+            vec!["info@alice.example.test"]
+        );
+        apply_to_snapshot(&mut store, &p_mb1);
+
+        let mb2_req = AgentRequest::parse(
+            br#"{
+                "Action": "manage-mail-entry",
+                "Account": "alice",
+                "Owner": "seller",
+                "EntryAction": "upsert-mailbox",
+                "Email": "sales@alice.example.test",
+                "PasswordHash": "$6$rounds=5000$saltsalt$fedcba0987654321fedcba0987654321",
+                "QuotaMiB": 1024,
+                "Generation": 12
+            }"#,
+        )
+        .unwrap();
+        let p_mb2 = plan_mutation(&policy, &store, &mb2_req).unwrap();
+        assert_eq!(p_mb2.next_record.mailbox_addresses.len(), 2);
+        match &p_mb2.kind {
+            MutationKind::ManageMailEntry {
+                dovecot_upsert_addr,
+                vmailbox_map,
+                ..
+            } => {
+                assert_eq!(
+                    dovecot_upsert_addr.as_deref(),
+                    Some("sales@alice.example.test")
+                );
+                let vmb = vmailbox_map.as_deref().unwrap();
+                assert!(vmb.contains("info@alice.example.test"));
+                assert!(vmb.contains("sales@alice.example.test"));
+            }
+            _ => panic!("expected ManageMailEntry"),
+        }
+        apply_to_snapshot(&mut store, &p_mb2);
+
+        let fwd_req = AgentRequest::parse(
+            br#"{
+                "Action": "manage-mail-entry",
+                "Account": "alice",
+                "Owner": "seller",
+                "EntryAction": "sync-forwarders",
+                "Forwarders": [{"Source": "support@alice.example.test", "Destinations": ["info@alice.example.test"]}],
+                "Generation": 13
+            }"#,
+        )
+        .unwrap();
+        let p_fwd = plan_mutation(&policy, &store, &fwd_req).unwrap();
+        match &p_fwd.kind {
+            MutationKind::ManageMailEntry {
+                dovecot_upsert_line,
+                valias_map,
+                ..
+            } => {
+                assert!(dovecot_upsert_line.is_none());
+                assert!(valias_map
+                    .as_deref()
+                    .unwrap()
+                    .contains("support@alice.example.test info@alice.example.test"));
+            }
+            _ => panic!("expected SyncForwarders"),
+        }
+        apply_to_snapshot(&mut store, &p_fwd);
+
+        let dkim_req = AgentRequest::parse(
+            br#"{
+                "Action": "mail-queue-action",
+                "Account": "alice",
+                "Owner": "seller",
+                "MailAction": "ensure-dkim-key",
+                "Domain": "alice.example.test",
+                "Generation": 14
+            }"#,
+        )
+        .unwrap();
+        let p_dkim = plan_mutation(&policy, &store, &dkim_req).unwrap();
+        assert!(matches!(
+            p_dkim.kind,
+            MutationKind::MailQueueAction {
+                mail_action: MailControlAction::EnsureDkimKey,
+                domain: Some(_),
+                ..
+            }
+        ));
+    }
+}

@@ -1,0 +1,129 @@
+:root {
+  --bg: #f6f8fa;
+  --fg: #1f2328;
+  --card: #ffffff;
+  --border: #d0d7de;
+  --accent: #0969da;
+  --accent-fg: #ffffff;
+  --muted: #59636e;
+  --good: #1a7f37;
+  --good-bg: #dafbe1;
+  --warn: #9a6700;
+  --warn-bg: #fff8c5;
+  --bad: #cf222e;
+  --bad-bg: #ffebe9;
+}
+body.dark {
+  --bg: #0d1117;
+  --fg: #e6edf3;
+  --card: #161b22;
+  --border: #30363d;
+  --accent: #2f81f7;
+  --accent-fg: #ffffff;
+  --muted: #8b949e;
+  --good: #3fb950;
+  --good-bg: #12261e;
+  --warn: #d29922;
+  --warn-bg: #272115;
+  --bad: #f85149;
+  --bad-bg: #2c1619;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, sans-serif;
+  background: var(--bg);
+  color: var(--fg);
+  line-height: 1.45;
+}
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0.75rem 1.25rem;
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+}
+main { max-width: 980px; margin: 1.5rem auto; padding: 0 1rem; }
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1.25rem;
+  margin-bottom: 1rem;
+}
+.narrow { max-width: 420px; margin: 3rem auto; }
+.hidden { display: none; }
+.tabs { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1rem; }
+.tab {
+  background: var(--card);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.45rem 0.85rem;
+  cursor: pointer;
+}
+.tab.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+.grid { display: grid; gap: 0.65rem; max-width: 560px; margin-top: 1rem; }
+.row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-bottom: 0.75rem; }
+label { display: grid; gap: 0.25rem; font-size: 0.92rem; }
+input, select, textarea {
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+}
+button {
+  padding: 0.5rem 0.9rem;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  cursor: pointer;
+}
+button.secondary { background: var(--card); color: var(--fg); border-color: var(--border); }
+.badge {
+  margin-left: 0.5rem;
+  padding: 0.15rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.78rem;
+}
+.msg { color: var(--muted); min-height: 1.25rem; font-size: 0.9rem; }
+.mono { font-family: ui-monospace, monospace; font-size: 0.82rem; overflow-x: auto; white-space: pre-wrap; }
+.hub-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 1rem; }
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.75rem; margin-bottom: 1rem; }
+.kpi-card { border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem 0.9rem; background: var(--bg); }
+.kpi-label { font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.kpi-val { font-size: 1.55rem; font-weight: 700; margin-top: 0.15rem; }
+.kpi-good { border-left: 4px solid var(--good); }
+.kpi-warn { border-left: 4px solid var(--warn); }
+.kpi-bad { border-left: 4px solid var(--bad); }
+.subtabs { display: flex; flex-wrap: wrap; gap: 0.45rem; padding-bottom: 0.75rem; margin-bottom: 1rem; border-bottom: 1px solid var(--border); }
+.subtab { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 999px; padding: 0.38rem 0.85rem; font-size: 0.88rem; }
+.subtab.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+.chip-row { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.5rem 0 0.85rem; }
+.chip { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 999px; padding: 0.3rem 0.75rem; font-size: 0.82rem; }
+.chip.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.diag-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; padding: 1rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); margin: 1rem 0; }
+.score-ring { min-width: 78px; height: 78px; border-radius: 50%; display: flex; flex-direction: column; align-items: center; justify-content: center; font-weight: 700; font-size: 1.25rem; }
+.score-good { background: var(--good-bg); color: var(--good); border: 2px solid var(--good); }
+.score-warn { background: var(--warn-bg); color: var(--warn); border: 2px solid var(--warn); }
+.score-bad { background: var(--bad-bg); color: var(--bad); border: 2px solid var(--bad); }
+.card-stack { display: grid; gap: 0.65rem; margin-top: 0.75rem; }
+.check-card, .mail-event-card { border: 1px solid var(--border); border-radius: 8px; padding: 0.85rem 1rem; background: var(--card); }
+.card-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.35rem; }
+.pill { display: inline-block; padding: 0.14rem 0.55rem; border-radius: 999px; font-size: 0.76rem; font-weight: 600; border: 1px solid var(--border); }
+.pill-pass { background: var(--good-bg); color: var(--good); border-color: var(--good); }
+.pill-warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); }
+.pill-fail { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); }
+.hint-box { margin-top: 0.45rem; padding: 0.5rem 0.7rem; border-radius: 6px; background: var(--bg); border-left: 3px solid var(--accent); font-size: 0.86rem; }
+.mail-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.6rem; }
+.mail-actions button { padding: 0.32rem 0.65rem; font-size: 0.8rem; }
+.split-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1rem; margin-top: 0.75rem; }
+.filter-bar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-bottom: 0.85rem; }
+.adv-box { border: 1px dashed var(--border); border-radius: 6px; padding: 0.65rem 0.85rem; margin-top: 0.35rem; }
+.adv-box summary { cursor: pointer; font-weight: 600; font-size: 0.88rem; }

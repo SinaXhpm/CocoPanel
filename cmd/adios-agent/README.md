@@ -1,0 +1,90 @@
+# Unified privileged Linux provisioning agent (`adios-agent`)
+
+`adios-agent` is the Rust root provisioning agent for AdiosPanel. It shares pure policy, validation, `.htaccess` translation, state-machine planning, and configuration rendering logic in `crates/adios-agent-core` with `adios-quota-agent`.
+
+## Building and testing
+
+On Windows or Linux, pure policy, validation, protocol, state-transition, CLI, and config-rendering unit tests run via:
+
+```sh
+cargo test --workspace --locked
+```
+
+On Debian 13 (with Rust 1.85+, `pkg-config`, a C linker, and `libsqlite3-dev`), build both privileged binaries:
+
+```sh
+cargo build --workspace --release --locked
+install -m 0755 target/release/adios-agent /usr/local/sbin/adios-agent
+```
+
+## Policy (`/etc/adios/agent.json`)
+
+Keep `/etc/adios/agent.json` owned by `root:root` and writable only by root (`0600`). The agent verifies `SO_PEERCRED` against `PanelUID`, restricts UIDs and project IDs to configured inclusive ranges, checks `/etc/nsswitch.conf`, `/etc/passwd`, `/etc/group`, and `/usr/bin/getent` at creation time, verifies `HomeBase` lives on the `prjquota`-enabled ext4 `VolumeUUID`, assigns `chattr -p <project> +P` before populating tenant directories, enforces per-account cgroup v2 systemd slices and sandboxed per-account nginx/PHP-FPM services, and retires UIDs/project IDs permanently on termination.
+
+```json
+{
+  "PanelUID": 10003,
+  "VolumeUUID": "00000000-0000-4000-8000-000000000001",
+  "UIDRange": {"First": 40000, "Last": 49999},
+  "ProjectRange": {"First": 100000, "Last": 109999},
+  "PhpVersions": ["8.4"],
+  "Plans": {
+    "starter": {
+      "DiskMiB": 1024,
+      "Inodes": 50000,
+      "MemoryMaxMiB": 512,
+      "MemoryHighMiB": 384,
+      "SwapMaxMiB": 0,
+      "CPUQuotaPercent": 100,
+      "TasksMax": 128,
+      "PhpBudgetMiB": 256,
+      "PhpReserveMiB": 64,
+      "PhpWorkerMiB": 64,
+      "PhpConcurrencyCap": 4,
+      "MaxShell": "sftp"
+    }
+  }
+}
+```
+
+## Supported socket actions
+
+Connect over a root-managed, socket-activated Unix stream socket (`Accept=yes`, `SocketUser=adios-panel`, `SocketMode=0600`), send one JSON request, shut down the write half, and wait for `{"ok":true,...}`:
+
+- `create-account`: reserves/verifies OS identity (`groupadd`, `useradd`), sets optional pre-hashed password (`chpasswd -e` via stdin only, never persisted in SQLite), prepares home directory with `chattr -p <project> +P`, applies `setquota -P`, writes web-access marker (`0711`), and transactionally renders/validates slice, PHP-FPM, account nginx, and customer frontend vhost configs.
+- `suspend-account` / `resume-account`: atomically toggles web-access state (`0600`/`0711`), locks/unlocks the OS account (`usermod`), and stops or restarts the tenant slice and services.
+- `change-plan`: updates `setquota -P`, systemd slice cgroup limits, and PHP-FPM `pm.max_children` atomically with rollback on validator failure.
+- `set-password`: updates OS shadow credentials via `chpasswd -e` without persisting hashes or secret digests in `agent.sqlite3`.
+- `configure-web`: updates domain, relative document root, PHP version, and supported `.htaccess` directives transactionally with subdomain takeover checks.
+- `add-domain` / `remove-domain`: adds/removes `addon`, `subdomain`, `alias`, or `redirect` domains with plan `MaxDomains` and cross-account takeover enforcement.
+- `install-tls-certificate`: validates PEM certificate chains and private keys (never stored in SQLite or logs), installs root-owned `fullchain.pem`/`privkey.pem` (`0600`), and enables HTTPS on port `443` (plus optional `ForceHttps` redirect preserving `/.well-known/acme-challenge/`).
+- `provision-database` / `drop-database` / `enforce-db-quota`: enforces `<account>_` naming, host constraints, and `MaxDatabases` / `MaxDbConnections` limits for MariaDB and PostgreSQL, and toggles read-only DB privilege write-locking when database quota is exceeded.
+- `configure-cron`: renders and manages sandboxed per-account systemd `.service` and `.timer` units inside `adios-acct-<account>.slice` (`MaxCronJobs`).
+- `configure-ssh`: manages per-account `/etc/ssh/sshd_config.d/50-adios-<account>.conf` drop-ins (`sshd -t`), shell mode (`none`, `sftp`, `jailed`), key-only authentication, and restricted `authorized_keys`.
+- `configure-ftp`: renders chrooted per-account Pure-FTPd virtual user entries and syncs account FTP state without persisting plaintext credentials.
+- `configure-mail`: renders isolated per-account Dovecot/Postfix mailbox and forwarder mappings with strict tenant ownership checks.
+- `manage-mail-entry`: incrementally adds, removes, or updates individual mailboxes (`upsert-mailbox`, `delete-mailbox`) and forwarders (`sync-forwarders`) while keeping unrelated mailbox password hashes intact on disk and never persisting hashes in SQLite.
+- `configure-mail-policy`: renders per-account Rspamd spam threshold presets (`relaxed`/`balanced`/`strict`), greylisting, allow/block lists (`rspamd_local_dir`), and Postfix sender-access hold maps (`postfix_sender_access_file`).
+- `diagnose-mail`: inspects BIND/PowerDNS zones, DKIM/DMARC/SPF/MX/MTA-STS/TLS-RPT/PTR records and `postqueue -j`/hold state, returning plain-English health diagnostics (`deliverability` JSON inside `details`) and optional transactional DNS auto-fix (`AutoFixDns`).
+- `mail-queue-action`: executes tenant-scoped queue holds/unholds, Postfix queue releases/deletes/flushes (`postsuper`/`postqueue`), Rspamd DKIM key provisioning (`ensure-dkim-key` via `rspamadm dkim_keygen`), and Rspamd training actions without unsafe shell interpolation.
+- `configure-dns-zone`: validates and renders PowerDNS zone files (supporting BIND/cPanel/DirectAdmin records, service subdomains, and deterministic IP cutover rewrites).
+- `configure-containers`: configures rootless Podman systemd workload units confined inside the tenant slice (`user-<uid>.slice.d` / `adios-acct-<account>.slice`), blocking privileged flags, Docker socket/host mounts, and reserved ports, with `0600` environment files.
+- `create-snapshot`: creates atomic pre-migration snapshots (`VACUUM INTO` SQLite state plus optional database and DNS zone captures).
+- `apply-firewall`: renders default-drop `nftables` rulesets with optional admin CIDR allow-lists and outbound port-25 UID restriction (`nft -c -f` validation before apply).
+- `apply-host-tuning`: applies deterministic §13 hardware-profile tuning transactionally across system-slice `MemoryMin`, MariaDB (`mariadb_tuning_path`), PostgreSQL (`postgres_tuning_path`), and `sysctl` (`sysctl_tuning_path`).
+- `terminate-account`: stops slice/services/timers, removes configs/TLS/databases/SSH drop-in, clears active quota and web-access marker, removes OS user/group and verified tenant home, and permanently retires `(uid, project)`.
+
+Run `/usr/local/sbin/adios-agent -reconcile` as root after mounting the tenant volume to converge persisted non-terminated accounts and clean up any interrupted terminations, or `/usr/local/sbin/adios-agent -snapshot <id>` to trigger a standalone CLI snapshot.
+
+Additional read-only / inspection modes:
+- `adios-agent scan /absolute/document/root`: descriptor-pinned (`O_PATH | O_NOFOLLOW` + `/proc/self/fdinfo` mount check) document-root inventory for `.htaccess`, symlinks, and migration holds (usable without root).
+- `adios-agent -usage`: reports per-account ext4 project quota usage (`repquota -P -O csv`), warning/exceeded thresholds, nginx access-log bandwidth bytes, cgroup v2 CPU/RAM/IO/PID telemetry, database byte sizes, and bounded container overlay storage usage.
+
+## Lab verification
+
+In a disposable Debian 13 guest, run:
+
+```sh
+python3 lab/agent_live.py /path/to/adios-agent
+python3 lab/agent_systemd_live.py /path/to/adios-agent
+```

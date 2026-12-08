@@ -1,0 +1,1156 @@
+package migration
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/adios-panel/adiospanel/internal/agentclient"
+)
+
+var (
+	accountRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	domainRe  = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
+	phpRe     = regexp.MustCompile(`^(5\.6|7\.[0-4]|8\.[0-5])$`)
+	cryptRe   = regexp.MustCompile(`^\$(1|5|6|y|2a|2b|2y)\$[./A-Za-z0-9$+=,-]+$`)
+)
+
+// PlanRequest defines inputs for dry-run migration analysis without touching target services.
+type PlanRequest struct {
+	ArchiveBase64 string        `json:"archive_base64,omitempty"`
+	Inputs        ArchiveInputs `json:"inputs,omitempty"`
+	Account       string        `json:"account,omitempty"`
+	Owner         string        `json:"owner,omitempty"`
+	TargetPlan    string        `json:"target_plan,omitempty"`
+	NewIPv4       string        `json:"new_ipv4,omitempty"`
+	NewIPv6       string        `json:"new_ipv6,omitempty"`
+	DefaultPHP    string        `json:"default_php,omitempty"`
+	RunID         string        `json:"run_id,omitempty"`
+	SnapshotID    string        `json:"snapshot_id,omitempty"`
+}
+
+// PreservedSettings summarizes settings carried over from the source control panel.
+type PreservedSettings struct {
+	SourceProduct        string `json:"source_product"`
+	SourceVersion        string `json:"source_version,omitempty"`
+	SourcePlan           string `json:"source_plan,omitempty"`
+	Suspended            bool   `json:"suspended"`
+	Shell                string `json:"shell"`
+	DefaultPHP           string `json:"default_php,omitempty"`
+	ContactEmail         string `json:"contact_email,omitempty"`
+	DiskQuotaMiB         int64  `json:"disk_quota_mib,omitempty"`
+	BandwidthLimitMiB    int64  `json:"bandwidth_limit_mib,omitempty"`
+	AccountHashPreserved bool   `json:"account_hash_preserved"`
+	AccountHashScheme    string `json:"account_hash_scheme,omitempty"`
+}
+
+// WHMCCandidate flags an installation found in the backup for one-click WHMCS pairing.
+type WHMCCandidate struct {
+	Domain             string `json:"domain"`
+	RelPath            string `json:"rel_path"`
+	SuggestedPanelMode string `json:"suggested_panel_mode"`
+}
+
+// MigratedDomainSummary reports domain and docroot mappings without secrets.
+type MigratedDomainSummary struct {
+	Domain     string `json:"domain"`
+	Kind       string `json:"kind"`
+	DocrootRel string `json:"docroot_rel"`
+	PhpVersion string `json:"php_version,omitempty"`
+	ForceHTTPS bool   `json:"force_https"`
+}
+
+// DatabaseCompatibilitySummary reports database grants and MariaDB 11.8 compatibility.
+type DatabaseCompatibilitySummary struct {
+	Engine       string `json:"engine"`
+	DbName       string `json:"db_name"`
+	DbUser       string `json:"db_user"`
+	Host         string `json:"host"`
+	Compatible   bool   `json:"compatible"`
+	HashPreserved bool  `json:"hash_preserved"`
+	Note         string `json:"note,omitempty"`
+}
+
+// DryRunReport contains the non-secret pre-flight audit stored in panel DB & shown in UI.
+type DryRunReport struct {
+	RunID                 string                         `json:"run_id"`
+	SnapshotID            string                         `json:"snapshot_id"`
+	Account               string                         `json:"account"`
+	Owner                 string                         `json:"owner"`
+	PrimaryDomain         string                         `json:"primary_domain"`
+	TargetPlan            string                         `json:"target_plan"`
+	Settings              PreservedSettings              `json:"settings"`
+	Domains               []MigratedDomainSummary        `json:"domains"`
+	DNSZones              []string                       `json:"dns_zones"`
+	FTPAccountsPreserved  int                            `json:"ftp_accounts_preserved"`
+	MailboxesPreserved    int                            `json:"mailboxes_preserved"`
+	ForwardersCount       int                            `json:"forwarders_count"`
+	TLSCertsCount         int                            `json:"tls_certs_count"`
+	CronJobsCount         int                            `json:"cron_jobs_count"`
+	SSHKeysCount          int                            `json:"ssh_keys_count"`
+	Databases             []DatabaseCompatibilitySummary `json:"databases"`
+	WHMCSCandidates       []WHMCCandidate                `json:"whmcs_candidates"`
+	Warnings              []string                       `json:"warnings"`
+	Holds                 []string                       `json:"holds"`
+	ReadyToExecute        bool                           `json:"ready_to_execute"`
+	CustomerNotice        string                         `json:"customer_notice"`
+}
+
+// PlanResult bundles the secret-free DryRunReport with compiled AgentRequests for execution.
+type PlanResult struct {
+	Report     DryRunReport      `json:"report"`
+	Operations []json.RawMessage `json:"operations"`
+}
+
+func findMetaFile(files map[string]string, target string) (string, bool) {
+	if v, ok := files[target]; ok {
+		return v, true
+	}
+	suffix := "/" + target
+	for k, v := range files {
+		if strings.HasSuffix(k, suffix) {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func parseKV(text string) map[string]string {
+	m := make(map[string]string)
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			m[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		} else if k, v, ok := strings.Cut(line, ":"); ok {
+			m[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	return m
+}
+
+func normalizeDomain(raw string) (string, error) {
+	clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if !domainRe.MatchString(clean) || len(clean) > 253 {
+		return "", fmt.Errorf("invalid domain %q", raw)
+	}
+	return clean, nil
+}
+
+func normalizePHP(raw, fallback string) (string, string) {
+	t := strings.ToLower(strings.TrimSpace(raw))
+	if t == "" || t == "inherit" || t == "system" || t == "default" {
+		if fallback != "" {
+			return fallback, ""
+		}
+		return "8.4", ""
+	}
+	if phpRe.MatchString(t) {
+		return t, ""
+	}
+	var digits strings.Builder
+	for _, r := range t {
+		if r >= '0' && r <= '9' {
+			digits.WriteRune(r)
+		}
+	}
+	d := digits.String()
+	if len(d) >= 2 {
+		cand := string(d[0]) + "." + string(d[1])
+		if phpRe.MatchString(cand) {
+			return cand, ""
+		}
+	}
+	def := "8.4"
+	if fallback != "" {
+		def = fallback
+	}
+	return def, fmt.Sprintf("unrecognized PHP tag %q mapped to %s", raw, def)
+}
+
+func classifyCrypt(hash string) (scheme string, legacy bool, ok bool) {
+	h := strings.TrimSpace(hash)
+	for _, prefix := range []string{"{SHA512-CRYPT}", "{SHA256-CRYPT}", "{MD5-CRYPT}", "{BLF-CRYPT}", "{ARGON2ID}"} {
+		if strings.HasPrefix(h, prefix) {
+			trimmed := strings.TrimPrefix(h, prefix)
+			if cryptRe.MatchString(trimmed) {
+				return prefix, prefix == "{MD5-CRYPT}" || prefix == "{SHA256-CRYPT}", true
+			}
+		}
+	}
+	if !cryptRe.MatchString(h) {
+		return "", false, false
+	}
+	switch {
+	case strings.HasPrefix(h, "$6$"):
+		return "SHA-512 ($6$)", false, true
+	case strings.HasPrefix(h, "$y$"):
+		return "yescrypt ($y$)", false, true
+	case strings.HasPrefix(h, "$2a$"), strings.HasPrefix(h, "$2b$"), strings.HasPrefix(h, "$2y$"):
+		return "bcrypt", false, true
+	case strings.HasPrefix(h, "$5$"):
+		return "SHA-256 ($5$)", true, true
+	case strings.HasPrefix(h, "$1$"):
+		return "MD5 ($1$)", true, true
+	default:
+		return "", false, false
+	}
+}
+
+func stripAccountHomePrefix(rawPath, account string) string {
+	norm := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/"), "/")
+	for _, prefix := range []string{
+		"/home/" + account + "/",
+		"/home2/" + account + "/",
+		"/var/www/vhosts/" + account + "/",
+		"/home/" + account,
+		"/home2/" + account,
+	} {
+		if strings.HasPrefix(norm, prefix) {
+			rest := strings.TrimLeft(strings.TrimPrefix(norm, prefix), "/")
+			if rest == "" {
+				return "."
+			}
+			return rest
+		}
+	}
+	rel := strings.TrimLeft(norm, "/")
+	if rel == "" {
+		return "public_html"
+	}
+	return rel
+}
+
+func safeDocroot(rawPath, account, fallback string) string {
+	rel := stripAccountHomePrefix(rawPath, account)
+	if rel == "." || strings.Contains(rel, "..") || strings.ContainsRune(rel, '\x00') {
+		return fallback
+	}
+	return rel
+}
+
+func detectSourceProduct(inputs ArchiveInputs) (string, error) {
+	if inputs.Product == "cpanel" || inputs.Product == "directadmin" {
+		return inputs.Product, nil
+	}
+	_, hasDA := findMetaFile(inputs.Files, "backup/user.conf")
+	if !hasDA {
+		for _, p := range inputs.TreePaths {
+			if p == "backup/user.conf" || strings.HasSuffix(p, "/backup/user.conf") {
+				hasDA = true
+				break
+			}
+		}
+	}
+	hasCP := false
+	for k := range inputs.Files {
+		rel := stripWrapperPrefix(k)
+		if rel == "version" || strings.HasPrefix(rel, "cp/") || strings.HasPrefix(k, "cpmove-") {
+			hasCP = true
+			break
+		}
+	}
+	if hasCP && hasDA {
+		return "", errors.New("ambiguous archive contains both cPanel and DirectAdmin markers")
+	}
+	if hasCP {
+		return "cpanel", nil
+	}
+	if hasDA {
+		return "directadmin", nil
+	}
+	return "", errors.New("could not recognize cPanel or DirectAdmin archive layout")
+}
+
+func detectWHMCSCandidates(treePaths []string, primaryDomain string) []WHMCCandidate {
+	hasConfig := make(map[string]bool)
+	roots := make(map[string]bool)
+	hasDA := false
+	for _, raw := range treePaths {
+		norm := strings.TrimPrefix(raw, "./")
+		if strings.HasSuffix(norm, "/configuration.php") {
+			hasConfig[strings.TrimSuffix(norm, "/configuration.php")] = true
+		} else if strings.HasSuffix(norm, "/crons/cron.php") {
+			hasConfig[strings.TrimSuffix(norm, "/crons/cron.php")] = true
+		}
+		if strings.HasSuffix(norm, "/includes/whmcsfunctions.php") {
+			roots[strings.TrimSuffix(norm, "/includes/whmcsfunctions.php")] = true
+		} else if strings.HasSuffix(norm, "/modules/servers/cpanel/cpanel.php") {
+			roots[strings.TrimSuffix(norm, "/modules/servers/cpanel/cpanel.php")] = true
+		} else if strings.HasSuffix(norm, "/modules/servers/directadmin/directadmin.php") {
+			roots[strings.TrimSuffix(norm, "/modules/servers/directadmin/directadmin.php")] = true
+			hasDA = true
+		}
+	}
+	var rootList []string
+	for r := range roots {
+		if hasConfig[r] {
+			rootList = append(rootList, r)
+		}
+	}
+	sort.Strings(rootList)
+	mode := "whm-2087"
+	if hasDA {
+		mode = "directadmin-2222"
+	}
+	var out []WHMCCandidate
+	for _, r := range rootList {
+		dom := primaryDomain
+		if strings.HasPrefix(r, "domains/") {
+			parts := strings.Split(strings.TrimPrefix(r, "domains/"), "/")
+			if parts[0] != "" {
+				dom = parts[0]
+			}
+		}
+		out = append(out, WHMCCandidate{Domain: dom, RelPath: r, SuggestedPanelMode: mode})
+	}
+	return out
+}
+
+func detectAccountName(inputs ArchiveInputs, product, explicit string) (string, error) {
+	if explicit != "" {
+		acc := strings.ToLower(strings.TrimSpace(explicit))
+		if !accountRe.MatchString(acc) {
+			return "", errors.New("invalid target account name")
+		}
+		return acc, nil
+	}
+	if product == "cpanel" {
+		for k := range inputs.Files {
+			rel := stripWrapperPrefix(k)
+			if strings.HasPrefix(rel, "cp/") {
+				cand := strings.ToLower(strings.TrimPrefix(rel, "cp/"))
+				if accountRe.MatchString(cand) {
+					return cand, nil
+				}
+			}
+		}
+	}
+	if conf, ok := findMetaFile(inputs.Files, "backup/user.conf"); ok {
+		kv := parseKV(conf)
+		if cand := strings.ToLower(strings.TrimSpace(kv["username"])); accountRe.MatchString(cand) {
+			return cand, nil
+		}
+	}
+	return "", errors.New("could not infer source account username from archive metadata")
+}
+
+// BuildDryRunPlan parses extracted cPanel/DirectAdmin metadata into a verified pre-flight report
+// and compiles deterministic, pre-snapshot-protected AgentRequests for execution.
+func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanResult, error) {
+	var res PlanResult
+	inputs := req.Inputs
+	if len(inputs.Files) == 0 && req.ArchiveBase64 == "" {
+		return res, errors.New("provide a tar/tar.gz archive upload or extracted metadata bundle")
+	}
+	if req.NewIPv4 != "" {
+		if addr, err := netip.ParseAddr(req.NewIPv4); err != nil || !addr.Is4() {
+			return res, errors.New("invalid target IPv4 rewrite address")
+		}
+	}
+	if req.NewIPv6 != "" {
+		if addr, err := netip.ParseAddr(req.NewIPv6); err != nil || !addr.Is6() {
+			return res, errors.New("invalid target IPv6 rewrite address")
+		}
+	}
+
+	product, err := detectSourceProduct(inputs)
+	if err != nil {
+		return res, err
+	}
+	account, err := detectAccountName(inputs, product, req.Account)
+	if err != nil {
+		return res, err
+	}
+	owner := strings.TrimSpace(req.Owner)
+	if owner == "" {
+		owner = "root"
+	}
+	targetPlan := strings.TrimSpace(req.TargetPlan)
+	if targetPlan == "" {
+		targetPlan = "starter"
+	}
+	runID := req.RunID
+	if runID == "" {
+		runID = fmt.Sprintf("mig-%s-%d", account, now.Unix())
+	}
+	snapID := req.SnapshotID
+	if snapID == "" {
+		snapID = fmt.Sprintf("pre-mig-%s-%d", account, now.Unix())
+	}
+
+	var warnings, holds []string
+	var domains []MigratedDomainSummary
+	seenDomains := make(map[string]bool)
+	var mailboxes []agentclient.MailboxSpec
+	var forwarders []agentclient.MailForwarderSpec
+	var ftpAccounts []agentclient.FTPAccountSpec
+	var dnsZones []string
+	var dnsReqs []agentclient.ConfigureDNSZoneRequest
+	var tlsReqs []agentclient.InstallTLSRequest
+	var dbSummaries []DatabaseCompatibilitySummary
+	var dbReqs []agentclient.ProvisionDatabaseRequest
+	var cronJobs []agentclient.CronJobSpec
+	var sshKeys []string
+
+	settings := PreservedSettings{SourceProduct: product, SourceVersion: inputs.VersionHint}
+	var primaryDomain, acctPwHash string
+
+	if product == "cpanel" {
+		if v, ok := findMetaFile(inputs.Files, "version"); ok {
+			settings.SourceVersion = strings.TrimSpace(v)
+		}
+		cpRaw, ok := findMetaFile(inputs.Files, "cp/"+account)
+		if !ok {
+			return res, fmt.Errorf("cPanel backup missing cp/%s metadata", account)
+		}
+		cp := parseKV(cpRaw)
+		primaryDomain, err = normalizeDomain(cp["DOMAIN"])
+		if err != nil {
+			return res, fmt.Errorf("cPanel cp/%s missing valid DOMAIN", account)
+		}
+		if o := strings.TrimSpace(cp["OWNER"]); o != "" && req.Owner == "" && accountRe.MatchString(strings.ToLower(o)) {
+			owner = strings.ToLower(o)
+		}
+		if cp["PLAN"] != "" {
+			settings.SourcePlan = cp["PLAN"]
+			if req.TargetPlan == "" && accountRe.MatchString(strings.ToLower(cp["PLAN"])) {
+				targetPlan = strings.ToLower(cp["PLAN"])
+			}
+		}
+		settings.Suspended = cp["SUSPENDED"] == "1" || strings.EqualFold(cp["SUSPENDED"], "yes")
+		settings.ContactEmail = cp["CONTACTEMAIL"]
+		settings.DiskQuotaMiB, _ = strconv.ParseInt(cp["QUOTA"], 10, 64)
+		if bwBytes, err := strconv.ParseInt(cp["BWLIMIT"], 10, 64); err == nil {
+			settings.BandwidthLimitMiB = bwBytes / (1024 * 1024)
+		}
+		defPHP, phpWarn := normalizePHP(cp["PHP_VERSION"], req.DefaultPHP)
+		settings.DefaultPHP = defPHP
+		if phpWarn != "" {
+			warnings = append(warnings, phpWarn)
+		}
+		shellTxt, _ := findMetaFile(inputs.Files, "shell")
+		shLower := strings.ToLower(shellTxt + " " + cp["SHELL"])
+		switch {
+		case strings.Contains(shLower, "jailshell") || strings.Contains(shLower, "/bin/bash") || strings.Contains(shLower, "/bin/sh"):
+			settings.Shell = agentclient.ShellJailed
+		case strings.Contains(shLower, "sftp"):
+			settings.Shell = agentclient.ShellSFTP
+		default:
+			settings.Shell = agentclient.ShellNone
+		}
+		if shadow, ok := findMetaFile(inputs.Files, "shadow"); ok {
+			for _, line := range strings.Split(shadow, "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
+				cand := line
+				if _, rest, hasColon := strings.Cut(line, ":"); hasColon {
+					cand = strings.SplitN(rest, ":", 2)[0]
+				}
+				if scheme, legacy, okHash := classifyCrypt(cand); okHash {
+					acctPwHash = cand
+					settings.AccountHashPreserved = true
+					settings.AccountHashScheme = scheme
+					if legacy {
+						warnings = append(warnings, "account password uses legacy crypt scheme ("+scheme+"); preserved cleanly, recommend upgrade")
+					}
+				}
+				break
+			}
+		}
+		domains = append(domains, MigratedDomainSummary{Domain: primaryDomain, Kind: "main", DocrootRel: "public_html", PhpVersion: defPHP})
+		seenDomains[primaryDomain] = true
+
+		if addons, ok := findMetaFile(inputs.Files, "addons"); ok {
+			for _, line := range strings.Split(addons, "\n") {
+				domRaw, docRaw, hasEq := strings.Cut(strings.TrimSpace(line), "=")
+				if !hasEq {
+					continue
+				}
+				if dom, err := normalizeDomain(domRaw); err == nil && !seenDomains[dom] {
+					seenDomains[dom] = true
+					domains = append(domains, MigratedDomainSummary{Domain: dom, Kind: "addon", DocrootRel: safeDocroot(docRaw, account, "public_html/"+dom), PhpVersion: defPHP})
+				}
+			}
+		}
+		for _, sdsKey := range []string{"sds", "sds2"} {
+			if sds, ok := findMetaFile(inputs.Files, sdsKey); ok {
+				for _, line := range strings.Split(sds, "\n") {
+					t := strings.TrimSpace(line)
+					if t == "" || strings.HasPrefix(t, "#") {
+						continue
+					}
+					left, right, _ := strings.Cut(t, "=")
+					fqdn := left
+					if !strings.Contains(left, ".") {
+						fqdn = left + "." + primaryDomain
+					}
+					if sub, err := normalizeDomain(fqdn); err == nil && !seenDomains[sub] {
+						seenDomains[sub] = true
+						domains = append(domains, MigratedDomainSummary{Domain: sub, Kind: "subdomain", DocrootRel: safeDocroot(right, account, "public_html/"+sub), PhpVersion: defPHP})
+					}
+				}
+			}
+		}
+		if pds, ok := findMetaFile(inputs.Files, "pds"); ok {
+			for _, line := range strings.Split(pds, "\n") {
+				domRaw := strings.SplitN(strings.TrimSpace(line), "=", 2)[0]
+				if alias, err := normalizeDomain(domRaw); err == nil && !seenDomains[alias] {
+					seenDomains[alias] = true
+					domains = append(domains, MigratedDomainSummary{Domain: alias, Kind: "alias", DocrootRel: "public_html", PhpVersion: defPHP})
+				}
+			}
+		}
+		// Apply userdata/<domain> document root & PHP overrides
+		for k, content := range inputs.Files {
+			rel := stripWrapperPrefix(k)
+			if domRaw, ok := strings.CutPrefix(rel, "userdata/"); ok {
+				if dom, err := normalizeDomain(domRaw); err == nil {
+					kv := parseKV(content)
+					for i := range domains {
+						if domains[i].Domain == dom {
+							if kv["documentroot"] != "" {
+								domains[i].DocrootRel = safeDocroot(kv["documentroot"], account, domains[i].DocrootRel)
+							}
+							if kv["phpversion"] != "" {
+								phpVer, w := normalizePHP(kv["phpversion"], defPHP)
+								domains[i].PhpVersion = phpVer
+								if w != "" {
+									warnings = append(warnings, dom+": "+w)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		// DNS zones
+		for k, content := range inputs.Files {
+			rel := stripWrapperPrefix(k)
+			if rest, ok := strings.CutPrefix(rel, "dnszones/"); ok && strings.HasSuffix(rest, ".db") {
+				if dom, err := normalizeDomain(strings.TrimSuffix(rest, ".db")); err == nil {
+					dnsZones = append(dnsZones, dom)
+					dnsReqs = append(dnsReqs, buildDNSReq(account, owner, dom, content, req.NewIPv4, req.NewIPv6))
+				}
+			}
+		}
+		// FTP accounts
+		if ftpTxt, ok := findMetaFile(inputs.Files, "proftpdpasswd"); ok {
+			for _, line := range strings.Split(ftpTxt, "\n") {
+				cols := strings.Split(line, ":")
+				if len(cols) < 6 {
+					continue
+				}
+				login, hash := strings.TrimSpace(cols[0]), strings.TrimSpace(cols[1])
+				if _, legacy, okHash := classifyCrypt(hash); okHash && login != "" {
+					if legacy {
+						warnings = append(warnings, fmt.Sprintf("FTP login %s uses legacy hash; preserved for compatibility", login))
+					}
+					ftpAccounts = append(ftpAccounts, agentclient.FTPAccountSpec{
+						Username:     login,
+						PasswordHash: hash,
+						RelHome:      safeDocroot(cols[5], account, "."),
+					})
+				}
+			}
+		}
+		// Mail quotas & mailboxes (`etc/<dom>/quota` & `etc/<dom>/shadow`)
+		quotas := make(map[string]uint32)
+		for k, content := range inputs.Files {
+			rel := stripWrapperPrefix(k)
+			if rest, ok := strings.CutPrefix(rel, "etc/"); ok {
+				if domRaw, file, okSplit := strings.Cut(rest, "/"); okSplit && file == "quota" {
+					if dom, err := normalizeDomain(domRaw); err == nil {
+						for _, line := range strings.Split(content, "\n") {
+							cols := strings.Split(line, ":")
+							if len(cols) >= 2 {
+								if b, err := strconv.ParseUint(strings.TrimSpace(cols[1]), 10, 64); err == nil {
+									quotas[strings.ToLower(strings.TrimSpace(cols[0]))+"@"+dom] = uint32(b / (1024 * 1024))
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		for k, content := range inputs.Files {
+			rel := stripWrapperPrefix(k)
+			if rest, ok := strings.CutPrefix(rel, "etc/"); ok {
+				if domRaw, file, okSplit := strings.Cut(rest, "/"); okSplit && file == "shadow" {
+					if dom, err := normalizeDomain(domRaw); err == nil {
+						for _, line := range strings.Split(content, "\n") {
+							cols := strings.Split(line, ":")
+							if len(cols) < 2 {
+								continue
+							}
+							local, hash := strings.ToLower(strings.TrimSpace(cols[0])), strings.TrimSpace(cols[1])
+							email := local + "@" + dom
+							if _, legacy, okHash := classifyCrypt(hash); okHash && local != "" {
+								if legacy {
+									warnings = append(warnings, fmt.Sprintf("mailbox %s uses legacy hash; preserved cleanly", email))
+								}
+								mailboxes = append(mailboxes, agentclient.MailboxSpec{
+									Email:        email,
+									PasswordHash: hash,
+									QuotaMiB:     quotas[email],
+								})
+							}
+						}
+					}
+				}
+			}
+		}
+		// Forwarders (`va/<dom>`)
+		for k, content := range inputs.Files {
+			rel := stripWrapperPrefix(k)
+			if domRaw, ok := strings.CutPrefix(rel, "va/"); ok {
+				if dom, err := normalizeDomain(domRaw); err == nil {
+					forwarders = append(forwarders, parseForwarderLines(dom, content)...)
+				}
+			}
+		}
+		// Databases (`mysql_grants.txt`)
+		if grants, ok := findMetaFile(inputs.Files, "mysql_grants.txt"); ok {
+			for _, line := range strings.Split(grants, "\n") {
+				cols := strings.SplitN(line, "|", 4)
+				if len(cols) < 3 {
+					continue
+				}
+				dbName, dbUser, hash := strings.TrimSpace(cols[0]), strings.TrimSpace(cols[1]), strings.TrimSpace(cols[2])
+				host := "localhost"
+				if len(cols) == 4 && strings.TrimSpace(cols[3]) != "" {
+					host = strings.TrimSpace(cols[3])
+				}
+				if strings.HasPrefix(hash, "$A$") {
+					holds = append(holds, fmt.Sprintf("MariaDB user %s uses MySQL 8 caching_sha2_password ($A$); operator password reset needed", dbUser))
+					dbSummaries = append(dbSummaries, DatabaseCompatibilitySummary{
+						Engine: "mariadb", DbName: dbName, DbUser: dbUser, Host: host, Compatible: false,
+						Note: "MySQL 8 caching_sha2_password incompatible with MariaDB 11.8",
+					})
+					continue
+				}
+				compat := strings.HasPrefix(hash, "*") && len(hash) == 41
+				dbSummaries = append(dbSummaries, DatabaseCompatibilitySummary{
+					Engine: "mariadb", DbName: dbName, DbUser: dbUser, Host: host, Compatible: compat, HashPreserved: compat,
+				})
+				if compat {
+					dbReqs = append(dbReqs, agentclient.ProvisionDatabaseRequest{
+						Action: "provision-database", Account: account, Owner: owner, Engine: "mariadb",
+						DbName: dbName, DbUser: dbUser, Host: host, PasswordHash: hash,
+					})
+				}
+			}
+		}
+		// TLS pairs (`sslcerts/<dom>.crt` + `sslkeys/<dom>.key`)
+		for k, certPEM := range inputs.Files {
+			rel := stripWrapperPrefix(k)
+			if rest, ok := strings.CutPrefix(rel, "sslcerts/"); ok && strings.HasSuffix(rest, ".crt") {
+				if dom, err := normalizeDomain(strings.TrimSuffix(rest, ".crt")); err == nil {
+					if keyPEM, okKey := findMetaFile(inputs.Files, "sslkeys/"+dom+".key"); okKey {
+						if strings.Contains(certPEM, "BEGIN CERTIFICATE") && strings.Contains(keyPEM, "PRIVATE KEY") {
+							tlsReqs = append(tlsReqs, agentclient.InstallTLSRequest{
+								Action: "install-tls-certificate", Account: account, Owner: owner,
+								Domain: dom, CertPEM: certPEM, KeyPEM: keyPEM,
+							})
+						}
+					}
+				}
+			}
+		}
+		if cronTxt, ok := findMetaFile(inputs.Files, "cron/"+account); ok {
+			cronJobs, warnings = parseCrontab(cronTxt, defPHP, warnings)
+		}
+		if keysTxt, ok := findMetaFile(inputs.Files, ".ssh/authorized_keys"); ok {
+			sshKeys = parseSSHKeys(keysTxt)
+		} else if keysTxt, ok := findMetaFile(inputs.Files, "ssh_keys"); ok {
+			sshKeys = parseSSHKeys(keysTxt)
+		}
+	} else {
+		// DirectAdmin layout (`backup/user.conf`)
+		confRaw, ok := findMetaFile(inputs.Files, "backup/user.conf")
+		if !ok {
+			return res, errors.New("DirectAdmin backup missing backup/user.conf")
+		}
+		uc := parseKV(confRaw)
+		primaryDomain, err = normalizeDomain(uc["domain"])
+		if err != nil {
+			return res, errors.New("DirectAdmin user.conf missing valid domain")
+		}
+		if o := strings.TrimSpace(uc["creator"]); o != "" && req.Owner == "" && accountRe.MatchString(strings.ToLower(o)) {
+			owner = strings.ToLower(o)
+		}
+		if uc["package"] != "" {
+			settings.SourcePlan = uc["package"]
+			if req.TargetPlan == "" && accountRe.MatchString(strings.ToLower(uc["package"])) {
+				targetPlan = strings.ToLower(uc["package"])
+			}
+		}
+		settings.Suspended = strings.EqualFold(uc["suspended"], "yes") || strings.EqualFold(uc["suspended"], "on")
+		settings.ContactEmail = uc["email"]
+		settings.DiskQuotaMiB, _ = strconv.ParseInt(uc["quota"], 10, 64)
+		settings.BandwidthLimitMiB, _ = strconv.ParseInt(uc["bandwidth"], 10, 64)
+		phpTag := uc["php1_release"]
+		if phpTag == "" {
+			phpTag = uc["php1_select"]
+		}
+		defPHP, phpWarn := normalizePHP(phpTag, req.DefaultPHP)
+		settings.DefaultPHP = defPHP
+		if phpWarn != "" {
+			warnings = append(warnings, phpWarn)
+		}
+		if strings.EqualFold(uc["ssh"], "ON") {
+			settings.Shell = agentclient.ShellJailed
+		} else {
+			settings.Shell = agentclient.ShellNone
+		}
+		if pwTxt, ok := findMetaFile(inputs.Files, "backup/user.passwd"); ok {
+			for _, line := range strings.Split(pwTxt, "\n") {
+				if idx := strings.Index(line, "$"); idx >= 0 {
+					cand := strings.SplitN(strings.TrimSpace(line[idx:]), ":", 2)[0]
+					if scheme, legacy, okHash := classifyCrypt(cand); okHash {
+						acctPwHash = cand
+						settings.AccountHashPreserved = true
+						settings.AccountHashScheme = scheme
+						if legacy {
+							warnings = append(warnings, "DirectAdmin account uses legacy crypt ("+scheme+"); preserved cleanly")
+						}
+						break
+					}
+				}
+			}
+		}
+		daList := []string{primaryDomain}
+		if listTxt, ok := findMetaFile(inputs.Files, "backup/domains.list"); ok {
+			for _, line := range strings.Split(listTxt, "\n") {
+				if d, err := normalizeDomain(line); err == nil && d != primaryDomain {
+					daList = append(daList, d)
+				}
+			}
+		}
+		for i, dom := range daList {
+			kind := "addon"
+			if i == 0 {
+				kind = "main"
+			}
+			domConf := map[string]string{}
+			if dcTxt, ok := findMetaFile(inputs.Files, "backup/"+dom+"/domain.conf"); ok {
+				domConf = parseKV(dcTxt)
+			}
+			domPHP, _ := normalizePHP(domConf["php1_release"], defPHP)
+			docroot := safeDocroot(domConf["docroot"], account, "domains/"+dom+"/public_html")
+			forceHTTPS := strings.EqualFold(domConf["force_ssl"], "yes") || strings.EqualFold(domConf["force_ssl"], "on")
+			if !seenDomains[dom] {
+				seenDomains[dom] = true
+				domains = append(domains, MigratedDomainSummary{Domain: dom, Kind: kind, DocrootRel: docroot, PhpVersion: domPHP, ForceHTTPS: forceHTTPS})
+			}
+			if subTxt, ok := findMetaFile(inputs.Files, "backup/"+dom+"/subdomains.list"); ok {
+				for _, line := range strings.Split(subTxt, "\n") {
+					subPrefix := strings.TrimSpace(strings.SplitN(line, "=", 2)[0])
+					if subPrefix == "" {
+						continue
+					}
+					if subFQDN, err := normalizeDomain(subPrefix + "." + dom); err == nil && !seenDomains[subFQDN] {
+						seenDomains[subFQDN] = true
+						domains = append(domains, MigratedDomainSummary{
+							Domain: subFQDN, Kind: "subdomain", DocrootRel: "domains/" + dom + "/public_html/" + subPrefix,
+							PhpVersion: domPHP, ForceHTTPS: forceHTTPS,
+						})
+					}
+				}
+			}
+			if ptrTxt, ok := findMetaFile(inputs.Files, "backup/"+dom+"/pointers.list"); ok {
+				for _, line := range strings.Split(ptrTxt, "\n") {
+					ptrDomRaw, ptrType, _ := strings.Cut(line, "=")
+					if ptrDom, err := normalizeDomain(ptrDomRaw); err == nil && !seenDomains[ptrDom] {
+						seenDomains[ptrDom] = true
+						pKind := "redirect"
+						if strings.EqualFold(strings.TrimSpace(ptrType), "alias") {
+							pKind = "alias"
+						}
+						domains = append(domains, MigratedDomainSummary{
+							Domain: ptrDom, Kind: pKind, DocrootRel: "domains/" + dom + "/public_html", PhpVersion: domPHP, ForceHTTPS: forceHTTPS,
+						})
+					}
+				}
+			}
+			if zoneTxt, ok := findMetaFile(inputs.Files, "backup/"+dom+"/domain.db"); ok {
+				dnsZones = append(dnsZones, dom)
+				dnsReqs = append(dnsReqs, buildDNSReq(account, owner, dom, zoneTxt, req.NewIPv4, req.NewIPv6))
+			}
+			domQuotas := make(map[string]uint32)
+			if qTxt, ok := findMetaFile(inputs.Files, "backup/"+dom+"/email.quota"); ok {
+				for _, line := range strings.Split(qTxt, "\n") {
+					if l, v, okEq := strings.Cut(line, "="); okEq {
+						if qv, err := strconv.ParseUint(strings.TrimSpace(v), 10, 32); err == nil {
+							domQuotas[strings.ToLower(strings.TrimSpace(l))] = uint32(qv)
+						}
+					}
+				}
+			}
+			if emTxt, ok := findMetaFile(inputs.Files, "backup/"+dom+"/email.passwd"); ok {
+				for _, line := range strings.Split(emTxt, "\n") {
+					cols := strings.Split(line, ":")
+					if len(cols) >= 2 {
+						local, hash := strings.ToLower(strings.TrimSpace(cols[0])), strings.TrimSpace(cols[1])
+						if _, _, okHash := classifyCrypt(hash); okHash && local != "" {
+							mailboxes = append(mailboxes, agentclient.MailboxSpec{
+								Email: local + "@" + dom, PasswordHash: hash, QuotaMiB: domQuotas[local],
+							})
+						}
+					}
+				}
+			}
+			if alTxt, ok := findMetaFile(inputs.Files, "backup/"+dom+"/aliases"); ok {
+				forwarders = append(forwarders, parseForwarderLines(dom, alTxt)...)
+			}
+			if ftpTxt, ok := findMetaFile(inputs.Files, "backup/"+dom+"/ftp.passwd"); ok {
+				for _, line := range strings.Split(ftpTxt, "\n") {
+					cols := strings.Split(line, ":")
+					if len(cols) >= 2 {
+						if _, _, okHash := classifyCrypt(cols[1]); okHash && strings.TrimSpace(cols[0]) != "" {
+							ftpAccounts = append(ftpAccounts, agentclient.FTPAccountSpec{
+								Username: strings.TrimSpace(cols[0]), PasswordHash: strings.TrimSpace(cols[1]), RelHome: ".",
+							})
+						}
+					}
+				}
+			}
+			if certTxt, okCert := findMetaFile(inputs.Files, "backup/"+dom+"/domain.cert"); okCert {
+				if keyTxt, okKey := findMetaFile(inputs.Files, "backup/"+dom+"/domain.key"); okKey {
+					tlsReqs = append(tlsReqs, agentclient.InstallTLSRequest{
+						Action: "install-tls-certificate", Account: account, Owner: owner,
+						Domain: dom, CertPEM: certTxt, KeyPEM: keyTxt, ForceHTTPS: forceHTTPS,
+					})
+				}
+			}
+		}
+		if cronTxt, ok := findMetaFile(inputs.Files, "backup/crontab.conf"); ok {
+			cronJobs, warnings = parseCrontab(cronTxt, defPHP, warnings)
+		}
+		if keysTxt, ok := findMetaFile(inputs.Files, "backup/ssh_keys"); ok {
+			sshKeys = parseSSHKeys(keysTxt)
+		}
+	}
+
+	whmcs := detectWHMCSCandidates(inputs.TreePaths, primaryDomain)
+	if len(whmcs) > 0 {
+		warnings = append(warnings, fmt.Sprintf("detected WHMCS at %s; use Auto-Fill WHMCS Connect after migration cutover", whmcs[0].RelPath))
+	}
+
+	// Compile ordered, generation-monotonic agent requests starting with automated pre-migration backup snapshot.
+	baseGen := now.UnixMilli()
+	if baseGen < 1000 {
+		baseGen = 1000
+	}
+	var ops []json.RawMessage
+	appendOp := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		ops = append(ops, b)
+		return nil
+	}
+	gen := int64(1)
+	if err := appendOp(agentclient.CreateSnapshotRequest{
+		Action: "create-snapshot", Owner: owner, SnapshotID: snapID,
+		Reason: "pre-migration safety backup (" + product + ")", IncludeDatabases: true, IncludeDNS: true, Generation: gen,
+	}); err != nil {
+		return res, err
+	}
+	gen++
+	mainDocroot := "public_html"
+	if len(domains) > 0 {
+		mainDocroot = domains[0].DocrootRel
+	}
+	if err := appendOp(agentclient.CreateAccountRequest{
+		Action: "create-account", Account: account, Owner: owner, UID: uid, Project: project,
+		Domain: primaryDomain, Plan: targetPlan, Shell: settings.Shell, PhpVersion: settings.DefaultPHP,
+		DocrootRel: mainDocroot, SSHKeys: sshKeys, PasswordHash: acctPwHash, Generation: gen,
+	}); err != nil {
+		return res, err
+	}
+	gen++
+	for _, dom := range domains[1:] {
+		if err := appendOp(agentclient.AddDomainRequest{
+			Action: "add-domain", Account: account, Owner: owner, Domain: dom.Domain, Kind: dom.Kind,
+			DocrootRel: dom.DocrootRel, PhpVersion: dom.PhpVersion, ForceHTTPS: dom.ForceHTTPS, Generation: gen,
+		}); err != nil {
+			return res, err
+		}
+		gen++
+	}
+	for _, t := range tlsReqs {
+		t.Generation = gen
+		if err := appendOp(t); err != nil {
+			return res, err
+		}
+		gen++
+	}
+	for _, d := range dbReqs {
+		d.Generation = gen
+		if err := appendOp(d); err != nil {
+			return res, err
+		}
+		gen++
+	}
+	if len(ftpAccounts) > 0 {
+		if err := appendOp(agentclient.ConfigureFTPRequest{
+			Action: "configure-ftp", Account: account, Owner: owner, Accounts: ftpAccounts, Generation: gen,
+		}); err != nil {
+			return res, err
+		}
+		gen++
+	}
+	if len(mailboxes) > 0 || len(forwarders) > 0 {
+		if err := appendOp(agentclient.ConfigureMailRequest{
+			Action: "configure-mail", Account: account, Owner: owner, Mailboxes: mailboxes, Forwarders: forwarders, Generation: gen,
+		}); err != nil {
+			return res, err
+		}
+		gen++
+	}
+	for _, z := range dnsReqs {
+		z.Generation = gen
+		if err := appendOp(z); err != nil {
+			return res, err
+		}
+		gen++
+	}
+	if len(cronJobs) > 0 {
+		if err := appendOp(agentclient.ConfigureCronRequest{
+			Action: "configure-cron", Account: account, Owner: owner, Jobs: cronJobs, Generation: gen,
+		}); err != nil {
+			return res, err
+		}
+		gen++
+	}
+	if settings.Suspended {
+		if err := appendOp(agentclient.SuspendAccountRequest{
+			Action: "suspend-account", Account: account, Owner: owner, Reason: "preserved source panel suspension", Generation: gen,
+		}); err != nil {
+			return res, err
+		}
+	}
+
+	sort.Strings(dnsZones)
+	notice := fmt.Sprintf("Migration ready for %s (%s) from %s %s: %d domain(s), %d DNS zone(s), %d mailbox(es), %d FTP account(s), %d database(s) preserved; pre-migration snapshot %s will run first.",
+		account, primaryDomain, product, settings.SourceVersion, len(domains), len(dnsZones), len(mailboxes), len(ftpAccounts), len(dbReqs), snapID)
+
+	res.Report = DryRunReport{
+		RunID: runID, SnapshotID: snapID, Account: account, Owner: owner, PrimaryDomain: primaryDomain,
+		TargetPlan: targetPlan, Settings: settings, Domains: domains, DNSZones: dnsZones,
+		FTPAccountsPreserved: len(ftpAccounts), MailboxesPreserved: len(mailboxes), ForwardersCount: len(forwarders),
+		TLSCertsCount: len(tlsReqs), CronJobsCount: len(cronJobs), SSHKeysCount: len(sshKeys),
+		Databases: dbSummaries, WHMCSCandidates: whmcs, Warnings: warnings, Holds: holds,
+		ReadyToExecute: len(holds) == 0, CustomerNotice: notice,
+	}
+	res.Operations = ops
+	return res, nil
+}
+
+func buildDNSReq(account, owner, dom, zoneText, newIPv4, newIPv6 string) agentclient.ConfigureDNSZoneRequest {
+	var ttl uint32 = 300
+	var plan *agentclient.IPRewritePlan
+	if newIPv4 != "" || newIPv6 != "" {
+		plan = &agentclient.IPRewritePlan{
+			NewIPv4: newIPv4, NewIPv6: newIPv6, CutoverTTL: &ttl,
+			EnsureServiceSubdomains: true, IncludeLegacyPanelSubdomains: true,
+		}
+	}
+	return agentclient.ConfigureDNSZoneRequest{
+		Action: "configure-dns-zone", Account: account, Owner: owner, Domain: dom,
+		ZoneText: zoneText, IPRewrite: plan,
+	}
+}
+
+func parseForwarderLines(dom, content string) []agentclient.MailForwarderSpec {
+	var out []agentclient.MailForwarderSpec
+	for _, raw := range strings.Split(content, "\n") {
+		t := strings.TrimSpace(raw)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		src, destRaw, ok := strings.Cut(t, ":")
+		if !ok {
+			continue
+		}
+		s := strings.ToLower(strings.TrimSpace(src))
+		source := s
+		if s == "*" {
+			source = "@" + dom
+		} else if !strings.Contains(s, "@") {
+			source = s + "@" + dom
+		}
+		var dests []string
+		for _, d := range strings.Split(destRaw, ",") {
+			if dt := strings.TrimSpace(d); dt != "" {
+				dests = append(dests, dt)
+			}
+		}
+		if len(dests) > 0 {
+			out = append(out, agentclient.MailForwarderSpec{Source: source, Destinations: dests})
+		}
+	}
+	return out
+}
+
+func parseCrontab(content, defPHP string, warnings []string) ([]agentclient.CronJobSpec, []string) {
+	var jobs []agentclient.CronJobSpec
+	idx := 0
+	for _, raw := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || strings.Contains(strings.SplitN(line, " ", 2)[0], "=") {
+			continue
+		}
+		fields := strings.Fields(line)
+		var sched, cmdStr string
+		if strings.HasPrefix(fields[0], "@") && len(fields) >= 2 {
+			sched = strings.TrimPrefix(strings.ToLower(fields[0]), "@")
+			cmdStr = strings.Join(fields[1:], " ")
+		} else if len(fields) >= 6 {
+			sched = strings.Join(fields[:5], " ")
+			cmdStr = strings.Join(fields[5:], " ")
+		} else {
+			continue
+		}
+		if strings.ContainsAny(cmdStr, "|;&><`$") {
+			warnings = append(warnings, fmt.Sprintf("cron command %q skipped (uses shell piping/chaining)", cmdStr))
+			continue
+		}
+		cmdFields := strings.Fields(cmdStr)
+		if len(cmdFields) == 0 {
+			continue
+		}
+		bin := cmdFields[0]
+		if strings.Contains(bin, "ea-php") || strings.Contains(bin, "alt-php") || bin == "php" || bin == "/usr/local/bin/php" {
+			bin = "/usr/bin/php" + defPHP
+		}
+		if !strings.HasPrefix(bin, "/") {
+			warnings = append(warnings, fmt.Sprintf("relative cron command %q requires absolute path review", bin))
+			continue
+		}
+		idx++
+		jobs = append(jobs, agentclient.CronJobSpec{
+			Name:     fmt.Sprintf("migrated-job-%d", idx),
+			Schedule: sched,
+			Command:  bin,
+			Args:     cmdFields[1:],
+		})
+	}
+	return jobs, warnings
+}
+
+func parseSSHKeys(content string) []string {
+	var keys []string
+	for _, raw := range strings.Split(content, "\n") {
+		t := strings.TrimSpace(raw)
+		if t != "" && !strings.HasPrefix(t, "#") && (strings.HasPrefix(t, "ssh-ed25519 ") || strings.HasPrefix(t, "ecdsa-sha2-") || strings.HasPrefix(t, "ssh-rsa ")) {
+			keys = append(keys, t)
+		}
+	}
+	return keys
+}
+
+// ExportArchiveTarGz creates a secret-free, standard cPanel (cpmove-<acct>.tar.gz) or DirectAdmin
+// backup tarball containing account metadata, domains, aliases/subdomains, and forwarders.
+func ExportArchiveTarGz(product, account, owner, domain, plan string, suspended bool, extraDomains []string, forwarders []agentclient.MailForwarderSpec) ([]byte, string, error) {
+	if !accountRe.MatchString(account) {
+		return nil, "", errors.New("invalid export account name")
+	}
+	if product != "cpanel" && product != "directadmin" {
+		return nil, "", errors.New("export product must be cpanel or directadmin")
+	}
+	files := make(map[string]string)
+	var filename string
+	if product == "cpanel" {
+		root := "cpmove-" + account
+		filename = root + ".tar.gz"
+		files[root+"/version"] = "11.122.0.99\n"
+		suspVal := "0"
+		if suspended {
+			suspVal = "1"
+		}
+		files[root+"/cp/"+account] = fmt.Sprintf("DOMAIN=%s\nOWNER=%s\nPLAN=%s\nSUSPENDED=%s\nSHELL=/usr/sbin/nologin\n", domain, owner, plan, suspVal)
+		files[root+"/shell"] = "/usr/sbin/nologin\n"
+		if len(extraDomains) > 0 {
+			var addons []string
+			for _, d := range extraDomains {
+				addons = append(addons, fmt.Sprintf("%s=/home/%s/public_html/%s", d, account, d))
+			}
+			files[root+"/addons"] = strings.Join(addons, "\n") + "\n"
+		}
+		byDom := make(map[string][]string)
+		for _, fwd := range forwarders {
+			local, dom, ok := strings.Cut(fwd.Source, "@")
+			if !ok {
+				continue
+			}
+			key := local
+			if key == "" {
+				key = "*"
+			}
+			byDom[dom] = append(byDom[dom], key+": "+strings.Join(fwd.Destinations, ", "))
+		}
+		for dom, lines := range byDom {
+			files[root+"/va/"+dom] = strings.Join(lines, "\n") + "\n"
+		}
+	} else {
+		filename = fmt.Sprintf("user.%s.%s.tar.gz", owner, account)
+		suspStr := "no"
+		if suspended {
+			suspStr = "yes"
+		}
+		files["backup/user.conf"] = fmt.Sprintf("username=%s\ncreator=%s\npackage=%s\ndomain=%s\nsuspended=%s\nssh=OFF\n", account, owner, plan, domain, suspStr)
+		domList := append([]string{domain}, extraDomains...)
+		files["backup/domains.list"] = strings.Join(domList, "\n") + "\n"
+		for _, d := range domList {
+			files["backup/"+d+"/domain.conf"] = fmt.Sprintf("docroot=/home/%s/domains/%s/public_html\nforce_ssl=no\n", account, d)
+		}
+	}
+
+	var keys []string
+	for k := range files {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	now := time.Now().UTC()
+	for _, k := range keys {
+		body := []byte(files[k])
+		if err := tw.WriteHeader(&tar.Header{
+			Name:    k,
+			Mode:    0640,
+			Size:    int64(len(body)),
+			ModTime: now,
+		}); err != nil {
+			return nil, "", err
+		}
+		if _, err := tw.Write(body); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, "", err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, "", err
+	}
+	return buf.Bytes(), filename, nil
+}

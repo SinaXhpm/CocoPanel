@@ -1,0 +1,191 @@
+// adios-panel serves the unprivileged AdiosPanel API and embedded UI over TLS or management socket.
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"embed"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/adios-panel/adiospanel/internal/panelapi"
+	"github.com/adios-panel/adiospanel/internal/panelauth"
+)
+
+//go:embed web/*
+var embeddedWeb embed.FS
+
+func embeddedStaticFS() (http.FileSystem, error) {
+	sub, err := fs.Sub(embeddedWeb, "web")
+	if err != nil {
+		return nil, err
+	}
+	return http.FS(sub), nil
+}
+
+func wrapManagementProxy(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		values := r.Header.Values("X-Adios-Client-IP")
+		if len(values) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		ip, err := netip.ParseAddr(values[0])
+		if err != nil || ip.Zone() != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		r.RemoteAddr = netip.AddrPortFrom(ip, 0).String()
+		r.Header.Del("X-Adios-Client-IP")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func serveManagementSocket(srv *http.Server) error {
+	if os.Getenv("LISTEN_PID") != strconv.Itoa(os.Getpid()) || os.Getenv("LISTEN_FDS") != "1" {
+		return errors.New("exactly one systemd listener required")
+	}
+	file := os.NewFile(3, "management-nginx")
+	if file == nil {
+		return errors.New("missing activation descriptor")
+	}
+	defer file.Close()
+	listener, err := net.FileListener(file)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	addr, ok := listener.Addr().(*net.UnixAddr)
+	if !ok || addr.Net != "unix" {
+		return errors.New("activation requires a Unix stream socket")
+	}
+	info, err := os.Lstat(addr.Name)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 || info.Mode().Perm()&0007 != 0 {
+		return errors.New("socket access must be restricted to the management proxy")
+	}
+	srv.Handler = wrapManagementProxy(srv.Handler)
+	return srv.Serve(listener)
+}
+
+func run(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("expected bootstrap, backup-db, or serve")
+	}
+	cmd := args[0]
+	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	stateDir := f.String("state", "/var/lib/adios-panel", "private panel state directory")
+
+	var username, role, owner, allowCIDR, dest string
+	var listen, cert, key, agentSocket, identityDir string
+	var socketMode bool
+
+	switch cmd {
+	case "bootstrap":
+		f.StringVar(&username, "username", "", "initial user login name")
+		f.StringVar(&role, "role", panelauth.RoleAdmin, "role: admin, reseller, or user")
+		f.StringVar(&owner, "owner", "root", "reseller owner scope")
+		f.StringVar(&allowCIDR, "allow-cidr", "", "optional login CIDR restriction")
+	case "backup-db":
+		f.StringVar(&dest, "dest", "", "destination SQLite backup path")
+	case "serve":
+		f.StringVar(&listen, "listen", "", "TLS listener address (for example 127.0.0.1:2087)")
+		f.StringVar(&cert, "cert", "", "PEM certificate chain")
+		f.StringVar(&key, "key", "", "PEM private key")
+		f.BoolVar(&socketMode, "systemd-socket", false, "serve via systemd management Unix socket")
+		f.StringVar(&agentSocket, "agent-socket", "/run/adios-agent.sock", "root agent Unix socket path")
+		f.StringVar(&identityDir, "identity-dir", "/var/lib/adios-account-id", "adios-account-id state directory")
+	default:
+		return errors.New("unknown subcommand")
+	}
+
+	if err := f.Parse(args[1:]); err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return errors.New("unexpected positional arguments")
+	}
+
+	store, err := panelauth.Open(*stateDir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	switch cmd {
+	case "bootstrap":
+		pw := strings.TrimSpace(os.Getenv("ADIOS_PANEL_PASSWORD"))
+		if pw == "" {
+			raw, readErr := io.ReadAll(&io.LimitedReader{R: os.Stdin, N: 1024})
+			if readErr == nil {
+				pw = strings.TrimSpace(string(raw))
+			}
+		}
+		totpSecret, err := store.CreateUser(ctx, username, role, owner, pw, allowCIDR)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(map[string]string{
+			"username": username,
+			"role":     role,
+			"totp_uri": panelauth.TOTPURI("AdiosPanel", username, totpSecret),
+		})
+	case "backup-db":
+		return store.BackupTo(ctx, dest)
+	default:
+		staticFS, err := embeddedStaticFS()
+		if err != nil {
+			return err
+		}
+		apiSrv, err := panelapi.NewServer(panelapi.Config{
+			Auth:        store,
+			AgentSocket: agentSocket,
+			IdentityDir: identityDir,
+			StaticFS:    staticFS,
+		})
+		if err != nil {
+			return err
+		}
+		srv := http.Server{
+			Addr:              listen,
+			Handler:           apiSrv.Handler(),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      75 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    64 << 10,
+			TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
+		}
+		if socketMode {
+			if listen != "" || cert != "" || key != "" {
+				return errors.New("choose TLS or systemd socket transport, not both")
+			}
+			return serveManagementSocket(&srv)
+		}
+		if listen == "" || cert == "" || key == "" {
+			return errors.New("serve requires -listen, -cert, and -key or -systemd-socket")
+		}
+		return srv.ListenAndServeTLS(cert, key)
+	}
+}
+
+func main() {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

@@ -1,0 +1,669 @@
+use crate::validate::{normalize_domain, normalize_rr_owner};
+use crate::Result;
+use serde::{Deserialize, Serialize};
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum DnsRecordKind {
+    Soa,
+    Ns,
+    A,
+    Aaaa,
+    Cname,
+    Mx,
+    Txt,
+    Srv,
+    Caa,
+    Tlsa,
+}
+
+impl DnsRecordKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DnsRecordKind::Soa => "SOA",
+            DnsRecordKind::Ns => "NS",
+            DnsRecordKind::A => "A",
+            DnsRecordKind::Aaaa => "AAAA",
+            DnsRecordKind::Cname => "CNAME",
+            DnsRecordKind::Mx => "MX",
+            DnsRecordKind::Txt => "TXT",
+            DnsRecordKind::Srv => "SRV",
+            DnsRecordKind::Caa => "CAA",
+            DnsRecordKind::Tlsa => "TLSA",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "SOA" => Ok(DnsRecordKind::Soa),
+            "NS" => Ok(DnsRecordKind::Ns),
+            "A" => Ok(DnsRecordKind::A),
+            "AAAA" => Ok(DnsRecordKind::Aaaa),
+            "CNAME" => Ok(DnsRecordKind::Cname),
+            "MX" => Ok(DnsRecordKind::Mx),
+            "TXT" => Ok(DnsRecordKind::Txt),
+            "SRV" => Ok(DnsRecordKind::Srv),
+            "CAA" => Ok(DnsRecordKind::Caa),
+            "TLSA" => Ok(DnsRecordKind::Tlsa),
+            other => Err(format!("unsupported DNS record type `{other}`").into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DnsRecord {
+    pub name: String,
+    pub ttl: u32,
+    pub kind: DnsRecordKind,
+    pub value: String,
+    #[serde(default)]
+    pub priority: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DnsZone {
+    pub origin: String,
+    pub default_ttl: u32,
+    pub records: Vec<DnsRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+pub struct IpRewritePlan {
+    pub old_ipv4: Vec<String>,
+    pub new_ipv4: Option<String>,
+    pub old_ipv6: Vec<String>,
+    pub new_ipv6: Option<String>,
+    pub cutover_ttl: Option<u32>,
+    pub ensure_service_subdomains: bool,
+    pub include_legacy_panel_subdomains: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DnsMigrationReport {
+    pub zone: DnsZone,
+    pub rewritten_ips: usize,
+    pub added_service_records: usize,
+    pub merged_spf: bool,
+    pub original_min_ttl: u32,
+    pub warnings: Vec<String>,
+}
+
+fn strip_zone_comments(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            out.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            out.push(ch);
+            continue;
+        }
+        if ch == ';' && !in_quotes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn join_logical_zone_lines(text: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut paren_depth: usize = 0;
+
+    for raw in text.lines() {
+        let cleaned = strip_zone_comments(raw);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for ch in trimmed.chars() {
+            if escaped {
+                current.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && in_quotes {
+                current.push(ch);
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                in_quotes = !in_quotes;
+                current.push(ch);
+                continue;
+            }
+            if !in_quotes && ch == '(' {
+                paren_depth += 1;
+                current.push(' ');
+                continue;
+            }
+            if !in_quotes && ch == ')' {
+                paren_depth = paren_depth
+                    .checked_sub(1)
+                    .ok_or("unmatched ')' in BIND zone file")?;
+                current.push(' ');
+                continue;
+            }
+            current.push(ch);
+        }
+        if paren_depth == 0 {
+            let normalized = current.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !normalized.is_empty() {
+                out.push(normalized);
+            }
+            current.clear();
+        } else {
+            current.push(' ');
+        }
+    }
+    if paren_depth != 0 {
+        return Err("unclosed '(' in BIND zone file".into());
+    }
+    Ok(out)
+}
+
+fn normalize_rr_name_mode(
+    raw: &str,
+    current_origin: &str,
+    allow_underscore: bool,
+) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed == "@" {
+        return Ok(format!("{current_origin}."));
+    }
+    let clean = trimmed.trim_end_matches('.');
+    if clean.is_empty() {
+        return Err("empty DNS owner name".into());
+    }
+    let check = |name: &str| {
+        if allow_underscore {
+            normalize_rr_owner(name)
+        } else {
+            normalize_domain(name)
+        }
+    };
+    // Validate wildcard only in leftmost label.
+    if let Some(rest) = clean.strip_prefix("*.") {
+        let base = if trimmed.ends_with('.') {
+            check(rest)?
+        } else if rest == current_origin {
+            rest.to_string()
+        } else {
+            check(&format!("{rest}.{current_origin}"))?
+        };
+        return Ok(format!("*.{base}."));
+    }
+    let fqdn = if trimmed.ends_with('.') {
+        check(clean)?
+    } else if clean.eq_ignore_ascii_case(current_origin) {
+        current_origin.to_string()
+    } else {
+        check(&format!("{clean}.{current_origin}"))?
+    };
+    Ok(format!("{fqdn}."))
+}
+
+fn normalize_rr_name(raw: &str, current_origin: &str) -> Result<String> {
+    normalize_rr_name_mode(raw, current_origin, true)
+}
+
+fn normalize_rr_target(raw: &str, current_origin: &str) -> Result<String> {
+    normalize_rr_name_mode(raw, current_origin, false)
+}
+
+/// Parses a cPanel or DirectAdmin BIND-format zone file (`dnszones/<domain>.db` or `domain.db`)
+/// cleanly without shell invocation, preserving TTLs and records.
+pub fn parse_bind_zone(zone_domain: &str, zone_text: &str) -> Result<DnsZone> {
+    if zone_text.len() > 4 * 1024 * 1024 {
+        return Err("zone file exceeds 4 MiB limit".into());
+    }
+    let origin = normalize_domain(zone_domain.trim_end_matches('.'))?;
+    let mut current_origin = origin.clone();
+    let mut default_ttl: u32 = 3600;
+    let mut last_owner = format!("{origin}.");
+    let mut records = Vec::new();
+
+    for line in join_logical_zone_lines(zone_text)? {
+        if line.starts_with("$TTL") {
+            let val = line.split_whitespace().nth(1).ok_or("$TTL missing value")?;
+            default_ttl = parse_ttl_secs(val)?;
+            continue;
+        }
+        if line.starts_with("$ORIGIN") {
+            let val = line
+                .split_whitespace()
+                .nth(1)
+                .ok_or("$ORIGIN missing value")?;
+            current_origin = normalize_domain(val.trim_end_matches('.'))?;
+            last_owner = format!("{current_origin}.");
+            continue;
+        }
+
+        let tokens = tokenize_zone_line(&line);
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut idx = 0;
+        let owner = if DnsRecordKind::parse(&tokens[0]).is_ok()
+            || tokens[0].eq_ignore_ascii_case("IN")
+            || tokens[0].parse::<u32>().is_ok()
+        {
+            last_owner.clone()
+        } else {
+            idx += 1;
+            let resolved = normalize_rr_name(&tokens[0], &current_origin)?;
+            last_owner = resolved.clone();
+            resolved
+        };
+
+        let mut ttl = default_ttl;
+        while idx < tokens.len() {
+            if let Ok(parsed_ttl) = parse_ttl_secs(&tokens[idx]) {
+                ttl = parsed_ttl;
+                idx += 1;
+            } else if tokens[idx].eq_ignore_ascii_case("IN") {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        let kind_tok = tokens.get(idx).ok_or("missing DNS record type")?;
+        let kind = DnsRecordKind::parse(kind_tok)?;
+        idx += 1;
+        let rest = &tokens[idx..];
+        if rest.is_empty() {
+            return Err("missing DNS rdata".into());
+        }
+
+        let (priority, value) = match kind {
+            DnsRecordKind::A => {
+                let ip: Ipv4Addr = rest[0]
+                    .parse()
+                    .map_err(|_| "invalid IPv4 address in A record")?;
+                (None, ip.to_string())
+            }
+            DnsRecordKind::Aaaa => {
+                let ip: Ipv6Addr = rest[0]
+                    .parse()
+                    .map_err(|_| "invalid IPv6 address in AAAA record")?;
+                (None, ip.to_string())
+            }
+            DnsRecordKind::Mx => {
+                if rest.len() < 2 {
+                    return Err("MX record requires preference and exchange".into());
+                }
+                let prio: u16 = rest[0].parse().map_err(|_| "invalid MX preference")?;
+                let target = normalize_rr_target(&rest[1], &current_origin)?;
+                (Some(prio), target)
+            }
+            DnsRecordKind::Cname | DnsRecordKind::Ns => {
+                let target = normalize_rr_target(&rest[0], &current_origin)?;
+                (None, target)
+            }
+            DnsRecordKind::Txt => (None, rest.join(" ")),
+            DnsRecordKind::Soa | DnsRecordKind::Srv | DnsRecordKind::Caa | DnsRecordKind::Tlsa => {
+                (None, rest.join(" "))
+            }
+        };
+
+        records.push(DnsRecord {
+            name: owner,
+            ttl,
+            kind,
+            value,
+            priority,
+        });
+    }
+
+    Ok(DnsZone {
+        origin,
+        default_ttl,
+        records,
+    })
+}
+
+fn tokenize_zone_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+            continue;
+        }
+        if ch.is_ascii_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn parse_ttl_secs(tok: &str) -> Result<u32> {
+    let s = tok.trim();
+    if let Ok(v) = s.parse::<u32>() {
+        return Ok(v);
+    }
+    if s.len() >= 2 {
+        let (num, unit) = s.split_at(s.len() - 1);
+        if let Ok(base) = num.parse::<u32>() {
+            let mult = match unit.to_ascii_lowercase().as_str() {
+                "s" => 1,
+                "m" => 60,
+                "h" => 3600,
+                "d" => 86_400,
+                "w" => 604_800,
+                _ => return Err("unknown TTL suffix".into()),
+            };
+            return base
+                .checked_mul(mult)
+                .ok_or("TTL overflow")
+                .map_err(Into::into);
+        }
+    }
+    Err("not a valid TTL integer".into())
+}
+
+/// Applies IP rewriting, cutover TTL preparation, SPF merging, and compatibility service subdomains.
+pub fn rewrite_zone_for_migration(
+    zone: &DnsZone,
+    plan: &IpRewritePlan,
+) -> Result<DnsMigrationReport> {
+    let mut next = zone.clone();
+    let mut rewritten_ips = 0usize;
+    let mut added_service_records = 0usize;
+    let mut merged_spf = false;
+    let mut warnings = Vec::new();
+    let original_min_ttl = zone
+        .records
+        .iter()
+        .map(|r| r.ttl)
+        .min()
+        .unwrap_or(zone.default_ttl);
+
+    if let Some(new_v4) = plan.new_ipv4.as_deref() {
+        let _: Ipv4Addr = new_v4
+            .parse()
+            .map_err(|_| "new IPv4 address in migration map is invalid")?;
+    }
+    if let Some(new_v6) = plan.new_ipv6.as_deref() {
+        let _: Ipv6Addr = new_v6
+            .parse()
+            .map_err(|_| "new IPv6 address in migration map is invalid")?;
+    }
+
+    for rec in &mut next.records {
+        if let Some(cut_ttl) = plan.cutover_ttl {
+            if rec.kind != DnsRecordKind::Soa {
+                rec.ttl = cut_ttl;
+            }
+        }
+        if rec.kind == DnsRecordKind::A {
+            if let Some(new_v4) = plan.new_ipv4.as_deref() {
+                if (plan.old_ipv4.is_empty() || plan.old_ipv4.iter().any(|o| o == &rec.value))
+                    && rec.value != new_v4
+                {
+                    rec.value = new_v4.to_string();
+                    rewritten_ips += 1;
+                }
+            }
+        } else if rec.kind == DnsRecordKind::Aaaa {
+            if let Some(new_v6) = plan.new_ipv6.as_deref() {
+                if (plan.old_ipv6.is_empty() || plan.old_ipv6.iter().any(|o| o == &rec.value))
+                    && rec.value != new_v6
+                {
+                    rec.value = new_v6.to_string();
+                    rewritten_ips += 1;
+                }
+            }
+        }
+    }
+
+    let apex = format!("{}.", next.origin);
+    if plan.new_ipv4.is_some() || plan.new_ipv6.is_some() {
+        let mut spf_indices = Vec::new();
+        for (i, rec) in next.records.iter().enumerate() {
+            if rec.name == apex && rec.kind == DnsRecordKind::Txt && rec.value.contains("v=spf1") {
+                spf_indices.push(i);
+            }
+        }
+        let spf_ttl = plan.cutover_ttl.unwrap_or(next.default_ttl);
+        if spf_indices.len() > 1 {
+            warnings.push("zone had multiple SPF TXT records; consolidated to one".to_string());
+        }
+        let mut terms: Vec<String> = Vec::new();
+        if let Some(&first_idx) = spf_indices.first() {
+            let unquoted = next.records[first_idx].value.trim_matches('"');
+            for tok in unquoted.split_whitespace() {
+                if tok == "v=spf1"
+                    || tok == "~all"
+                    || tok == "-all"
+                    || tok == "?all"
+                    || tok == "+all"
+                {
+                    continue;
+                }
+                if let Some(old_v4) = tok.strip_prefix("ip4:") {
+                    if plan.old_ipv4.iter().any(|o| o == old_v4) {
+                        continue;
+                    }
+                }
+                if let Some(old_v6) = tok.strip_prefix("ip6:") {
+                    if plan.old_ipv6.iter().any(|o| o == old_v6) {
+                        continue;
+                    }
+                }
+                if !terms.iter().any(|t| t == tok) {
+                    terms.push(tok.to_string());
+                }
+            }
+        }
+        if let Some(new_v4) = plan.new_ipv4.as_deref() {
+            let ip4_tok = format!("ip4:{new_v4}");
+            if !terms.contains(&ip4_tok) {
+                terms.push(ip4_tok);
+            }
+        }
+        if let Some(new_v6) = plan.new_ipv6.as_deref() {
+            let ip6_tok = format!("ip6:{new_v6}");
+            if !terms.contains(&ip6_tok) {
+                terms.push(ip6_tok);
+            }
+        }
+        let qualifier = if spf_indices
+            .first()
+            .is_some_and(|&i| next.records[i].value.contains("-all"))
+        {
+            "-all"
+        } else {
+            "~all"
+        };
+        let lookup_count = terms
+            .iter()
+            .filter(|t| {
+                t.starts_with("include:")
+                    || t.starts_with("a:")
+                    || *t == "a"
+                    || t.starts_with("mx:")
+                    || *t == "mx"
+                    || t.starts_with("ptr")
+                    || t.starts_with("redirect=")
+            })
+            .count();
+        if lookup_count > 10 {
+            warnings.push("merged SPF record exceeds 10 DNS lookups".to_string());
+        }
+        let merged_val = format!("\"v=spf1 {} {qualifier}\"", terms.join(" ")).replace("  ", " ");
+        // Remove extra duplicate SPF records safely.
+        for &idx in spf_indices.iter().skip(1).rev() {
+            next.records.remove(idx);
+        }
+        if let Some(&first_idx) = spf_indices.first() {
+            next.records[first_idx].value = merged_val;
+            next.records[first_idx].ttl = spf_ttl;
+        } else {
+            next.records.push(DnsRecord {
+                name: apex.clone(),
+                ttl: spf_ttl,
+                kind: DnsRecordKind::Txt,
+                value: merged_val,
+                priority: None,
+            });
+        }
+        merged_spf = true;
+    }
+
+    if plan.ensure_service_subdomains {
+        let mut needed = vec!["www", "mail", "webmail", "autodiscover", "autoconfig"];
+        if plan.include_legacy_panel_subdomains {
+            needed.extend(["cpanel", "whm", "webdisk"]);
+        }
+        let ttl = plan.cutover_ttl.unwrap_or(next.default_ttl);
+        for sub in needed {
+            let fqdn = format!("{sub}.{}.", next.origin);
+            let exists = next.records.iter().any(|r| {
+                r.name == fqdn
+                    && matches!(
+                        r.kind,
+                        DnsRecordKind::A | DnsRecordKind::Aaaa | DnsRecordKind::Cname
+                    )
+            });
+            if !exists {
+                if let Some(new_v4) = plan.new_ipv4.as_deref() {
+                    next.records.push(DnsRecord {
+                        name: fqdn.clone(),
+                        ttl,
+                        kind: DnsRecordKind::A,
+                        value: new_v4.to_string(),
+                        priority: None,
+                    });
+                    added_service_records += 1;
+                }
+                if let Some(new_v6) = plan.new_ipv6.as_deref() {
+                    next.records.push(DnsRecord {
+                        name: fqdn,
+                        ttl,
+                        kind: DnsRecordKind::Aaaa,
+                        value: new_v6.to_string(),
+                        priority: None,
+                    });
+                    added_service_records += 1;
+                }
+            }
+        }
+    }
+
+    Ok(DnsMigrationReport {
+        zone: next,
+        rewritten_ips,
+        added_service_records,
+        merged_spf,
+        original_min_ttl,
+        warnings,
+    })
+}
+
+/// Renders a canonical BIND zone file suitable for `pdnsutil check-zone` and atomic publication.
+pub fn render_bind_zone(zone: &DnsZone) -> String {
+    let mut out = format!("$ORIGIN {}.\n$TTL {}\n", zone.origin, zone.default_ttl);
+    for rec in &zone.records {
+        if let Some(prio) = rec.priority {
+            out.push_str(&format!(
+                "{} {} IN {} {} {}\n",
+                rec.name,
+                rec.ttl,
+                rec.kind.as_str(),
+                prio,
+                rec.value
+            ));
+        } else {
+            out.push_str(&format!(
+                "{} {} IN {} {}\n",
+                rec.name,
+                rec.ttl,
+                rec.kind.as_str(),
+                rec.value
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cpanel_zone_rewrites_ips_merges_spf_and_adds_subdomains() {
+        let raw = r#"; cPanel first line comment
+$TTL 14400
+@ 86400 IN SOA ns1.example.test. hostmaster.example.test. (
+    2026120101 ; Serial
+    3600 ; Refresh
+    1800 ; Retry
+    1209600 ; Expire
+    86400 ) ; Minimum
+example.test. 86400 IN NS ns1.example.test.
+example.test. 14400 IN A 198.51.100.10
+blog 14400 IN A 198.51.100.10
+www 14400 IN CNAME example.test.
+example.test. 14400 IN MX 0 mail.example.test.
+example.test. 14400 IN TXT "v=spf1 ip4:198.51.100.10 include:relay.example.test ~all"
+"#;
+        let zone = parse_bind_zone("example.test", raw).unwrap();
+        let report = rewrite_zone_for_migration(
+            &zone,
+            &IpRewritePlan {
+                old_ipv4: vec!["198.51.100.10".to_string()],
+                new_ipv4: Some("203.0.113.20".to_string()),
+                cutover_ttl: Some(300),
+                ensure_service_subdomains: true,
+                include_legacy_panel_subdomains: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.rewritten_ips, 2);
+        assert!(report.merged_spf);
+        assert_eq!(report.original_min_ttl, 14400);
+        assert!(report.added_service_records >= 6);
+        let rendered = render_bind_zone(&report.zone);
+        assert!(rendered.contains("blog.example.test. 300 IN A 203.0.113.20"));
+        assert!(rendered.contains("cpanel.example.test. 300 IN A 203.0.113.20"));
+        assert!(rendered.contains("ip4:203.0.113.20"));
+        assert!(!rendered.contains("ip4:198.51.100.10"));
+    }
+}

@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# One-command AdiosPanel installer for a fresh, minimal Debian 13 (trixie) host.
+set -euo pipefail
+
+ADIOS_PROFILE="full"     # full | web-only
+ADIOS_HOME_BASE="/home"
+ADIOS_ADMIN_USER="admin"
+
+usage() {
+  cat <<'EOF'
+Usage: sudo bash deploy/install.sh [--profile full|web-only] [--home-base /home] [--admin-user admin]
+Requires a clean Debian 13 (trixie) host with ext4 + prjquota support on home storage.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile) ADIOS_PROFILE="${2:-}"; shift 2 ;;
+    --home-base) ADIOS_HOME_BASE="${2:-}"; shift 2 ;;
+    --admin-user) ADIOS_ADMIN_USER="${2:-}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown flag: $1" >&2; exit 1 ;;
+  esac
+done
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "ERROR: deploy/install.sh must run as root." >&2
+  exit 1
+fi
+
+echo "==> Running AdiosPanel pre-flight checks..."
+
+if [[ -r /etc/os-release ]]; then
+  # shellcheck source=/dev/null
+  . /etc/os-release
+  if [[ "${ID:-}" != "debian" || "${VERSION_ID:-}" != "13" ]]; then
+    echo "ERROR: Debian 13 (trixie) required; found ID=${ID:-unknown} VERSION_ID=${VERSION_ID:-unknown}" >&2
+    exit 1
+  fi
+fi
+
+# 1. Refuse to install over existing conflicting web, mail, DB, or panel stacks.
+for svc in nginx apache2 httpd lsws postfix exim4 dovecot pdns mariadb postgresql cpanel directadmin adios-panel; do
+  if systemctl is-active --quiet "$svc" 2>/dev/null || [[ -f "/etc/systemd/system/${svc}.service" ]]; then
+    echo "ERROR: Existing service detected ($svc). AdiosPanel requires a clean server." >&2
+    exit 1
+  fi
+done
+
+for port in 80 443 2083 2087 25 465 587 993 53 3306 5432; do
+  if ss -H -ltn "sport = :${port}" 2>/dev/null | grep -q .; then
+    echo "ERROR: Required port ${port}/tcp is already in use." >&2
+    exit 1
+  fi
+done
+
+# 2. RAM, disk, FQDN hostname, PTR hint, IPv6, and time sync checks.
+ram_mib="$(awk '/MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo)"
+min_ram_mib=1800
+[[ "$ADIOS_PROFILE" == "web-only" ]] && min_ram_mib=900
+if (( ram_mib < min_ram_mib )); then
+  echo "ERROR: Insufficient RAM (${ram_mib} MiB < ${min_ram_mib} MiB required for ${ADIOS_PROFILE})." >&2
+  exit 1
+fi
+
+free_gib="$(df -BG --output=avail "$ADIOS_HOME_BASE" | tail -n 1 | tr -dc '0-9')"
+if (( free_gib < 8 )); then
+  echo "ERROR: At least 8 GiB free disk space required on ${ADIOS_HOME_BASE} (found ${free_gib} GiB)." >&2
+  exit 1
+fi
+
+fqdn="$(hostname -f 2>/dev/null || true)"
+if [[ -z "$fqdn" || "$fqdn" != *.* ]]; then
+  echo "ERROR: Set a valid FQDN hostname first (hostnamectl set-hostname panel.example.com)." >&2
+  exit 1
+fi
+
+if ! timedatectl status 2>/dev/null | grep -qiE "System clock synchronized:\s*yes|NTP service:\s*active"; then
+  echo "WARN: NTP time sync is not active yet; enabling systemd-timesyncd..."
+  systemctl enable --now systemd-timesyncd 2>/dev/null || true
+fi
+
+if ip -6 route show default 2>/dev/null | grep -q .; then
+  echo "OK: IPv6 default route detected."
+else
+  echo "INFO: No IPv6 default route detected (IPv4-only mode)."
+fi
+
+fstype="$(findmnt -no FSTYPE -T "$ADIOS_HOME_BASE")"
+vol_uuid="$(findmnt -no UUID -T "$ADIOS_HOME_BASE")"
+mount_opts="$(findmnt -no OPTIONS -T "$ADIOS_HOME_BASE")"
+if [[ "$fstype" != "ext4" || -z "$vol_uuid" ]]; then
+  echo "ERROR: ${ADIOS_HOME_BASE} must live on ext4 with a valid UUID (found ${fstype})." >&2
+  exit 1
+fi
+if [[ "$mount_opts" != *prjquota* ]]; then
+  echo "ERROR: Mount option prjquota missing on ${ADIOS_HOME_BASE}; enable project quota in /etc/fstab before installing." >&2
+  exit 1
+fi
+
+echo "==> Installing base Debian packages..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get -o Acquire::Retries=2 update
+base_pkgs=(nginx php8.4-fpm openssl quota e2fsprogs libsqlite3-0 nftables openssh-server cron ca-certificates curl)
+if [[ "$ADIOS_PROFILE" == "full" ]]; then
+  base_pkgs+=(mariadb-server postgresql pdns-server pdns-backend-sqlite3 postfix postfix-pcre dovecot-imapd dovecot-pop3d pure-ftpd unbound podman)
+fi
+apt-get install -y --no-install-recommends "${base_pkgs[@]}"
+
+echo "==> Creating isolated panel & billing accounts..."
+id -u adios-panel >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin adios-panel
+id -u adios-billing >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin adios-billing
+panel_uid="$(id -u adios-panel)"
+
+echo "==> Building or installing binaries..."
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo_root"
+cargo build --workspace --release --locked
+install -m 0755 target/release/adios-agent /usr/local/sbin/adios-agent
+install -m 0755 target/release/adios-quota-agent /usr/local/sbin/adios-quota-agent
+for cmd in adios-panel adios-billing adios-account-id adios-web-access adios-fpm-plan; do
+  CGO_ENABLED=0 go build -o "/usr/local/bin/${cmd}" "./cmd/${cmd}"
+  chmod 0755 "/usr/local/bin/${cmd}"
+done
+
+install -d -m 0755 /etc/adios /etc/adios/tls /etc/adios/nginx-accounts /etc/adios/php-fpm /etc/nginx/adios-sites.d /etc/postfix/adios /etc/powerdns/adios-zones /etc/rspamd/local.d
+install -d -m 0700 -o root -g root /var/lib/adios-agent /var/lib/adios-quota-agent
+install -d -m 0700 -o adios-panel -g adios-panel /var/lib/adios-panel /var/lib/adios-account-id /var/lib/adios-web-access
+install -d -m 0700 -o adios-billing -g adios-billing /var/lib/adios-billing
+
+if [[ ! -f /var/lib/adios-account-id/identities.sqlite3 ]]; then
+  runuser -u adios-panel -- /usr/local/bin/adios-account-id -state /var/lib/adios-account-id init -uid-range 40000-49999 -project-range 100000-109999
+fi
+
+if [[ ! -f /etc/adios/management-chain.pem ]]; then
+  openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+    -subj "/CN=${fqdn}" \
+    -keyout /etc/adios/management-key.pem \
+    -out /etc/adios/management-chain.pem
+  chown root:adios-billing /etc/adios/management-key.pem
+  chmod 0640 /etc/adios/management-key.pem
+fi
+
+if [[ ! -f /etc/adios/agent.json ]]; then
+  python3 - "$panel_uid" "$vol_uuid" "$ADIOS_HOME_BASE" <<'PY'
+import json, sys
+with open("deploy/agent.json.example", "r", encoding="utf-8") as f:
+    pol = json.load(f)
+pol["PanelUID"] = int(sys.argv[1])
+pol["VolumeUUID"] = sys.argv[2]
+pol["HomeBase"] = sys.argv[3]
+with open("/etc/adios/agent.json", "w", encoding="utf-8") as f:
+    json.dump(pol, f, indent=2)
+PY
+  chmod 0600 /etc/adios/agent.json
+fi
+
+echo "==> Installing hardened systemd slices, sockets, and management proxy..."
+install -m 0644 deploy/systemd/*.slice deploy/systemd/*.socket deploy/systemd/*.service /etc/systemd/system/
+install -m 0644 deploy/nginx/adios-management.conf /etc/adios/management-nginx.conf
+systemctl daemon-reload
+systemctl enable --now adios-system.slice adios.slice adios-agent.socket adios-quota.socket adios-panel.socket adios-panel.service adios-billing.service adios-management-nginx.service
+
+echo "==> Applying initial §13 hardware auto-tuning..."
+cores="$(nproc)"
+runuser -u adios-panel -- python3 - "$cores" "$ram_mib" <<'PY'
+import json, socket, sys
+req = {
+    "Action": "apply-host-tuning",
+    "Owner": "root",
+    "Profile": {
+        "cpu_cores": int(sys.argv[1]),
+        "total_ram_mib": int(sys.argv[2]),
+        "disk_kind": "ssd",
+        "active_accounts": 10,
+        "enable_clamav": False,
+        "host_databases": True,
+    },
+    "ApplyDatabases": True,
+    "ApplySysctl": True,
+    "Generation": 1,
+}
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(30)
+    s.connect("/run/adios-agent.sock")
+    s.sendall(json.dumps(req).encode())
+    s.shutdown(socket.SHUT_WR)
+    resp = json.loads(s.recv(65536).decode() or "{}")
+    if not resp.get("ok"):
+        raise SystemExit(f"Auto-tuning warning: {resp}")
+PY
+
+if [[ -n "${ADIOS_ADMIN_PASSWORD:-}" ]]; then
+  echo "==> Bootstrapping admin login from ADIOS_ADMIN_PASSWORD..."
+  runuser -u adios-panel -- env ADIOS_PANEL_PASSWORD="$ADIOS_ADMIN_PASSWORD" \
+    /usr/local/bin/adios-panel bootstrap -state /var/lib/adios-panel -username "$ADIOS_ADMIN_USER" -role admin -owner root
+else
+  echo "INFO: Run 'sudo -u adios-panel ADIOS_PANEL_PASSWORD=... /usr/local/bin/adios-panel bootstrap -state /var/lib/adios-panel -username ${ADIOS_ADMIN_USER} -role admin -owner root' to set your initial admin password."
+fi
+
+echo "==> Running post-install health verification..."
+curl -kfsS https://127.0.0.1:2087/api/v1/health
+echo ""
+echo "AdiosPanel installed successfully. Admin recovery URL: https://${fqdn}:2087"

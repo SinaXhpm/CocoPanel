@@ -1,0 +1,33 @@
+name: Web configuration previews
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nginx qemu-system-x86 seabios cloud-image-utils genisoimage libsqlite3-dev pkg-config
+      - name: Build and test the Rust provisioning agents
+        run: |
+          cargo fmt --check
+          cargo test --workspace --release --locked
+          cargo build --workspace --release --locked
+          install -m 0755 target/release/adios-quota-agent "$RUNNER_TEMP/adios-quota-agent"
+          install -m 0755 target/release/adios-agent "$RUNNER_TEMP/adios-agent"
+      - name: Test billing API request and response contracts
+        run: |
+          go test ./...
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/adios-billing" ./cmd/adios-billing
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/adios-panel" ./cmd/adios-panel
+          python3 lab/billing_live.py "$RUNNER_TEMP/adios-billing"
+      - name: Test customer and management services in Debian 13
+        run: |
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/adios-web-access" ./cmd/adios-web-access
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/adios-fpm-plan" ./cmd/adios-fpm-plan
+          curl --fail --location --retry 2 --output debian.qcow2 https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-amd64-20261130-2678.qcow2
+          python3 lab/debian_vm.py debian.qcow2 f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407 --quota-agent "$RUNNER_TEMP/adios-quota-agent" --agent "$RUNNER_TEMP/adios-agent" --panel-client "$RUNNER_TEMP/adios-billing" --web-access "$RUNNER_TEMP/adios-web-access" --fpm-plan "$RUNNER_TEMP/adios-fpm-plan"
+      - name: Show guest results
+        if: always()
+        run: if test -f web-lab-serial.log; then tail -100 web-lab-serial.log; fi

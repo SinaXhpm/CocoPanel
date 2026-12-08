@@ -1,0 +1,511 @@
+use crate::validate::{
+    is_valid_name, validate_abs_clean_path, validate_php_version, validate_uuid,
+};
+use crate::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+pub struct IdRange {
+    pub first: u32,
+    pub last: u32,
+}
+
+impl IdRange {
+    pub fn contains(&self, value: u32) -> bool {
+        value >= self.first && value <= self.last
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShellMode {
+    None,
+    #[default]
+    Sftp,
+    Jailed,
+}
+
+impl ShellMode {
+    pub fn login_shell_path(self) -> &'static str {
+        match self {
+            ShellMode::None => "/usr/sbin/nologin",
+            ShellMode::Sftp => "/usr/sbin/nologin",
+            ShellMode::Jailed => "/usr/local/bin/adios-jail-shell",
+        }
+    }
+}
+
+const fn default_cpu_weight() -> u32 {
+    100
+}
+const fn default_io_weight() -> u32 {
+    100
+}
+const fn default_tasks_max() -> u32 {
+    128
+}
+const fn default_max_domains() -> u32 {
+    10
+}
+const fn default_max_databases() -> u32 {
+    10
+}
+const fn default_max_db_connections() -> u32 {
+    20
+}
+const fn default_max_cron_jobs() -> u32 {
+    10
+}
+const fn default_max_ftp_accounts() -> u32 {
+    10
+}
+const fn default_max_mailboxes() -> u32 {
+    50
+}
+const fn default_max_db_statement_secs() -> u32 {
+    60
+}
+const fn default_container_storage_mib() -> u32 {
+    2048
+}
+const fn default_max_outbound_mail_per_hour() -> u32 {
+    200
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+pub struct PlanPolicy {
+    #[serde(rename = "DiskMiB")]
+    pub disk_mib: u32,
+    pub inodes: u32,
+    #[serde(rename = "MemoryMaxMiB")]
+    pub memory_max_mib: u32,
+    #[serde(rename = "MemoryHighMiB")]
+    pub memory_high_mib: u32,
+    #[serde(rename = "SwapMaxMiB", default)]
+    pub swap_max_mib: u32,
+    #[serde(rename = "CPUQuotaPercent")]
+    pub cpu_quota_percent: u32,
+    #[serde(rename = "CPUWeight", default = "default_cpu_weight")]
+    pub cpu_weight: u32,
+    #[serde(rename = "IOWeight", default = "default_io_weight")]
+    pub io_weight: u32,
+    #[serde(default = "default_tasks_max")]
+    pub tasks_max: u32,
+    #[serde(rename = "PhpBudgetMiB")]
+    pub php_budget_mib: u32,
+    #[serde(rename = "PhpReserveMiB")]
+    pub php_reserve_mib: u32,
+    #[serde(rename = "PhpWorkerMiB")]
+    pub php_worker_mib: u32,
+    pub php_concurrency_cap: u32,
+    #[serde(default)]
+    pub max_shell: ShellMode,
+    #[serde(default = "default_max_domains")]
+    pub max_domains: u32,
+    #[serde(default = "default_max_databases")]
+    pub max_databases: u32,
+    #[serde(default = "default_max_db_connections")]
+    pub max_db_connections: u32,
+    #[serde(default = "default_max_cron_jobs")]
+    pub max_cron_jobs: u32,
+    #[serde(default = "default_max_ftp_accounts")]
+    pub max_ftp_accounts: u32,
+    #[serde(default = "default_max_mailboxes")]
+    pub max_mailboxes: u32,
+    #[serde(default)]
+    pub max_db_queries_per_hour: u32,
+    #[serde(default = "default_max_db_statement_secs")]
+    pub max_db_statement_secs: u32,
+    #[serde(default)]
+    pub require_db_tls: bool,
+    #[serde(default, rename = "MaxDatabaseMiB")]
+    pub max_database_mib: u32,
+    #[serde(default)]
+    pub max_containers: u32,
+    #[serde(
+        default = "default_container_storage_mib",
+        rename = "MaxContainerStorageMiB"
+    )]
+    pub max_container_storage_mib: u32,
+    #[serde(default)]
+    pub allow_container_ports: bool,
+    #[serde(default = "default_max_outbound_mail_per_hour")]
+    pub max_outbound_mail_per_hour: u32,
+}
+
+impl PlanPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if self.memory_max_mib < 64
+            || self.memory_high_mib < 32
+            || self.memory_high_mib > self.memory_max_mib
+            || self.cpu_quota_percent == 0
+            || !(1..=10_000).contains(&self.cpu_weight)
+            || !(1..=10_000).contains(&self.io_weight)
+            || self.tasks_max < 16
+            || self.max_domains == 0
+        {
+            return Err("plan resource limits out of safe bounds".into());
+        }
+        if self.php_budget_mib > self.memory_max_mib {
+            return Err("PHP pool budget exceeds account memory limit".into());
+        }
+        let _ = self.php_max_children()?;
+        Ok(())
+    }
+
+    /// Mirrors `cmd/adios-fpm-plan` on-demand worker sizing for a single PHP pool.
+    pub fn php_max_children(&self) -> Result<u32> {
+        self.php_max_children_for_pools(1)
+    }
+
+    /// Sizes `pm.max_children` per pool when multiple PHP versions are active so their
+    /// aggregate reserves and worker budgets never exceed `PhpBudgetMiB` or `MemoryMaxMiB`.
+    pub fn php_max_children_for_pools(&self, active_pools: usize) -> Result<u32> {
+        let count = active_pools.max(1) as u32;
+        if self.php_reserve_mib == 0 || self.php_worker_mib == 0 || self.php_concurrency_cap == 0 {
+            return Err("invalid PHP pool memory parameters".into());
+        }
+        let per_pool_budget = self.php_budget_mib / count;
+        if self.php_reserve_mib >= per_pool_budget {
+            return Err("PHP pool reserve exceeds per-version share of PhpBudgetMiB".into());
+        }
+        let available = per_pool_budget - self.php_reserve_mib;
+        let by_ram = available / self.php_worker_mib;
+        let per_pool_cap = (self.php_concurrency_cap / count).max(1);
+        let children = by_ram.min(per_pool_cap);
+        if children == 0 {
+            return Err("PHP pool budget cannot fit one worker across active PHP versions".into());
+        }
+        Ok(children)
+    }
+}
+
+fn default_home_base() -> String {
+    "/home".to_string()
+}
+fn default_run_base() -> String {
+    "/run/adios-accounts".to_string()
+}
+fn default_systemd_unit_dir() -> String {
+    "/etc/systemd/system".to_string()
+}
+fn default_customer_nginx_dir() -> String {
+    "/etc/nginx/adios-sites.d".to_string()
+}
+fn default_account_nginx_dir() -> String {
+    "/etc/adios/nginx-accounts".to_string()
+}
+fn default_php_fpm_dir() -> String {
+    "/etc/adios/php-fpm".to_string()
+}
+fn default_web_access_dir() -> String {
+    "/var/lib/adios-web-access".to_string()
+}
+fn default_customer_nginx_unit() -> String {
+    "adios-customer-nginx.service".to_string()
+}
+fn default_customer_nginx_conf() -> String {
+    "/etc/nginx/nginx.conf".to_string()
+}
+fn default_customer_nginx_group() -> String {
+    "www-data".to_string()
+}
+fn default_tls_dir() -> String {
+    "/etc/adios/tls".to_string()
+}
+fn default_firewall_path() -> String {
+    "/etc/nftables.d/adios.nft".to_string()
+}
+fn default_sshd_dropin_dir() -> String {
+    "/etc/ssh/sshd_config.d".to_string()
+}
+fn default_pureftpd_passwd_file() -> String {
+    "/etc/pure-ftpd/pureftpd.passwd".to_string()
+}
+fn default_dovecot_passwd_file() -> String {
+    "/etc/dovecot/adios-users".to_string()
+}
+fn default_postfix_virtual_dir() -> String {
+    "/etc/postfix/adios".to_string()
+}
+fn default_postfix_sender_access_file() -> String {
+    "/etc/postfix/adios_sender_access".to_string()
+}
+fn default_rspamd_local_dir() -> String {
+    "/etc/rspamd/local.d".to_string()
+}
+fn default_dns_zone_dir() -> String {
+    "/etc/powerdns/adios-zones".to_string()
+}
+fn default_mariadb_tuning_path() -> String {
+    "/etc/mysql/mariadb.conf.d/99-adios.cnf".to_string()
+}
+fn default_postgres_tuning_path() -> String {
+    "/etc/postgresql/17/main/conf.d/99-adios.conf".to_string()
+}
+fn default_sysctl_tuning_path() -> String {
+    "/etc/sysctl.d/99-adios-tuning.conf".to_string()
+}
+fn default_host_slice_dropin_path() -> String {
+    "/etc/systemd/system/adios-system.slice.d/50-adios.conf".to_string()
+}
+const fn default_http_port() -> u16 {
+    80
+}
+const fn default_https_port() -> u16 {
+    443
+}
+const fn default_true() -> bool {
+    true
+}
+const fn default_false() -> bool {
+    false
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+pub struct AgentPolicy {
+    #[serde(rename = "PanelUID")]
+    pub panel_uid: u32,
+    #[serde(rename = "VolumeUUID")]
+    pub volume_uuid: String,
+    #[serde(default = "default_home_base")]
+    pub home_base: String,
+    #[serde(default = "default_run_base")]
+    pub run_base: String,
+    #[serde(default = "default_systemd_unit_dir")]
+    pub systemd_unit_dir: String,
+    #[serde(default = "default_customer_nginx_dir")]
+    pub customer_nginx_dir: String,
+    #[serde(default = "default_account_nginx_dir")]
+    pub account_nginx_dir: String,
+    #[serde(default = "default_php_fpm_dir")]
+    pub php_fpm_dir: String,
+    #[serde(default = "default_web_access_dir")]
+    pub web_access_dir: String,
+    #[serde(default = "default_tls_dir")]
+    pub tls_dir: String,
+    #[serde(default = "default_firewall_path")]
+    pub firewall_path: String,
+    #[serde(default = "default_sshd_dropin_dir")]
+    pub sshd_dropin_dir: String,
+    #[serde(default = "default_pureftpd_passwd_file")]
+    pub pureftpd_passwd_file: String,
+    #[serde(default = "default_dovecot_passwd_file")]
+    pub dovecot_passwd_file: String,
+    #[serde(default = "default_postfix_virtual_dir")]
+    pub postfix_virtual_dir: String,
+    #[serde(default = "default_postfix_sender_access_file")]
+    pub postfix_sender_access_file: String,
+    #[serde(default = "default_rspamd_local_dir")]
+    pub rspamd_local_dir: String,
+    #[serde(default = "default_dns_zone_dir")]
+    pub dns_zone_dir: String,
+    #[serde(default = "default_mariadb_tuning_path")]
+    pub mariadb_tuning_path: String,
+    #[serde(default = "default_postgres_tuning_path")]
+    pub postgres_tuning_path: String,
+    #[serde(default = "default_sysctl_tuning_path")]
+    pub sysctl_tuning_path: String,
+    #[serde(default = "default_host_slice_dropin_path")]
+    pub host_slice_dropin_path: String,
+    #[serde(default = "default_customer_nginx_unit")]
+    pub customer_nginx_unit: String,
+    #[serde(default = "default_customer_nginx_conf")]
+    pub customer_nginx_conf: String,
+    #[serde(default = "default_customer_nginx_group")]
+    pub customer_nginx_group: String,
+    #[serde(default = "default_http_port")]
+    pub customer_http_port: u16,
+    #[serde(default = "default_https_port")]
+    pub customer_https_port: u16,
+    #[serde(default = "default_true")]
+    pub manage_services: bool,
+    #[serde(default = "default_false")]
+    pub manage_firewall: bool,
+    #[serde(default = "default_false")]
+    pub manage_databases: bool,
+    #[serde(default = "default_false")]
+    pub manage_ssh: bool,
+    #[serde(default = "default_false")]
+    pub manage_ftp: bool,
+    #[serde(default = "default_false")]
+    pub manage_mail: bool,
+    #[serde(default = "default_false")]
+    pub manage_dns: bool,
+    #[serde(default = "default_false")]
+    pub manage_containers: bool,
+    #[serde(default, rename = "PostfixUID")]
+    pub postfix_uid: Option<u32>,
+    #[serde(rename = "UIDRange")]
+    pub uid_range: IdRange,
+    pub project_range: IdRange,
+    #[serde(default)]
+    pub php_versions: Vec<String>,
+    #[serde(default)]
+    pub plans: HashMap<String, PlanPolicy>,
+}
+
+fn validate_unit_name(unit: &str) -> Result<()> {
+    if !unit.ends_with(".service") || unit.len() <= ".service".len() || unit.len() > 128 {
+        return Err("invalid systemd service unit name".into());
+    }
+    if !unit
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"_.-@".contains(&b))
+    {
+        return Err("systemd unit name contains unsafe characters".into());
+    }
+    Ok(())
+}
+
+impl AgentPolicy {
+    pub fn from_json_bytes(data: &[u8]) -> Result<Self> {
+        let policy: Self = serde_json::from_slice(data)?;
+        if policy.panel_uid == 0 {
+            return Err("PanelUID must be non-zero".into());
+        }
+        validate_uuid(&policy.volume_uuid)?;
+        let dirs = [
+            &policy.home_base,
+            &policy.run_base,
+            &policy.systemd_unit_dir,
+            &policy.customer_nginx_dir,
+            &policy.account_nginx_dir,
+            &policy.php_fpm_dir,
+            &policy.web_access_dir,
+            &policy.tls_dir,
+            &policy.sshd_dropin_dir,
+            &policy.postfix_virtual_dir,
+            &policy.rspamd_local_dir,
+            &policy.dns_zone_dir,
+        ];
+        let mut seen_dirs = HashSet::new();
+        for dir in dirs {
+            validate_abs_clean_path(dir)?;
+            if !seen_dirs.insert(dir.as_str()) {
+                return Err("policy directories must be distinct".into());
+            }
+        }
+        validate_abs_clean_path(&policy.firewall_path)?;
+        validate_abs_clean_path(&policy.pureftpd_passwd_file)?;
+        validate_abs_clean_path(&policy.dovecot_passwd_file)?;
+        validate_abs_clean_path(&policy.postfix_sender_access_file)?;
+        for tpath in [
+            &policy.mariadb_tuning_path,
+            &policy.postgres_tuning_path,
+            &policy.sysctl_tuning_path,
+            &policy.host_slice_dropin_path,
+            &policy.postfix_sender_access_file,
+        ] {
+            validate_abs_clean_path(tpath)?;
+            if !seen_dirs.insert(tpath.as_str()) {
+                return Err("policy file paths must be distinct".into());
+            }
+        }
+        if policy.customer_http_port == 0
+            || policy.customer_https_port == 0
+            || policy.customer_http_port == policy.customer_https_port
+        {
+            return Err("invalid customer HTTP/HTTPS ports".into());
+        }
+        validate_unit_name(&policy.customer_nginx_unit)?;
+        validate_abs_clean_path(&policy.customer_nginx_conf)?;
+        if !is_valid_name(&policy.customer_nginx_group) {
+            return Err("invalid customer nginx group".into());
+        }
+        if policy.uid_range.first < 1000
+            || policy.uid_range.last < policy.uid_range.first
+            || policy.uid_range.last >= u32::MAX - 1
+        {
+            return Err("UIDRange must be an inclusive range within 1000..=u32::MAX-2".into());
+        }
+        if policy.project_range.first == 0
+            || policy.project_range.last < policy.project_range.first
+            || policy.project_range.last > i32::MAX as u32
+        {
+            return Err("ProjectRange must be an inclusive range within 1..=i32::MAX".into());
+        }
+        let mut seen_php = HashSet::new();
+        for ver in &policy.php_versions {
+            validate_php_version(ver)?;
+            if !seen_php.insert(ver.as_str()) {
+                return Err("duplicate PHP version in policy".into());
+            }
+        }
+        if policy.plans.is_empty() {
+            return Err("policy must define at least one plan".into());
+        }
+        for (name, plan) in &policy.plans {
+            if !is_valid_name(name) {
+                return Err("invalid plan name in policy".into());
+            }
+            plan.validate()?;
+        }
+        Ok(policy)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub fn sample_policy_json() -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "PanelUID": 10003,
+            "VolumeUUID": "00000000-0000-4000-8000-000000000001",
+            "UIDRange": {"First": 40000, "Last": 49999},
+            "ProjectRange": {"First": 100000, "Last": 109999},
+            "PhpVersions": ["8.4"],
+            "Plans": {
+                "starter": {
+                    "DiskMiB": 1024,
+                    "Inodes": 50000,
+                    "MemoryMaxMiB": 512,
+                    "MemoryHighMiB": 384,
+                    "SwapMaxMiB": 0,
+                    "CPUQuotaPercent": 100,
+                    "TasksMax": 128,
+                    "PhpBudgetMiB": 256,
+                    "PhpReserveMiB": 64,
+                    "PhpWorkerMiB": 64,
+                    "PhpConcurrencyCap": 4,
+                    "MaxShell": "sftp"
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn parses_valid_policy_and_sizes_php_workers() {
+        let p = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        assert_eq!(p.plans["starter"].php_max_children().unwrap(), 3);
+        assert_eq!(p.home_base, "/home");
+    }
+
+    #[test]
+    fn rejects_unsafe_uid_range_and_php_overcommit() {
+        let bad_uid = serde_json::to_vec(&serde_json::json!({
+            "PanelUID": 10003,
+            "VolumeUUID": "00000000-0000-4000-8000-000000000001",
+            "UIDRange": {"First": 0, "Last": 100},
+            "ProjectRange": {"First": 100000, "Last": 109999},
+            "PhpVersions": ["8.4"],
+            "Plans": {
+                "starter": {
+                    "DiskMiB": 1024, "Inodes": 50000,
+                    "MemoryMaxMiB": 512, "MemoryHighMiB": 384,
+                    "CPUQuotaPercent": 100,
+                    "PhpBudgetMiB": 256, "PhpReserveMiB": 64,
+                    "PhpWorkerMiB": 64, "PhpConcurrencyCap": 4
+                }
+            }
+        }))
+        .unwrap();
+        assert!(AgentPolicy::from_json_bytes(&bad_uid).is_err());
+    }
+}

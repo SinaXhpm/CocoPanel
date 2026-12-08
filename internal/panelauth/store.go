@@ -1,0 +1,572 @@
+package panelauth
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+const (
+	RoleAdmin    = "admin"
+	RoleReseller = "reseller"
+	RoleUser     = "user"
+)
+
+type User struct {
+	Username    string `json:"username"`
+	Role        string `json:"role"`
+	Owner       string `json:"owner"`
+	TOTPEnabled bool   `json:"totp_enabled"`
+	AllowCIDR   string `json:"allow_cidr,omitempty"`
+}
+
+type Session struct {
+	Username     string `json:"username"`
+	Role         string `json:"role"`
+	Owner        string `json:"owner"`
+	CSRFToken    string `json:"csrf_token"`
+	TOTPVerified bool   `json:"totp_verified"`
+	SourceIP     string `json:"source_ip"`
+	ExpiresAt    int64  `json:"expires_at"`
+}
+
+type AuditEntry struct {
+	Seq       int64  `json:"seq"`
+	Timestamp int64  `json:"timestamp"`
+	Actor     string `json:"actor"`
+	Role      string `json:"role"`
+	Action    string `json:"action"`
+	Target    string `json:"target"`
+	SourceIP  string `json:"source_ip"`
+	Status    string `json:"status"`
+	PrevHash  string `json:"prev_hash"`
+	EntryHash string `json:"entry_hash"`
+}
+
+type ManagedAccount struct {
+	Account   string `json:"account"`
+	Owner     string `json:"owner"`
+	Domain    string `json:"domain"`
+	Plan      string `json:"plan"`
+	Shell     string `json:"shell"`
+	Suspended bool   `json:"suspended"`
+	Domains   string `json:"domains_json"`
+	Databases string `json:"databases_json"`
+	DNSZones  string `json:"dns_zones_json"`
+	Gen       int64  `json:"generation"`
+}
+
+type Store struct {
+	db *sql.DB
+}
+
+var (
+	ErrUnauthorized   = errors.New("invalid credentials")
+	ErrRateLimited    = errors.New("too many failed login attempts; retry later")
+	ErrTOTPRequired   = errors.New("TOTP 2FA verification required")
+	ErrAuditCorrupted = errors.New("audit hash chain integrity failure")
+)
+
+func Open(dir string) (*Store, error) {
+	if dir == "" {
+		return nil, errors.New("panel state directory required")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err = os.MkdirAll(abs, 0700); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
+		return nil, errors.New("panel state directory must be private (0700)")
+	}
+	dbPath := filepath.Join(abs, "panel.sqlite3")
+	if filepath.VolumeName(dbPath) != "" {
+		dbPath = "/" + filepath.ToSlash(dbPath)
+	}
+	u := url.URL{Scheme: "file", Path: dbPath}
+	db, err := sql.Open("sqlite", u.String()+"?_pragma=busy_timeout(5000)&_txlock=immediate")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(4)
+	var mode string
+	if err = db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil || mode != "wal" {
+		db.Close()
+		return nil, fmt.Errorf("cannot enable SQLite WAL mode (%s)", mode)
+	}
+	for _, p := range []string{
+		"PRAGMA synchronous=FULL",
+		"PRAGMA temp_store=MEMORY",
+		"PRAGMA cache_size=-8192",
+		"PRAGMA foreign_keys=ON",
+		"PRAGMA secure_delete=ON",
+	} {
+		if _, err = db.Exec(p); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	_, err = db.Exec(`
+	CREATE TABLE IF NOT EXISTS users (
+	  username TEXT PRIMARY KEY, role TEXT NOT NULL, owner TEXT NOT NULL,
+	  password_hash TEXT NOT NULL, totp_secret TEXT NOT NULL DEFAULT '',
+	  totp_enabled INTEGER NOT NULL DEFAULT 0, allow_cidr TEXT NOT NULL DEFAULT '',
+	  failed_attempts INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0,
+	  created_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS sessions (
+	  digest BLOB PRIMARY KEY, username TEXT NOT NULL, role TEXT NOT NULL,
+	  owner TEXT NOT NULL, csrf_token TEXT NOT NULL, totp_verified INTEGER NOT NULL,
+	  source_ip TEXT NOT NULL, expires_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS api_tokens (
+	  digest BLOB PRIMARY KEY, name TEXT NOT NULL, username TEXT NOT NULL,
+	  role TEXT NOT NULL, owner TEXT NOT NULL, scopes TEXT NOT NULL,
+	  allow_cidr TEXT NOT NULL, expires_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS managed_accounts (
+	  account TEXT PRIMARY KEY, owner TEXT NOT NULL, domain TEXT NOT NULL,
+	  plan TEXT NOT NULL, shell TEXT NOT NULL, suspended INTEGER NOT NULL DEFAULT 0,
+	  domains_json TEXT NOT NULL DEFAULT '[]', databases_json TEXT NOT NULL DEFAULT '[]',
+	  dns_zones_json TEXT NOT NULL DEFAULT '[]', generation INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS migration_runs (
+	  run_id TEXT PRIMARY KEY, actor TEXT NOT NULL, account TEXT NOT NULL,
+	  source_product TEXT NOT NULL, status TEXT NOT NULL,
+	  snapshot_id TEXT NOT NULL, report_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS audit_log (
+	  seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+	  actor TEXT NOT NULL, role TEXT NOT NULL, action TEXT NOT NULL,
+	  target TEXT NOT NULL, source_ip TEXT NOT NULL, status TEXT NOT NULL,
+	  prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS mailboxes (
+	  email TEXT PRIMARY KEY, account TEXT NOT NULL, owner TEXT NOT NULL,
+	  domain TEXT NOT NULL, quota_mib INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+	  sent_hour INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS mail_forwarders (
+	  account TEXT NOT NULL, owner TEXT NOT NULL, source TEXT NOT NULL,
+	  destinations_json TEXT NOT NULL, updated_at INTEGER NOT NULL,
+	  PRIMARY KEY(account, source)
+	);
+	CREATE TABLE IF NOT EXISTS mail_policies (
+	  account TEXT PRIMARY KEY, owner TEXT NOT NULL, spam_preset TEXT NOT NULL,
+	  greylist INTEGER NOT NULL, quarantine_tenths INTEGER NOT NULL, reject_tenths INTEGER NOT NULL,
+	  outbound_hourly_limit INTEGER NOT NULL, outbound_hold INTEGER NOT NULL,
+	  dkim_selector TEXT NOT NULL, allowlist_json TEXT NOT NULL, blocklist_json TEXT NOT NULL,
+	  updated_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS mail_events (
+	  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+	  account TEXT NOT NULL, owner TEXT NOT NULL, domain TEXT NOT NULL,
+	  direction TEXT NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL,
+	  subject TEXT NOT NULL, status TEXT NOT NULL, spam_score REAL NOT NULL,
+	  rules_json TEXT NOT NULL, smtp_reply TEXT NOT NULL, diagnosis_hint TEXT NOT NULL,
+	  source_script TEXT NOT NULL, queue_id TEXT NOT NULL, quarantine_state TEXT NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS dmarc_reports (
+	  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+	  account TEXT NOT NULL, owner TEXT NOT NULL, domain TEXT NOT NULL,
+	  report_kind TEXT NOT NULL, org_name TEXT NOT NULL, report_id TEXT NOT NULL,
+	  total_count INTEGER NOT NULL, pass_count INTEGER NOT NULL, fail_count INTEGER NOT NULL,
+	  summary_json TEXT NOT NULL,
+	  UNIQUE(domain, report_kind, report_id)
+	);`)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) BackupTo(ctx context.Context, dest string) error {
+	if dest == "" || strings.ContainsAny(dest, "\x00\n\r") {
+		return errors.New("invalid backup destination path")
+	}
+	abs, err := filepath.Abs(dest)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, "VACUUM INTO ?", abs)
+	return err
+}
+
+func validRole(role string) bool {
+	return role == RoleAdmin || role == RoleReseller || role == RoleUser
+}
+
+func (s *Store) CreateUser(ctx context.Context, username, role, owner, password, allowCIDR string) (string, error) {
+	if username == "" || !validRole(role) || owner == "" {
+		return "", errors.New("username, role and owner required")
+	}
+	if allowCIDR != "" {
+		if _, err := netip.ParsePrefix(allowCIDR); err != nil {
+			return "", errors.New("invalid allow CIDR")
+		}
+	}
+	pwHash, err := HashPanelPassword(password)
+	if err != nil {
+		return "", err
+	}
+	totpSecret, err := GenerateTOTPSecret()
+	if err != nil {
+		return "", err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO users(username,role,owner,password_hash,totp_secret,totp_enabled,allow_cidr,created_at)
+		VALUES(?,?,?,?,?,0,?,?)`,
+		username, role, owner, pwHash, totpSecret, allowCIDR, time.Now().Unix(),
+	)
+	if err != nil {
+		return "", err
+	}
+	_ = s.AppendAudit(ctx, "system", RoleAdmin, "create-panel-user", username, "127.0.0.1", "ok")
+	return totpSecret, nil
+}
+
+func (s *Store) EnableTOTP(ctx context.Context, username, code string) error {
+	var secret string
+	if err := s.db.QueryRowContext(ctx, "SELECT totp_secret FROM users WHERE username=?", username).Scan(&secret); err != nil {
+		return err
+	}
+	if !VerifyTOTP(secret, code, time.Now()) {
+		return errors.New("invalid TOTP verification code")
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE users SET totp_enabled=1 WHERE username=?", username); err != nil {
+		return err
+	}
+	return s.AppendAudit(ctx, username, RoleUser, "enable-totp", username, "local", "ok")
+}
+
+// SetupTOTP rotates a pending TOTP secret and returns its otpauth:// URI when 2FA is not yet active.
+func (s *Store) SetupTOTP(ctx context.Context, username string) (string, error) {
+	var enabled int
+	if err := s.db.QueryRowContext(ctx, "SELECT totp_enabled FROM users WHERE username=?", username).Scan(&enabled); err != nil {
+		return "", err
+	}
+	if enabled == 1 {
+		return "", errors.New("TOTP 2FA is already enabled on this account")
+	}
+	secret, err := GenerateTOTPSecret()
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE users SET totp_secret=? WHERE username=? AND totp_enabled=0", secret, username); err != nil {
+		return "", err
+	}
+	return TOTPURI("AdiosPanel", username, secret), nil
+}
+
+func ipAllowed(cidrStr string, peer netip.Addr) bool {
+	if cidrStr == "" {
+		return true
+	}
+	p, err := netip.ParsePrefix(cidrStr)
+	return err == nil && p.Contains(peer.Unmap())
+}
+
+// Login authenticates password + TOTP (enforcing lockouts & CIDR allowlists) and mints a Session + CSRF token.
+func (s *Store) Login(ctx context.Context, username, password, totpCode string, peer netip.Addr, now time.Time) (string, Session, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", Session{}, err
+	}
+	defer tx.Rollback()
+
+	var role, owner, pwHash, totpSecret, allowCIDR string
+	var totpEnabled, failedAttempts int
+	var lockedUntil int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT role,owner,password_hash,totp_secret,totp_enabled,allow_cidr,failed_attempts,locked_until
+		FROM users WHERE username=?`, username).
+		Scan(&role, &owner, &pwHash, &totpSecret, &totpEnabled, &allowCIDR, &failedAttempts, &lockedUntil)
+	if err != nil {
+		_ = tx.Rollback()
+		_ = s.AppendAudit(ctx, username, "unknown", "login", username, peer.String(), "denied-unknown")
+		return "", Session{}, ErrUnauthorized
+	}
+
+	if lockedUntil > now.Unix() {
+		return "", Session{}, ErrRateLimited
+	}
+	if !ipAllowed(allowCIDR, peer) {
+		_ = tx.Rollback()
+		_ = s.AppendAudit(ctx, username, role, "login", username, peer.String(), "denied-cidr")
+		return "", Session{}, ErrUnauthorized
+	}
+
+	if !VerifyPanelPassword(password, pwHash) {
+		nextFails := failedAttempts + 1
+		var lockSecs int64
+		if nextFails >= 5 {
+			shift := nextFails - 5
+			if shift > 4 {
+				shift = 4
+			}
+			lockSecs = 30 * (1 << shift)
+		}
+		var nextLock int64
+		if lockSecs > 0 {
+			nextLock = now.Unix() + lockSecs
+		}
+		_, _ = tx.ExecContext(ctx, "UPDATE users SET failed_attempts=?, locked_until=? WHERE username=?", nextFails, nextLock, username)
+		_ = tx.Commit()
+		_ = s.AppendAudit(ctx, username, role, "login", username, peer.String(), "denied-password")
+		if lockSecs > 0 {
+			return "", Session{}, ErrRateLimited
+		}
+		return "", Session{}, ErrUnauthorized
+	}
+
+	totpOK := totpEnabled == 0
+	if totpEnabled == 1 {
+		if totpCode == "" || !VerifyTOTP(totpSecret, totpCode, now) {
+			_ = tx.Rollback()
+			_ = s.AppendAudit(ctx, username, role, "login", username, peer.String(), "denied-totp")
+			return "", Session{}, ErrTOTPRequired
+		}
+		totpOK = true
+	}
+
+	rawToken, err := RandomToken(32)
+	if err != nil {
+		return "", Session{}, err
+	}
+	csrf, err := RandomToken(24)
+	if err != nil {
+		return "", Session{}, err
+	}
+	exp := now.Add(8 * time.Hour).Unix()
+	if _, err = tx.ExecContext(ctx, "UPDATE users SET failed_attempts=0, locked_until=0 WHERE username=?", username); err != nil {
+		return "", Session{}, err
+	}
+	if _, err = tx.ExecContext(ctx, `
+		INSERT INTO sessions(digest,username,role,owner,csrf_token,totp_verified,source_ip,expires_at)
+		VALUES(?,?,?,?,?,?,?,?)`,
+		DigestToken(rawToken), username, role, owner, csrf, boolToInt(totpOK), peer.Unmap().String(), exp,
+	); err != nil {
+		return "", Session{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return "", Session{}, err
+	}
+	_ = s.AppendAudit(ctx, username, role, "login", username, peer.String(), "ok")
+	return rawToken, Session{
+		Username:     username,
+		Role:         role,
+		Owner:        owner,
+		CSRFToken:    csrf,
+		TOTPVerified: totpOK,
+		SourceIP:     peer.Unmap().String(),
+		ExpiresAt:    exp,
+	}, nil
+}
+
+func (s *Store) ValidateSession(ctx context.Context, rawToken string, now time.Time) (Session, error) {
+	var sess Session
+	var totpInt int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT username,role,owner,csrf_token,totp_verified,source_ip,expires_at
+		FROM sessions WHERE digest=? AND expires_at>?`, DigestToken(rawToken), now.Unix()).
+		Scan(&sess.Username, &sess.Role, &sess.Owner, &sess.CSRFToken, &totpInt, &sess.SourceIP, &sess.ExpiresAt)
+	if err != nil {
+		return Session{}, ErrUnauthorized
+	}
+	sess.TOTPVerified = totpInt == 1
+	return sess, nil
+}
+
+func (s *Store) Logout(ctx context.Context, rawToken string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM sessions WHERE digest=?", DigestToken(rawToken))
+	return err
+}
+
+func (s *Store) VerifyCSRF(sess Session, supplied string) bool {
+	if sess.CSRFToken == "" || supplied == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(sess.CSRFToken), []byte(supplied)) == 1
+}
+
+func computeAuditHash(seq int64, ts int64, actor, role, action, target, ip, status, prev string) string {
+	payload := fmt.Sprintf("%d|%d|%s|%s|%s|%s|%s|%s|%s", seq, ts, actor, role, action, target, ip, status, prev)
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
+}
+
+// AppendAudit records a tamper-evident SHA-256 hash-chained audit entry.
+func (s *Store) AppendAudit(ctx context.Context, actor, role, action, target, sourceIP, status string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var prevHash string
+	var nextSeq int64 = 1
+	err = tx.QueryRowContext(ctx, "SELECT seq, entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1").Scan(&nextSeq, &prevHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		prevHash = strings.Repeat("0", 64)
+		nextSeq = 1
+	} else if err != nil {
+		return err
+	} else {
+		nextSeq++
+	}
+	ts := time.Now().Unix()
+	entryHash := computeAuditHash(nextSeq, ts, actor, role, action, target, sourceIP, status, prevHash)
+	if _, err = tx.ExecContext(ctx, `
+		INSERT INTO audit_log(seq,ts,actor,role,action,target,source_ip,status,prev_hash,entry_hash)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		nextSeq, ts, actor, role, action, target, sourceIP, status, prevHash, entryHash,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// VerifyAuditChain walks the entire audit_log and detects any modification, gap, or reordering.
+func (s *Store) VerifyAuditChain(ctx context.Context) (int, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT seq,ts,actor,role,action,target,source_ip,status,prev_hash,entry_hash FROM audit_log ORDER BY seq ASC")
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	expectedPrev := strings.Repeat("0", 64)
+	var expectedSeq int64 = 1
+	count := 0
+	for rows.Next() {
+		var e AuditEntry
+		if err := rows.Scan(&e.Seq, &e.Timestamp, &e.Actor, &e.Role, &e.Action, &e.Target, &e.SourceIP, &e.Status, &e.PrevHash, &e.EntryHash); err != nil {
+			return count, err
+		}
+		if e.Seq != expectedSeq || e.PrevHash != expectedPrev {
+			return count, ErrAuditCorrupted
+		}
+		want := computeAuditHash(e.Seq, e.Timestamp, e.Actor, e.Role, e.Action, e.Target, e.SourceIP, e.Status, e.PrevHash)
+		if subtle.ConstantTimeCompare([]byte(want), []byte(e.EntryHash)) != 1 {
+			return count, ErrAuditCorrupted
+		}
+		expectedPrev = e.EntryHash
+		expectedSeq++
+		count++
+	}
+	return count, rows.Err()
+}
+
+func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT seq,ts,actor,role,action,target,source_ip,status,prev_hash,entry_hash FROM audit_log ORDER BY seq DESC LIMIT ?", limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuditEntry
+	for rows.Next() {
+		var e AuditEntry
+		if err := rows.Scan(&e.Seq, &e.Timestamp, &e.Actor, &e.Role, &e.Action, &e.Target, &e.SourceIP, &e.Status, &e.PrevHash, &e.EntryHash); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertManagedAccount(ctx context.Context, acct ManagedAccount) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO managed_accounts(account,owner,domain,plan,shell,suspended,domains_json,databases_json,dns_zones_json,generation)
+		VALUES(?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(account) DO UPDATE SET
+			owner=excluded.owner, domain=excluded.domain, plan=excluded.plan, shell=excluded.shell,
+			suspended=excluded.suspended, domains_json=excluded.domains_json,
+			databases_json=excluded.databases_json, dns_zones_json=excluded.dns_zones_json,
+			generation=excluded.generation`,
+		acct.Account, acct.Owner, acct.Domain, acct.Plan, acct.Shell, boolToInt(acct.Suspended),
+		acct.Domains, acct.Databases, acct.DNSZones, acct.Gen,
+	)
+	return err
+}
+
+func (s *Store) GetManagedAccount(ctx context.Context, account string) (ManagedAccount, error) {
+	var a ManagedAccount
+	var susp int
+	err := s.db.QueryRowContext(ctx, "SELECT account,owner,domain,plan,shell,suspended,domains_json,databases_json,dns_zones_json,generation FROM managed_accounts WHERE account=?", account).
+		Scan(&a.Account, &a.Owner, &a.Domain, &a.Plan, &a.Shell, &susp, &a.Domains, &a.Databases, &a.DNSZones, &a.Gen)
+	a.Suspended = susp == 1
+	return a, err
+}
+
+func (s *Store) ListManagedAccounts(ctx context.Context, role, ownerFilter string) ([]ManagedAccount, error) {
+	var rows *sql.Rows
+	var err error
+	if role == RoleAdmin {
+		rows, err = s.db.QueryContext(ctx, "SELECT account,owner,domain,plan,shell,suspended,domains_json,databases_json,dns_zones_json,generation FROM managed_accounts ORDER BY account")
+	} else if role == RoleReseller {
+		rows, err = s.db.QueryContext(ctx, "SELECT account,owner,domain,plan,shell,suspended,domains_json,databases_json,dns_zones_json,generation FROM managed_accounts WHERE owner=? ORDER BY account", ownerFilter)
+	} else {
+		rows, err = s.db.QueryContext(ctx, "SELECT account,owner,domain,plan,shell,suspended,domains_json,databases_json,dns_zones_json,generation FROM managed_accounts WHERE account=? ORDER BY account", ownerFilter)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ManagedAccount
+	for rows.Next() {
+		var a ManagedAccount
+		var susp int
+		if err := rows.Scan(&a.Account, &a.Owner, &a.Domain, &a.Plan, &a.Shell, &susp, &a.Domains, &a.Databases, &a.DNSZones, &a.Gen); err != nil {
+			return nil, err
+		}
+		a.Suspended = susp == 1
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteManagedAccount(ctx context.Context, account string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM managed_accounts WHERE account=?", account)
+	return err
+}
+
+func (s *Store) SaveMigrationRun(ctx context.Context, runID, actor, account, product, status, snapshotID, reportJSON string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO migration_runs(run_id,actor,account,source_product,status,snapshot_id,report_json,updated_at)
+		VALUES(?,?,?,?,?,?,?,?)
+		ON CONFLICT(run_id) DO UPDATE SET status=excluded.status, report_json=excluded.report_json, updated_at=excluded.updated_at`,
+		runID, actor, account, product, status, snapshotID, reportJSON, time.Now().Unix(),
+	)
+	return err
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

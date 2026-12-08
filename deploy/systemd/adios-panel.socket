@@ -1,0 +1,12 @@
+[Unit]
+Description=AdiosPanel Unprivileged Web Panel Socket
+
+[Socket]
+ListenStream=/run/adios-panel.sock
+SocketUser=www-data
+SocketGroup=www-data
+SocketMode=0660
+Accept=no
+
+[Install]
+WantedBy=sockets.target

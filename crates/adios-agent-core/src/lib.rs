@@ -1,0 +1,29 @@
+#![forbid(unsafe_code)]
+
+//! Platform-independent policy, validation, protocol, state-machine, and
+//! configuration rendering logic shared by AdiosPanel's privileged Linux agents.
+
+pub mod backup;
+pub mod containers;
+pub mod cron;
+pub mod db;
+pub mod dns;
+pub mod export;
+pub mod firewall;
+pub mod ftp;
+pub mod htaccess;
+pub mod inventory;
+pub mod mail;
+pub mod migrate;
+pub mod policy;
+pub mod protocol;
+pub mod quota;
+pub mod render;
+pub mod snapshot;
+pub mod ssh;
+pub mod state;
+pub mod tuning;
+pub mod usage;
+pub mod validate;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

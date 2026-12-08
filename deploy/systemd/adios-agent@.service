@@ -1,0 +1,14 @@
+[Unit]
+Description=AdiosPanel Root Provisioning Agent Instance
+After=local-fs.target adios-system.slice
+
+[Service]
+ExecStart=/usr/local/sbin/adios-agent -policy /etc/adios/agent.json -state /var/lib/adios-agent
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+StateDirectory=adios-agent
+StateDirectoryMode=0700
+UMask=0077
+RuntimeMaxSec=60
+Slice=adios-system.slice

@@ -1,0 +1,152 @@
+use adios_agent_core::validate::{validate_abs_clean_path, validate_snapshot_id};
+use adios_agent_core::Result;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliMode {
+    Serve,
+    Reconcile,
+    Usage,
+    Scan { root: String },
+    Snapshot { id: String, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliConfig {
+    pub policy_path: PathBuf,
+    pub state_dir: PathBuf,
+    pub mode: CliMode,
+}
+
+impl Default for CliConfig {
+    fn default() -> Self {
+        Self {
+            policy_path: PathBuf::from("/etc/adios/agent.json"),
+            state_dir: PathBuf::from("/var/lib/adios-agent"),
+            mode: CliMode::Serve,
+        }
+    }
+}
+
+pub fn parse_args<I, S>(args: I) -> Result<CliConfig>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut cfg = CliConfig::default();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if let Some((key, value)) = s.split_once('=') {
+            match key {
+                "-policy" | "--policy" => cfg.policy_path = PathBuf::from(value),
+                "-state" | "--state" => cfg.state_dir = PathBuf::from(value),
+                "-reconcile" | "--reconcile" => {
+                    if value.parse::<bool>()? {
+                        cfg.mode = CliMode::Reconcile;
+                    }
+                }
+                "-scan" | "--scan" => {
+                    cfg.mode = CliMode::Scan {
+                        root: value.to_string(),
+                    }
+                }
+                "-snapshot" | "--snapshot" => {
+                    cfg.mode = CliMode::Snapshot {
+                        id: value.to_string(),
+                        reason: "pre-migration CLI snapshot".to_string(),
+                    }
+                }
+                "-usage" | "--usage" => {
+                    if value.parse::<bool>()? {
+                        cfg.mode = CliMode::Usage;
+                    }
+                }
+                _ => return Err("unknown argument".into()),
+            }
+            continue;
+        }
+        match s {
+            "-policy" | "--policy" => {
+                let val = iter.next().ok_or("missing policy path")?;
+                cfg.policy_path = PathBuf::from(val.as_ref());
+            }
+            "-state" | "--state" => {
+                let val = iter.next().ok_or("missing state path")?;
+                cfg.state_dir = PathBuf::from(val.as_ref());
+            }
+            "-reconcile" | "--reconcile" => cfg.mode = CliMode::Reconcile,
+            "-usage" | "--usage" | "usage" => cfg.mode = CliMode::Usage,
+            "-scan" | "--scan" | "scan" => {
+                let val = iter.next().ok_or("missing scan document root path")?;
+                cfg.mode = CliMode::Scan {
+                    root: val.as_ref().to_string(),
+                };
+            }
+            "-snapshot" | "--snapshot" | "snapshot" => {
+                let val = iter.next().ok_or("missing snapshot identifier")?;
+                cfg.mode = CliMode::Snapshot {
+                    id: val.as_ref().to_string(),
+                    reason: "pre-migration CLI snapshot".to_string(),
+                };
+            }
+            _ => return Err("unknown argument".into()),
+        }
+    }
+    let policy_str = cfg
+        .policy_path
+        .to_str()
+        .ok_or("policy path must be valid UTF-8")?;
+    let state_str = cfg
+        .state_dir
+        .to_str()
+        .ok_or("state path must be valid UTF-8")?;
+    validate_abs_clean_path(policy_str)?;
+    validate_abs_clean_path(state_str)?;
+    if let CliMode::Scan { ref root } = cfg.mode {
+        validate_abs_clean_path(root)?;
+    }
+    if let CliMode::Snapshot { ref id, .. } = cfg.mode {
+        validate_snapshot_id(id)?;
+    }
+    Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_flags_and_modes_and_rejects_relative() {
+        let cfg = parse_args([
+            "-policy",
+            "/etc/adios/custom.json",
+            "--state=/var/lib/adios-custom",
+            "-reconcile",
+        ])
+        .unwrap();
+        assert_eq!(cfg.policy_path, PathBuf::from("/etc/adios/custom.json"));
+        assert_eq!(cfg.state_dir, PathBuf::from("/var/lib/adios-custom"));
+        assert_eq!(cfg.mode, CliMode::Reconcile);
+
+        let scan = parse_args(["scan", "/home/alice/public_html"]).unwrap();
+        assert_eq!(
+            scan.mode,
+            CliMode::Scan {
+                root: "/home/alice/public_html".to_string()
+            }
+        );
+
+        let usage = parse_args(["-usage"]).unwrap();
+        assert_eq!(usage.mode, CliMode::Usage);
+
+        assert!(parse_args(["-unknown"]).is_err());
+        assert!(parse_args(["-policy", "relative.json"]).is_err());
+        assert!(parse_args(["-state", "relative"]).is_err());
+        assert!(parse_args(["scan", "../etc"]).is_err());
+
+        let snap = parse_args(["-snapshot", "pre-mig-2026"]).unwrap();
+        assert!(matches!(snap.mode, CliMode::Snapshot { ref id, .. } if id == "pre-mig-2026"));
+        assert!(parse_args(["-snapshot", "../escape"]).is_err());
+    }
+}

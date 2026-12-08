@@ -1,0 +1,7 @@
+[Unit]
+Description=AdiosPanel Customer Workloads Parent Slice
+Before=slices.target
+
+[Slice]
+CPUWeight=100
+IOWeight=100

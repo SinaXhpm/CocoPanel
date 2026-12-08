@@ -1,0 +1,875 @@
+package panelapi
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/adios-panel/adiospanel/billing"
+	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/adios-panel/adiospanel/internal/panelauth"
+)
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "panel": "adios"})
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		TOTPCode string `json:"totp_code"`
+	}
+	if err := decodeJSON(r, 8192, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid login payload")
+		return
+	}
+	ip := peerIP(r)
+	tok, sess, err := s.cfg.Auth.Login(r.Context(), body.Username, body.Password, body.TOTPCode, ip, time.Now())
+	if err != nil {
+		code := http.StatusUnauthorized
+		if err == panelauth.ErrRateLimited {
+			code = http.StatusTooManyRequests
+		}
+		writeErr(w, code, err.Error())
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     "adios_session",
+		Value:    tok,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   8 * 3600,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"username":   sess.Username,
+		"role":       sess.Role,
+		"owner":      sess.Owner,
+		"csrf_token": sess.CSRFToken,
+	})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, _ panelauth.Session, token string) {
+	_ = s.cfg.Auth.Logout(r.Context(), token)
+	http.SetCookie(w, &http.Cookie{Name: "adios_session", Value: "", Path: "/", HttpOnly: true, MaxAge: -1})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, sess panelauth.Session, _ string) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"username":   sess.Username,
+		"role":       sess.Role,
+		"owner":      sess.Owner,
+		"csrf_token": sess.CSRFToken,
+	})
+}
+
+func (s *Server) handleSetupTOTP(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	uri, err := s.cfg.Auth.SetupTOTP(r.Context(), sess.Username)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "otpauth_uri": uri})
+}
+
+func (s *Server) handleEnableTOTP(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	var body struct {
+		Code string `json:"code"`
+	}
+	if err := decodeJSON(r, 1024, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid TOTP code payload")
+		return
+	}
+	if err := s.cfg.Auth.EnableTOTP(r.Context(), sess.Username, body.Code); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func canManageAccount(sess panelauth.Session, acct panelauth.ManagedAccount) bool {
+	if sess.Role == panelauth.RoleAdmin {
+		return true
+	}
+	if sess.Role == panelauth.RoleReseller && acct.Owner == sess.Owner {
+		return true
+	}
+	return sess.Role == panelauth.RoleUser && acct.Account == sess.Username
+}
+
+func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	filter := sess.Owner
+	if sess.Role == panelauth.RoleUser {
+		filter = sess.Username
+	}
+	rows, err := s.cfg.Auth.ListManagedAccounts(r.Context(), sess.Role, filter)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load accounts")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": rows})
+}
+
+func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	if sess.Role != panelauth.RoleAdmin && sess.Role != panelauth.RoleReseller {
+		writeErr(w, http.StatusForbidden, "reseller or admin role required")
+		return
+	}
+	if err := s.agentReady(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	var body struct {
+		Account    string   `json:"account"`
+		Owner      string   `json:"owner"`
+		Domain     string   `json:"domain"`
+		Plan       string   `json:"plan"`
+		Shell      string   `json:"shell"`
+		PhpVersion string   `json:"php_version"`
+		Password   string   `json:"password"`
+		SSHKeys    []string `json:"ssh_keys"`
+	}
+	if err := decodeJSON(r, 64<<10, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid create account payload")
+		return
+	}
+	owner := sess.Owner
+	if sess.Role == panelauth.RoleAdmin && body.Owner != "" {
+		owner = body.Owner
+	}
+	uid, proj, err := s.cfg.ReserveID(r.Context(), s.cfg.IdentityDir, owner, body.Account)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "failed to allocate tenant identity")
+		return
+	}
+	var pwHash string
+	if body.Password != "" {
+		pwHash, err = agentclient.HashPasswordSHA512(body.Password)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid password")
+			return
+		}
+	}
+	shell := body.Shell
+	if shell == "" {
+		shell = agentclient.ShellSFTP
+	}
+	req := agentclient.CreateAccountRequest{
+		Action:       "create-account",
+		Account:      body.Account,
+		Owner:        owner,
+		UID:          uid,
+		Project:      proj,
+		Domain:       body.Domain,
+		Plan:         body.Plan,
+		Shell:        shell,
+		PhpVersion:   body.PhpVersion,
+		SSHKeys:      body.SSHKeys,
+		PasswordHash: pwHash,
+		Generation:   1,
+	}
+	resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req)
+	ip := peerIP(r).String()
+	if err != nil {
+		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "create-account", body.Account, ip, "failed")
+		writeErr(w, http.StatusBadRequest, "agent rejected account creation")
+		return
+	}
+	_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), panelauth.ManagedAccount{
+		Account:   body.Account,
+		Owner:     owner,
+		Domain:    body.Domain,
+		Plan:      body.Plan,
+		Shell:     shell,
+		Domains:   "[]",
+		Databases: "[]",
+		DNSZones:  "[]",
+		Gen:       1,
+	})
+	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "create-account", body.Account, ip, "ok")
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "account": resp.Account})
+}
+
+func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	if err := s.agentReady(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	var body struct {
+		Action   string `json:"action"`
+		Account  string `json:"account"`
+		Plan     string `json:"plan"`
+		Reason   string `json:"reason"`
+		Password string `json:"password"`
+		KeepDNS  bool   `json:"keep_dns"`
+	}
+	if err := decodeJSON(r, 16<<10, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid account action payload")
+		return
+	}
+	acct, err := s.cfg.Auth.GetManagedAccount(r.Context(), body.Account)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "unknown account")
+		return
+	}
+	if !canManageAccount(sess, acct) {
+		writeErr(w, http.StatusForbidden, "account outside caller scope")
+		return
+	}
+	nextGen := acct.Gen + 1
+	var req any
+	switch body.Action {
+	case "suspend":
+		if sess.Role == panelauth.RoleUser {
+			writeErr(w, http.StatusForbidden, "reseller or admin role required")
+			return
+		}
+		req = agentclient.SuspendAccountRequest{Action: "suspend-account", Account: acct.Account, Owner: acct.Owner, Reason: body.Reason, Generation: nextGen}
+		acct.Suspended = true
+	case "resume":
+		if sess.Role == panelauth.RoleUser {
+			writeErr(w, http.StatusForbidden, "reseller or admin role required")
+			return
+		}
+		req = agentclient.ResumeAccountRequest{Action: "resume-account", Account: acct.Account, Owner: acct.Owner, Generation: nextGen}
+		acct.Suspended = false
+	case "terminate":
+		if sess.Role == panelauth.RoleUser {
+			writeErr(w, http.StatusForbidden, "reseller or admin role required")
+			return
+		}
+		req = agentclient.TerminateAccountRequest{Action: "terminate-account", Account: acct.Account, Owner: acct.Owner, KeepDNS: body.KeepDNS, Generation: nextGen}
+	case "change-plan":
+		if sess.Role == panelauth.RoleUser || body.Plan == "" {
+			writeErr(w, http.StatusForbidden, "valid plan and reseller/admin role required")
+			return
+		}
+		req = agentclient.ChangePlanRequest{Action: "change-plan", Account: acct.Account, Owner: acct.Owner, Plan: body.Plan, Generation: nextGen}
+		acct.Plan = body.Plan
+	case "set-password":
+		hash, err := agentclient.HashPasswordSHA512(body.Password)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid password")
+			return
+		}
+		req = agentclient.SetPasswordRequest{Action: "set-password", Account: acct.Account, Owner: acct.Owner, PasswordHash: hash, Generation: nextGen}
+	default:
+		writeErr(w, http.StatusBadRequest, "unsupported account action")
+		return
+	}
+	ip := peerIP(r).String()
+	if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
+		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, body.Action, acct.Account, ip, "failed")
+		writeErr(w, http.StatusBadRequest, "agent rejected operation")
+		return
+	}
+	if body.Action == "terminate" {
+		_ = s.cfg.Auth.DeleteManagedAccount(r.Context(), acct.Account)
+	} else {
+		acct.Gen = nextGen
+		_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), acct)
+	}
+	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, body.Action, acct.Account, ip, "ok")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": nextGen})
+}
+
+func (s *Server) handleDomainAction(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	if err := s.agentReady(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	var body struct {
+		Action         string `json:"action"` // add, remove, tls
+		Account        string `json:"account"`
+		Domain         string `json:"domain"`
+		Kind           string `json:"kind"`
+		DocrootRel     string `json:"docroot_rel"`
+		PhpVersion     string `json:"php_version"`
+		ForceHTTPS     bool   `json:"force_https"`
+		RedirectTarget string `json:"redirect_target"`
+		RedirectStatus uint16 `json:"redirect_status"`
+		CertPEM        string `json:"cert_pem"`
+		KeyPEM         string `json:"key_pem"`
+	}
+	if err := decodeJSON(r, 256<<10, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid domain payload")
+		return
+	}
+	acct, err := s.cfg.Auth.GetManagedAccount(r.Context(), body.Account)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "unknown account")
+		return
+	}
+	if !canManageAccount(sess, acct) {
+		writeErr(w, http.StatusForbidden, "account outside caller scope")
+		return
+	}
+	nextGen := acct.Gen + 1
+	var req any
+	switch body.Action {
+	case "add":
+		req = agentclient.AddDomainRequest{
+			Action:         "add-domain",
+			Account:        acct.Account,
+			Owner:          acct.Owner,
+			Domain:         body.Domain,
+			Kind:           body.Kind,
+			DocrootRel:     body.DocrootRel,
+			PhpVersion:     body.PhpVersion,
+			ForceHTTPS:     body.ForceHTTPS,
+			RedirectTarget: body.RedirectTarget,
+			RedirectStatus: body.RedirectStatus,
+			Generation:     nextGen,
+		}
+	case "remove":
+		req = agentclient.RemoveDomainRequest{
+			Action:     "remove-domain",
+			Account:    acct.Account,
+			Owner:      acct.Owner,
+			Domain:     body.Domain,
+			Generation: nextGen,
+		}
+	case "tls":
+		req = agentclient.InstallTLSRequest{
+			Action:     "install-tls-certificate",
+			Account:    acct.Account,
+			Owner:      acct.Owner,
+			Domain:     body.Domain,
+			CertPEM:    body.CertPEM,
+			KeyPEM:     body.KeyPEM,
+			ForceHTTPS: body.ForceHTTPS,
+			Generation: nextGen,
+		}
+	default:
+		writeErr(w, http.StatusBadRequest, "unsupported domain action")
+		return
+	}
+	ip := peerIP(r).String()
+	if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
+		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "domain-"+body.Action, body.Domain, ip, "failed")
+		writeErr(w, http.StatusBadRequest, "agent rejected domain operation")
+		return
+	}
+	acct.Gen = nextGen
+	var domList []string
+	_ = json.Unmarshal([]byte(acct.Domains), &domList)
+	if body.Action == "add" {
+		domList = append(domList, body.Domain)
+	} else if body.Action == "remove" {
+		filtered := domList[:0]
+		for _, d := range domList {
+			if !strings.EqualFold(d, body.Domain) {
+				filtered = append(filtered, d)
+			}
+		}
+		domList = filtered
+	}
+	if b, err := json.Marshal(domList); err == nil {
+		acct.Domains = string(b)
+	}
+	_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), acct)
+	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "domain-"+body.Action, body.Domain, ip, "ok")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": nextGen})
+}
+
+func (s *Server) handleDNSZone(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	if err := s.agentReady(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	var body struct {
+		Account   string                     `json:"account"`
+		Domain    string                     `json:"domain"`
+		ZoneText  string                     `json:"zone_text"`
+		IPRewrite *agentclient.IPRewritePlan `json:"ip_rewrite"`
+	}
+	if err := decodeJSON(r, 256<<10, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid DNS zone payload")
+		return
+	}
+	acct, err := s.cfg.Auth.GetManagedAccount(r.Context(), body.Account)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "unknown account")
+		return
+	}
+	if !canManageAccount(sess, acct) {
+		writeErr(w, http.StatusForbidden, "account outside caller scope")
+		return
+	}
+	nextGen := acct.Gen + 1
+	req := agentclient.ConfigureDNSZoneRequest{
+		Action:     "configure-dns-zone",
+		Account:    acct.Account,
+		Owner:      acct.Owner,
+		Domain:     body.Domain,
+		ZoneText:   body.ZoneText,
+		IPRewrite:  body.IPRewrite,
+		Generation: nextGen,
+	}
+	ip := peerIP(r).String()
+	if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
+		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "configure-dns", body.Domain, ip, "failed")
+		writeErr(w, http.StatusBadRequest, "agent rejected DNS zone")
+		return
+	}
+	acct.Gen = nextGen
+	_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), acct)
+	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "configure-dns", body.Domain, ip, "ok")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": nextGen})
+}
+
+func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	if err := s.agentReady(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	var body struct {
+		Kind       string                                `json:"kind"` // db-provision, db-lock, ftp, mail, cron, ssh, firewall, containers
+		Account    string                                `json:"account"`
+		Engine     string                                `json:"engine"`
+		DbName     string                                `json:"db_name"`
+		DbUser     string                                `json:"db_user"`
+		Host       string                                `json:"host"`
+		Secret     string                                `json:"secret"`
+		DbHash     string                                `json:"db_hash"`
+		ReadOnly   bool                                  `json:"read_only"`
+		FTP        []agentclient.FTPAccountSpec          `json:"ftp"`
+		Mailboxes  []agentclient.MailboxSpec             `json:"mailboxes"`
+		Forwarders []agentclient.MailForwarderSpec       `json:"forwarders"`
+		Jobs       []agentclient.CronJobSpec             `json:"jobs"`
+		Containers []agentclient.ContainerWorkloadSpec   `json:"containers"`
+		Shell      string                                `json:"shell"`
+		SSHKeys    []string                              `json:"ssh_keys"`
+		KeysOnly   bool                                  `json:"keys_only"`
+		Firewall   *agentclient.FirewallSpec             `json:"firewall"`
+		Generation int64                                 `json:"generation"`
+	}
+	if err := decodeJSON(r, 256<<10, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid service configuration payload")
+		return
+	}
+	ip := peerIP(r).String()
+	if body.Kind == "firewall" {
+		if sess.Role != panelauth.RoleAdmin || body.Firewall == nil {
+			writeErr(w, http.StatusForbidden, "admin role and firewall spec required")
+			return
+		}
+		req := agentclient.ApplyFirewallRequest{Action: "apply-firewall", Owner: sess.Owner, Spec: *body.Firewall, Generation: body.Generation}
+		if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
+			writeErr(w, http.StatusBadRequest, "agent rejected firewall change")
+			return
+		}
+		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "apply-firewall", "host", ip, "ok")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	acct, err := s.cfg.Auth.GetManagedAccount(r.Context(), body.Account)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "unknown account")
+		return
+	}
+	if !canManageAccount(sess, acct) {
+		writeErr(w, http.StatusForbidden, "account outside caller scope")
+		return
+	}
+	nextGen := acct.Gen + 1
+	var req any
+	switch body.Kind {
+	case "db-provision":
+		req = agentclient.ProvisionDatabaseRequest{
+			Action:       "provision-database",
+			Account:      acct.Account,
+			Owner:        acct.Owner,
+			Engine:       body.Engine,
+			DbName:       body.DbName,
+			DbUser:       body.DbUser,
+			Host:         body.Host,
+			Secret:       body.Secret,
+			PasswordHash: body.DbHash,
+			Generation:   nextGen,
+		}
+	case "ftp":
+		req = agentclient.ConfigureFTPRequest{Action: "configure-ftp", Account: acct.Account, Owner: acct.Owner, Accounts: body.FTP, Generation: nextGen}
+	case "mail":
+		req = agentclient.ConfigureMailRequest{Action: "configure-mail", Account: acct.Account, Owner: acct.Owner, Mailboxes: body.Mailboxes, Forwarders: body.Forwarders, Generation: nextGen}
+	case "cron":
+		req = agentclient.ConfigureCronRequest{Action: "configure-cron", Account: acct.Account, Owner: acct.Owner, Jobs: body.Jobs, Generation: nextGen}
+	case "ssh":
+		req = agentclient.ConfigureSSHRequest{Action: "configure-ssh", Account: acct.Account, Owner: acct.Owner, Shell: body.Shell, SSHKeys: body.SSHKeys, KeysOnly: body.KeysOnly, Generation: nextGen}
+	case "containers":
+		req = agentclient.ConfigureContainersRequest{Action: "configure-containers", Account: acct.Account, Owner: acct.Owner, Workloads: body.Containers, Generation: nextGen}
+	case "db-lock":
+		if sess.Role == panelauth.RoleUser {
+			writeErr(w, http.StatusForbidden, "reseller or admin role required")
+			return
+		}
+		req = agentclient.EnforceDbQuotaRequest{Action: "enforce-db-quota", Account: acct.Account, Owner: acct.Owner, ReadOnly: body.ReadOnly, Generation: nextGen}
+	default:
+		writeErr(w, http.StatusBadRequest, "unsupported service kind")
+		return
+	}
+	if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
+		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "service-"+body.Kind, acct.Account, ip, "failed")
+		writeErr(w, http.StatusBadRequest, "agent rejected service operation")
+		return
+	}
+	acct.Gen = nextGen
+	_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), acct)
+	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "service-"+body.Kind, acct.Account, ip, "ok")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": nextGen})
+}
+
+func (s *Server) handleHostTuning(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	if sess.Role != panelauth.RoleAdmin {
+		writeErr(w, http.StatusForbidden, "admin role required")
+		return
+	}
+	if err := s.agentReady(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	var body struct {
+		Profile        agentclient.HostHardwareProfile `json:"profile"`
+		Pins           *agentclient.PinnedOverrides    `json:"pins"`
+		SystemMemMin   *uint32                         `json:"system_mem_min_mib"`
+		ApplyDatabases bool                            `json:"apply_databases"`
+		ApplySysctl    bool                            `json:"apply_sysctl"`
+		Generation     int64                           `json:"generation"`
+	}
+	if err := decodeJSON(r, 16<<10, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid host tuning payload")
+		return
+	}
+	if body.Generation < 1 {
+		body.Generation = time.Now().Unix()
+	}
+	req := agentclient.ApplyHostTuningRequest{
+		Action:          "apply-host-tuning",
+		Owner:           sess.Owner,
+		Profile:         body.Profile,
+		Pins:            body.Pins,
+		SystemMemMinMiB: body.SystemMemMin,
+		ApplyDatabases:  body.ApplyDatabases,
+		ApplySysctl:     body.ApplySysctl,
+		Generation:      body.Generation,
+	}
+	ip := peerIP(r).String()
+	if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
+		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "apply-host-tuning", "host", ip, "failed")
+		writeErr(w, http.StatusBadRequest, "agent rejected host tuning")
+		return
+	}
+	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "apply-host-tuning", "host", ip, "ok")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": body.Generation})
+}
+
+func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	if err := s.agentReady(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	var body struct {
+		Account          string `json:"account"`
+		SnapshotID       string `json:"snapshot_id"`
+		Reason           string `json:"reason"`
+		IncludeDatabases bool   `json:"include_databases"`
+		IncludeDNS       bool   `json:"include_dns"`
+		Generation       int64  `json:"generation"`
+	}
+	if err := decodeJSON(r, 16<<10, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid snapshot payload")
+		return
+	}
+	if body.Account == "" && sess.Role != panelauth.RoleAdmin {
+		writeErr(w, http.StatusForbidden, "system snapshot requires admin role")
+		return
+	}
+	owner := sess.Owner
+	if body.Account != "" {
+		acct, err := s.cfg.Auth.GetManagedAccount(r.Context(), body.Account)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "unknown account")
+			return
+		}
+		if !canManageAccount(sess, acct) {
+			writeErr(w, http.StatusForbidden, "account outside caller scope")
+			return
+		}
+		owner = acct.Owner
+	}
+	if body.Generation < 1 {
+		body.Generation = time.Now().Unix()
+	}
+	req := agentclient.CreateSnapshotRequest{
+		Action:           "create-snapshot",
+		Account:          body.Account,
+		Owner:            owner,
+		SnapshotID:       body.SnapshotID,
+		Reason:           body.Reason,
+		IncludeDatabases: body.IncludeDatabases,
+		IncludeDNS:       body.IncludeDNS,
+		Generation:       body.Generation,
+	}
+	if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
+		writeErr(w, http.StatusBadRequest, "agent failed to create pre-migration snapshot")
+		return
+	}
+	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "create-snapshot", body.SnapshotID, peerIP(r).String(), "ok")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "snapshot_id": body.SnapshotID})
+}
+
+func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	if sess.Role != panelauth.RoleAdmin && sess.Role != panelauth.RoleReseller {
+		writeErr(w, http.StatusForbidden, "reseller or admin role required for migration")
+		return
+	}
+	if err := s.agentReady(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	var body struct {
+		RunID         string              `json:"run_id"`
+		SourceProduct string              `json:"source_product"`
+		SnapshotID    string              `json:"snapshot_id"`
+		Account       string              `json:"account"`
+		Owner         string              `json:"owner"`
+		PrimaryDomain string              `json:"primary_domain"`
+		Plan          string              `json:"plan"`
+		Operations    []json.RawMessage   `json:"operations"`
+	}
+	if err := decodeJSON(r, 2<<20, &body); err != nil || body.RunID == "" || body.Account == "" || len(body.Operations) == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid migration execution payload")
+		return
+	}
+	owner := sess.Owner
+	if sess.Role == panelauth.RoleAdmin && body.Owner != "" {
+		owner = body.Owner
+	}
+	ip := peerIP(r).String()
+
+	var firstHeader struct {
+		Action string `json:"Action"`
+	}
+	_ = json.Unmarshal(body.Operations[0], &firstHeader)
+	if body.SnapshotID != "" && firstHeader.Action != "create-snapshot" {
+		snapReq := agentclient.CreateSnapshotRequest{
+			Action:           "create-snapshot",
+			Owner:            owner,
+			SnapshotID:       body.SnapshotID,
+			Reason:           "automated pre-migration snapshot (" + body.SourceProduct + ")",
+			IncludeDatabases: true,
+			IncludeDNS:       true,
+			Generation:       time.Now().UnixNano(),
+		}
+		if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, snapReq); err != nil {
+			_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "snapshot-failed", body.SnapshotID, "{}")
+			writeErr(w, http.StatusBadRequest, "pre-migration snapshot failed; aborting cleanly")
+			return
+		}
+	}
+
+	applied := 0
+	for _, rawOp := range body.Operations {
+		if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, rawOp); err != nil {
+			_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "failed", body.SnapshotID, "{}")
+			_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "migration-execute", body.Account, ip, "failed")
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "migration step rejected by agent", "applied_steps": applied})
+			return
+		}
+		applied++
+	}
+	_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), panelauth.ManagedAccount{
+		Account:   body.Account,
+		Owner:     owner,
+		Domain:    body.PrimaryDomain,
+		Plan:      body.Plan,
+		Shell:     "sftp",
+		Domains:   "[]",
+		Databases: "[]",
+		DNSZones:  "[]",
+		Gen:       int64(applied),
+	})
+	_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "completed", body.SnapshotID, "{}")
+	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "migration-execute", body.Account, ip, "ok")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "applied_steps": applied, "snapshot_id": body.SnapshotID})
+}
+
+func (s *Server) handleWHMCSConnect(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	if sess.Role != panelauth.RoleAdmin && sess.Role != panelauth.RoleReseller {
+		writeErr(w, http.StatusForbidden, "reseller or admin role required")
+		return
+	}
+	var body struct {
+		Endpoint          string `json:"endpoint"`
+		Identifier        string `json:"identifier"`
+		Secret            string `json:"secret"`
+		ServerName        string `json:"server_name"`
+		Hostname          string `json:"hostname"`
+		IPAddress         string `json:"ip_address"`
+		Protocol          string `json:"protocol"`
+		AccessHash        string `json:"access_hash"`
+		AllowInsecureHTTP bool   `json:"allow_insecure_http"`
+	}
+	if err := decodeJSON(r, 8192, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid WHMCS connect payload")
+		return
+	}
+	conn, err := billing.NewWHMCSConnector(billing.WHMCSConfig{
+		Endpoint:          body.Endpoint,
+		Identifier:        body.Identifier,
+		Secret:            body.Secret,
+		AllowInsecureHTTP: body.AllowInsecureHTTP,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := conn.SyncServerConnection(r.Context(), billing.WHMCSSyncRequest{
+		ServerName: body.ServerName,
+		Hostname:   body.Hostname,
+		IPAddress:  body.IPAddress,
+		Protocol:   body.Protocol,
+		Owner:      sess.Owner,
+		AccessHash: body.AccessHash,
+	})
+	ip := peerIP(r).String()
+	if err != nil {
+		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "whmcs-connect", body.Hostname, ip, "failed")
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "whmcs-connect", body.Hostname, ip, "ok")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+}
+
+func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	if sess.Role != panelauth.RoleAdmin {
+		writeErr(w, http.StatusForbidden, "admin role required")
+		return
+	}
+	verifiedCount, err := s.cfg.Auth.VerifyAuditChain(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	entries, err := s.cfg.Auth.ListAudit(r.Context(), 100)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to read audit log")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"chain_verified": true,
+		"verified_count": verifiedCount,
+		"entries":        entries,
+	})
+}
+
+type usageCgroupReport struct {
+	CPUUsageUSec       uint64 `json:"cpu_usage_usec"`
+	CPUNrThrottled     uint64 `json:"cpu_nr_throttled"`
+	MemoryCurrentBytes uint64 `json:"memory_current_bytes"`
+	MemoryPeakBytes    uint64 `json:"memory_peak_bytes"`
+	OOMKillCount       uint64 `json:"oom_kill_count"`
+	IOReadBytes        uint64 `json:"io_read_bytes"`
+	IOWriteBytes       uint64 `json:"io_write_bytes"`
+	PIDsCurrent        uint64 `json:"pids_current"`
+}
+
+type usageAccountReport struct {
+	User                  string             `json:"user"`
+	Owner                 string             `json:"owner"`
+	Domain                string             `json:"domain"`
+	Plan                  string             `json:"plan"`
+	Project               uint32             `json:"project"`
+	DiskUsedBytes         uint64             `json:"disk_used_bytes"`
+	DiskLimitMiB          uint64             `json:"disk_limit_mib"`
+	DBUsedBytes           uint64             `json:"db_used_bytes"`
+	DBLimitMiB            uint64             `json:"db_limit_mib"`
+	DBExceeded            bool               `json:"db_exceeded"`
+	InodesUsed            uint64             `json:"inodes_used"`
+	InodesLimit           uint64             `json:"inodes_limit"`
+	QuotaPercent          uint8              `json:"quota_percent"`
+	Warning80             bool               `json:"warning_80"`
+	Warning95             bool               `json:"warning_95"`
+	Exceeded100           bool               `json:"exceeded_100"`
+	MonthlyBandwidthBytes uint64             `json:"monthly_bandwidth_bytes"`
+	Cgroup                *usageCgroupReport `json:"cgroup,omitempty"`
+	ContainerCount        uint32             `json:"container_count"`
+	ContainerStorageBytes uint64             `json:"container_storage_bytes"`
+}
+
+func (s *Server) handleMonitoring(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	filter := scopeFilterForSession(sess)
+	accts, err := s.cfg.Auth.ListManagedAccounts(r.Context(), sess.Role, filter)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to list managed accounts")
+		return
+	}
+	allowed := make(map[string]panelauth.ManagedAccount, len(accts))
+	for _, a := range accts {
+		allowed[a.Account] = a
+	}
+
+	var usageRows []usageAccountReport
+	liveTelemetry := false
+	if s.cfg.ReadUsage != nil {
+		if raw, uerr := s.cfg.ReadUsage(r.Context()); uerr == nil && len(raw) > 0 {
+			var parsed []usageAccountReport
+			if json.Unmarshal(raw, &parsed) == nil {
+				liveTelemetry = true
+				for _, u := range parsed {
+					if acct, ok := allowed[u.User]; ok && canManageAccount(sess, acct) {
+						usageRows = append(usageRows, u)
+					}
+				}
+			}
+		}
+	}
+	if !liveTelemetry {
+		usageRows = make([]usageAccountReport, 0, len(accts))
+		for _, a := range accts {
+			usageRows = append(usageRows, usageAccountReport{
+				User: a.Account, Owner: a.Owner, Domain: a.Domain, Plan: a.Plan,
+			})
+		}
+	}
+	if usageRows == nil {
+		usageRows = []usageAccountReport{}
+	}
+
+	policies, _ := s.cfg.Auth.ListMailPolicies(r.Context(), sess.Role, filter)
+	events, _ := s.cfg.Auth.ListMailEvents(r.Context(), sess.Role, filter, "", "", "", "", "", 100)
+	heldAccounts := 0
+	for _, p := range policies {
+		if p.OutboundHold {
+			heldAccounts++
+		}
+	}
+	quarantined, badDelivery := 0, 0
+	for _, ev := range events {
+		if ev.Status == "quarantined" || ev.Status == "held" {
+			quarantined++
+		} else if ev.Status == "deferred" || ev.Status == "bounced" || ev.Status == "rejected" {
+			badDelivery++
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"live_telemetry": liveTelemetry,
+		"accounts_count": len(accts),
+		"usage":          usageRows,
+		"mail_health": map[string]int{
+			"held_accounts":    heldAccounts,
+			"quarantined_mail": quarantined,
+			"delivery_issues":  badDelivery,
+		},
+	})
+}

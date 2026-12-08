@@ -1,0 +1,24 @@
+[Unit]
+Description=AdiosPanel Unprivileged Web API & UI
+Requires=adios-panel.socket adios-agent.socket
+After=adios-panel.socket adios-system.slice
+
+[Service]
+User=adios-panel
+Group=adios-panel
+ExecStart=/usr/local/bin/adios-panel serve -systemd-socket -state /var/lib/adios-panel -agent-socket /run/adios-agent.sock -identity-dir /var/lib/adios-account-id
+Restart=on-failure
+RestartSec=2s
+Slice=adios-system.slice
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/adios-panel /var/lib/adios-account-id
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

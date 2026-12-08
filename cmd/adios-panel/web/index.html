@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AdiosPanel</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <strong>AdiosPanel</strong>
+      <span id="roleBadge" class="badge hidden"></span>
+    </div>
+    <div class="controls hidden" id="navControls">
+      <input id="globalSearch" type="search" placeholder="Search: Email Diagnose, MailScanner, Outgoing Spam, Zone Editor, WHMCS..." aria-label="Search panel features">
+      <button id="themeToggle" type="button" class="secondary">Theme</button>
+      <button id="logoutBtn" type="button" class="secondary">Sign out</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="loginView" class="card narrow">
+      <h1>Panel Sign In</h1>
+      <form id="loginForm">
+        <label>Username <input name="username" required autocomplete="username"></label>
+        <label>Password <input name="password" type="password" required autocomplete="current-password"></label>
+        <label>2FA TOTP Code (if enabled) <input name="totp_code" inputmode="numeric" maxlength="6" placeholder="123456"></label>
+        <button type="submit">Sign In</button>
+      </form>
+      <p id="loginMsg" class="msg"></p>
+    </section>
+
+    <section id="appView" class="hidden">
+      <nav class="tabs" role="tablist">
+        <button type="button" class="tab active" data-tab="accounts">Accounts</button>
+        <button type="button" class="tab" data-tab="domains">Domains &amp; SSL</button>
+        <button type="button" class="tab" data-tab="dns">DNS Zone Editor</button>
+        <button type="button" class="tab" data-tab="email">Email Hub</button>
+        <button type="button" class="tab" data-tab="services">Services &amp; Containers</button>
+        <button type="button" class="tab" data-tab="monitoring">Monitoring</button>
+        <button type="button" class="tab" data-tab="migrate">cPanel / DA Migration &amp; WHMCS</button>
+        <button type="button" class="tab" data-tab="security">Security &amp; Audit</button>
+      </nav>
+
+      <div id="statusBar" class="msg"></div>
+
+      <section id="tab-accounts" class="panel card">
+        <h2>Hosting Accounts</h2>
+        <div id="accountsTable">Loading...</div>
+        <form id="createAcctForm" class="grid">
+          <h3>Provision Account</h3>
+          <input name="account" placeholder="Account username" required>
+          <input name="domain" placeholder="Primary domain" required>
+          <input name="plan" value="starter" placeholder="Plan" required>
+          <input name="php_version" value="8.4" placeholder="PHP (e.g. 8.4)">
+          <input name="password" type="password" placeholder="Initial password" required>
+          <button type="submit">Create Account</button>
+        </form>
+        <form id="acctActionForm" class="grid">
+          <h3>Manage Account Lifecycle</h3>
+          <input name="account" placeholder="Account username" required>
+          <select name="action">
+            <option value="suspend">Suspend Account</option>
+            <option value="resume">Resume Account</option>
+            <option value="change-plan">Change Hosting Plan</option>
+            <option value="set-password">Set Account Password</option>
+            <option value="terminate">Terminate Account</option>
+          </select>
+          <input name="plan" placeholder="New plan (for change-plan)">
+          <input name="reason" placeholder="Reason (optional, for suspend)">
+          <input name="password" type="password" placeholder="New password (for set-password)">
+          <label class="row">
+            <input type="checkbox" name="keep_dns">
+            Preserve DNS zone on terminate
+          </label>
+          <button type="submit" class="secondary">Apply Account Action</button>
+        </form>
+      </section>
+
+      <section id="tab-domains" class="panel card hidden">
+        <h2>Domains, Addon Domains, Subdomains &amp; MultiPHP</h2>
+        <form id="addDomainForm" class="grid">
+          <input name="account" placeholder="Account" required>
+          <input name="domain" placeholder="shop.example.test" required>
+          <select name="kind">
+            <option value="addon">Addon Domain</option>
+            <option value="subdomain">Subdomain</option>
+            <option value="alias">Domain Pointer / Alias</option>
+            <option value="redirect">Redirect</option>
+          </select>
+          <input name="docroot_rel" value="public_html" placeholder="Relative document root">
+          <input name="php_version" value="8.4" placeholder="PHP version">
+          <button type="submit">Add Domain</button>
+        </form>
+        <form id="tlsDomainForm" class="grid">
+          <h3>Install SSL / TLS Certificate &amp; HTTPS Redirect</h3>
+          <input name="account" placeholder="Account" required>
+          <input name="domain" placeholder="Domain" required>
+          <textarea name="cert_pem" rows="4" placeholder="-----BEGIN CERTIFICATE----- PEM chain" required></textarea>
+          <textarea name="key_pem" rows="3" placeholder="-----BEGIN PRIVATE KEY----- PEM private key (never stored in SQLite)" required></textarea>
+          <label class="row">
+            <input type="checkbox" name="force_https" checked>
+            Enforce HTTPS redirect (preserving ACME HTTP-01 challenge path)
+          </label>
+          <button type="submit">Install SSL Certificate</button>
+        </form>
+        <form id="removeDomainForm" class="grid">
+          <h3>Remove Addon / Subdomain / Alias</h3>
+          <input name="account" placeholder="Account" required>
+          <input name="domain" placeholder="Domain to remove" required>
+          <button type="submit" class="secondary">Remove Domain</button>
+        </form>
+      </section>
+
+      <section id="tab-dns" class="panel card hidden">
+        <h2>DNS Zone Editor</h2>
+        <form id="dnsForm" class="grid">
+          <input name="account" placeholder="Account" required>
+          <input name="domain" placeholder="Zone domain" required>
+          <input name="new_ipv4" placeholder="Optional IPv4 rewrite (e.g. 203.0.113.50)">
+          <textarea name="zone_text" rows="6" placeholder="Paste BIND / cPanel / DirectAdmin zone records"></textarea>
+          <button type="submit">Apply Zone</button>
+        </form>
+      </section>
+
+      <section id="tab-email" class="panel card hidden">
+        <div class="hub-head">
+          <div>
+            <h2>Central Email Management &amp; Auto-Diagnose</h2>
+            <p class="msg">Built-in MailScanner frontend, deliverability auto-diagnose, quarantine, queue &amp; outgoing spam guard.</p>
+          </div>
+          <button id="refreshEmailBtn" type="button" class="secondary">Refresh Email Hub</button>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card kpi-good">
+            <div class="kpi-label">Delivered</div>
+            <div id="kpiDelivered" class="kpi-val">0</div>
+          </div>
+          <div class="kpi-card kpi-warn">
+            <div class="kpi-label">Quarantined</div>
+            <div id="kpiQuarantined" class="kpi-val">0</div>
+          </div>
+          <div class="kpi-card kpi-bad">
+            <div class="kpi-label">Held Outbound</div>
+            <div id="kpiHeld" class="kpi-val">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Deferred / Bounced</div>
+            <div id="kpiBad" class="kpi-val">0</div>
+          </div>
+        </div>
+
+        <nav class="subtabs" role="tablist">
+          <button type="button" class="subtab active" data-email-view="diagnose">Auto-Diagnose &amp; Fix</button>
+          <button type="button" class="subtab" data-email-view="scanner">MailScanner: Logs &amp; Queue</button>
+          <button type="button" class="subtab" data-email-view="outgoing">Outgoing Spam Check</button>
+          <button type="button" class="subtab" data-email-view="policy">Mailboxes &amp; Spam Slider</button>
+          <button type="button" class="subtab" data-email-view="reports">DMARC &amp; TLS-RPT Reports</button>
+        </nav>
+
+        <div id="email-view-diagnose" class="email-subview">
+          <div class="chip-row" id="diagScenarioChips">
+            <button type="button" class="chip active" data-scenario="all">Full Auto-Diagnose</button>
+            <button type="button" class="chip" data-scenario="spam">Mail Goes to Spam</button>
+            <button type="button" class="chip" data-scenario="cant-send">Can't Send</button>
+            <button type="button" class="chip" data-scenario="cant-receive">Can't Receive</button>
+            <button type="button" class="chip" data-scenario="login">App Can't Log In</button>
+            <button type="button" class="chip" data-scenario="quota">Mailbox Full</button>
+          </div>
+          <form id="diagForm" class="grid">
+            <input name="account" id="diagAccount" placeholder="Account" required>
+            <input name="domain" id="diagDomain" placeholder="Domain (e.g. alice.example.test)" required>
+            <input name="server_hostname" placeholder="Server Hostname (optional, e.g. srv1.example.net)">
+            <input name="server_ipv4" placeholder="Server IPv4 (optional, e.g. 203.0.113.25)">
+            <input type="hidden" name="scenario" id="diagScenario" value="all">
+            <details class="adv-box">
+              <summary>Advanced Zone / PTR / DKIM Inputs (optional)</summary>
+              <div class="grid">
+                <input name="ptr_hostname" placeholder="Observed PTR Reverse DNS">
+                <input name="dkim_public_txt" placeholder="DKIM TXT Value (v=DKIM1; k=rsa; p=...)">
+                <textarea name="zone_text" rows="4" placeholder="Current BIND zone snippet (leave empty to inspect empty/local zone)"></textarea>
+              </div>
+            </details>
+            <div class="row">
+              <button type="submit">Run Auto-Diagnose</button>
+              <button id="autoFixDnsBtn" type="button" class="secondary">One-Click Auto-Fix DNS</button>
+              <button id="ensureDkimBtn" type="button" class="secondary">Generate / Fetch DKIM Key</button>
+            </div>
+          </form>
+          <div id="diagResultBox" class="hidden">
+            <div class="diag-banner">
+              <div id="diagScoreRing" class="score-ring score-good">0</div>
+              <div>
+                <h3 id="diagHeadline">Ready to diagnose</h3>
+                <p id="diagSummary" class="msg"></p>
+              </div>
+            </div>
+            <div id="diagChecksList" class="card-stack"></div>
+            <details class="adv-box">
+              <summary>Preview Generated Auto-Fix BIND DNS Zone</summary>
+              <pre id="diagFixedZoneOut" class="mono"></pre>
+            </details>
+          </div>
+        </div>
+
+        <div id="email-view-scanner" class="email-subview hidden">
+          <div class="filter-bar">
+            <input id="mailSearchInput" type="search" placeholder="Filter sender, recipient, subject, PHP script...">
+            <select id="mailDirFilter">
+              <option value="">All Directions</option>
+              <option value="inbound">Inbound</option>
+              <option value="outbound">Outbound</option>
+            </select>
+            <select id="mailStatusFilter">
+              <option value="">All Statuses</option>
+              <option value="delivered">Delivered</option>
+              <option value="quarantined">Quarantined</option>
+              <option value="held">Held Outbound</option>
+              <option value="deferred">Deferred</option>
+              <option value="bounced">Bounced / Rejected</option>
+            </select>
+            <button id="filterMailBtn" type="button">Filter Log</button>
+            <button id="flushQueueBtn" type="button" class="secondary">Flush Postfix Queue</button>
+          </div>
+          <div id="mailEventsList" class="card-stack">No mail events logged yet.</div>
+        </div>
+
+        <div id="email-view-outgoing" class="email-subview hidden">
+          <form id="spamCheckForm" class="grid">
+            <h3>Pre-Send Outgoing Spam &amp; Alignment Check</h3>
+            <input name="account" id="spamAccount" placeholder="Account" required>
+            <input name="sender" id="spamSender" placeholder="From (e.g. info@alice.example.test)" required>
+            <input name="recipient" placeholder="To (e.g. customer@gmail.com)" required>
+            <input name="subject" placeholder="Subject line" required>
+            <select name="auth_mode">
+              <option value="sasl">Authenticated Mail App (SMTP / SASL)</option>
+              <option value="php-mail">Website Script (PHP mail / sendmail)</option>
+            </select>
+            <input name="source_script" placeholder="Optional originating PHP script path">
+            <textarea name="body" rows="4" placeholder="Paste message body to test links, spam score & alignment"></textarea>
+            <label class="row">
+              <input type="checkbox" name="record_event" checked>
+              Record check &amp; auto-hold if spam-risk is detected
+            </label>
+            <button type="submit">Check Outgoing Spam Score</button>
+          </form>
+          <div id="spamCheckResult" class="card-stack"></div>
+        </div>
+
+        <div id="email-view-policy" class="email-subview hidden">
+          <div class="split-grid">
+            <form id="mailPolicyForm" class="grid card">
+              <h3>Easy Spam Filter &amp; Outbound Policy</h3>
+              <input name="account" id="policyAccount" placeholder="Account" required>
+              <label>Rspamd Protection Level
+                <select name="spam_preset" id="spamPresetSelect">
+                  <option value="relaxed">Relaxed (Fewer false positives — 8.0 / 12.0)</option>
+                  <option value="balanced" selected>Balanced Recommended (5.0 / 7.5)</option>
+                  <option value="strict">Strict Protection (3.5 / 5.5)</option>
+                </select>
+              </label>
+              <label class="row">
+                <input type="checkbox" name="greylist" checked>
+                Enable temporary greylisting for unknown senders
+              </label>
+              <label>Hourly Outbound Email Limit
+                <input name="outbound_hourly_limit" type="number" min="1" max="5000" value="200">
+              </label>
+              <label class="row">
+                <input type="checkbox" name="outbound_hold">
+                Hold all outbound email for this account (Emergency / Compromised Sender Lock)
+              </label>
+              <details class="adv-box">
+                <summary>Advanced Rspamd Scores &amp; Sender Lists</summary>
+                <div class="grid">
+                  <input name="dkim_selector" value="default" placeholder="DKIM selector">
+                  <input name="allowlist_csv" placeholder="Allowlist emails/@domains (comma-separated)">
+                  <input name="blocklist_csv" placeholder="Blocklist emails/@domains (comma-separated)">
+                </div>
+              </details>
+              <button type="submit">Save Central Email Policy</button>
+            </form>
+
+            <div class="card">
+              <form id="createMailboxForm" class="grid">
+                <h3>Create Mailbox</h3>
+                <input name="account" id="mbAccount" placeholder="Account" required>
+                <input name="email" placeholder="user@domain.test" required>
+                <input name="password" type="password" placeholder="Mailbox password (hashed in RAM only)" required>
+                <input name="quota_mib" type="number" min="0" value="1024" placeholder="Quota MiB (0 = plan limit)">
+                <button type="submit">Create Mailbox</button>
+              </form>
+              <form id="createForwarderForm" class="grid">
+                <h3>Add Mail Forwarder / Catch-All</h3>
+                <input name="account" id="fwdAccount" placeholder="Account" required>
+                <input name="source" placeholder="sales@domain.test or @domain.test" required>
+                <input name="destinations_csv" placeholder="Destination emails (comma-separated)" required>
+                <button type="submit">Save Forwarder</button>
+              </form>
+            </div>
+          </div>
+          <div class="split-grid">
+            <div class="card">
+              <h3>Active Mailboxes</h3>
+              <div id="mailboxList" class="card-stack">None configured yet.</div>
+            </div>
+            <div class="card">
+              <h3>Forwarders &amp; Policies</h3>
+              <div id="forwarderList" class="card-stack">None configured yet.</div>
+            </div>
+          </div>
+        </div>
+
+        <div id="email-view-reports" class="email-subview hidden">
+          <div class="split-grid">
+            <form id="reportIngestForm" class="grid card">
+              <h3>DMARC / TLS-RPT Report Collector</h3>
+              <input name="account" id="rptAccount" placeholder="Account" required>
+              <select name="report_kind">
+                <option value="dmarc">DMARC Aggregate Feedback (XML)</option>
+                <option value="tls-rpt">SMTP TLS-RPT Report (JSON)</option>
+              </select>
+              <textarea name="payload" rows="6" placeholder="Paste DMARC aggregate XML or TLS-RPT JSON report payload" required></textarea>
+              <button type="submit">Ingest Delivery Report</button>
+            </form>
+            <div class="card">
+              <h3>Collected DMARC &amp; TLS-RPT Summaries</h3>
+              <div id="domainReportsList" class="card-stack">No DMARC or TLS-RPT reports collected yet.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-services" class="panel card hidden">
+        <h2>Databases, Rootless Containers &amp; Host Tuning</h2>
+        <form id="dbProvForm" class="grid">
+          <h3>Provision Database</h3>
+          <input name="account" placeholder="Account" required>
+          <select name="engine">
+            <option value="mariadb">MariaDB</option>
+            <option value="postgresql">PostgreSQL</option>
+          </select>
+          <input name="db_name" placeholder="Database name (e.g. acct_app)" required>
+          <input name="db_user" placeholder="Database username (e.g. acct_app)" required>
+          <input name="host" value="localhost" placeholder="Allowed host (localhost or 127.0.0.1)" required>
+          <input name="secret" type="password" placeholder="Database password" required>
+          <button type="submit">Provision Database</button>
+        </form>
+        <form id="dbLockForm" class="grid">
+          <h3>Database Quota Write-Lock</h3>
+          <input name="account" placeholder="Account" required>
+          <label class="row">
+            <input type="checkbox" name="read_only" checked>
+            Enforce read-only quota write-lock (revoke INSERT/UPDATE/CREATE)
+          </label>
+          <button type="submit">Apply DB Quota Lock</button>
+        </form>
+        <form id="containerForm" class="grid">
+          <h3>Deploy Rootless Container (Podman + Tenant Slice)</h3>
+          <input name="account" placeholder="Account" required>
+          <input name="name" placeholder="Container name (e.g. app1)" required>
+          <input name="image" placeholder="Pinned OCI image (e.g. docker.io/library/nginx:alpine)" required>
+          <label>Memory Limit (MiB)
+            <input name="memory_max_mib" type="number" min="32" value="256" required>
+          </label>
+          <label>CPU Quota (%)
+            <input name="cpu_quota_percent" type="number" min="5" max="400" value="50" required>
+          </label>
+          <label>PIDs Limit
+            <input name="pids_limit" type="number" min="8" value="128" required>
+          </label>
+          <label>Overlay Storage Limit (MiB)
+            <input name="storage_mib" type="number" min="64" value="512" required>
+          </label>
+          <button type="submit">Deploy Rootless Container</button>
+        </form>
+        <form id="tuningForm" class="grid">
+          <h3>Host Hardware Auto-Tuning (Admin)</h3>
+          <label>CPU Cores
+            <input name="cpu_cores" type="number" min="1" value="4" required>
+          </label>
+          <label>Total RAM (MiB)
+            <input name="total_ram_mib" type="number" min="512" value="8192" required>
+          </label>
+          <label>Primary Disk Type
+            <select name="disk_kind">
+              <option value="nvme">NVMe</option>
+              <option value="ssd">SSD</option>
+              <option value="hdd">HDD</option>
+            </select>
+          </label>
+          <label>Active Accounts Estimate
+            <input name="active_accounts" type="number" min="1" value="20" required>
+          </label>
+          <label class="row">
+            <input type="checkbox" name="apply_databases" checked>
+            Apply MariaDB &amp; PostgreSQL tuning drop-ins
+          </label>
+          <label class="row">
+            <input type="checkbox" name="apply_sysctl" checked>
+            Apply kernel sysctl &amp; system slice MemoryMin drop-ins
+          </label>
+          <button type="submit">Apply Host Tuning</button>
+        </form>
+        <pre id="servicesOut" class="mono"></pre>
+      </section>
+
+      <section id="tab-monitoring" class="panel card hidden">
+        <div class="hub-head">
+          <div>
+            <h2>Account Resource, Quota, DB &amp; Container Monitoring</h2>
+            <p class="msg">Live cgroup v2 CPU/RAM/IO/PID telemetry, ext4 quotas, bandwidth, DB/container usage, and mail health.</p>
+          </div>
+          <button id="refreshMonBtn" type="button" class="secondary">Refresh Telemetry</button>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Accounts in Scope</div>
+            <div id="monAcctsCount" class="kpi-val">0</div>
+          </div>
+          <div class="kpi-card kpi-bad">
+            <div class="kpi-label">Held Outbound Mail</div>
+            <div id="monHeldCount" class="kpi-val">0</div>
+          </div>
+          <div class="kpi-card kpi-warn">
+            <div class="kpi-label">Quarantined Mail</div>
+            <div id="monQuarCount" class="kpi-val">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Delivery Issues</div>
+            <div id="monDelivCount" class="kpi-val">0</div>
+          </div>
+        </div>
+        <div id="monUsageList" class="card-stack">Loading resource metrics...</div>
+      </section>
+
+      <section id="tab-migrate" class="panel card hidden">
+        <h2>Pre-Migration Snapshot &amp; WHMCS Auto-Connect</h2>
+        <form id="snapshotForm" class="grid">
+          <input name="snapshot_id" placeholder="Snapshot ID (e.g. pre-mig-001)" required>
+          <input name="account" placeholder="Account (blank = full system snapshot)">
+          <input name="reason" value="pre-migration safety backup" required>
+          <button type="submit">Create Pre-Migration Snapshot</button>
+        </form>
+        <form id="whmcsForm" class="grid">
+          <h3>Connect WHMCS Official API</h3>
+          <input name="endpoint" type="url" placeholder="https://billing.example.com/includes/api.php" required>
+          <input name="identifier" placeholder="WHMCS API Identifier" required>
+          <input name="secret" type="password" placeholder="WHMCS API Secret" required>
+          <input name="hostname" placeholder="AdiosPanel Hostname" required>
+          <input name="ip_address" placeholder="AdiosPanel IP" required>
+          <select name="protocol">
+            <option value="whm">WHM (Port 2087)</option>
+            <option value="directadmin">DirectAdmin (Port 2222)</option>
+          </select>
+          <input name="access_hash" type="password" placeholder="Issued Billing Token" required>
+          <button type="submit">Sync WHMCS Server</button>
+        </form>
+      </section>
+
+      <section id="tab-security" class="panel card hidden">
+        <h2>2FA Enrollment &amp; Tamper-Evident Audit Chain</h2>
+        <div class="row">
+          <button id="setupTotpBtn" type="button">Generate TOTP 2FA Secret</button>
+          <span id="totpUriOut" class="mono"></span>
+        </div>
+        <form id="enableTotpForm" class="row">
+          <input name="code" maxlength="6" placeholder="6-digit verification code" required>
+          <button type="submit">Verify &amp; Enable 2FA</button>
+        </form>
+        <div class="row">
+          <button id="verifyAuditBtn" type="button" class="secondary">Verify SHA-256 Audit Chain</button>
+        </div>
+        <pre id="auditOut" class="mono"></pre>
+        <form id="sshForm" class="grid">
+          <h3>SSH / SFTP Shell &amp; Key Access</h3>
+          <input name="account" placeholder="Account" required>
+          <select name="shell">
+            <option value="sftp">SFTP Only (Recommended)</option>
+            <option value="none">Disabled</option>
+            <option value="jailed">Jailed SSH Shell</option>
+          </select>
+          <textarea name="ssh_keys" rows="3" placeholder="Authorized SSH public keys (one per line)"></textarea>
+          <label class="row">
+            <input type="checkbox" name="keys_only" checked>
+            Require SSH public key authentication (disable password login)
+          </label>
+          <button type="submit">Apply SSH Policy</button>
+        </form>
+        <form id="cronForm" class="grid">
+          <h3>Account Cron Job (Sandboxed Timer)</h3>
+          <input name="account" placeholder="Account" required>
+          <input name="name" placeholder="Job name (e.g. wp-cron)" required>
+          <input name="schedule" value="OnCalendar=*:0/15" placeholder="Systemd OnCalendar schedule" required>
+          <input name="command" placeholder="Command path (e.g. /usr/local/bin/php)" required>
+          <button type="submit" class="secondary">Save Cron Job</button>
+        </form>
+        <form id="firewallForm" class="grid">
+          <h3>Host Firewall (nftables &amp; Port-25 Isolation — Admin)</h3>
+          <label>SSH Port <input name="ssh_port" type="number" min="1" max="65535" value="22"></label>
+          <label>User Panel Port <input name="user_panel_port" type="number" min="1" max="65535" value="2083"></label>
+          <label>Admin Panel Port <input name="admin_panel_port" type="number" min="1" max="65535" value="2087"></label>
+          <label>Webmail Port <input name="webmail_port" type="number" min="1" max="65535" value="2096"></label>
+          <input name="admin_allow_cidrs" placeholder="Admin Allow CIDRs (comma-separated, optional)">
+          <label class="row">
+            <input type="checkbox" name="restrict_outbound_smtp" checked>
+            Block non-Postfix outbound SMTP port 25 traffic per tenant UID
+          </label>
+          <button type="submit">Apply Firewall Ruleset</button>
+        </form>
+      </section>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
