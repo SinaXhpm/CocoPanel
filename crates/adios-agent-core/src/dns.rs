@@ -117,16 +117,20 @@ fn strip_zone_comments(line: &str) -> String {
     out
 }
 
-fn join_logical_zone_lines(text: &str) -> Result<Vec<String>> {
+fn join_logical_zone_lines(text: &str) -> Result<Vec<(bool, String)>> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut paren_depth: usize = 0;
+    let mut indented = false;
 
     for raw in text.lines() {
         let cleaned = strip_zone_comments(raw);
         let trimmed = cleaned.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if current.is_empty() {
+            indented = raw.starts_with(char::is_whitespace);
         }
         let mut in_quotes = false;
         let mut escaped = false;
@@ -163,7 +167,7 @@ fn join_logical_zone_lines(text: &str) -> Result<Vec<String>> {
         if paren_depth == 0 {
             let normalized = current.split_whitespace().collect::<Vec<_>>().join(" ");
             if !normalized.is_empty() {
-                out.push(normalized);
+                out.push((indented, normalized));
             }
             current.clear();
         } else {
@@ -237,7 +241,7 @@ pub fn parse_bind_zone(zone_domain: &str, zone_text: &str) -> Result<DnsZone> {
     let mut last_owner = format!("{origin}.");
     let mut records = Vec::new();
 
-    for line in join_logical_zone_lines(zone_text)? {
+    for (indented, line) in join_logical_zone_lines(zone_text)? {
         if line.starts_with("$TTL") {
             let val = line.split_whitespace().nth(1).ok_or("$TTL missing value")?;
             default_ttl = parse_ttl_secs(val)?;
@@ -258,9 +262,11 @@ pub fn parse_bind_zone(zone_domain: &str, zone_text: &str) -> Result<DnsZone> {
             continue;
         }
         let mut idx = 0;
-        let owner = if DnsRecordKind::parse(&tokens[0]).is_ok()
-            || tokens[0].eq_ignore_ascii_case("IN")
-            || tokens[0].parse::<u32>().is_ok()
+        let owner = if indented
+            && (DnsRecordKind::parse(&tokens[0]).is_ok()
+                || tokens[0].eq_ignore_ascii_case("IN")
+                || (tokens[0].starts_with(|c: char| c.is_ascii_digit())
+                    && parse_ttl_secs(&tokens[0]).is_ok()))
         {
             last_owner.clone()
         } else {
@@ -401,6 +407,14 @@ pub fn rewrite_zone_for_migration(
     zone: &DnsZone,
     plan: &IpRewritePlan,
 ) -> Result<DnsMigrationReport> {
+    apply_zone_plan(zone, plan, true)
+}
+
+pub(crate) fn apply_zone_plan(
+    zone: &DnsZone,
+    plan: &IpRewritePlan,
+    rewrite_existing_addresses: bool,
+) -> Result<DnsMigrationReport> {
     let mut next = zone.clone();
     let mut rewritten_ips = 0usize;
     let mut added_service_records = 0usize;
@@ -429,6 +443,9 @@ pub fn rewrite_zone_for_migration(
             if rec.kind != DnsRecordKind::Soa {
                 rec.ttl = cut_ttl;
             }
+        }
+        if !rewrite_existing_addresses {
+            continue;
         }
         if rec.kind == DnsRecordKind::A {
             if let Some(new_v4) = plan.new_ipv4.as_deref() {
@@ -624,6 +641,22 @@ pub fn render_bind_zone(zone: &DnsZone) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_ns_owner_from_inherited_record_type() {
+        let zone = parse_bind_zone(
+            "example.test",
+            "ns IN A 192.0.2.53\n  1h IN AAAA 2001:db8::53\n  NS ns\n",
+        )
+        .unwrap();
+        assert!(zone
+            .records
+            .iter()
+            .all(|record| record.name == "ns.example.test."));
+        assert_eq!(zone.records[0].kind, DnsRecordKind::A);
+        assert_eq!(zone.records[1].ttl, 3600);
+        assert_eq!(zone.records[2].value, "ns.example.test.");
+    }
 
     #[test]
     fn parses_cpanel_zone_rewrites_ips_merges_spf_and_adds_subdomains() {

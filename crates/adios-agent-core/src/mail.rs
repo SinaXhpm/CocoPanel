@@ -1,6 +1,6 @@
 use crate::dns::{
-    parse_bind_zone, render_bind_zone, rewrite_zone_for_migration, DnsRecord, DnsRecordKind,
-    DnsZone, IpRewritePlan,
+    apply_zone_plan, parse_bind_zone, render_bind_zone, DnsRecord, DnsRecordKind, DnsZone,
+    IpRewritePlan,
 };
 use crate::policy::PlanPolicy;
 use crate::validate::{normalize_domain, validate_account_name, validate_password_hash};
@@ -589,11 +589,11 @@ pub fn build_deliverability_autofix_zone(
         new_ipv4: input.server_ipv4.clone(),
         old_ipv6: Vec::new(),
         new_ipv6: input.server_ipv6.clone(),
-        cutover_ttl: Some(base_zone.default_ttl),
+        cutover_ttl: None,
         ensure_service_subdomains: input.server_ipv4.is_some() || input.server_ipv6.is_some(),
         include_legacy_panel_subdomains: false,
     };
-    let mut migrated = rewrite_zone_for_migration(&base_zone, &plan)?;
+    let mut migrated = apply_zone_plan(&base_zone, &plan, false)?;
     let mut fixes = Vec::new();
     if migrated.merged_spf {
         fixes.push("Updated/merged single SPF record with server IP".to_string());

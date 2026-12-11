@@ -36,7 +36,7 @@ def main():
     files = []
     for name in ("web_plan.py", "test_web_plan.py", "web_smoke.py", "quota_smoke.py", "quota_agent_live.py",
                  "agent_live.py", "agent_systemd_live.py", "package_change_live.py", "billing_live.py",
-                 "management_systemd_live.py", "mail_live.py", "run-guest.sh"):
+                 "management_systemd_live.py", "mail_live.py", "mail_dns_live.py", "run-guest.sh"):
         files.append({
             "path": "/opt/web-lab/" + name,
             "encoding": "b64",

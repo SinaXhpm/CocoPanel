@@ -7,8 +7,9 @@ runuser -u nobody -- python3 -m unittest discover -v -s .
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=2 update
 if [[ -f mail-maps.json ]]; then
-    apt-get install -y --no-install-recommends postfix dovecot-imapd openssl
+    apt-get install -y --no-install-recommends postfix dovecot-imapd openssl pdns-server pdns-backend-bind unbound bind9-dnsutils
     python3 mail_live.py mail-maps.json
+    runuser -u unbound -- python3 mail_dns_live.py mail-maps.json
 fi
 if (( $# )); then
     mkdir -p /run/adios-agent-media
