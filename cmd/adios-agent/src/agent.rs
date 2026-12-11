@@ -1,7 +1,7 @@
 use crate::cli::{parse_args, CliMode};
 use crate::exec::{probe_nss, run_timeout};
 use crate::fs_ops::{
-    ensure_owned_log_file, ensure_run_base, load_etc_file, load_root_file, prepare_account_storage,
+    ensure_owned_dir, ensure_run_base, load_etc_file, load_root_file, prepare_account_storage,
     read_optional_regular_bounded, remove_account_storage, remove_domain_tls_dir,
     remove_web_access_state, verify_ext4_prjquota, write_authorized_keys_body,
     write_web_access_state,
@@ -123,18 +123,23 @@ fn verify_nss_identity(
     Ok(false)
 }
 
-fn lookup_group_gid(group_name: &str) -> Result<Option<u32>> {
-    let group = load_etc_file(Path::new("/etc/group"), 4 << 20)?;
-    let text = std::str::from_utf8(&group).map_err(|_| "group file is not valid UTF-8")?;
-    for line in text.lines() {
-        let mut cols = line.split(':');
-        if let (Some(name), Some(_), Some(gid_str)) = (cols.next(), cols.next(), cols.next()) {
-            if name == group_name {
-                return Ok(Some(gid_str.parse()?));
-            }
-        }
-    }
-    Ok(None)
+// The checkers open log, pid and temp paths. Run them with exactly the
+// tenant's credentials so all accesses and newly created files belong to it.
+fn test_tenant_config(deadline: Instant, uid: u32, program: &str, args: &[&str]) -> Result<()> {
+    let uid = uid.to_string();
+    let mut command = vec![
+        "--reuid",
+        &uid,
+        "--regid",
+        &uid,
+        "--clear-groups",
+        "--no-new-privs",
+        "--",
+        program,
+    ];
+    command.extend_from_slice(args);
+    run_timeout(deadline, "/usr/bin/setpriv", &command, None)?;
+    Ok(())
 }
 
 fn set_project_quota(
@@ -256,8 +261,10 @@ fn apply_configs_tx(
     tls_material: Option<(&str, &str, &str)>,
     removed_cron: &[CronUnitPaths],
 ) -> Result<()> {
-    let gid = lookup_group_gid(&policy.customer_nginx_group)?;
-    ensure_run_base(&policy.run_base, &policy.customer_nginx_group, gid)?;
+    ensure_run_base(&policy.run_base)?;
+    if policy.manage_services {
+        ensure_owned_dir(Path::new(&cfg.paths.run_dir), rec.uid, rec.uid, 0o710)?;
+    }
 
     let mut tx = ConfigTransaction::default();
     let result = (|| -> Result<()> {
@@ -282,14 +289,13 @@ fn apply_configs_tx(
         for pool in &cfg.php_pools {
             tx.write_atomic(&pool.paths.conf_path, pool.pool_conf.as_bytes(), 0o644)?;
             if policy.manage_services {
-                ensure_owned_log_file(
-                    &Path::new(&cfg.paths.logs_dir)
-                        .join(format!("php{}-fpm-error.log", pool.paths.tag)),
-                    rec.uid,
-                    rec.uid,
-                )?;
                 let bin = format!("/usr/sbin/php-fpm{}", pool.paths.version);
-                run_timeout(deadline, &bin, &["-t", "-y", &pool.paths.conf_path], None)?;
+                test_tenant_config(
+                    deadline,
+                    rec.uid,
+                    &bin,
+                    &["-t", "-y", &pool.paths.conf_path],
+                )?;
             }
             tx.write_atomic(
                 &pool.paths.service_path,
@@ -304,22 +310,17 @@ fn apply_configs_tx(
             0o644,
         )?;
         if policy.manage_services {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o711)
-                .create(&cfg.paths.run_dir)?;
-            for log_name in ["nginx-error.log", "nginx-access.log"] {
-                ensure_owned_log_file(
-                    &Path::new(&cfg.paths.logs_dir).join(log_name),
-                    rec.uid,
-                    rec.uid,
-                )?;
-            }
-            run_timeout(
+            test_tenant_config(
                 deadline,
+                rec.uid,
                 "/usr/sbin/nginx",
-                &["-t", "-c", &cfg.paths.account_nginx_conf_path],
-                None,
+                &[
+                    "-e",
+                    "stderr",
+                    "-t",
+                    "-c",
+                    &cfg.paths.account_nginx_conf_path,
+                ],
             )?;
         }
         tx.write_atomic(
@@ -802,7 +803,15 @@ fn execute_mail_queue_action(
                 "dkim_public_txt": pub_txt
             })));
         }
-        MailControlAction::TrainHam | MailControlAction::TrainSpam => {}
+        MailControlAction::TrainHam | MailControlAction::TrainSpam => {
+            crate::training::train(
+                deadline,
+                queue_id.ok_or("queue ID required for training")?,
+                domain.ok_or("domain required for training")?,
+                mail_action == MailControlAction::TrainSpam,
+            )?;
+            return Ok(Some(serde_json::json!({"trained": true})));
+        }
     }
     Ok(None)
 }
@@ -2013,8 +2022,19 @@ pub fn run() -> Result<RunOutput> {
         let snapshot = load_snapshot(&db)?;
         let planned = plan_mutation(&policy, &snapshot, &req)?;
         if planned.is_idempotent_noop {
-            let json =
-                serde_json::to_string(&AgentResponse::ok(Some(planned.next_record.summary())))?;
+            let account = Some(planned.next_record.summary());
+            let response = if matches!(
+                req,
+                AgentRequest::MailQueueAction {
+                    mail_action: MailControlAction::TrainHam | MailControlAction::TrainSpam,
+                    ..
+                }
+            ) {
+                AgentResponse::ok_with_details(account, serde_json::json!({"trained":true}))
+            } else {
+                AgentResponse::ok(account)
+            };
+            let json = serde_json::to_string(&response)?;
             return Ok(RunOutput { exit_code: 0, json });
         }
         record_planned(&mut db, policy.panel_uid, &planned)?;

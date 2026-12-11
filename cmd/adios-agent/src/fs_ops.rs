@@ -118,7 +118,7 @@ pub fn verify_ext4_prjquota(
     Ok(dev)
 }
 
-fn ensure_owned_dir(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
+pub fn ensure_owned_dir(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
     match DirBuilder::new().mode(mode).create(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -283,35 +283,8 @@ pub fn read_optional_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<
     Ok(data)
 }
 
-/// Ensures log files used by per-account nginx and PHP-FPM are pre-created with tenant
-/// ownership before running `nginx -t` or `php-fpm -t` as root.
-pub fn ensure_owned_log_file(path: &Path, uid: u32, gid: u32) -> Result<()> {
-    let f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .mode(0o640)
-        .open(path)?;
-    let meta = f.metadata()?;
-    if !meta.is_file() || (meta.uid() != 0 && meta.uid() != uid) {
-        return Err("log file has unexpected type or owner".into());
-    }
-    fchown(
-        f.as_raw_fd(),
-        Some(Uid::from_raw(uid)),
-        Some(Gid::from_raw(gid)),
-    )?;
-    f.set_permissions(Permissions::from_mode(0o640))?;
-    Ok(())
-}
-
-/// Ensures `/run/adios-accounts` restricts traversal to root and `customer_nginx_group` (`www-data`)
-/// while pre-creating `<run_dir>` for non-systemd tests or systemd RuntimeDirectory.
-pub fn ensure_run_base(
-    run_base: &str,
-    customer_nginx_group: &str,
-    group_lookup: Option<u32>,
-) -> Result<()> {
+/// Give tenants search access to the parent. Each child directory controls access independently.
+pub fn ensure_run_base(run_base: &str) -> Result<()> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o750)
@@ -324,16 +297,7 @@ pub fn ensure_run_base(
     if meta.uid() != 0 {
         return Err("RunBase must be owned by root".into());
     }
-    if let Some(gid) = group_lookup {
-        fchown(
-            dir.as_raw_fd(),
-            Some(Uid::from_raw(0)),
-            Some(Gid::from_raw(gid)),
-        )?;
-        dir.set_permissions(Permissions::from_mode(0o750))?;
-    } else if !customer_nginx_group.is_empty() {
-        dir.set_permissions(Permissions::from_mode(0o755))?;
-    }
+    dir.set_permissions(Permissions::from_mode(0o711))?;
     Ok(())
 }
 

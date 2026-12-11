@@ -1,6 +1,6 @@
 [Unit]
 Description=AdiosPanel Independent Management Nginx Listener (Ports 2083/2087)
-After=network-online.target adios-panel.socket
+After=network-online.target adios-panel.socket adios-billing@whm.socket adios-billing@directadmin.socket
 Wants=network-online.target
 
 [Service]
@@ -14,6 +14,7 @@ Restart=on-failure
 RestartSec=2s
 Slice=adios-system.slice
 PrivateTmp=yes
+StateDirectory=adios-management-nginx
 
 [Install]
 WantedBy=multi-user.target

@@ -47,7 +47,7 @@ for svc in nginx apache2 httpd lsws postfix exim4 dovecot pdns mariadb postgresq
   fi
 done
 
-for port in 80 443 2083 2087 25 465 587 993 53 3306 5432; do
+for port in 80 443 2083 2087 2222 25 465 587 993 53 3306 5432; do
   if ss -H -ltn "sport = :${port}" 2>/dev/null | grep -q .; then
     echo "ERROR: Required port ${port}/tcp is already in use." >&2
     exit 1
@@ -101,7 +101,7 @@ fi
 echo "==> Installing base Debian packages..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=2 update
-base_pkgs=(nginx php8.4-fpm openssl quota e2fsprogs libsqlite3-0 nftables openssh-server cron ca-certificates curl)
+base_pkgs=(nginx php8.4-fpm openssl acl quota e2fsprogs libsqlite3-0 nftables openssh-server cron ca-certificates curl)
 if [[ "$ADIOS_PROFILE" == "full" ]]; then
   base_pkgs+=(mariadb-server postgresql pdns-server pdns-backend-sqlite3 postfix postfix-pcre dovecot-imapd dovecot-pop3d pure-ftpd unbound podman)
 fi
@@ -110,6 +110,7 @@ apt-get install -y --no-install-recommends "${base_pkgs[@]}"
 echo "==> Creating isolated panel & billing accounts..."
 id -u adios-panel >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin adios-panel
 id -u adios-billing >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin adios-billing
+id -u adios-management >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin adios-management
 panel_uid="$(id -u adios-panel)"
 
 echo "==> Building or installing binaries..."
@@ -125,11 +126,12 @@ done
 
 install -d -m 0755 /etc/adios /etc/adios/tls /etc/adios/nginx-accounts /etc/adios/php-fpm /etc/nginx/adios-sites.d /etc/postfix/adios /etc/powerdns/adios-zones /etc/rspamd/local.d
 install -d -m 0700 -o root -g root /var/lib/adios-agent /var/lib/adios-quota-agent
-install -d -m 0700 -o adios-panel -g adios-panel /var/lib/adios-panel /var/lib/adios-account-id /var/lib/adios-web-access
+install -d -m 0700 -o adios-panel -g adios-panel /var/lib/adios-panel /var/lib/adios-account-id
+install -d -m 0711 -o adios-panel -g adios-panel /var/lib/adios-web-access
 install -d -m 0700 -o adios-billing -g adios-billing /var/lib/adios-billing
 
 if [[ ! -f /var/lib/adios-account-id/identities.sqlite3 ]]; then
-  runuser -u adios-panel -- /usr/local/bin/adios-account-id -state /var/lib/adios-account-id init -uid-range 40000-49999 -project-range 100000-109999
+  runuser -u adios-panel -- /usr/local/bin/adios-account-id init -state /var/lib/adios-account-id -uid-range 40000-49999 -project-range 100000-109999
 fi
 
 if [[ ! -f /etc/adios/management-chain.pem ]]; then
@@ -137,8 +139,7 @@ if [[ ! -f /etc/adios/management-chain.pem ]]; then
     -subj "/CN=${fqdn}" \
     -keyout /etc/adios/management-key.pem \
     -out /etc/adios/management-chain.pem
-  chown root:adios-billing /etc/adios/management-key.pem
-  chmod 0640 /etc/adios/management-key.pem
+  chmod 0600 /etc/adios/management-key.pem
 fi
 
 if [[ ! -f /etc/adios/agent.json ]]; then
@@ -158,8 +159,11 @@ fi
 echo "==> Installing hardened systemd slices, sockets, and management proxy..."
 install -m 0644 deploy/systemd/*.slice deploy/systemd/*.socket deploy/systemd/*.service /etc/systemd/system/
 install -m 0644 deploy/nginx/adios-management.conf /etc/adios/management-nginx.conf
+install -m 0644 deploy/nginx/adios-customer-routes.conf /etc/nginx/conf.d/adios-customer-routes.conf
+nginx -t -c /etc/nginx/nginx.conf
+systemctl reload-or-restart nginx.service
 systemctl daemon-reload
-systemctl enable --now adios-system.slice adios.slice adios-agent.socket adios-quota.socket adios-panel.socket adios-panel.service adios-billing.service adios-management-nginx.service
+systemctl enable --now adios-agent.socket adios-quota.socket adios-panel.socket adios-billing@whm.socket adios-billing@directadmin.socket adios-management-nginx.service
 
 echo "==> Applying initial §13 hardware auto-tuning..."
 cores="$(nproc)"

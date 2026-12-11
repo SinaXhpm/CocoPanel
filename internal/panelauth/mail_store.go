@@ -345,6 +345,36 @@ func (s *Store) UpdateMailEventState(ctx context.Context, id int64, status, quar
 	return err
 }
 
+// ConfirmMailTraining records a learner acknowledgement without modifying delivery status.
+func (s *Store) ConfirmMailTraining(ctx context.Context, ev MailEventRecord, generation int64, label string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	updates := []struct {
+		query string
+		args  []any
+	}{
+		{"UPDATE managed_accounts SET generation=max(generation,?) WHERE account=? AND owner=?", []any{generation, ev.Account, ev.Owner}},
+		{"UPDATE mail_events SET quarantine_state=? WHERE id=? AND account=? AND owner=? AND queue_id=?", []any{label, ev.ID, ev.Account, ev.Owner, ev.QueueID}},
+	}
+	for _, u := range updates {
+		result, err := tx.ExecContext(ctx, u.query, u.args...)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return errors.New("training record changed")
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Store) ListMailEvents(ctx context.Context, role, filter, accountFilter, domainFilter, direction, status, search string, limit int) ([]MailEventRecord, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 100

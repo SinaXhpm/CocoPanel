@@ -21,7 +21,7 @@
   "PostgresTuningPath": "/etc/postgresql/17/main/conf.d/99-adios.conf",
   "SysctlTuningPath": "/etc/sysctl.d/99-adios-tuning.conf",
   "HostSliceDropinPath": "/etc/systemd/system/adios-system.slice.d/50-adios.conf",
-  "CustomerNginxUnit": "adios-customer-nginx.service",
+  "CustomerNginxUnit": "nginx.service",
   "CustomerNginxConf": "/etc/nginx/nginx.conf",
   "CustomerNginxGroup": "www-data",
   "CustomerHttpPort": 80,

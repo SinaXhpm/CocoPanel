@@ -3,8 +3,8 @@
 import http.client
 import json
 import os
+import pwd
 from pathlib import Path
-import socket
 import ssl
 import subprocess
 import sys
@@ -14,11 +14,11 @@ import time
 from quota_smoke import command
 
 
-def send_request(sock_path, req, uid=10003):
+def send_request(sock_path, req, panel):
     script = (
         "import socket, sys\n"
         "with socket.socket(socket.AF_UNIX) as s:\n"
-        "  s.settimeout(20)\n"
+        "  s.settimeout(45)\n"
         "  s.connect(sys.argv[1])\n"
         "  s.sendall(sys.argv[2].encode())\n"
         "  s.shutdown(socket.SHUT_WR)\n"
@@ -26,8 +26,8 @@ def send_request(sock_path, req, uid=10003):
     )
     proc = subprocess.Popen(
         [sys.executable, "-c", script, sock_path, json.dumps(req)],
-        user=uid,
-        group=uid,
+        user=panel.pw_uid,
+        group=panel.pw_gid,
         extra_groups=[],
         stdout=subprocess.PIPE,
         text=True,
@@ -63,6 +63,7 @@ def check(executable):
         return
 
     with tempfile.TemporaryDirectory(prefix="adios-systemd-live-", dir="/run") as temp:
+        panel = pwd.getpwnam("nobody")
         work = Path(temp)
         work.chmod(0o711)
         mount = work / "home"
@@ -83,6 +84,9 @@ def check(executable):
 
             customer_sites = work / "customer-sites"
             customer_sites.mkdir()
+            # Installation provisions these root-owned, tenant-readable config directories.
+            for directory in ("account-nginx", "php-fpm"):
+                (work / directory).mkdir(mode=0o755)
             customer_conf = work / "customer.conf"
             customer_conf.write_text(
                 f"user www-data;\n"
@@ -135,13 +139,13 @@ def check(executable):
 
             web_access = work / "web-access"
             web_access.mkdir(mode=0o711)
-            os.chown(web_access, 10003, 10003)
+            os.chown(web_access, panel.pw_uid, panel.pw_gid)
 
             policy = work / "agent.json"
             policy.write_text(
                 json.dumps(
                     {
-                        "PanelUID": 10003,
+                        "PanelUID": panel.pw_uid,
                         "VolumeUUID": volume,
                         "HomeBase": str(mount),
                         "RunBase": "/run/adios-accounts",
@@ -181,83 +185,93 @@ def check(executable):
             )
             policy.chmod(0o600)
             state = work / "state"
-            agent_args = [executable, "-policy", str(policy), "-state", str(state)]
+            sock_path = str(work / "agent.sock")
+            sock_unit = Path("/run/systemd/system/adios-lab-agent.socket")
+            service = sock_unit.with_name("adios-lab-agent@.service")
+            unit_files.extend([sock_unit, service])
+            sock_unit.write_text(f"[Socket]\nListenStream={sock_path}\nSocketUser={panel.pw_name}\nSocketMode=0600\nAccept=yes\n")
+            service.write_text(f"[Service]\nExecStart={executable} -policy {policy} -state {state}\n"
+                               "StandardInput=socket\nStandardOutput=socket\nStandardError=journal\nUMask=0077\n")
+            command("systemctl", "daemon-reload")
+            command("systemctl", "start", sock_unit.name)
 
-            with socket.socket(socket.AF_UNIX) as listener:
-                sock_path = str(work / "agent.sock")
-                listener.bind(sock_path)
-                os.chmod(sock_path, 0o666)
-                listener.listen(2)
-                listener.settimeout(30)
+            def submit(req):
+                peer = send_request(sock_path, req, panel)
+                out, _ = peer.communicate(timeout=50)
+                if peer.returncode != 0 or not json.loads(out).get("ok"):
+                    raise AssertionError(f"systemd agent call failed for {req['Action']}: {out}")
 
-                def submit(req):
-                    peer = send_request(sock_path, req)
-                    with listener.accept()[0] as conn:
-                        res = subprocess.run(agent_args, stdin=conn, stdout=conn, timeout=40)
-                    out, _ = peer.communicate(timeout=15)
-                    if res.returncode != 0 or peer.returncode != 0:
-                        raise AssertionError(f"systemd agent call failed for {req}: rc={res.returncode} out={out}")
-
-                for name, uid, proj, dom in (
-                    ("alice", 45000, 105000, "alice.example.test"),
-                    ("bob", 45001, 105001, "bob.example.test"),
-                ):
-                    submit(
-                        {
-                            "Action": "create-account",
-                            "Account": name,
-                            "Owner": "seller",
-                            "UID": uid,
-                            "Project": proj,
-                            "Domain": dom,
-                            "Plan": "starter",
-                            "PhpVersion": "8.4",
-                            "Generation": 1,
-                        }
-                    )
-                    created.add(name)
-
-                probe = (
-                    "<?php\n"
-                    "$status = file_get_contents('/proc/self/status');\n"
-                    "preg_match('/^Uid:\\s+(\\d+)/m', $status, $m);\n"
-                    "$bob_read = @file_get_contents('" + str(mount / "bob" / "public_html" / "secret.txt") + "');\n"
-                    "$procs = array_values(array_filter(@scandir('/proc') ?: [], 'ctype_digit'));\n"
-                    "echo json_encode(['uid' => (int)($m[1] ?? -1), 'bob_read' => $bob_read, 'proc_pids' => count($procs)]);\n"
+            for name, uid, proj, dom in (
+                ("alice", 45000, 105000, "alice.example.test"),
+                ("bob", 45001, 105001, "bob.example.test"),
+            ):
+                submit(
+                    {
+                        "Action": "create-account",
+                        "Account": name,
+                        "Owner": "seller",
+                        "UID": uid,
+                        "Project": proj,
+                        "Domain": dom,
+                        "Plan": "starter",
+                        "PhpVersion": "8.4",
+                        "Generation": 1,
+                    }
                 )
-                (mount / "alice" / "public_html" / "probe.php").write_text(probe)
-                os.chown(mount / "alice" / "public_html" / "probe.php", 45000, 45000)
-                (mount / "bob" / "public_html" / "secret.txt").write_text("bob-secret")
-                os.chown(mount / "bob" / "public_html" / "secret.txt", 45001, 45001)
-                (mount / "bob" / "public_html" / "ok.txt").write_text("bob-ok")
-                os.chown(mount / "bob" / "public_html" / "ok.txt", 45001, 45001)
+                created.add(name)
+                slice_name = f"adios-acct-{name}.slice"
+                cg = subprocess.check_output(
+                    ["systemctl", "show", "-p", "ControlGroup", "--value", slice_name], text=True
+                ).strip()
+                assert cg.endswith("/" + slice_name)
+                group_path = Path("/sys/fs/cgroup") / cg.lstrip("/")
+                assert int((group_path / "memory.max").read_text()) == 256 << 20
+                assert int((group_path / "memory.high").read_text()) == 192 << 20
+                assert int((group_path / "pids.max").read_text()) == 64
+                quota, period = map(int, (group_path / "cpu.max").read_text().split())
+                assert quota == period
 
-                status, body = http_get("alice.example.test", 18080, "/probe.php")
-                assert status == 200, (status, body)
-                info = json.loads(body)
-                assert info["uid"] == 45000
-                assert info["bob_read"] is False
-                assert info["proc_pids"] < 15
+            probe = (
+                "<?php\n"
+                "$status = file_get_contents('/proc/self/status');\n"
+                "preg_match('/^Uid:\\s+(\\d+)/m', $status, $m);\n"
+                "$bob_read = @file_get_contents('" + str(mount / "bob" / "public_html" / "secret.txt") + "');\n"
+                "$procs = array_values(array_filter(@scandir('/proc') ?: [], 'ctype_digit'));\n"
+                "echo json_encode(['uid' => (int)($m[1] ?? -1), 'bob_read' => $bob_read, 'proc_pids' => count($procs)]);\n"
+            )
+            (mount / "alice" / "public_html" / "probe.php").write_text(probe)
+            os.chown(mount / "alice" / "public_html" / "probe.php", 45000, 45000)
+            (mount / "bob" / "public_html" / "secret.txt").write_text("bob-secret")
+            os.chown(mount / "bob" / "public_html" / "secret.txt", 45001, 45001)
+            (mount / "bob" / "public_html" / "ok.txt").write_text("bob-ok")
+            os.chown(mount / "bob" / "public_html" / "ok.txt", 45001, 45001)
 
-                # Suspend alice: her services stop and site returns 403, while bob and management stay 200.
-                submit({"Action": "suspend-account", "Account": "alice", "Owner": "seller", "Reason": "test", "Generation": 2})
-                assert http_get("alice.example.test", 18080, "/probe.php")[0] == 403
-                assert http_get("bob.example.test", 18080, "/ok.txt") == (200, "bob-ok")
-                tls = ssl.create_default_context(cafile=str(cert))
-                assert http_get("localhost", 2087, "/health", tls=tls) == (200, "management")
+            status, body = http_get("alice.example.test", 18080, "/probe.php")
+            assert status == 200, (status, body)
+            info = json.loads(body)
+            assert info["uid"] == 45000
+            assert info["bob_read"] is False
+            assert info["proc_pids"] < 15
 
-                # Resume alice -> HTTP 200 returns.
-                submit({"Action": "resume-account", "Account": "alice", "Owner": "seller", "Generation": 3})
-                assert http_get("alice.example.test", 18080, "/probe.php")[0] == 200
+            # Suspend alice: her services stop and site returns 403, while bob and management stay 200.
+            submit({"Action": "suspend-account", "Account": "alice", "Owner": "seller", "Reason": "test", "Generation": 2})
+            assert http_get("alice.example.test", 18080, "/probe.php")[0] == 403
+            assert http_get("bob.example.test", 18080, "/ok.txt") == (200, "bob-ok")
+            tls = ssl.create_default_context(cafile=str(cert))
+            assert http_get("localhost", 2087, "/health", tls=tls) == (200, "management")
 
-                # Terminate both accounts cleanly.
-                for name in ("alice", "bob"):
-                    submit({"Action": "terminate-account", "Account": name, "Owner": "seller", "Generation": 4})
-                    created.discard(name)
-                print("PASS: live systemd slice, cgroup, ProtectHome/ProtectProc isolation, suspend/resume and cleanup")
+            # Resume alice -> HTTP 200 returns.
+            submit({"Action": "resume-account", "Account": "alice", "Owner": "seller", "Generation": 3})
+            assert http_get("alice.example.test", 18080, "/probe.php")[0] == 200
+
+            # Terminate both accounts cleanly.
+            for name in ("alice", "bob"):
+                submit({"Action": "terminate-account", "Account": name, "Owner": "seller", "Generation": 4})
+                created.discard(name)
+            print("PASS: live systemd slice, cgroup, ProtectHome/ProtectProc isolation, suspend/resume and cleanup")
         finally:
             subprocess.run(
-                ["systemctl", "stop", "adios-test-customer-nginx.service", "adios-test-mgmt-nginx.service"],
+                ["systemctl", "stop", "adios-lab-agent.socket", "adios-test-customer-nginx.service", "adios-test-mgmt-nginx.service"],
                 check=False,
             )
             for u in unit_files:

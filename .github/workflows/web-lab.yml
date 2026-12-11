@@ -2,6 +2,9 @@ name: Web configuration previews
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
+env:
+  DEBIAN_IMAGE: https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-amd64-20261130-2678.qcow2
+  DEBIAN_SHA512: f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407
 jobs:
   preview:
     runs-on: ubuntu-24.04
@@ -26,8 +29,25 @@ jobs:
         run: |
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/adios-web-access" ./cmd/adios-web-access
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/adios-fpm-plan" ./cmd/adios-fpm-plan
-          curl --fail --location --retry 2 --output debian.qcow2 https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-amd64-20261130-2678.qcow2
-          python3 lab/debian_vm.py debian.qcow2 f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407 --quota-agent "$RUNNER_TEMP/adios-quota-agent" --agent "$RUNNER_TEMP/adios-agent" --panel-client "$RUNNER_TEMP/adios-billing" --web-access "$RUNNER_TEMP/adios-web-access" --fpm-plan "$RUNNER_TEMP/adios-fpm-plan"
+          curl --fail --location --retry 2 --output debian.qcow2 "$DEBIAN_IMAGE"
+          python3 lab/debian_vm.py debian.qcow2 "$DEBIAN_SHA512" --quota-agent "$RUNNER_TEMP/adios-quota-agent" --agent "$RUNNER_TEMP/adios-agent" --panel-client "$RUNNER_TEMP/adios-billing" --web-access "$RUNNER_TEMP/adios-web-access" --fpm-plan "$RUNNER_TEMP/adios-fpm-plan"
       - name: Show guest results
+        if: always()
+        run: if test -f web-lab-serial.log; then tail -100 web-lab-serial.log; fi
+  management:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 seabios cloud-image-utils genisoimage
+      - name: Test local mail delivery and management access during a customer outage
+        run: |
+          for name in adios-panel adios-billing adios-account-id; do
+            CGO_ENABLED=0 go build -o "$RUNNER_TEMP/$name" "./cmd/$name"
+          done
+          cargo run --locked -q -p adios-agent-core --example mail-fixture > "$RUNNER_TEMP/mail-maps.json"
+          curl --fail --location --retry 2 --output debian.qcow2 "$DEBIAN_IMAGE"
+          python3 lab/debian_vm.py debian.qcow2 "$DEBIAN_SHA512" --management-panel "$RUNNER_TEMP/adios-panel" --panel-client "$RUNNER_TEMP/adios-billing" --account-id "$RUNNER_TEMP/adios-account-id" --mail-maps "$RUNNER_TEMP/mail-maps.json"
+      - name: Show management guest results
         if: always()
         run: if test -f web-lab-serial.log; then tail -100 web-lab-serial.log; fi

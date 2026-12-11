@@ -3,9 +3,8 @@ Description=AdiosPanel Unprivileged Web Panel Socket
 
 [Socket]
 ListenStream=/run/adios-panel.sock
-SocketUser=www-data
-SocketGroup=www-data
-SocketMode=0660
+SocketUser=adios-management
+SocketMode=0600
 Accept=no
 
 [Install]

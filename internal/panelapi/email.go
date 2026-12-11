@@ -22,15 +22,15 @@ type deliverabilityCheck struct {
 }
 
 type deliverabilityReport struct {
-	Domain         string                `json:"domain"`
-	Score          int                   `json:"score"`
-	Grade          string                `json:"grade"`
-	Summary        string                `json:"summary"`
-	SPFLookups     int                   `json:"spf_lookups"`
-	CanAutoFixDNS  bool                  `json:"can_auto_fix_dns"`
-	AppliedFixes   []string              `json:"applied_fixes"`
-	FixedZoneText  string                `json:"fixed_zone_text,omitempty"`
-	Checks         []deliverabilityCheck `json:"checks"`
+	Domain        string                `json:"domain"`
+	Score         int                   `json:"score"`
+	Grade         string                `json:"grade"`
+	Summary       string                `json:"summary"`
+	SPFLookups    int                   `json:"spf_lookups"`
+	CanAutoFixDNS bool                  `json:"can_auto_fix_dns"`
+	AppliedFixes  []string              `json:"applied_fixes"`
+	FixedZoneText string                `json:"fixed_zone_text,omitempty"`
+	Checks        []deliverabilityCheck `json:"checks"`
 }
 
 type spamRuleHit struct {
@@ -1054,16 +1054,20 @@ func (s *Server) handleEmailAction(w http.ResponseWriter, r *http.Request, sess 
 		if ev.QueueID != "" {
 			agentAct = "delete-queue"
 		}
-	case "train-ham":
-		if hasEvent {
-			_ = s.cfg.Auth.UpdateMailEventState(r.Context(), ev.ID, "delivered", "trained-ham")
+	case "train-ham", "train-spam":
+		if sess.Role != panelauth.RoleAdmin {
+			writeErr(w, http.StatusForbidden, "administrator required for server-wide classifier training")
+			return
 		}
-		agentAct = "train-ham"
-	case "train-spam":
-		if hasEvent {
-			_ = s.cfg.Auth.UpdateMailEventState(r.Context(), ev.ID, "quarantined", "trained-spam")
+		if !hasEvent || ev.QueueID == "" || ev.Owner != acct.Owner || !domainBelongsToAccount(acct, ev.Domain) {
+			writeErr(w, http.StatusBadRequest, "a queued event from an account domain is required")
+			return
 		}
-		agentAct = "train-spam"
+		if s.agentReady() != nil {
+			writeErr(w, http.StatusServiceUnavailable, "mail agent unavailable")
+			return
+		}
+		agentAct = body.Action
 	case "hold-sender":
 		pol, _ := s.cfg.Auth.GetMailPolicy(r.Context(), acct.Account, acct.Owner)
 		pol.OutboundHold = true
@@ -1111,8 +1115,23 @@ func (s *Server) handleEmailAction(w http.ResponseWriter, r *http.Request, sess 
 		if len(resp.Details) > 0 {
 			_ = json.Unmarshal(resp.Details, &details)
 		}
-		acct.Gen = nextGen
-		_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), acct)
+		if agentAct == "train-ham" || agentAct == "train-spam" {
+			var ack struct {
+				Trained bool `json:"trained"`
+			}
+			if json.Unmarshal(resp.Details, &ack) != nil || !ack.Trained {
+				writeErr(w, http.StatusBadGateway, "mail agent did not confirm classifier training")
+				return
+			}
+			label := "trained-" + strings.TrimPrefix(agentAct, "train-")
+			if err := s.cfg.Auth.ConfirmMailTraining(r.Context(), ev, nextGen, label); err != nil {
+				writeErr(w, http.StatusInternalServerError, "training confirmed but event update failed")
+				return
+			}
+		} else {
+			acct.Gen = nextGen
+			_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), acct)
+		}
 	}
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "mail-action-"+body.Action, acct.Account, peerIP(r).String(), "ok")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": body.Action, "details": details})

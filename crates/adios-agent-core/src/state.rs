@@ -1851,6 +1851,13 @@ pub fn plan_mutation(
             ..
         } => {
             let existing = active_account(store, account, owner)?;
+            if matches!(
+                mail_action,
+                MailControlAction::TrainHam | MailControlAction::TrainSpam
+            ) && (!policy.manage_mail || queue_id.is_none() || domain.is_none())
+            {
+                return Err("mail training requires managed mail, a queue ID and domain".into());
+            }
             let plan_policy = policy
                 .plans
                 .get(&existing.plan)
@@ -1894,11 +1901,20 @@ pub fn plan_mutation(
                 }
                 _ => None,
             };
-            let fp = build_fingerprint(&[
-                owner,
-                &format!("{mail_action:?}"),
+            let action_name = format!("{mail_action:?}");
+            let mut fields = vec![
+                owner.as_str(),
+                action_name.as_str(),
                 queue_id.as_deref().unwrap_or(""),
-            ]);
+            ];
+            if matches!(
+                mail_action,
+                MailControlAction::TrainHam | MailControlAction::TrainSpam
+            ) {
+                // Earlier versions recorded these actions without invoking the learner.
+                fields.extend(["rspamd-learn-v1", norm_dom.as_deref().unwrap_or("")]);
+            }
+            let fp = build_fingerprint(&fields);
             let completed = check_generation(store, account, generation, op_name, &fp)?;
             next_record.generation = generation;
             Ok(PlannedMutation {

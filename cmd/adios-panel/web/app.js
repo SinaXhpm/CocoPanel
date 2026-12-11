@@ -1,6 +1,7 @@
 "use strict";
 (function () {
   let csrfToken = "";
+  let sessionRole = "";
 
   const $ = (id) => document.getElementById(id);
   const el = (tag, cls, text) => {
@@ -149,6 +150,7 @@
 
   function enterSession(info) {
     csrfToken = info.csrf_token || "";
+    sessionRole = info.role || "";
     $("loginView").classList.add("hidden");
     $("appView").classList.remove("hidden");
     $("navControls").classList.remove("hidden");
@@ -445,6 +447,7 @@
         }
         const actRow = el("div", "mail-actions");
         [["release", "Release"], ["train-ham", "Not Spam"], ["train-spam", "Mark Spam"], ["delete", "Delete"]].forEach(([act, lbl]) => {
+          if (act.startsWith("train-") && (sessionRole !== "admin" || !ev.queue_id)) return;
           const btn = el("button", "secondary", lbl);
           btn.type = "button";
           btn.addEventListener("click", () => runEmailAction(act, ev.id, ev.account));

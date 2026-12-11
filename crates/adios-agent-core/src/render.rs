@@ -39,6 +39,7 @@ pub struct AccountPaths {
     pub authorized_keys_file: String,
     pub run_dir: String,
     pub web_socket: String,
+    pub customer_nginx_group: String,
     pub php_pools: Vec<PhpPoolPaths>,
     pub cron_units: Vec<CronUnitPaths>,
     pub slice_name: String,
@@ -144,6 +145,7 @@ impl AccountPaths {
             container_units,
             tls_dir: policy.tls_dir.clone(),
             customer_http_port: policy.customer_http_port,
+            customer_nginx_group: policy.customer_nginx_group.clone(),
             customer_https_port: policy.customer_https_port,
             home_dir,
             run_dir,
@@ -296,7 +298,7 @@ User={account}\n\
 Group={account}\n\
 RuntimeDirectory=adios-accounts/{account}\n\
 RuntimeDirectoryPreserve=yes\n\
-RuntimeDirectoryMode=0711\n\
+RuntimeDirectoryMode=0710\n\
 PrivateTmp=yes\n\
 ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
@@ -420,7 +422,7 @@ User={account}\n\
 Group={account}\n\
 RuntimeDirectory=adios-accounts/{account}\n\
 RuntimeDirectoryPreserve=yes\n\
-RuntimeDirectoryMode=0711\n\
+RuntimeDirectoryMode=0710\n\
 PrivateTmp=yes\n\
 ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
@@ -437,8 +439,9 @@ ProtectControlGroups=yes\n\
 ProtectKernelModules=yes\n\
 RestrictSUIDSGID=yes\n\
 UMask=0000\n\
-ExecStartPre=/usr/sbin/nginx -t -c {conf}\n\
-ExecStart=/usr/sbin/nginx -g \"daemon off;\" -c {conf}\n\
+ExecStartPre=/usr/bin/setfacl -m g:{frontend_group}:--x {run_dir}\n\
+ExecStartPre=/usr/sbin/nginx -e stderr -t -c {conf}\n\
+ExecStart=/usr/sbin/nginx -e stderr -g \"daemon off;\" -c {conf}\n\
 ExecReload=/bin/kill -HUP $MAINPID\n\
 Restart=on-failure\n\
 RestartSec=2s\n\
@@ -450,6 +453,7 @@ WantedBy=multi-user.target\n",
         home_dir = paths.home_dir,
         run_dir = paths.run_dir,
         conf = paths.account_nginx_conf_path,
+        frontend_group = paths.customer_nginx_group,
     )
 }
 

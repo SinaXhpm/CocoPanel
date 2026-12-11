@@ -98,12 +98,12 @@ pub fn render_dovecot_passwd_line(
     let scheme_hash = normalize_dovecot_hash(&mb.password_hash)?;
     let mail_path = format!("{home_base}/{account}/mail/{dom}/{local}");
     let extra_quota = if mb.quota_mib > 0 {
-        format!(" userdb_quota_rule=*:storage={}M", mb.quota_mib)
+        format!(" userdb_quota_storage_size={}M", mb.quota_mib)
     } else {
         String::new()
     };
     let line = format!(
-        "{addr}:{scheme_hash}:{uid}:{uid}::{home_base}/{account}::userdb_mail=maildir:{mail_path}{extra_quota}\n"
+        "{addr}:{scheme_hash}:{uid}:{uid}::{home_base}/{account}::userdb_mail_driver=maildir userdb_mail_path={mail_path}{extra_quota}\n"
     );
     Ok((addr, line))
 }
@@ -1699,8 +1699,10 @@ mod tests {
         }];
         let dovecot = render_dovecot_passwd("alice", 40000, "/home", &domains, &mailboxes).unwrap();
         assert!(dovecot.contains("info@alice.example.test:{CRYPT}$6$"));
-        assert!(dovecot.contains("userdb_mail=maildir:/home/alice/mail/alice.example.test/info"));
-        assert!(dovecot.contains("userdb_quota_rule=*:storage=2048M"));
+        assert!(dovecot.contains(
+            "userdb_mail_driver=maildir userdb_mail_path=/home/alice/mail/alice.example.test/info"
+        ));
+        assert!(dovecot.contains("userdb_quota_storage_size=2048M"));
 
         let (_doms, _vmb, valias) = render_postfix_virtual_maps(
             &domains,

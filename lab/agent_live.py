@@ -139,10 +139,10 @@ def check(executable):
                     if uid != 10003 and res.returncode != 0 and peer.returncode == 21:
                         return
                     if peer.returncode or (res.returncode == 0) != expect_ok:
-                        raise AssertionError(f"unexpected result for {req}: rc={res.returncode}, out={out}")
+                        raise AssertionError(f"unexpected result for {req['Action']}: rc={res.returncode}, out={out}")
                     reply = json.loads(out)
                     if reply.get("ok") != expect_ok:
-                        raise AssertionError(f"unexpected reply for {req}: {reply}")
+                        raise AssertionError(f"unexpected reply for {req['Action']}: {reply}")
                     return reply
 
                 create_alice = {
@@ -179,13 +179,16 @@ def check(executable):
                 as_user(44000, "space", alice_home / "public_html" / "ok", expected=errno.EDQUOT)
 
                 # Rendered PHP-FPM and account nginx configs must pass native service checkers.
+                (run_base / "alice").mkdir(parents=True, exist_ok=True)
+                os.chown(run_base / "alice", 44000, 44000)
                 subprocess.run(
                     ["/usr/sbin/php-fpm8.4", "-t", "-y", str(php_fpm / "alice-php84.conf")],
+                    user=44000, group=44000, extra_groups=[],
                     check=True,
                 )
-                (run_base / "alice").mkdir(parents=True, exist_ok=True)
                 subprocess.run(
-                    ["/usr/sbin/nginx", "-t", "-c", str(account_nginx / "alice.conf")],
+                    ["/usr/sbin/nginx", "-e", "stderr", "-t", "-c", str(account_nginx / "alice.conf")],
+                    user=44000, group=44000, extra_groups=[],
                     check=True,
                 )
                 assert (web_access / "104000").stat().st_mode & 0o777 == 0o711
