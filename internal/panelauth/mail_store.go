@@ -457,15 +457,23 @@ func (s *Store) SaveDomainReport(ctx context.Context, rec DomainReportRecord) er
 	if rec.Summary == "" {
 		rec.Summary = "{}"
 	}
-	_, err := s.db.ExecContext(ctx, `
+	result, err := s.db.ExecContext(ctx, `
 		INSERT INTO dmarc_reports(ts,account,owner,domain,report_kind,org_name,report_id,total_count,pass_count,fail_count,summary_json)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(domain,report_kind,report_id) DO UPDATE SET
 			ts=excluded.ts, org_name=excluded.org_name, total_count=excluded.total_count,
-			pass_count=excluded.pass_count, fail_count=excluded.fail_count, summary_json=excluded.summary_json`,
+			pass_count=excluded.pass_count, fail_count=excluded.fail_count, summary_json=excluded.summary_json
+		WHERE dmarc_reports.account=excluded.account AND dmarc_reports.owner=excluded.owner`,
 		ts, rec.Account, rec.Owner, strings.ToLower(rec.Domain), rec.ReportKind, rec.OrgName, rec.ReportID,
 		rec.TotalCount, rec.PassCount, rec.FailCount, rec.Summary,
 	)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n == 0 {
+		return errors.New("report ID belongs to another account")
+	}
 	return err
 }
 

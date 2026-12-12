@@ -83,7 +83,7 @@ func serveManagementSocket(srv *http.Server) error {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("expected bootstrap, backup-db, or serve")
+		return errors.New("expected bootstrap, backup-db, ingest-mail-report, or serve")
 	}
 	cmd := args[0]
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
@@ -92,8 +92,12 @@ func run(args []string, out io.Writer) error {
 	var username, role, owner, allowCIDR, dest string
 	var listen, cert, key, agentSocket, identityDir string
 	var socketMode bool
+	var account, recipient string
 
 	switch cmd {
+	case "ingest-mail-report":
+		f.StringVar(&account, "account", "", "account from the Postfix transport map")
+		f.StringVar(&recipient, "recipient", "", "SMTP envelope recipient")
 	case "bootstrap":
 		f.StringVar(&username, "username", "", "initial user login name")
 		f.StringVar(&role, "role", panelauth.RoleAdmin, "role: admin, reseller, or user")
@@ -127,6 +131,8 @@ func run(args []string, out io.Writer) error {
 	ctx := context.Background()
 
 	switch cmd {
+	case "ingest-mail-report":
+		return panelapi.DeliverMailReport(ctx, store, account, recipient, os.Stdin)
 	case "bootstrap":
 		pw := strings.TrimSpace(os.Getenv("ADIOS_PANEL_PASSWORD"))
 		if pw == "" {
@@ -186,6 +192,12 @@ func run(args []string, out io.Writer) error {
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		if len(os.Args) > 1 && os.Args[1] == "ingest-mail-report" {
+			if errors.Is(err, panelapi.ErrInvalidReportMail) {
+				os.Exit(65)
+			}
+			os.Exit(75)
+		}
 		os.Exit(1)
 	}
 }

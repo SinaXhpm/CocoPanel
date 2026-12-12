@@ -18,3 +18,31 @@ ADIOS_PANEL_PASSWORD='StrongAdminPassword!1' ./adios-panel bootstrap \
   -listen 127.0.0.1:2087 -cert /etc/adios/panel-chain.pem -key /etc/adios/panel-key.pem \
   -agent-socket /run/adios-agent.sock -identity-dir /var/lib/adios-account-id
 ```
+
+## SMTP aggregate report delivery
+
+The `ingest-mail-report` subcommand reads one MIME message from standard input.
+Configure a Postfix pipe transport in `master.cf` under the unprivileged panel
+service user that owns the panel state directory.
+
+```text
+adios-report unix - n n - 2 pipe
+  user=adios-panel argv=/usr/local/bin/adios-panel ingest-mail-report -account=${nexthop} -recipient=${recipient}
+```
+
+Set `adios-report_destination_recipient_limit = 1` in `main.cf`. Add both
+addresses to the hosted domain's accepted recipients and route them through
+the site's existing Postfix transport map. For account `alice`, the map entries
+look like this.
+
+```text
+dmarc@example.test   adios-report:alice
+tlsrpt@example.test  adios-report:alice
+```
+
+Rebuild any indexed maps and reload Postfix after changing its configuration.
+The collector checks the envelope address against the managed account and the
+domain in the report. It accepts a single XML or JSON report, including gzip
+or single-file ZIP attachments, with limits of 2 MiB per message and 1 MiB per
+expanded report. Permanent input errors exit with code 65 and storage failures
+exit with code 75 for deferred delivery.
