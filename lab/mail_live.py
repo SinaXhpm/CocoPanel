@@ -3,6 +3,8 @@
 Generate the fixture with cargo run --locked -q -p adios-agent-core --example mail-fixture.
 Pass its JSON file to this script as root in a disposable Debian 13 guest with
 postfix, dovecot-imapd and openssl. No system service configuration is edited.
+For --roundcube, install nginx, php8.4-fpm, php8.4-sqlite3, roundcube-core and
+roundcube-sqlite3. The webmail check sends and retrieves a message over loopback.
 """
 
 import argparse
@@ -151,7 +153,7 @@ def stop(proc):
     proc.wait(timeout=15)
 
 
-def check(maps, milter=None, quarantine=False, release_probe=None):
+def check(maps, milter=None, quarantine=False, release_probe=None, roundcube=False):
     if os.geteuid() != 0:
         raise RuntimeError("root in a disposable Debian guest required")
     with ExitStack() as cleanup:
@@ -241,6 +243,9 @@ def check(maps, milter=None, quarantine=False, release_probe=None):
                         if status != "OK" or b"synthetic round-trip marker" not in delivered:
                             raise RuntimeError("IMAP fetch did not return the submitted message")
             print("PASS: generated alias and mailbox maps, SMTP delivery, mailbox authentication, isolated IMAP inboxes")
+            if roundcube:
+                import roundcube_live
+                roundcube_live.check(imap_port, smtp_port)
             if quarantine:
                 print("PASS: released one held queue ID to its IMAP recipient while the control stayed quarantined")
             return delivered
@@ -255,7 +260,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("maps", type=Path)
     parser.add_argument("--quarantine", action="store_true")
+    parser.add_argument("--roundcube", action="store_true")
     parser.add_argument("--release-probe", type=Path, help="Linux adios-agent Rust test binary")
     args = parser.parse_args()
     check(json.loads(args.maps.read_text()), quarantine=args.quarantine or args.release_probe is not None,
-          release_probe=args.release_probe)
+          release_probe=args.release_probe, roundcube=args.roundcube)

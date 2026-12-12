@@ -88,3 +88,9 @@ In a disposable Debian 13 guest, run:
 python3 lab/agent_live.py /path/to/adios-agent
 python3 lab/agent_systemd_live.py /path/to/adios-agent
 ```
+
+The systemd test runs a CPU-bound tenant on the same core as a neighboring
+nginx worker for 60 seconds. It checks both the neighboring site and the
+management listener during CPU contention and tenant memory throttling.
+It also reads the kernel memory reservation from the management slice and
+its parent after the agent applies host tuning.

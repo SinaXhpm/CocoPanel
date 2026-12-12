@@ -316,6 +316,7 @@ pub enum MutationKind {
         postgres_cnf: Option<String>,
         sysctl_conf: Option<String>,
         host_slice_dropin: String,
+        parent_slice_dropin: String,
     },
 }
 
@@ -534,6 +535,7 @@ pub fn plan_mutation(
             }
         });
         let host_slice_dropin = render_host_system_slice_dropin(mem_min, 500);
+        let parent_slice_dropin = format!("[Slice]\nMemoryMin={}M\n", mem_min.max(64));
         let fp = build_fingerprint(&[
             owner,
             mariadb_cnf.as_deref().unwrap_or(""),
@@ -548,6 +550,7 @@ pub fn plan_mutation(
                 postgres_cnf,
                 sysctl_conf,
                 host_slice_dropin,
+                parent_slice_dropin,
             },
             op_name,
             fingerprint: fp,
@@ -2409,6 +2412,7 @@ mod tests {
                 postgres_cnf,
                 sysctl_conf,
                 host_slice_dropin,
+                parent_slice_dropin,
             } => {
                 assert!(mariadb_cnf
                     .as_ref()
@@ -2417,6 +2421,7 @@ mod tests {
                 assert!(postgres_cnf.as_ref().unwrap().contains("shared_buffers"));
                 assert!(sysctl_conf.as_ref().unwrap().contains("vm.swappiness"));
                 assert!(host_slice_dropin.contains("MemoryMin=512M"));
+                assert!(parent_slice_dropin.contains("MemoryMin=512M"));
             }
             _ => panic!("expected ApplyHostTuning"),
         }

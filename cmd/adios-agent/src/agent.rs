@@ -1583,6 +1583,7 @@ fn execute_mutation(
             postgres_cnf,
             sysctl_conf,
             host_slice_dropin,
+            parent_slice_dropin,
         } => {
             apply_host_tuning_tx(
                 deadline,
@@ -1591,6 +1592,7 @@ fn execute_mutation(
                 postgres_cnf.as_deref(),
                 sysctl_conf.as_deref(),
                 host_slice_dropin,
+                parent_slice_dropin,
             )?;
         }
 
@@ -1743,9 +1745,15 @@ fn apply_host_tuning_tx(
     postgres_cnf: Option<&str>,
     sysctl_conf: Option<&str>,
     host_slice_dropin: &str,
+    parent_slice_dropin: &str,
 ) -> Result<()> {
     let mut tx = ConfigTransaction::default();
     let res = (|| -> Result<()> {
+        tx.write_atomic(
+            Path::new(&policy.systemd_unit_dir).join("adios.slice.d/50-adios.conf"),
+            parent_slice_dropin.as_bytes(),
+            0o644,
+        )?;
         tx.write_atomic(
             &policy.host_slice_dropin_path,
             host_slice_dropin.as_bytes(),

@@ -35,7 +35,7 @@ def send_request(sock_path, req, panel):
     return proc
 
 
-def http_get(host_header, port, path, tls=None):
+def http_get(host_header, port, path, tls=None, retry=True):
     deadline = time.monotonic() + 10
     while True:
         conn = (
@@ -47,10 +47,10 @@ def http_get(host_header, port, path, tls=None):
             conn.request("GET", path, headers={"Host": host_header})
             resp = conn.getresponse()
             body = resp.read().decode()
-            if resp.status != 502 or time.monotonic() >= deadline:
+            if not retry or resp.status != 502 or time.monotonic() >= deadline:
                 return resp.status, body
         except ConnectionRefusedError:
-            if time.monotonic() >= deadline:
+            if not retry or time.monotonic() >= deadline:
                 raise
         finally:
             conn.close()
@@ -77,6 +77,11 @@ def check(executable):
         created = set()
         unit_files = []
         try:
+            for name in ("adios.slice", "adios-system.slice"):
+                dropin = Path("/etc/systemd/system") / (name + ".d") / "50-adios.conf"
+                if dropin.exists():
+                    raise RuntimeError(f"requires a fresh guest without {dropin}")
+                unit_files.append(dropin)
             volume = subprocess.check_output(
                 ["findmnt", "-n", "-o", "UUID", "--target", mount], text=True
             ).strip()
@@ -130,6 +135,7 @@ def check(executable):
             )
             mgmt_unit.write_text(
                 "[Service]\n"
+                "Slice=adios-system.slice\n"
                 f"ExecStartPre=/usr/sbin/nginx -t -c {mgmt_conf}\n"
                 f"ExecStart=/usr/sbin/nginx -g \"daemon off;\" -c {mgmt_conf}\n"
                 "ExecReload=/bin/kill -HUP $MAINPID\n"
@@ -171,7 +177,7 @@ def check(executable):
                                 "Inodes": 128,
                                 "MemoryMaxMiB": 256,
                                 "MemoryHighMiB": 192,
-                                "CPUQuotaPercent": 100,
+                                "CPUQuotaPercent": 50,
                                 "TasksMax": 64,
                                 "PhpBudgetMiB": 128,
                                 "PhpReserveMiB": 32,
@@ -201,6 +207,17 @@ def check(executable):
                 if peer.returncode != 0 or not json.loads(out).get("ok"):
                     raise AssertionError(f"systemd agent call failed for {req['Action']}: {out}")
 
+            submit({"Action": "apply-host-tuning", "Owner": "root", "Generation": 1,
+                    "SystemMemMinMib": 128, "Profile": {"cpu_cores": 2, "total_ram_mib": 1024,
+                    "disk_kind": "ssd", "active_accounts": 2, "enable_clamav": False, "host_databases": False}})
+            management_cg = subprocess.check_output(["systemctl", "show", "-p", "ControlGroup", "--value",
+                                                      mgmt_unit.name], text=True).strip()
+            system_slice = (Path("/sys/fs/cgroup") / management_cg.lstrip("/")).parent
+            assert system_slice.name == "adios-system.slice" and system_slice.parent.name == "adios.slice"
+            for group in (system_slice, system_slice.parent):
+                assert int((group / "memory.min").read_text()) == 128 << 20, group
+            print("PASS: live kernel memory.min is 128 MiB at both management slice levels", flush=True)
+
             for name, uid, proj, dom in (
                 ("alice", 45000, 105000, "alice.example.test"),
                 ("bob", 45001, 105001, "bob.example.test"),
@@ -229,7 +246,7 @@ def check(executable):
                 assert int((group_path / "memory.high").read_text()) == 192 << 20
                 assert int((group_path / "pids.max").read_text()) == 64
                 quota, period = map(int, (group_path / "cpu.max").read_text().split())
-                assert quota == period
+                assert quota * 2 == period
 
             probe = (
                 "<?php\n"
@@ -252,6 +269,61 @@ def check(executable):
             assert info["uid"] == 45000
             assert info["bob_read"] is False
             assert info["proc_pids"] < 15
+
+            # Place the neighboring nginx workers and CPU-bound process on the same core.
+            cpu = min(os.sched_getaffinity(0))
+            nginx_cg = subprocess.check_output(["systemctl", "show", "-p", "ControlGroup", "--value",
+                                                "adios-web-bob.service"], text=True).strip()
+            for pid in (Path("/sys/fs/cgroup") / nginx_cg.lstrip("/") / "cgroup.procs").read_text().split():
+                os.sched_setaffinity(int(pid), {cpu})
+            stats = Path("/sys/fs/cgroup/adios.slice/adios-acct.slice/adios-acct-alice.slice/cpu.stat")
+            def throttled():
+                return int(dict(line.split() for line in stats.read_text().splitlines())["nr_throttled"])
+            before = throttled()
+            unit = "adios-lab-cpu.service"
+            command("systemd-run", "--quiet", "--collect", "--unit", unit, "--slice=adios-acct-alice.slice",
+                    "-p", "User=alice", "-p", "RuntimeMaxSec=100", "/usr/bin/taskset", "-c", str(cpu),
+                    "/usr/bin/sha256sum", "/dev/zero")
+            try:
+                tls = ssl.create_default_context(cafile=str(cert))
+                deadline = time.monotonic() + 60
+                requests = 0
+                while time.monotonic() < deadline:
+                    assert http_get("bob.example.test", 18080, "/ok.txt", retry=False) == (200, "bob-ok")
+                    assert http_get("localhost", 2087, "/health", tls=tls, retry=False) == (200, "management")
+                    requests += 1
+                    time.sleep(0.5)
+                delta = throttled() - before
+                command("systemctl", "is-active", "--quiet", unit)
+                assert delta > 0 and requests >= 10, (delta, requests)
+                print(f"PASS: {requests} neighbor and management request pairs, {delta} throttled CPU periods in 60s", flush=True)
+            finally:
+                command("systemctl", "stop", unit)
+
+            # Cross memory.high and hold pressure below the account's hard limit.
+            events = stats.with_name("memory.events")
+            def high_events():
+                return int(dict(line.split() for line in events.read_text().splitlines())["high"])
+            before_high = high_events()
+            allocator = "import time; block = bytearray(200 << 20); time.sleep(60)"
+            memory_unit = "adios-lab-memory.service"
+            command("systemd-run", "--quiet", "--collect", "--unit", memory_unit, "--slice=adios-acct-alice.slice",
+                    "-p", "User=alice", "-p", "RuntimeMaxSec=90",
+                    sys.executable, "-c", allocator)
+            try:
+                deadline = time.monotonic() + 60
+                while high_events() == before_high:
+                    assert time.monotonic() < deadline, "tenant allocation did not trigger memory.high"
+                    assert http_get("localhost", 2087, "/health", tls=tls, retry=False) == (200, "management")
+                    time.sleep(0.2)
+                for _ in range(10):
+                    assert http_get("bob.example.test", 18080, "/ok.txt", retry=False) == (200, "bob-ok")
+                    assert http_get("localhost", 2087, "/health", tls=tls, retry=False) == (200, "management")
+                    time.sleep(0.5)
+                command("systemctl", "is-active", "--quiet", memory_unit)
+                print(f"PASS: {high_events() - before_high} tenant memory.high events; neighbor and management responded", flush=True)
+            finally:
+                subprocess.run(["systemctl", "stop", memory_unit], stderr=subprocess.DEVNULL, check=False)
 
             # Suspend alice: her services stop and site returns 403, while bob and management stay 200.
             submit({"Action": "suspend-account", "Account": "alice", "Owner": "seller", "Reason": "test", "Generation": 2})

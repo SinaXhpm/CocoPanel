@@ -10,7 +10,8 @@ if [[ -f mail-maps.json ]]; then
     apt-get install -y --no-install-recommends postfix dovecot-imapd openssl pdns-server pdns-backend-bind unbound bind9-dnsutils
     apt-get install -y --no-install-recommends rspamd python3-dkim python3-dnspython
     python3 mail_dkim_live.py --disposable-guest mail-maps.json
-    python3 mail_live.py mail-maps.json --quarantine
+    apt-get install -y --no-install-recommends nginx php8.4-fpm php8.4-sqlite3 roundcube-sqlite3 roundcube-core
+    python3 mail_live.py mail-maps.json --quarantine --roundcube
     runuser -u unbound -- python3 mail_dns_live.py mail-maps.json
 fi
 if (( $# )); then
