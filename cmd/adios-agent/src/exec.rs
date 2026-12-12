@@ -1,6 +1,6 @@
 use adios_agent_core::Result;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Instant;
 
 /// Runs a fixed absolute system binary under GNU `timeout` with a clean environment
@@ -11,6 +11,16 @@ pub fn run_timeout(
     args: &[&str],
     stdin_bytes: Option<&[u8]>,
 ) -> Result<String> {
+    let output = run_output(deadline, program, args, stdin_bytes)?;
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+pub fn run_output(
+    deadline: Instant,
+    program: &str,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<Output> {
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .ok_or("agent operation timed out")?;
@@ -38,7 +48,7 @@ pub fn run_timeout(
     if !output.status.success() {
         return Err(format!("{program} failed ({})", output.status).into());
     }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    Ok(output)
 }
 
 /// Runs `/usr/bin/getent <database> <key>`, treating exit code 2 with empty stderr as absent.

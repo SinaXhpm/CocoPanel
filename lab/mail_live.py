@@ -5,6 +5,7 @@ Pass its JSON file to this script as root in a disposable Debian 13 guest with
 postfix, dovecot-imapd and openssl. No system service configuration is edited.
 """
 
+import argparse
 from contextlib import ExitStack
 from email.message import EmailMessage
 import grp
@@ -35,8 +36,8 @@ def port():
         return sock.getsockname()[1]
 
 
-def wait_for(check, description):
-    deadline = time.monotonic() + 30
+def wait_for(check, description, timeout=30):
+    deadline = time.monotonic() + timeout
     while True:
         try:
             if result := check():
@@ -150,7 +151,7 @@ def stop(proc):
     proc.wait(timeout=15)
 
 
-def check(maps):
+def check(maps, milter=None, quarantine=False, release_probe=None):
     if os.geteuid() != 0:
         raise RuntimeError("root in a disposable Debian guest required")
     with ExitStack() as cleanup:
@@ -166,6 +167,14 @@ def check(maps):
                 os.chown(directory, UID, UID)
         smtp_port = port()
         smtp_conf = configure_postfix(maps, smtp_port, home)
+        if quarantine:
+            rules = smtp_conf / "hold-rules"
+            rules.write_text("/^X-Adios-Quarantine: fixture$/ HOLD quarantine release test\n")
+            with (smtp_conf / "main.cf").open("a") as config:
+                config.write(f"header_checks = regexp:{rules}\nqueue_run_delay = 1s\n")
+        if milter:
+            with (smtp_conf / "main.cf").open("a") as config:
+                config.write(f"smtpd_milters = {milter}\nmilter_default_action = tempfail\n")
         command("postfix", "-c", smtp_conf, "start")
         cleanup.callback(command, "postfix", "-c", smtp_conf, "stop")
         wait_for(lambda: has_listener(smtp_port), "private SMTP listener")
@@ -181,12 +190,45 @@ def check(maps):
             msg["Subject"] = "AdiosPanel loopback delivery"
             msg["Message-ID"] = f"<adios-loopback@{DOMAIN}>"
             msg.set_content("synthetic round-trip marker")
+            if quarantine:
+                msg["X-Adios-Quarantine"] = "fixture"
             with smtplib.SMTP("127.0.0.1", smtp_port, timeout=15) as smtp:
                 refused = smtp.send_message(msg)
                 if refused:
                     raise RuntimeError(f"recipient refused: {refused}")
+                if quarantine:
+                    msg.replace_header("To", f"other@{DOMAIN}")
+                    msg.replace_header("Message-ID", f"<quarantine-control@{DOMAIN}>")
+                    msg.set_content("synthetic control message")
+                    smtp.send_message(msg)
             inbox = home / "mail" / DOMAIN / "info" / "new"
+            if quarantine:
+                def held():
+                    entries = (json.loads(row) for row in command("postqueue", "-c", smtp_conf, "-j").splitlines())
+                    return {rcpt["address"]: entry["queue_id"] for entry in entries if entry["queue_name"] == "hold"
+                            for rcpt in entry["recipients"]}
+
+                def both_held():
+                    queue = held()
+                    return queue if len(queue) == 2 else None
+
+                pending = wait_for(both_held, "two held messages")
+                target = pending.get(f"info@{DOMAIN}") or pending.get(f"alias@{DOMAIN}")
+                control = f"other@{DOMAIN}"
+                if not target or control not in pending or (inbox.exists() and any(inbox.iterdir())):
+                    raise RuntimeError("expected held target and control before delivery")
+                if release_probe:
+                    # The agent uses Postfix's default config path. Expose only this
+                    # fixture's config at that path in the probe's mount namespace.
+                    subprocess.run(["unshare", "--mount", "--propagation", "private", "sh", "-ec",
+                                    'mount --bind "$1" /etc/postfix; exec "$2" --ignored --exact agent::confirms_postfix_release',
+                                    "release-probe", str(smtp_conf), str(release_probe.resolve())],
+                                   env=dict(os.environ, ADIOS_TEST_RELEASE_ID=target), check=True, timeout=60)
+                else:
+                    command("postsuper", "-c", smtp_conf, "-H", target)
             wait_for(lambda: inbox.is_dir() and any(inbox.iterdir()), "alias delivery into tenant Maildir")
+            if quarantine and held() != {control: pending[control]}:
+                raise RuntimeError("control message did not remain held under its original queue ID")
             for box, expected in (("other", b"0"), ("info", b"1")):
                 with imaplib.IMAP4("127.0.0.1", imap_port, timeout=15) as client:
                     client.login(f"{box}@{DOMAIN}", "local-test")
@@ -195,10 +237,13 @@ def check(maps):
                         raise RuntimeError(f"{box} INBOX expected {expected!r}, received {counts!r}")
                     if box == "info":
                         status, data = client.fetch("1", "(BODY.PEEK[])")
-                        if status != "OK" or not any(isinstance(item, tuple) and
-                                b"synthetic round-trip marker" in item[1] for item in data):
+                        delivered = next((item[1] for item in data if isinstance(item, tuple)), b"")
+                        if status != "OK" or b"synthetic round-trip marker" not in delivered:
                             raise RuntimeError("IMAP fetch did not return the submitted message")
             print("PASS: generated alias and mailbox maps, SMTP delivery, mailbox authentication, isolated IMAP inboxes")
+            if quarantine:
+                print("PASS: released one held queue ID to its IMAP recipient while the control stayed quarantined")
+            return delivered
         except Exception:
             log = ROOT / "dovecot.log"
             if log.exists():
@@ -207,4 +252,10 @@ def check(maps):
 
 
 if __name__ == "__main__":
-    check(json.loads(Path(sys.argv[1]).read_text()))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("maps", type=Path)
+    parser.add_argument("--quarantine", action="store_true")
+    parser.add_argument("--release-probe", type=Path, help="Linux adios-agent Rust test binary")
+    args = parser.parse_args()
+    check(json.loads(args.maps.read_text()), quarantine=args.quarantine or args.release_probe is not None,
+          release_probe=args.release_probe)

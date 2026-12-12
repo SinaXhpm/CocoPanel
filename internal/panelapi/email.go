@@ -1041,12 +1041,23 @@ func (s *Server) handleEmailAction(w http.ResponseWriter, r *http.Request, sess 
 	var agentAct string
 	switch body.Action {
 	case "release":
-		if hasEvent {
-			_ = s.cfg.Auth.UpdateMailEventState(r.Context(), ev.ID, "delivered", "released")
+		if !hasEvent || ev.QueueID == "" || ev.Owner != acct.Owner || !domainBelongsToAccount(acct, ev.Domain) {
+			writeErr(w, http.StatusBadRequest, "a queued event from an account domain is required")
+			return
 		}
-		if ev.QueueID != "" {
-			agentAct = "release-queue"
+		if ev.QuarantineState == "released" {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": body.Action})
+			return
 		}
+		if ev.Status != "held" && ev.Status != "quarantined" {
+			writeErr(w, http.StatusBadRequest, "a held mail event is required")
+			return
+		}
+		if s.agentReady() != nil {
+			writeErr(w, http.StatusServiceUnavailable, "mail agent unavailable")
+			return
+		}
+		agentAct = "release-queue"
 	case "delete":
 		if hasEvent {
 			_ = s.cfg.Auth.UpdateMailEventState(r.Context(), ev.ID, "rejected", "deleted")
@@ -1115,7 +1126,19 @@ func (s *Server) handleEmailAction(w http.ResponseWriter, r *http.Request, sess 
 		if len(resp.Details) > 0 {
 			_ = json.Unmarshal(resp.Details, &details)
 		}
-		if agentAct == "train-ham" || agentAct == "train-spam" {
+		if agentAct == "release-queue" {
+			var ack struct {
+				Released bool `json:"released"`
+			}
+			if !resp.OK || json.Unmarshal(resp.Details, &ack) != nil || !ack.Released {
+				writeErr(w, http.StatusBadGateway, "mail agent did not confirm queue release")
+				return
+			}
+			if err := s.cfg.Auth.ConfirmMailQueueAction(r.Context(), ev, nextGen, "released"); err != nil {
+				writeErr(w, http.StatusInternalServerError, "release confirmed but event update failed")
+				return
+			}
+		} else if agentAct == "train-ham" || agentAct == "train-spam" {
 			var ack struct {
 				Trained bool `json:"trained"`
 			}
@@ -1124,7 +1147,7 @@ func (s *Server) handleEmailAction(w http.ResponseWriter, r *http.Request, sess 
 				return
 			}
 			label := "trained-" + strings.TrimPrefix(agentAct, "train-")
-			if err := s.cfg.Auth.ConfirmMailTraining(r.Context(), ev, nextGen, label); err != nil {
+			if err := s.cfg.Auth.ConfirmMailQueueAction(r.Context(), ev, nextGen, label); err != nil {
 				writeErr(w, http.StatusInternalServerError, "training confirmed but event update failed")
 				return
 			}

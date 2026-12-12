@@ -765,6 +765,30 @@ fn ensure_domain_dkim_key(deadline: Instant, domain: &str, selector: &str) -> Re
     Ok(trimmed)
 }
 
+fn release_held_message(deadline: Instant, qid: &str, domain: &str) -> Result<()> {
+    crate::training::check_held_domain(deadline, qid, domain)?;
+    let result = crate::exec::run_output(deadline, "/usr/sbin/postsuper", &["-H", qid], None)?;
+    let receipt = format!(": {qid}: released from hold");
+    if !String::from_utf8_lossy(&result.stderr)
+        .lines()
+        .any(|line| line.ends_with(&receipt))
+    {
+        return Err("Postfix did not confirm release of the requested queue ID".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a synthetic held message in the Debian mail fixture"]
+fn confirms_postfix_release() {
+    let qid = std::env::var("ADIOS_TEST_RELEASE_ID").unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    assert!(release_held_message(deadline, &qid, "neighbor.example.test").is_err());
+    release_held_message(deadline, &qid, "mailbox.example.test").unwrap();
+    assert!(release_held_message(deadline, &qid, "mailbox.example.test").is_err());
+}
+
 fn execute_mail_queue_action(
     deadline: Instant,
     policy: &AgentPolicy,
@@ -781,7 +805,8 @@ fn execute_mail_queue_action(
     match mail_action {
         MailControlAction::ReleaseQueue => {
             let qid = queue_id.ok_or("queue_id required for release-queue")?;
-            run_timeout(deadline, "/usr/sbin/postsuper", &["-H", qid], None)?;
+            release_held_message(deadline, qid, domain.ok_or("release domain required")?)?;
+            return Ok(Some(serde_json::json!({"released":true})));
         }
         MailControlAction::DeleteQueue => {
             let qid = queue_id.ok_or("queue_id required for delete-queue")?;
@@ -2031,6 +2056,14 @@ pub fn run() -> Result<RunOutput> {
                 }
             ) {
                 AgentResponse::ok_with_details(account, serde_json::json!({"trained":true}))
+            } else if matches!(
+                req,
+                AgentRequest::MailQueueAction {
+                    mail_action: MailControlAction::ReleaseQueue,
+                    ..
+                }
+            ) {
+                AgentResponse::ok_with_details(account, serde_json::json!({"released":true}))
             } else {
                 AgentResponse::ok(account)
             };

@@ -86,6 +86,12 @@ fn check_recipients(envelope: &[u8], domain: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn check_held_domain(deadline: Instant, id: &str, domain: &str) -> Result<()> {
+    let envelope = postcat(deadline, &["-eq", id], None, MAX_ENVELOPE)?;
+    held_path(&envelope, id)?;
+    check_recipients(&envelope, domain)
+}
+
 pub fn train(deadline: Instant, id: &str, domain: &str, spam: bool) -> Result<()> {
     if !(4..=20).contains(&id.len())
         || !id.bytes().all(|b| b.is_ascii_alphanumeric())

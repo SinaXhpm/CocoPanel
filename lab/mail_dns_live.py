@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 
@@ -39,7 +39,8 @@ def query(port, name, kind):
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def run(data):
+@contextmanager
+def serve(zone):
     # Debian's Unbound AppArmor profile permits private state below this directory.
     with tempfile.TemporaryDirectory(dir="/var/lib/unbound", prefix="adios-mail-dns-") as directory, ExitStack() as stack:
         root = Path(directory)
@@ -47,7 +48,7 @@ def run(data):
             for sock in (first, second):
                 sock.bind(("127.0.0.1", 0))
             auth, resolver = first.getsockname()[1], second.getsockname()[1]
-        (root / "zone").write_text(data["mail_zone"])
+        (root / "zone").write_text(zone)
         (root / "named.conf").write_text(
             f'zone "{DOMAIN[:-1]}" {{ type master; file "{root}/zone"; }};\n'
         )
@@ -73,10 +74,16 @@ def run(data):
                 if process.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError(f"{command[0]} failed to serve SOA")
                 time.sleep(0.2)
+        yield auth, resolver
+
+
+def run(data):
+    with serve(data["mail_zone"]) as ports:
+        for port in ports:
             for prefix, kind, expected in RECORDS:
                 actual = query(port, prefix + DOMAIN, kind)
                 if actual != expected:
-                    raise ValueError(f"{command[0]} {prefix}{DOMAIN} {kind}: {actual!r}, expected {expected!r}")
+                    raise ValueError(f"DNS port {port} {prefix}{DOMAIN} {kind}: {actual!r}, expected {expected!r}")
     print(f"Verified {len(RECORDS)} mail DNS answers through PowerDNS and Unbound")
 
 
