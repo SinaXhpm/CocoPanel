@@ -9,6 +9,46 @@ import (
 	"testing"
 )
 
+func TestWHMCSSyncMatchesModuleOnSharedAddress(t *testing.T) {
+	const cp = `{"id":11,"hostname":"shared.example.test","module":"cpanel"}`
+	const da = `{"id":22,"hostname":"shared.example.test","module":"directadmin","type":"cpanel"}`
+	for _, tc := range []struct {
+		name, discovery, mutation string
+	}{
+		{"same host, two modules", `{"result":"success","servers":[` + cp + "," + da + `]}`, "UpdateServer"},
+		{"only other module", `{"result":"success","servers":[` + cp + `]}`, "AddServer"},
+		{"empty list", `{"result":"success","servers":[]}`, "AddServer"},
+		{"missing list", `{"result":"success"}`, ""},
+		{"unknown module", `{"result":"success","servers":[{"id":22,"hostname":"shared.example.test"}]}`, ""},
+		{"ambiguous servers", `{"result":"success","servers":[` + da + `,{"id":23,"hostname":"shared.example.test","module":"directadmin"}]}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mutations []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				action := r.FormValue("action")
+				if action == "GetServers" {
+					_, _ = w.Write([]byte(tc.discovery))
+					return
+				}
+				mutations = append(mutations, action)
+				if action == "UpdateServer" && r.FormValue("id") != "22" {
+					t.Errorf("updated wrong server %q", r.FormValue("id"))
+				}
+				_, _ = w.Write([]byte(`{"result":"success","serverid":29}`))
+			}))
+			defer srv.Close()
+			c, err := NewWHMCSConnector(WHMCSConfig{Endpoint: srv.URL, Identifier: "fixture", Secret: "secret", AllowInsecureHTTP: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.SyncServerConnection(context.Background(), WHMCSSyncRequest{Hostname: "shared.example.test", Protocol: "directadmin", Owner: "seller", AccessHash: "fixture-token"})
+			if (err != nil) != (tc.mutation == "") || strings.Join(mutations, ",") != tc.mutation {
+				t.Fatalf("unexpected sync result: mutations=%v err=%v", mutations, err)
+			}
+		})
+	}
+}
+
 func TestWHMCSConnectorSyncsAndRedactsSecrets(t *testing.T) {
 	var seenActions []string
 	var lastAccessHash, lastServerID string

@@ -35,6 +35,24 @@ type WHMCSServer struct {
 	Disabled  bool   `json:"disabled"`
 }
 
+// UnmarshalJSON accepts the module field returned by GetServers and the
+// type field used by older integrations.
+func (s *WHMCSServer) UnmarshalJSON(data []byte) error {
+	type server WHMCSServer
+	var record struct {
+		server
+		Module string `json:"module"`
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
+		return err
+	}
+	*s = WHMCSServer(record.server)
+	if record.Module != "" {
+		s.Type = record.Module
+	}
+	return nil
+}
+
 // WHMCSSyncRequest describes the AdiosPanel listener target registered into WHMCS.
 type WHMCSSyncRequest struct {
 	ServerName string
@@ -200,8 +218,8 @@ func (c *WHMCSConnector) GetServers(ctx context.Context) ([]WHMCSServer, error) 
 		return nil, err
 	}
 	rawServers, ok := decoded["servers"]
-	if !ok {
-		return nil, nil
+	if !ok || rawServers == nil {
+		return nil, errors.New("WHMCS GetServers response missing server list")
 	}
 	bytes, err := json.Marshal(rawServers)
 	if err != nil {
@@ -222,18 +240,19 @@ func (c *WHMCSConnector) GetServers(ctx context.Context) ([]WHMCSServer, error) 
 
 // AutoMatchServer finds a server record matching hostname or IP address cleanly.
 func AutoMatchServer(servers []WHMCSServer, hostname, ip string) (*WHMCSServer, bool) {
-	cleanHost := strings.ToLower(strings.TrimSpace(hostname))
-	cleanIP := strings.TrimSpace(ip)
 	for i := range servers {
-		s := &servers[i]
-		if cleanHost != "" && strings.EqualFold(strings.TrimSpace(s.Hostname), cleanHost) {
-			return s, true
-		}
-		if cleanIP != "" && strings.TrimSpace(s.IPAddress) == cleanIP {
-			return s, true
+		if servers[i].matchesAddress(hostname, ip) {
+			return &servers[i], true
 		}
 	}
 	return nil, false
+}
+
+func (s WHMCSServer) matchesAddress(hostname, ip string) bool {
+	host := strings.TrimSpace(hostname)
+	addr := strings.TrimSpace(ip)
+	return (host != "" && strings.EqualFold(strings.TrimSpace(s.Hostname), host)) ||
+		(addr != "" && strings.TrimSpace(s.IPAddress) == addr)
 }
 
 // SyncServerConnection matches an existing WHMCS server record by hostname/IP (updating it)
@@ -269,7 +288,23 @@ func (c *WHMCSConnector) SyncServerConnection(ctx context.Context, req WHMCSSync
 	if err != nil {
 		return out, err
 	}
-	matched, found := AutoMatchServer(servers, req.Hostname, req.IPAddress)
+	var matched *WHMCSServer
+	for i := range servers {
+		candidate := &servers[i]
+		if !candidate.matchesAddress(req.Hostname, req.IPAddress) {
+			continue
+		}
+		if candidate.Type == "" || candidate.ID <= 0 {
+			return out, errors.New("matching WHMCS server lacks module or ID")
+		}
+		if !strings.EqualFold(candidate.Type, serverType) {
+			continue
+		}
+		if matched != nil {
+			return out, errors.New("multiple WHMCS servers match this module and address")
+		}
+		matched = candidate
+	}
 
 	params := url.Values{}
 	params.Set("name", name)
@@ -286,7 +321,7 @@ func (c *WHMCSConnector) SyncServerConnection(ctx context.Context, req WHMCSSync
 		params.Set("maxaccounts", strconv.Itoa(req.MaxAccts))
 	}
 
-	if found {
+	if matched != nil {
 		params.Set("id", strconv.Itoa(matched.ID))
 		if _, err := c.callAPI(ctx, "UpdateServer", params); err != nil {
 			return out, err

@@ -6,11 +6,13 @@ import (
 	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/klauspost/compress/zstd"
 )
 
 func buildTarGz(t *testing.T, entries []struct {
@@ -64,6 +66,7 @@ func TestHostileArchivesRejected(t *testing.T) {
 		{"cpmove-alice/evil", tar.TypeSymlink, "../../../../etc/passwd"},
 		{"cpmove-alice/hard", tar.TypeLink, "cp/alice"},
 		{"cpmove-alice/dev0", tar.TypeChar, ""},
+		{".", tar.TypeReg, ""},
 	}
 	for _, tc := range cases {
 		raw := buildTarGz(t, []struct {
@@ -86,7 +89,8 @@ func TestCPanelTarGzDryRunPreservesHashesDNSWHMCSSnapshotAndRoundTripExport(t *t
 		name, body, link string
 		kind             byte
 	}{
-		{"cpmove-alice/version", "11.122.0.18\n", "", tar.TypeReg},
+		{"./", "", "", tar.TypeDir},
+		{"./cpmove-alice/version", "11.122.0.18\n", "", tar.TypeReg},
 		{"cpmove-alice/cp/alice", "DOMAIN=alice.example.test\nOWNER=seller1\nPLAN=pro\nPHP_VERSION=ea-php83\nSUSPENDED=0\nQUOTA=2048\nCONTACTEMAIL=alice@example.test\n", "", tar.TypeReg},
 		{"cpmove-alice/shadow", "alice:" + acctHash + ":19999:0:99999:7:::\n", "", tar.TypeReg},
 		{"cpmove-alice/shell", "/usr/local/cpanel/bin/jailshell\n", "", tar.TypeReg},
@@ -149,7 +153,218 @@ func TestCPanelTarGzDryRunPreservesHashesDNSWHMCSSnapshotAndRoundTripExport(t *t
 	if err != nil || rePlan.Report.Account != "alice" || len(rePlan.Report.Domains) != 2 {
 		t.Fatalf("round-trip re-plan failed: %+v %v", rePlan.Report, err)
 	}
-	_ = base64.StdEncoding
+}
+
+func TestArchivePlanFormats(t *testing.T) {
+	const domain = "alice.example.test"
+	const mailbox = "info:$6$mailsalt$mailboxfixture::::::\n"
+	for _, layout := range []struct {
+		name, accountFile, accountData, mailboxFile string
+	}{
+		{"cpanel-account-root", "alice/cp/alice", "DNS=" + domain, "alice/homedir/etc/" + domain + "/shadow"},
+		{"cpanel-cpmove", "cpmove-alice/cp/alice", "DOMAIN=" + domain, "cpmove-alice/etc/" + domain + "/shadow"},
+		{"directadmin", "backup/user.conf", "username=alice\ndomain=" + domain, "backup/" + domain + "/email.passwd"},
+	} {
+		gz := buildTarGz(t, []struct {
+			name, body, link string
+			kind             byte
+		}{{layout.accountFile, layout.accountData, "", tar.TypeReg}, {layout.mailboxFile, mailbox, "", tar.TypeReg}})
+		reader, err := gzip.NewReader(bytes.NewReader(gz))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader.Close()
+		enc, err := zstd.NewWriter(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zst := enc.EncodeAll(raw, nil)
+		enc.Close()
+		for format, data := range map[string][]byte{"tar": raw, "gzip": gz, "zstd": zst} {
+			t.Run(layout.name+"/"+format, func(t *testing.T) {
+				req := PlanRequest{ArchiveBase64: base64.StdEncoding.EncodeToString(data)}
+				result, err := BuildDryRunPlan(req, 40010, 100010, time.Unix(1, 0))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result.Report.Account != "alice" || result.Report.PrimaryDomain != domain || result.Report.MailboxesPreserved != 1 || result.Report.Settings.AccountHashPreserved {
+					t.Fatal("account, domain, mailbox or credential scope mismatch")
+				}
+				if format != "tar" {
+					if _, err := InspectTarArchive(data[:len(data)-1]); err == nil {
+						t.Fatal("truncated stream accepted")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPlanRejectsMixedAccountRoots(t *testing.T) {
+	for _, other := range []string{"cpmove-bob/cp/bob", "cpmove-bob/shadow", "backup/user.conf", "cpmove-alice/cp/alice"} {
+		raw := buildTarGz(t, []struct {
+			name, body, link string
+			kind             byte
+		}{{"cpmove-alice/cp/alice", "DOMAIN=alice.example.test", "", tar.TypeReg},
+			{other, "DOMAIN=bob.example.test", "", tar.TypeReg}})
+		res, err := BuildDryRunPlan(PlanRequest{ArchiveBase64: base64.StdEncoding.EncodeToString(raw)}, 0, 0, time.Now())
+		if err == nil || len(res.Operations) != 0 {
+			t.Errorf("expected no plan for ambiguous member %s", other)
+		}
+	}
+}
+
+func TestMigrationFTPScopesAndHolds(t *testing.T) {
+	const hash = "$6$fixturesalt$fixturehash"
+	const domain = "alice.example.test"
+	for _, product := range []string{"directadmin", "cpanel"} {
+		files := map[string]string{}
+		login := "upload"
+		bad := "locked:!:100:100::/home/alice/:\noutside:" + hash + ":100:100::/home/alice2/images:"
+		if product == "cpanel" {
+			files["cp/alice"] = "DNS=" + domain
+			files["proftpdpasswd"] = "upload:" + hash + ":100:100::/home/alice/images/./:\n" + bad
+		} else {
+			login += "@" + domain
+			files["backup/user.conf"] = "username=alice\ndomain=" + domain
+			files["backup/"+domain+"/ftp.passwd"] = "upload=passwd=" + hash + "&path=/home/alice/images"
+			files["backup/ftp.passwd"] = login + ":" + hash + ":path=images\n" + bad
+		}
+		res, err := BuildDryRunPlan(PlanRequest{Inputs: ArchiveInputs{Files: files}}, 40010, 100010, time.Unix(1, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Report.ReadyToExecute || res.Report.FTPAccountsPreserved != 1 || len(res.Report.Holds) != 2 {
+			t.Fatalf("%s FTP readiness mismatch", product)
+		}
+		var count int
+		for _, op := range res.Operations {
+			var ftp agentclient.ConfigureFTPRequest
+			if err := json.Unmarshal(op, &ftp); err != nil {
+				t.Fatal(err)
+			}
+			if ftp.Action != "configure-ftp" {
+				continue
+			}
+			for _, entry := range ftp.Accounts {
+				count++
+				if entry.Username != login || entry.PasswordHash != hash || entry.RelHome != "images" {
+					t.Fatal("incorrect FTP identity or directory")
+				}
+			}
+		}
+		if count != 1 {
+			t.Fatalf("%s generated %d FTP accounts", product, count)
+		}
+	}
+}
+
+func TestDatabaseGrantReadiness(t *testing.T) {
+	native := "*" + strings.Repeat("AB", 20)
+	for _, tc := range []struct {
+		name, grant string
+		ready       bool
+	}{
+		{"native", "alice_app|alice_user|" + native + "|localhost", true},
+		{"ed25519", "alice_app|alice_user|" + strings.Repeat("a", 43) + "|192.0.2.1", true},
+		{"invalid-hex", "alice_app|alice_user|*" + strings.Repeat("z", 40), false},
+		{"unsupported", "alice_app|alice_user|private-fixture", false},
+		{"foreign", "other_app|alice_user|" + native, false},
+		{"wildcard-host", "alice_app|alice_user|" + native + "|%", false},
+		{"malformed", "private-fixture", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"cp/alice": "DNS=alice.example.test", "mysql_grants.txt": tc.grant}
+			plan, err := BuildDryRunPlan(PlanRequest{Inputs: ArchiveInputs{Files: files}}, 40010, 100010, time.Unix(1, 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			provisions := 0
+			for _, op := range plan.Operations {
+				var r agentclient.ProvisionDatabaseRequest
+				if err := json.Unmarshal(op, &r); err != nil {
+					t.Fatal(err)
+				}
+				if r.Action == "provision-database" {
+					provisions++
+				}
+			}
+			if plan.Report.ReadyToExecute != tc.ready || (provisions == 1) != tc.ready {
+				t.Fatal("database readiness disagrees with provisioning")
+			}
+			report, err := json.Marshal(plan.Report)
+			if err != nil || bytes.Contains(report, []byte("private-fixture")) || bytes.Contains(report, []byte(native)) {
+				t.Fatal("credential in report")
+			}
+		})
+	}
+}
+
+func TestAccountCredentialOwnershipAndLocks(t *testing.T) {
+	const own = "$6$fixture$accounthash"
+	const other = "$6$fixture$neighborhash"
+	for _, source := range []string{"cpanel", "directadmin"} {
+		for _, tc := range []struct {
+			name, records, want string
+			held                bool
+		}{
+			{"standalone", own, own, false},
+			{"named", "bob:" + other + "::::\nalice:" + own + "::::", own, false},
+			{"locked", "alice:!" + own + "::::", "", true},
+			{"foreign", "bob:" + other + "::::", "", true},
+			{"conflict", "alice:" + own + "\nalice:" + other, "", true},
+			{"other-field", "alice:x:100:100:" + other + ":/home/alice:", "", true},
+		} {
+			t.Run(source+"/"+tc.name, func(t *testing.T) {
+				files := map[string]string{"cp/alice": "DNS=alice.example.test", "shadow": tc.records}
+				if source == "directadmin" {
+					files = map[string]string{"backup/user.conf": "username=alice\ndomain=alice.example.test", "backup/user.passwd": tc.records}
+				}
+				res, err := BuildDryRunPlan(PlanRequest{Inputs: ArchiveInputs{Files: files}}, 40010, 100010, time.Unix(1, 0))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if res.Report.ReadyToExecute == tc.held || res.Report.Settings.AccountHashPreserved != (tc.want != "") {
+					t.Fatal("incorrect account credential readiness")
+				}
+				var create agentclient.CreateAccountRequest
+				for _, op := range res.Operations {
+					var r agentclient.CreateAccountRequest
+					if err := json.Unmarshal(op, &r); err != nil {
+						t.Fatal(err)
+					}
+					if r.Action == "create-account" {
+						create = r
+					}
+				}
+				if create.Action == "" || create.PasswordHash != tc.want {
+					t.Fatal("incorrect credential in account operation")
+				}
+				report, err := json.Marshal(res.Report)
+				if err != nil || bytes.Contains(report, []byte(own)) || bytes.Contains(report, []byte(other)) {
+					t.Fatal("invalid credential report")
+				}
+			})
+		}
+	}
+	for _, tc := range []struct {
+		passwd, shadow, want string
+		held                 bool
+	}{
+		{"alice:x:100:100::/home/alice:", "alice:" + own, own, false},
+		{own, own, own, false},
+		{own, other, "", true},
+		{"alice:!" + own, "alice:" + own, "", true},
+	} {
+		hash, hold := accountCredential("alice", map[string]string{"backup/user.passwd": tc.passwd, "backup/shadow": tc.shadow}, "backup/user.passwd", "backup/shadow")
+		if hash != tc.want || (hold != "") != tc.held {
+			t.Fatal("incorrect reconciliation of DirectAdmin password and shadow records")
+		}
+	}
 }
 
 func TestDirectAdminDryRunAndMySQL8Hold(t *testing.T) {
@@ -157,13 +372,14 @@ func TestDirectAdminDryRunAndMySQL8Hold(t *testing.T) {
 		name, body, link string
 		kind             byte
 	}{
-		{"backup/user.conf", "username=bob\ncreator=admin\npackage=da_gold\ndomain=bob.example.test\nssh=ON\nphp1_release=8.4\n", "", tar.TypeReg},
+		{".", "", "", tar.TypeDir},
+		{"./backup/user.conf", "username=bob\ncreator=admin\npackage=da_gold\ndomain=bob.example.test\nssh=ON\nphp1_release=8.4\n", "", tar.TypeReg},
 		{"backup/user.passwd", "bob:$6$dasalt$hashval\n", "", tar.TypeReg},
 		{"backup/domains.list", "bob.example.test\nshop.bob.test\n", "", tar.TypeReg},
 		{"backup/bob.example.test/domain.conf", "force_ssl=yes\n", "", tar.TypeReg},
 		{"backup/bob.example.test/subdomains.list", "dev\n", "", tar.TypeReg},
 		{"backup/bob.example.test/pointers.list", "alias.bob.test=alias\n", "", tar.TypeReg},
-		{"backup/bob.example.test/email.passwd", "ceo:$6$m1$hash1:1000:1000\n", "", tar.TypeReg},
+		{"backup/bob.example.test/email.passwd", "ceo:$6$mailfixture$hash1:1000:1000\n", "", tar.TypeReg},
 	})
 	inputs, err := InspectTarArchive(raw)
 	if err != nil {

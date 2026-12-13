@@ -19,6 +19,21 @@ ADIOS_PANEL_PASSWORD='StrongAdminPassword!1' ./adios-panel bootstrap \
   -agent-socket /run/adios-agent.sock -identity-dir /var/lib/adios-account-id
 ```
 
+## Export account metadata
+
+Run the command as the panel state owner. It writes a gzip-compressed tar archive
+to standard output. Choose `cpanel` or `directadmin` for the target layout.
+
+```sh
+adios-panel export-metadata -account alice -format cpanel > cpmove-alice.tar.gz
+adios-panel export-metadata -account alice -format directadmin > user.seller.alice.tar.gz
+```
+
+The archive contains account identity, owner, plan, suspension status, primary
+and additional domain names, and mail forwarding rules. Additional domains are
+exported as addon domains. Website files, mailbox contents, databases, and
+credentials require separate backups.
+
 ## SMTP aggregate report delivery
 
 The `ingest-mail-report` subcommand reads one MIME message from standard input.

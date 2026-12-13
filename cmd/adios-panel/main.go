@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/adios-panel/adiospanel/internal/migration"
 	"github.com/adios-panel/adiospanel/internal/panelapi"
 	"github.com/adios-panel/adiospanel/internal/panelauth"
 )
@@ -83,7 +85,7 @@ func serveManagementSocket(srv *http.Server) error {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("expected bootstrap, backup-db, ingest-mail-report, or serve")
+		return errors.New("expected bootstrap, backup-db, inspect-migration, export-metadata, ingest-mail-report, or serve")
 	}
 	cmd := args[0]
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
@@ -93,8 +95,14 @@ func run(args []string, out io.Writer) error {
 	var listen, cert, key, agentSocket, identityDir string
 	var socketMode bool
 	var account, recipient string
+	var product, archivePath string
 
 	switch cmd {
+	case "inspect-migration":
+		f.StringVar(&archivePath, "archive", "", "source account tar, tar.gz, or tar.zst archive")
+	case "export-metadata":
+		f.StringVar(&account, "account", "", "managed account to export")
+		f.StringVar(&product, "format", "", "target archive format: cpanel or directadmin")
 	case "ingest-mail-report":
 		f.StringVar(&account, "account", "", "account from the Postfix transport map")
 		f.StringVar(&recipient, "recipient", "", "SMTP envelope recipient")
@@ -123,6 +131,39 @@ func run(args []string, out io.Writer) error {
 		return errors.New("unexpected positional arguments")
 	}
 
+	if cmd == "inspect-migration" {
+		if archivePath == "" {
+			return errors.New("provide -archive PATH")
+		}
+		file, err := os.Open(archivePath)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		raw, err := io.ReadAll(io.LimitReader(file, migration.MaxArchiveUploadBytes+1))
+		if err != nil {
+			return err
+		}
+		inputs, err := migration.InspectTarArchive(raw)
+		if err != nil {
+			return err
+		}
+		plan, err := migration.BuildDryRunPlan(migration.PlanRequest{Inputs: inputs}, 0, 0, time.Now())
+		if err != nil {
+			return err
+		}
+		if err := json.NewEncoder(out).Encode(struct {
+			Scope    string                 `json:"scope"`
+			Metadata migration.DryRunReport `json:"metadata"`
+		}{"metadata_only", plan.Report}); err != nil {
+			return err
+		}
+		if len(plan.Report.Holds) != 0 {
+			return errors.New("migration metadata has unresolved holds")
+		}
+		return nil
+	}
+
 	store, err := panelauth.Open(*stateDir)
 	if err != nil {
 		return err
@@ -131,6 +172,27 @@ func run(args []string, out io.Writer) error {
 	ctx := context.Background()
 
 	switch cmd {
+	case "export-metadata":
+		acct, routes, err := store.AccountExportMetadata(ctx, account)
+		if err != nil {
+			return err
+		}
+		var domains []string
+		if acct.Domains != "" {
+			if err := json.Unmarshal([]byte(acct.Domains), &domains); err != nil {
+				return err
+			}
+		}
+		var forwarders []agentclient.MailForwarderSpec
+		for _, route := range routes {
+			forwarders = append(forwarders, agentclient.MailForwarderSpec{Source: route.Source, Destinations: route.Destinations})
+		}
+		archive, _, err := migration.ExportArchiveTarGz(product, acct.Account, acct.Owner, acct.Domain, acct.Plan, acct.Suspended, domains, forwarders)
+		if err != nil {
+			return err
+		}
+		_, err = out.Write(archive)
+		return err
 	case "ingest-mail-report":
 		return panelapi.DeliverMailReport(ctx, store, account, recipient, os.Stdin)
 	case "bootstrap":

@@ -514,9 +514,15 @@ func (s *Store) UpsertManagedAccount(ctx context.Context, acct ManagedAccount) e
 }
 
 func (s *Store) GetManagedAccount(ctx context.Context, account string) (ManagedAccount, error) {
+	return getManagedAccount(ctx, s.db, account)
+}
+
+func getManagedAccount(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, account string) (ManagedAccount, error) {
 	var a ManagedAccount
 	var susp int
-	err := s.db.QueryRowContext(ctx, "SELECT account,owner,domain,plan,shell,suspended,domains_json,databases_json,dns_zones_json,generation FROM managed_accounts WHERE account=?", account).
+	err := db.QueryRowContext(ctx, "SELECT account,owner,domain,plan,shell,suspended,domains_json,databases_json,dns_zones_json,generation FROM managed_accounts WHERE account=?", account).
 		Scan(&a.Account, &a.Owner, &a.Domain, &a.Plan, &a.Shell, &susp, &a.Domains, &a.Databases, &a.DNSZones, &a.Gen)
 	a.Suspended = susp == 1
 	return a, err

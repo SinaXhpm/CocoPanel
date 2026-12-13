@@ -5,10 +5,11 @@ set -euo pipefail
 ADIOS_PROFILE="full"     # full | web-only
 ADIOS_HOME_BASE="/home"
 ADIOS_ADMIN_USER="admin"
+ADIOS_REBOOT_POLICY=--manual-reboots
 
 usage() {
   cat <<'EOF'
-Usage: sudo bash deploy/install.sh [--profile full|web-only] [--home-base /home] [--admin-user admin]
+Usage: sudo bash deploy/install.sh [--profile full|web-only] [--home-base /home] [--admin-user admin] [--scheduled-reboots]
 Requires a clean Debian 13 (trixie) host with ext4 + prjquota support on home storage.
 EOF
 }
@@ -18,6 +19,7 @@ while [[ $# -gt 0 ]]; do
     --profile) ADIOS_PROFILE="${2:-}"; shift 2 ;;
     --home-base) ADIOS_HOME_BASE="${2:-}"; shift 2 ;;
     --admin-user) ADIOS_ADMIN_USER="${2:-}"; shift 2 ;;
+    --scheduled-reboots) ADIOS_REBOOT_POLICY=--scheduled-reboots; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
@@ -205,4 +207,5 @@ fi
 echo "==> Running post-install health verification..."
 curl -kfsS https://127.0.0.1:2087/api/v1/health
 echo ""
+bash deploy/configure-upgrades.sh "$ADIOS_REBOOT_POLICY"
 echo "AdiosPanel installed successfully. Admin recovery URL: https://${fqdn}:2087"

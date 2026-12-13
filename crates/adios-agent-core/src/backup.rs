@@ -78,7 +78,7 @@ pub struct BackupManifest {
     pub hold_reasons: Vec<String>,
 }
 
-fn validate_safe_relative_archive_path(path: &str) -> Result<Vec<&str>> {
+fn validate_safe_relative_archive_path(path: &str, kind: EntryKind) -> Result<Vec<&str>> {
     if path.is_empty() || path.len() > 1024 || path.starts_with('/') || path.contains('\0') {
         return Err("archive entry uses empty, oversized, absolute, or NUL path".into());
     }
@@ -93,7 +93,7 @@ fn validate_safe_relative_archive_path(path: &str) -> Result<Vec<&str>> {
         }
         parts.push(seg);
     }
-    if parts.is_empty() {
+    if parts.is_empty() && kind != EntryKind::Directory {
         return Err("archive entry resolves to empty path".into());
     }
     Ok(parts)
@@ -286,7 +286,7 @@ pub fn inspect_archive_manifest(
         if entry.kind == EntryKind::Special {
             return Err("archive contains disallowed device, FIFO, or socket entry".into());
         }
-        let parts = validate_safe_relative_archive_path(&entry.path)?;
+        let parts = validate_safe_relative_archive_path(&entry.path, entry.kind)?;
         if matches!(entry.kind, EntryKind::Symlink | EntryKind::Hardlink) {
             let target = entry
                 .link_target
@@ -464,7 +464,13 @@ mod tests {
     fn classifies_partial_cpanel_backup_and_holds_missing_db_dump() {
         let entries = [
             ArchiveEntryMeta {
-                path: "cpmove-alice/cp/alice".to_string(),
+                path: "./".to_string(),
+                kind: EntryKind::Directory,
+                size: 0,
+                link_target: None,
+            },
+            ArchiveEntryMeta {
+                path: "./cpmove-alice/cp/alice".to_string(),
                 kind: EntryKind::Regular,
                 size: 120,
                 link_target: None,

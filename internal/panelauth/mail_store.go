@@ -186,6 +186,10 @@ func (s *Store) ListMailForwarders(ctx context.Context, role, filter, accountFil
 	if err != nil {
 		return nil, err
 	}
+	return readMailForwarders(rows)
+}
+
+func readMailForwarders(rows *sql.Rows) ([]MailForwarderRecord, error) {
 	defer rows.Close()
 	out := make([]MailForwarderRecord, 0)
 	for rows.Next() {
@@ -194,10 +198,31 @@ func (s *Store) ListMailForwarders(ctx context.Context, role, filter, accountFil
 		if err := rows.Scan(&r.Account, &r.Owner, &r.Source, &destRaw, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(destRaw), &r.Destinations)
+		if err := json.Unmarshal([]byte(destRaw), &r.Destinations); err != nil {
+			return nil, err
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// AccountExportMetadata reads account identity and routing at one database revision.
+func (s *Store) AccountExportMetadata(ctx context.Context, account string) (ManagedAccount, []MailForwarderRecord, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ManagedAccount{}, nil, err
+	}
+	defer tx.Rollback()
+	acct, err := getManagedAccount(ctx, tx, account)
+	if err != nil {
+		return ManagedAccount{}, nil, err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT account,owner,source,destinations_json,updated_at FROM mail_forwarders WHERE account=? AND owner=? ORDER BY source", account, acct.Owner)
+	if err != nil {
+		return ManagedAccount{}, nil, err
+	}
+	routes, err := readMailForwarders(rows)
+	return acct, routes, err
 }
 
 func (s *Store) UpsertMailPolicy(ctx context.Context, p MailPolicyRecord) error {

@@ -3,6 +3,7 @@
 > Tracks active engineering, security, isolation, migration, and central email management work alongside the full phase roadmap in [PROMPT.md](PROMPT.md).
 
 ## 1. Isolation, Quotas & Resource Enforcement (Core + Agent + Panel)
+- [x] **Automatic Debian package and kernel upgrades** — The installer schedules nightly unattended upgrades, tracks the host's kernel flavor and checks the management endpoint afterward. Existing installations can enable the same policy separately. Scheduled reboots are opt-in. [Upgrade setup and recovery](deploy/upgrades/README.md)
 - [x] **Multi-PHP aggregate memory budget:** Enforce shared per-account PHP pool limits via `PlanPolicy::php_max_children_for_pools` so concurrent PHP versions cannot overcommit `PhpBudgetMiB`.
 - [x] **CPU / RAM / I/O / Storage isolation:** Render systemd slice & `user-<uid>.slice.d` limits, nginx `limit_conn_status 508` entry-process caps, `adios-system.slice.d` `MemoryMin` host tuning (`ApplyHostTuning`), MariaDB/PostgreSQL tuning + `sysctl`, database size & read-only write-lock quota enforcement (`EnforceDbQuota`), and bounded symlink-safe rootless Podman container overlay usage (`measure_dir_bytes_bounded`).
 - [x] **Services & Containers UI controls:** Expose DB provisioning, DB quota write-lock, rootless Podman deployment, admin host auto-tuning, account lifecycle actions, SSL/TLS installation, SSH/SFTP keys, sandboxed cron jobs, `nftables` firewall, and resource monitoring (`GET /api/v1/monitoring`) in the web UI.
@@ -17,6 +18,10 @@
 - [x] **Hostile-archive parser & pre-migration backups:** Classify cPanel/DirectAdmin archives safely (`adios-agent-core::{backup,migrate,export}`), support `VACUUM INTO` + DB/DNS snapshots (`create-snapshot` / `-snapshot`), rewrite BIND zones with cutover TTLs, and map legacy PHP/FTP/mailbox hashes + DB grants cleanly.
 - [x] **WHMCS official API pairing & SQLite hardening:** Harden billing & panel stores (`WAL`, `secure_delete=ON`, `VACUUM INTO`) and add HTTPS/redirect-guarded `WHMCSConnector` sync.
 - [ ] **Licensed source-panel round trips:** Verify live WHMCS + licensed cPanel/DirectAdmin import/export round-trip acceptance tests.
+- [x] **Panel metadata export and reimport** — The panel CLI exports cPanel and DirectAdmin layouts from a consistent SQLite snapshot. Round-trip tests compare identity, owner, plan, suspension, domains, and ordinary and catch-all mail routes through the migration planner. Both archive inspectors now accept an explicit tar root directory (`./`). [Export command](cmd/adios-panel/README.md#export-account-metadata)
+- [x] **Offline migration metadata inspection** — Tested cPanel account and cpmove roots and DirectAdmin backup metadata with plain tar, gzip and zstd. Verified the CLI on Debian using GNU tar. [Inspection command and limits](MIGRATION.md#checking-an-archive-before-migration)
+- [ ] **Versioned account restores** — Restore backups produced by older and current licensed cPanel and DirectAdmin installations. Record source builds and compare website files, database contents, mailbox messages and service logins before approving a cutover.
+- [x] **WHMCS server discovery** — The connector reads the documented `GetServers` module field and the legacy `type` field. Local HTTP tests verify that sync selects the requested module on a shared host and stops before writing when discovery is incomplete or ambiguous. [WHMCS response format](https://developers.whmcs.com/api-reference/getservers/)
 
 ## 3. Central Email Management System & Simple/Auto Deliverability Diagnose (Core, Non-Plugin)
 - [x] **Email Deliverability Simple / Auto-Diagnose Tool (Core + API + UI):**

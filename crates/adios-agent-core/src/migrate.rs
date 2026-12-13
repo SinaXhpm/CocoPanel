@@ -569,7 +569,7 @@ fn find_file<'a>(files: &'a BTreeMap<String, String>, exact_or_suffix: &str) -> 
     }
     files
         .iter()
-        .find(|(k, _)| k.ends_with(&format!("/{exact_or_suffix}")))
+        .find(|(k, _)| strip_wrapper(k) == exact_or_suffix)
         .map(|(_, v)| v.as_str())
 }
 
@@ -595,9 +595,55 @@ pub fn build_migration_plan(
     inputs: &ArchiveSourceInputs,
 ) -> Result<MigratedAccountPlan> {
     validate_account_name(account)?;
+    let prefix = format!("{account}/");
+    let mut unwrapped;
+    let inputs = if inputs.files.contains_key(&format!("{prefix}cp/{account}")) {
+        unwrapped = ArchiveSourceInputs {
+            product: inputs.product,
+            version_hint: inputs.version_hint.clone(),
+            ..Default::default()
+        };
+        for (path, content) in &inputs.files {
+            let member = path
+                .strip_prefix(&prefix)
+                .ok_or("mixed cPanel archive roots")?;
+            unwrapped.files.insert(member.to_string(), content.clone());
+        }
+        for path in &inputs.tree_paths {
+            if path != account {
+                let member = path
+                    .strip_prefix(&prefix)
+                    .ok_or("mixed cPanel archive roots")?;
+                unwrapped.tree_paths.push(member.to_string());
+            }
+        }
+        &unwrapped
+    } else {
+        inputs
+    };
+    let mut markers = inputs.files.keys().filter(|path| {
+        let rel = strip_wrapper(path);
+        rel == "backup/user.conf"
+            || rel
+                .strip_prefix("cp/")
+                .is_some_and(|user| validate_account_name(user).is_ok())
+    });
+    let marker = markers.next().ok_or("missing source account marker")?;
+    if markers.next().is_some() {
+        return Err("multiple source account markers in migration input".into());
+    }
+    let prefix = marker.strip_suffix(strip_wrapper(marker)).unwrap_or("");
+    for path in inputs.files.keys() {
+        let rel = path
+            .strip_prefix(prefix)
+            .ok_or("mixed account roots in migration input")?;
+        if strip_wrapper(rel) != rel {
+            return Err("mixed account roots in migration input".into());
+        }
+    }
     let product = detect_source_product(inputs)?;
 
-    match product {
+    let mut plan = match product {
         SourceProduct::Cpanel => build_cpanel_plan(
             account,
             owner,
@@ -614,7 +660,42 @@ pub fn build_migration_plan(
             ip_rewrite,
             inputs,
         ),
+    }?;
+    let account_prefix = format!("{account}_");
+    let native_database = inputs
+        .tree_paths
+        .iter()
+        .chain(inputs.files.keys())
+        .any(|member| {
+            let rel = strip_wrapper(member);
+            if product == SourceProduct::Cpanel && rel == "mysql.sql" {
+                return true;
+            }
+            let Some((dir, name)) = rel.split_once('/') else {
+                return false;
+            };
+            if name.contains('/') {
+                return false;
+            }
+            match product {
+                SourceProduct::Cpanel => {
+                    (dir == "mysql" && name.ends_with(".sql"))
+                        || (dir == "psql" && (name.ends_with(".sql") || name.ends_with(".tar")))
+                }
+                SourceProduct::DirectAdmin => {
+                    dir == "backup"
+                        && (name.ends_with(".sql")
+                            || (name.starts_with(&account_prefix)
+                                && (name.ends_with(".conf") || name.ends_with(".dump.log"))))
+                }
+            }
+        });
+    if native_database {
+        plan.holds.push(
+            "Native database backup members require a separate restore and verification".into(),
+        );
     }
+    Ok(plan)
 }
 
 fn parse_hash_strength_into_warnings(
@@ -640,6 +721,119 @@ fn parse_hash_strength_into_warnings(
     }
 }
 
+fn migration_account_credential(
+    account: &str,
+    files: &BTreeMap<String, String>,
+    paths: &[&str],
+    holds: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> (Option<String>, Option<PasswordHashStrength>) {
+    let result = read_account_credential(account, files, paths);
+    match result {
+        Err(reason) => {
+            holds.push(reason.into());
+            (None, None)
+        }
+        Ok(Some((hash, strength))) => {
+            if strength == PasswordHashStrength::LegacyUpgradeRecommended {
+                warnings.push("Source account uses a legacy password hash".into());
+            }
+            (Some(hash.into()), Some(strength))
+        }
+        Ok(None) => (None, None),
+    }
+}
+
+fn read_account_credential<'a>(
+    account: &str,
+    files: &'a BTreeMap<String, String>,
+    paths: &[&str],
+) -> std::result::Result<Option<(&'a str, PasswordHashStrength)>, &'static str> {
+    let mut credential = None;
+    let mut present = false;
+    for path in paths {
+        let Some(content) = find_file(files, path) else {
+            continue;
+        };
+        present = true;
+        let content = content.trim();
+        let mut matched = false;
+        for line in content
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            let candidate = if let Some((user, rest)) = line.split_once(':') {
+                if user != account {
+                    continue;
+                }
+                rest.split(':').next().unwrap_or("")
+            } else {
+                if content.contains('\n') {
+                    return Err("Ambiguous account credential records");
+                }
+                line
+            };
+            matched = true;
+            if *path == "backup/user.passwd" && candidate == "x" {
+                continue;
+            }
+            let strength = classify_password_hash(candidate)
+                .map_err(|_| "Source account credential is disabled or unsupported")?;
+            if credential.is_some_and(|(prev, _)| prev != candidate) {
+                return Err("Conflicting source account credentials");
+            }
+            credential = Some((candidate, strength));
+        }
+        if !matched {
+            return Err("Account credential file lacks a record for the source account");
+        }
+    }
+    if present && credential.is_none() {
+        return Err("Account credential requires a matching shadow record");
+    }
+    Ok(credential)
+}
+
+fn migration_mailbox(
+    domain: &str,
+    record: &str,
+    holds: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> Option<MailboxSpec> {
+    let record = record.trim();
+    if record.is_empty() {
+        return None;
+    }
+    let mut fields = record.split(':');
+    let local = fields
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let hash = fields.next().map(str::trim);
+    if hash.is_none() || crate::mail::validate_mail_local_part(&local).is_err() {
+        holds.push(format!(
+            "Malformed mailbox entry for domain {domain} requires review"
+        ));
+        return None;
+    }
+    let email = format!("{local}@{domain}");
+    let hash = hash.unwrap_or_default();
+    let Ok(normalized) = normalize_dovecot_hash(hash) else {
+        holds.push(format!("Mailbox {email} has an unsupported or disabled credential. Review its login state before migration."));
+        return None;
+    };
+    if let Some((_, inner)) = normalized.split_once('}') {
+        let _ = parse_hash_strength_into_warnings(&format!("Mailbox {email}"), inner, warnings);
+    }
+    Some(MailboxSpec {
+        email,
+        password_hash: hash.to_string(),
+        quota_mib: 0,
+    })
+}
+
 fn build_cpanel_plan(
     account: &str,
     owner: &str,
@@ -660,7 +854,9 @@ fn build_cpanel_plan(
     let cp_map = parse_kv_file(cp_raw);
     let primary_domain = normalize_domain(
         cp_map
-            .get("DOMAIN")
+            .get("DNS")
+            .filter(|value| !value.is_empty())
+            .or_else(|| cp_map.get("DOMAIN"))
             .ok_or("cPanel cp/<account> missing DOMAIN")?,
     )?;
 
@@ -677,28 +873,13 @@ fn build_cpanel_plan(
         cp_map.get("SHELL").map(String::as_str),
     );
 
-    let mut account_password_hash = None;
-    let mut account_hash_strength = None;
-    if let Some(shadow_line) = find_file(&inputs.files, "shadow") {
-        for raw in shadow_line.lines() {
-            let line = raw.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let hash_candidate = if let Some((_, rest)) = line.split_once(':') {
-                rest.split(':').next().unwrap_or("")
-            } else {
-                line
-            };
-            if let Some(strength) =
-                parse_hash_strength_into_warnings("cPanel account", hash_candidate, &mut warnings)
-            {
-                account_password_hash = Some(hash_candidate.to_string());
-                account_hash_strength = Some(strength);
-            }
-            break;
-        }
-    }
+    let (account_password_hash, account_hash_strength) = migration_account_credential(
+        account,
+        &inputs.files,
+        &["shadow"],
+        &mut holds,
+        &mut warnings,
+    );
 
     let mut domains = vec![MigratedDomainSpec {
         domain: primary_domain.clone(),
@@ -836,54 +1017,46 @@ fn build_cpanel_plan(
     // FTP accounts (`proftpdpasswd`).
     let mut ftp_accounts = Vec::new();
     if let Some(ftp_txt) = find_file(&inputs.files, "proftpdpasswd") {
-        for raw in ftp_txt.lines() {
-            let cols: Vec<&str> = raw.split(':').collect();
-            if cols.len() < 6 {
-                continue;
-            }
-            let login = cols[0].trim();
-            let hash = cols[1].trim();
-            if validate_ftp_login(login).is_err() {
-                continue;
-            }
-            if parse_hash_strength_into_warnings(&format!("FTP `{login}`"), hash, &mut warnings)
-                .is_some()
-            {
-                let rel_home = strip_account_home_prefix(cols[5], account);
-                let safe_home = if rel_home == "." || validate_rel_clean_path(&rel_home).is_ok() {
-                    rel_home
-                } else {
-                    ".".to_string()
-                };
-                ftp_accounts.push(FtpAccountSpec {
-                    username: login.to_string(),
-                    password_hash: hash.to_string(),
-                    rel_home: safe_home,
-                    quota_mib: 0,
-                });
-            }
-        }
+        parse_ftp_lines(
+            account,
+            None,
+            ftp_txt,
+            &mut ftp_accounts,
+            &mut warnings,
+            &mut holds,
+        );
     }
 
     // Mailboxes (`etc/<domain>/shadow` or `passwd` + `quota`).
     let mut quota_map: BTreeMap<String, u32> = BTreeMap::new();
+    let mut mail_files = BTreeMap::new();
     for (raw_path, content) in &inputs.files {
         let rel = strip_wrapper(raw_path);
-        if let Some(rest) = rel.strip_prefix("etc/") {
-            if let Some((dom_raw, file_name)) = rest.split_once('/') {
-                if file_name == "quota" {
-                    if let Ok(dom) = normalize_domain(dom_raw) {
-                        for line in content.lines() {
-                            let cols: Vec<&str> = line.split(':').collect();
-                            if cols.len() >= 2 {
-                                if let Ok(bytes) = cols[1].trim().parse::<u64>() {
-                                    let mib =
-                                        (bytes / (1024 * 1024)).min(u64::from(u32::MAX)) as u32;
-                                    quota_map.insert(
-                                        format!("{}@{}", cols[0].trim().to_ascii_lowercase(), dom),
-                                        mib,
-                                    );
-                                }
+        if let Some(rest) = rel
+            .strip_prefix("homedir/")
+            .unwrap_or(rel)
+            .strip_prefix("etc/")
+        {
+            if let Some(previous) = mail_files.insert(rest, content) {
+                if previous != content {
+                    return Err(format!("conflicting cPanel mailbox metadata for {rest}").into());
+                }
+            }
+        }
+    }
+    for (rest, content) in &mail_files {
+        if let Some((dom_raw, file_name)) = rest.split_once('/') {
+            if file_name == "quota" {
+                if let Ok(dom) = normalize_domain(dom_raw) {
+                    for line in content.lines() {
+                        let cols: Vec<&str> = line.split(':').collect();
+                        if cols.len() >= 2 {
+                            if let Ok(bytes) = cols[1].trim().parse::<u64>() {
+                                let mib = (bytes / (1024 * 1024)).min(u64::from(u32::MAX)) as u32;
+                                quota_map.insert(
+                                    format!("{}@{}", cols[0].trim().to_ascii_lowercase(), dom),
+                                    mib,
+                                );
                             }
                         }
                     }
@@ -893,39 +1066,16 @@ fn build_cpanel_plan(
     }
 
     let mut mailboxes = Vec::new();
-    for (raw_path, content) in &inputs.files {
-        let rel = strip_wrapper(raw_path);
-        if let Some(rest) = rel.strip_prefix("etc/") {
-            if let Some((dom_raw, file_name)) = rest.split_once('/') {
-                if file_name == "shadow" {
-                    if let Ok(dom) = normalize_domain(dom_raw) {
-                        for line in content.lines() {
-                            let cols: Vec<&str> = line.split(':').collect();
-                            if cols.len() < 2 {
-                                continue;
-                            }
-                            let local = cols[0].trim().to_ascii_lowercase();
-                            let hash = cols[1].trim();
-                            if local.is_empty() {
-                                continue;
-                            }
-                            let email = format!("{local}@{dom}");
-                            if normalize_dovecot_hash(hash).is_ok() {
-                                let _ = parse_hash_strength_into_warnings(
-                                    &format!("Mailbox `{email}`"),
-                                    hash,
-                                    &mut warnings,
-                                );
-                                mailboxes.push(MailboxSpec {
-                                    email: email.clone(),
-                                    password_hash: hash.to_string(),
-                                    quota_mib: *quota_map.get(&email).unwrap_or(&0),
-                                });
-                            } else {
-                                warnings.push(format!(
-                                    "mailbox `{email}` has incompatible password hash; reset needed"
-                                ));
-                            }
+    for (rest, content) in &mail_files {
+        if let Some((dom_raw, file_name)) = rest.split_once('/') {
+            if file_name == "shadow" {
+                if let Ok(dom) = normalize_domain(dom_raw) {
+                    for line in content.lines() {
+                        if let Some(mut mailbox) =
+                            migration_mailbox(&dom, line, &mut holds, &mut warnings)
+                        {
+                            mailbox.quota_mib = *quota_map.get(&mailbox.email).unwrap_or(&0);
+                            mailboxes.push(mailbox);
                         }
                     }
                 }
@@ -970,10 +1120,13 @@ fn build_cpanel_plan(
         }
     }
 
-    // Database grants metadata (`dbusers/<engine>/<user>:<db>` or `mysql_grants.txt` lines `<db>:<user>:<hash>`).
+    // Normalized grant records use database|user|hash with an optional client host.
     let mut databases = Vec::new();
     if let Some(grants) = find_file(&inputs.files, "mysql_grants.txt") {
         for line in grants.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
             let cols: Vec<&str> = line.splitn(4, '|').collect();
             if cols.len() >= 3 {
                 let db_name = cols[0].trim().to_string();
@@ -985,6 +1138,14 @@ fn build_cpanel_plan(
                     .filter(|s| !s.is_empty())
                     .unwrap_or("localhost")
                     .to_string();
+                if crate::db::validate_db_identifier(account, &db_name).is_err()
+                    || crate::db::validate_db_identifier(account, &db_user).is_err()
+                    || crate::db::validate_db_host(DbEngine::MariaDb, &host).is_err()
+                {
+                    holds
+                        .push("Database grant has an unsupported identifier or client host".into());
+                    continue;
+                }
                 match validate_db_password_hash(DbEngine::MariaDb, hash) {
                     Ok(_) => databases.push(MigratedDatabaseSpec {
                         engine: DbEngine::MariaDb,
@@ -1008,6 +1169,8 @@ fn build_cpanel_plan(
                         });
                     }
                 }
+            } else {
+                holds.push("Malformed database grant record requires review".into());
             }
         }
     }
@@ -1157,24 +1320,18 @@ fn build_directadmin_plan(
         ShellMode::None
     };
 
-    let mut account_password_hash = None;
-    let mut account_hash_strength = None;
-    if let Some(passwd_txt) = find_file(&inputs.files, "backup/user.passwd")
-        .or_else(|| find_file(&inputs.files, "backup/shadow"))
-    {
-        if let Some(first_line) = passwd_txt.lines().find(|l| !l.trim().is_empty()) {
-            let candidate = first_line
-                .split(':')
-                .find(|part| part.starts_with('$'))
-                .unwrap_or_else(|| first_line.trim());
-            if let Some(strength) =
-                parse_hash_strength_into_warnings("DirectAdmin account", candidate, &mut warnings)
-            {
-                account_password_hash = Some(candidate.to_string());
-                account_hash_strength = Some(strength);
-            }
-        }
-    }
+    let source_user = user_map
+        .get("username")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or(account);
+    let (account_password_hash, account_hash_strength) = migration_account_credential(
+        source_user,
+        &inputs.files,
+        &["backup/user.passwd", "backup/shadow"],
+        &mut holds,
+        &mut warnings,
+    );
 
     // Collect domain list from `backup/domains.list` plus primary_domain.
     let mut da_domains = vec![primary_domain.clone()];
@@ -1293,35 +1450,17 @@ fn build_directadmin_plan(
             for line in q_txt.lines() {
                 if let Some((local, mib_raw)) = line.split_once('=') {
                     if let Ok(mib) = mib_raw.trim().parse::<u32>() {
-                        dom_quotas.insert(local.trim().to_ascii_lowercase(), mib);
+                        dom_quotas
+                            .insert(format!("{}@{dom}", local.trim().to_ascii_lowercase()), mib);
                     }
                 }
             }
         }
         if let Some(em_txt) = find_file(&inputs.files, &format!("backup/{dom}/email.passwd")) {
             for line in em_txt.lines() {
-                let cols: Vec<&str> = line.split(':').collect();
-                if cols.len() < 2 {
-                    continue;
-                }
-                let local = cols[0].trim().to_ascii_lowercase();
-                let hash = cols[1].trim();
-                let email = format!("{local}@{dom}");
-                if normalize_dovecot_hash(hash).is_ok() {
-                    let _ = parse_hash_strength_into_warnings(
-                        &format!("Mailbox `{email}`"),
-                        hash,
-                        &mut warnings,
-                    );
-                    mailboxes.push(MailboxSpec {
-                        email,
-                        password_hash: hash.to_string(),
-                        quota_mib: *dom_quotas.get(&local).unwrap_or(&0),
-                    });
-                } else {
-                    warnings.push(format!(
-                        "DirectAdmin mailbox `{email}` has incompatible hash"
-                    ));
+                if let Some(mut mailbox) = migration_mailbox(dom, line, &mut holds, &mut warnings) {
+                    mailbox.quota_mib = *dom_quotas.get(&mailbox.email).unwrap_or(&0);
+                    mailboxes.push(mailbox);
                 }
             }
         }
@@ -1355,12 +1494,13 @@ fn build_directadmin_plan(
 
         // Per-domain FTP (`backup/<dom>/ftp.passwd`).
         if let Some(ftp_txt) = find_file(&inputs.files, &format!("backup/{dom}/ftp.passwd")) {
-            parse_da_ftp_lines(
+            parse_ftp_lines(
                 account,
                 Some(dom),
                 ftp_txt,
                 &mut ftp_accounts,
                 &mut warnings,
+                &mut holds,
             );
         }
 
@@ -1380,7 +1520,14 @@ fn build_directadmin_plan(
     }
 
     if let Some(top_ftp) = find_file(&inputs.files, "backup/ftp.passwd") {
-        parse_da_ftp_lines(account, None, top_ftp, &mut ftp_accounts, &mut warnings);
+        parse_ftp_lines(
+            account,
+            None,
+            top_ftp,
+            &mut ftp_accounts,
+            &mut warnings,
+            &mut holds,
+        );
     }
 
     let mut cron_jobs = Vec::new();
@@ -1451,72 +1598,97 @@ fn build_directadmin_plan(
     })
 }
 
-fn parse_da_ftp_lines(
+fn migration_ftp_home(home: &str, account: &str) -> Option<String> {
+    let mut home = home.trim_end_matches('/');
+    home = home.strip_suffix("/.").unwrap_or(home);
+    for base in ["/home/", "/home2/", "/var/www/vhosts/"] {
+        let root = format!("{base}{account}");
+        if home == root {
+            return Some(".".into());
+        }
+        if let Some(rel) = home.strip_prefix(&format!("{root}/")) {
+            home = rel;
+            break;
+        }
+    }
+    (home == "." || validate_rel_clean_path(home).is_ok()).then(|| home.to_owned())
+}
+
+fn migration_ftp_fields(line: &str) -> Option<(&str, &str, &str)> {
+    if let Some((user, fields)) = line.split_once("=passwd=") {
+        let mut options = fields.split('&');
+        let hash = options.next()?;
+        let mut paths = options.filter_map(|opt| opt.strip_prefix("path="));
+        let home = paths.next().unwrap_or("");
+        return Some((user, hash, if paths.next().is_some() { "" } else { home }));
+    }
+    let cols: Vec<_> = line.split(':').collect();
+    let hash = cols.get(1)?;
+    let home = match cols.as_slice() {
+        [_, _, path] => path.strip_prefix("path=").unwrap_or(""),
+        _ => cols.get(5).copied().unwrap_or(""),
+    };
+    Some((cols[0], hash, home))
+}
+
+fn parse_ftp_lines(
     account: &str,
     domain: Option<&str>,
-    ftp_txt: &str,
+    text: &str,
     out: &mut Vec<FtpAccountSpec>,
     warnings: &mut Vec<String>,
+    holds: &mut Vec<String>,
 ) {
-    for raw in ftp_txt.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+    {
+        let (user, hash, home) = migration_ftp_fields(line).unwrap_or(("", "", ""));
+        let user = user.trim();
+        let login = match domain {
+            Some(d) if !user.is_empty() && !user.contains('@') => format!("{user}@{d}"),
+            _ => user.to_owned(),
+        };
+        if validate_ftp_login(&login).is_err() {
+            holds.push("Invalid FTP login in source metadata".into());
             continue;
         }
-        // Formats: `user:hash:path=...` or `user=passwd=HASH&path=/home/...`
-        if let Some((user_part, kv_part)) = trimmed.split_once("=passwd=") {
-            let mut hash = "";
-            let mut path = ".";
-            for seg in kv_part.split('&') {
-                if let Some(p) = seg.strip_prefix("path=") {
-                    path = p;
-                } else if let Some(h) = seg.strip_prefix("passwd=") {
-                    hash = h;
-                } else if hash.is_empty() && seg.starts_with('$') {
-                    hash = seg;
-                }
+        let hash = hash.trim();
+        let Ok(strength) = classify_password_hash(hash) else {
+            holds.push(format!(
+                "FTP login {login} has an unsupported or disabled credential"
+            ));
+            continue;
+        };
+        let Some(rel_home) = migration_ftp_home(home, account) else {
+            holds.push(format!(
+                "FTP login {login} requires review of its home directory"
+            ));
+            continue;
+        };
+        let spec = FtpAccountSpec {
+            username: login.clone(),
+            password_hash: hash.into(),
+            rel_home,
+            quota_mib: 0,
+        };
+        if let Some(previous) = out.iter().find(|f| f.username == login) {
+            if previous != &spec {
+                holds.push(format!("Conflicting FTP records for {login}"));
             }
-            let login = match domain {
-                Some(d) if !user_part.contains('@') => format!("{user_part}@{d}"),
-                _ => user_part.to_string(),
-            };
-            if validate_ftp_login(&login).is_ok()
-                && parse_hash_strength_into_warnings(&format!("FTP `{login}`"), hash, warnings)
-                    .is_some()
-            {
-                out.push(FtpAccountSpec {
-                    username: login,
-                    password_hash: hash.to_string(),
-                    rel_home: normalize_migrated_docroot(path, account, "."),
-                    quota_mib: 0,
-                });
-            }
-        } else {
-            let cols: Vec<&str> = trimmed.split(':').collect();
-            if cols.len() >= 2 {
-                let user_part = cols[0].trim();
-                let hash = cols[1].trim();
-                let login = match domain {
-                    Some(d) if !user_part.contains('@') => format!("{user_part}@{d}"),
-                    _ => user_part.to_string(),
-                };
-                if validate_ftp_login(&login).is_ok()
-                    && parse_hash_strength_into_warnings(&format!("FTP `{login}`"), hash, warnings)
-                        .is_some()
-                {
-                    let rel = cols
-                        .get(5)
-                        .map(|p| normalize_migrated_docroot(p, account, "."))
-                        .unwrap_or_else(|| ".".to_string());
-                    out.push(FtpAccountSpec {
-                        username: login,
-                        password_hash: hash.to_string(),
-                        rel_home: rel,
-                        quota_mib: 0,
-                    });
-                }
-            }
+            continue;
         }
+        if out.len() >= 256 {
+            holds.push("FTP login count exceeds the destination limit".into());
+            return;
+        }
+        if strength == PasswordHashStrength::LegacyUpgradeRecommended {
+            warnings.push(format!(
+                "FTP login {login} uses a legacy password hash ($1$/$5$)"
+            ));
+        }
+        out.push(spec);
     }
 }
 
@@ -1578,6 +1750,166 @@ fn parse_crontab_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailbox_import_holds_unusable_credentials_and_preserves_tagged_hashes() {
+        let mut holds = Vec::new();
+        let mut warnings = Vec::new();
+        for line in ["locked:!", "unknown:private-test-credential", "malformed"] {
+            assert!(
+                migration_mailbox("alice.example.test", line, &mut holds, &mut warnings).is_none()
+            );
+        }
+        assert_eq!(holds.len(), 3);
+        assert!(!holds.join(" ").contains("private-test-credential"));
+        let hash = "{CRYPT}$6$mailfixture$examplevalue";
+        let mb = migration_mailbox(
+            "alice.example.test",
+            &format!("working:{hash}"),
+            &mut holds,
+            &mut warnings,
+        )
+        .unwrap();
+        assert_eq!(mb.password_hash, hash);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn ftp_import_preserves_subdirectory_and_holds_unusable_records() {
+        let hash = "$6$fixturesalt$fixturehash";
+        let mut accounts = Vec::new();
+        let mut warnings = Vec::new();
+        let mut holds = Vec::new();
+        parse_ftp_lines(
+            "alice",
+            Some("alice.test"),
+            &format!("upload=passwd={hash}&path=/home/alice/images"),
+            &mut accounts,
+            &mut warnings,
+            &mut holds,
+        );
+        parse_ftp_lines("alice",None,&format!("upload@alice.test:{hash}:path=images\nlocked:!:path=.\noutside:{hash}:path=/home/alice2/images\nupload@alice.test:{hash}:path=."),&mut accounts,&mut warnings,&mut holds);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].username, "upload@alice.test");
+        assert_eq!(accounts[0].rel_home, "images");
+        assert_eq!(holds.len(), 3);
+        assert!(!holds.join(" ").contains(hash));
+    }
+
+    #[test]
+    fn account_credential_selects_owner_and_respects_lock_state() {
+        let own = "$6$fixture$accounthash";
+        let other = "$6$fixture$neighborhash";
+        for (passwd, shadow, want, held) in [
+            (
+                "alice:x".to_owned(),
+                format!("bob:{other}\nalice:{own}"),
+                Some(own),
+                false,
+            ),
+            (own.to_owned(), own.to_owned(), Some(own), false),
+            (own.to_owned(), other.to_owned(), None, true),
+            (format!("alice:!{own}"), own.to_owned(), None, true),
+            (format!("bob:{other}"), own.to_owned(), None, true),
+        ] {
+            let files = BTreeMap::from([
+                ("backup/user.passwd".into(), passwd),
+                ("backup/shadow".into(), shadow),
+            ]);
+            let result =
+                read_account_credential("alice", &files, &["backup/user.passwd", "backup/shadow"]);
+            assert_eq!(result.is_err(), held);
+            assert_eq!(result.ok().flatten().map(|(value, _)| value), want);
+        }
+    }
+
+    #[test]
+    fn native_database_members_hold_both_source_plans() {
+        for (marker, config, member) in [
+            ("cp/alice", "DNS=alice.example.test", "mysql/alice_app.sql"),
+            (
+                "backup/user.conf",
+                "username=alice\ndomain=alice.example.test",
+                "backup/alice_app.sql",
+            ),
+        ] {
+            let inputs = ArchiveSourceInputs {
+                files: BTreeMap::from([(marker.into(), config.into())]),
+                tree_paths: vec![member.into()],
+                ..Default::default()
+            };
+            let plan = build_migration_plan(
+                "alice",
+                "root",
+                "pre-mig-alice",
+                &[],
+                &IpRewritePlan::default(),
+                &inputs,
+            )
+            .unwrap();
+            assert!(plan.holds.iter().any(|h| h.contains("separate restore")));
+            assert!(plan
+                .to_agent_requests(40000, 100000, "starter", 1, 1, false)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn refuses_mixed_account_metadata() {
+        for other in ["cpmove-bob/cp/bob", "cpmove-bob/shadow", "backup/user.conf"] {
+            let inputs = ArchiveSourceInputs {
+                files: BTreeMap::from([
+                    (
+                        "cpmove-alice/cp/alice".into(),
+                        "DOMAIN=alice.example.test".into(),
+                    ),
+                    (other.into(), "DOMAIN=bob.example.test".into()),
+                ]),
+                ..Default::default()
+            };
+            assert!(build_migration_plan(
+                "alice",
+                "root",
+                "pre-mig-alice",
+                &[],
+                &IpRewritePlan::default(),
+                &inputs
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn account_wrapped_cpanel_keeps_mailbox_credentials_scoped() {
+        let inputs = ArchiveSourceInputs {
+            files: BTreeMap::from([
+                ("alice/cp/alice".into(), "DNS=alice.example.test".into()),
+                (
+                    "alice/homedir/etc/alice.example.test/shadow".into(),
+                    "info:$6$rounds=5000$saltsalt12345678$abcdefabcdefabcdefabcdefabcdefab:::::::"
+                        .into(),
+                ),
+                (
+                    "alice/homedir/etc/alice.example.test/quota".into(),
+                    "info:2097152".into(),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let plan = build_migration_plan(
+            "alice",
+            "root",
+            "pre-mig-alice",
+            &["8.3".into()],
+            &IpRewritePlan::default(),
+            &inputs,
+        )
+        .unwrap();
+        assert!(plan.account_password_hash.is_none());
+        assert_eq!(plan.mailboxes.len(), 1);
+        assert_eq!(plan.mailboxes[0].email, "info@alice.example.test");
+        assert_eq!(plan.mailboxes[0].quota_mib, 2);
+    }
 
     #[test]
     fn imports_cpanel_archive_with_passwords_subdomains_dns_mail_and_whmcs_detection() {

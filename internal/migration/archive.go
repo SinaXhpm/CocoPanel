@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
@@ -32,7 +34,7 @@ type ArchiveInputs struct {
 	TotalBytes  int64             `json:"total_bytes"`
 }
 
-func validateSafeArchivePath(raw string) (string, []string, error) {
+func validateSafeArchivePath(raw string, isDirectory bool) (string, []string, error) {
 	if raw == "" || len(raw) > 1024 || strings.HasPrefix(raw, "/") || strings.ContainsRune(raw, '\\') || strings.ContainsRune(raw, '\x00') {
 		return "", nil, errors.New("archive entry uses empty, oversized, absolute, backslash, or NUL path")
 	}
@@ -50,7 +52,7 @@ func validateSafeArchivePath(raw string) (string, []string, error) {
 		}
 		parts = append(parts, seg)
 	}
-	if len(parts) == 0 {
+	if len(parts) == 0 && !isDirectory {
 		return "", nil, errors.New("archive entry resolves to empty path")
 	}
 	return strings.Join(parts, "/"), parts, nil
@@ -89,24 +91,24 @@ func stripWrapperPrefix(normPath string) string {
 func isMetadataPath(normPath string) bool {
 	rel := stripWrapperPrefix(normPath)
 	exact := map[string]bool{
-		"version":               true,
-		"shadow":                true,
-		"shell":                 true,
-		"addons":                true,
-		"pds":                   true,
-		"sds":                   true,
-		"sds2":                  true,
-		"proftpdpasswd":         true,
-		"mysql_grants.txt":      true,
-		"ssh_keys":              true,
-		".ssh/authorized_keys":  true,
-		"backup/user.conf":      true,
-		"backup/user.passwd":    true,
-		"backup/shadow":         true,
-		"backup/domains.list":   true,
-		"backup/ftp.passwd":     true,
-		"backup/crontab.conf":   true,
-		"backup/ssh_keys":       true,
+		"version":              true,
+		"shadow":               true,
+		"shell":                true,
+		"addons":               true,
+		"pds":                  true,
+		"sds":                  true,
+		"sds2":                 true,
+		"proftpdpasswd":        true,
+		"mysql_grants.txt":     true,
+		"ssh_keys":             true,
+		".ssh/authorized_keys": true,
+		"backup/user.conf":     true,
+		"backup/user.passwd":   true,
+		"backup/shadow":        true,
+		"backup/domains.list":  true,
+		"backup/ftp.passwd":    true,
+		"backup/crontab.conf":  true,
+		"backup/ssh_keys":      true,
 	}
 	if exact[rel] {
 		return true
@@ -117,9 +119,10 @@ func isMetadataPath(normPath string) bool {
 			return true
 		}
 	}
-	if strings.HasPrefix(rel, "etc/") {
-		base := path.Base(rel)
-		return base == "shadow" || base == "quota"
+	if rest, ok := cpanelMailboxMember(rel); ok {
+		domain, name, _ := strings.Cut(rest, "/")
+		_, err := normalizeDomain(domain)
+		return err == nil && (name == "shadow" || name == "quota")
 	}
 	if strings.HasPrefix(rel, "backup/") {
 		base := path.Base(rel)
@@ -130,9 +133,17 @@ func isMetadataPath(normPath string) bool {
 	return false
 }
 
-// InspectTarArchive safely scans a compressed (.tar.gz/.tgz) or plain (.tar) cPanel/DirectAdmin
+func cpanelMailboxMember(rel string) (string, bool) {
+	return strings.CutPrefix(strings.TrimPrefix(rel, "homedir/"), "etc/")
+}
+
+// InspectTarArchive safely scans gzip, zstd, or plain tar cPanel/DirectAdmin
 // backup archive inside bounded memory, rejecting hostile traversal, links, and device entries.
 func InspectTarArchive(raw []byte) (ArchiveInputs, error) {
+	return inspectTarArchive(raw, "")
+}
+
+func inspectTarArchive(raw []byte, wrapper string) (ArchiveInputs, error) {
 	out := ArchiveInputs{Files: make(map[string]string)}
 	if len(raw) == 0 || len(raw) > MaxArchiveUploadBytes {
 		return out, fmt.Errorf("archive payload empty or exceeds %d MiB staging limit", MaxArchiveUploadBytes>>20)
@@ -144,9 +155,17 @@ func InspectTarArchive(raw []byte) (ArchiveInputs, error) {
 			return out, errors.New("corrupt gzip archive stream")
 		}
 		defer gz.Close()
-		reader = io.LimitReader(gz, MaxArchiveTotalBytes+1)
+		reader = gz
+	} else if bytes.HasPrefix(raw, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
+		z, err := zstd.NewReader(reader, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(MaxArchiveTotalBytes))
+		if err != nil {
+			return out, err
+		}
+		defer z.Close()
+		reader = z
 	}
-	tr := tar.NewReader(reader)
+	stream := &io.LimitedReader{R: reader, N: MaxArchiveTotalBytes + 1}
+	tr := tar.NewReader(stream)
 	treeSet := make(map[string]struct{})
 	for {
 		hdr, err := tr.Next()
@@ -170,7 +189,7 @@ func InspectTarArchive(raw []byte) (ArchiveInputs, error) {
 		if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader {
 			continue
 		}
-		cleanPath, parts, err := validateSafeArchivePath(hdr.Name)
+		cleanPath, parts, err := validateSafeArchivePath(hdr.Name, hdr.Typeflag == tar.TypeDir)
 		if err != nil {
 			return out, err
 		}
@@ -178,6 +197,13 @@ func InspectTarArchive(raw []byte) (ArchiveInputs, error) {
 		case tar.TypeDir:
 			continue
 		case tar.TypeReg, tar.TypeRegA:
+			if wrapper != "" {
+				var ok bool
+				cleanPath, ok = strings.CutPrefix(cleanPath, wrapper+"/")
+				if !ok {
+					return out, errors.New("mixed cPanel archive roots")
+				}
+			}
 			treeSet[cleanPath] = struct{}{}
 			if isMetadataPath(cleanPath) {
 				if hdr.Size > MaxMetadataFileBytes {
@@ -186,6 +212,9 @@ func InspectTarArchive(raw []byte) (ArchiveInputs, error) {
 				buf, err := io.ReadAll(io.LimitReader(tr, MaxMetadataFileBytes+1))
 				if err != nil || len(buf) > MaxMetadataFileBytes {
 					return out, fmt.Errorf("failed reading metadata member %s", cleanPath)
+				}
+				if _, exists := out.Files[cleanPath]; exists {
+					return out, fmt.Errorf("duplicate archive metadata member %s", cleanPath)
 				}
 				out.Files[cleanPath] = string(buf)
 			}
@@ -197,6 +226,19 @@ func InspectTarArchive(raw []byte) (ArchiveInputs, error) {
 			return out, fmt.Errorf("archive hardlink %s rejected for security isolation", cleanPath)
 		default:
 			return out, fmt.Errorf("archive special entry %s (type %v) rejected", cleanPath, hdr.Typeflag)
+		}
+	}
+	// Read through the compression trailer to verify checksums even when tar
+	// has already encountered its end markers.
+	if _, err := io.Copy(io.Discard, stream); err != nil || stream.N == 0 {
+		return out, errors.New("damaged or oversized archive stream")
+	}
+	if wrapper == "" {
+		for p := range treeSet {
+			account, rest, ok := strings.Cut(p, "/")
+			if ok && accountRe.MatchString(account) && rest == "cp/"+account {
+				return inspectTarArchive(raw, account)
+			}
 		}
 	}
 	if len(out.Files) == 0 && len(treeSet) == 0 {

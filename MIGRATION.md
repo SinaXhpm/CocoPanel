@@ -1,6 +1,22 @@
 # Migration compatibility map
 
-Phase 0 design, reviewed December 3, 2026. Target fields below describe the proposed AdiosPanel model. The nginx preview has a Debian test. Archive import, export, and billing compatibility still need implementation and source-panel round trips.
+AdiosPanel can inspect account archives and export selected account metadata. The acceptance checks below track the work required for a complete restore.
+
+## Checking an archive before migration
+
+Database inspection places a hold when it finds native database dumps or grant files that require a separate restore. This covers cPanel MySQL and PostgreSQL backup members and DirectAdmin database SQL, account-prefixed configuration and dump-log files. Inspection uses member names and never executes the SQL. For normalized `mysql_grants.txt` records it checks the database name, user, client host and credential format before planning a MariaDB provisioning operation. [cPanel database archive members](https://docs.cpanel.net/knowledge-base/backup/backup-tarball-contents/) · [DirectAdmin database backup members](https://docs.directadmin.com/other-hosting-services/mariadb-mysql/troubleshooting.html)
+
+For the main account password, inspection accepts a standalone supported hash or a shadow record matching the source username. DirectAdmin's `backup/user.passwd` can contain an `x` placeholder when `backup/shadow` supplies the credential. A locked credential, conflicting values, or a credential file containing only other users places the migration on hold. When both credential files are omitted, the report records `account_hash_preserved: false`.
+
+FTP inspection reads cPanel account logins and both account-wide and per-domain DirectAdmin records. It preserves supported credentials and each validated home directory. Missing or unrecognized directories, disabled credentials and conflicting records for one login require operator review. Identical records for the same login count once.
+
+For cPanel mailbox shadow files and DirectAdmin `email.passwd` files, a disabled login, an unsupported credential or a malformed mailbox entry places the metadata plan on hold. Review the source mailbox's intended login state before resolving the hold. The report counts accepted mailboxes and omits credential values.
+
+Run `adios-panel inspect-migration -archive PATH` on a copy of the account archive. The command reads the archive locally and prints a JSON metadata report. An unreadable archive or an explicit migration hold returns a nonzero exit status. The command can run without a panel database. The reported snapshot ID is a proposed name. Inspection creates no snapshot.
+
+Regression tests cover plain tar, gzip and zstd against three synthetic layouts: cPanel with a `cpmove-USER` wrapper and `etc/DOMAIN` mail metadata, cPanel with a `USER` wrapper and `homedir/etc/DOMAIN` mail metadata, and DirectAdmin with `backup/user.conf` and per-domain mail metadata. cPanel documents mailbox data beneath the account home. DirectAdmin documents both gzip and zstd backup compression. [cPanel mailbox restore guide](https://support.cpanel.net/hc/en-us/articles/360053348274-Restoring-backups-of-a-domains-shadow-and-passwd-files) · [DirectAdmin backup formats](https://docs.directadmin.com/directadmin/backup-restore-migration/index.html)
+
+Inspection currently accepts up to 24 MiB of input, 128 MiB of decoded tar data, 50,000 entries and 512 KiB per metadata file. Within the report, `ready_to_execute` refers only to the generated metadata plan. A production migration also requires verifying website contents, database rows and grants, mailbox messages and service logins on the destination. Release-specific restore validation remains open for both panels.
 
 ## What counts as a complete backup
 
