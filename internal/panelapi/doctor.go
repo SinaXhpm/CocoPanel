@@ -339,7 +339,7 @@ func (s *Server) handleMailDoctor(w http.ResponseWriter, r *http.Request, sess p
 		// Mail apps that keep failing to log in, and blocks those failures caused.
 		for _, l := range trace.Logins {
 			c := DoctorCheck{ID: "login", Level: "warn",
-				Title:  fmt.Sprintf("%d failed logins from %s (%s)", l.Count, l.IP, l.Reason),
+				Title:  fmt.Sprintf("%d failed %s from %s (%s)", l.Count, map[bool]string{true: "login", false: "logins"}[l.Count == 1], l.IP, l.Reason),
 				Detail: "A mail app or phone is using a wrong password for this address.",
 				Fix:    "Enter the right password in that mail app, or set a new one for the mailbox."}
 			if out, err := s.guard(ctx, map[string]any{"op": "lookup", "ip": l.IP}); err == nil && string(out["decision"]) != "null" && len(out["decision"]) > 0 {

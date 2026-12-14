@@ -204,6 +204,11 @@ pub struct TraceReport {
     pub truncated: bool,
 }
 
+/// Postfix services that mail apps send through (587 and 465).
+fn app_port(ident: &str) -> bool {
+    ident.contains("/submission/") || ident.contains("/smtps/")
+}
+
 /// "ABC123DEF: rest" for a Postfix queue ID; not for "warning:" and friends.
 fn split_qid(msg: &str) -> Option<(&str, &str)> {
     let (id, rest) = msg.split_once(": ")?;
@@ -340,6 +345,38 @@ fn explain(t: &MailTrace) -> Explanation {
             "mailbox-settings",
             "",
         ),
+        "rejected" if reply_l.contains("not owned by user") => {
+            let login = t
+                .reply
+                .split("not owned by user ")
+                .nth(1)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            e(
+                "fail",
+                format!("Refused: {login} may not send as {}", t.from),
+                "A mailbox can send only as addresses of its own account.".into(),
+                "Pick an address of this account as the sender, or log in with the mailbox of that address.",
+                "",
+                "",
+            )
+        }
+        "rejected"
+            if t.via == "mail-app"
+                && (reply_l.contains("client host rejected")
+                    || reply_l.contains("authentication required")
+                    || reply_l.contains("starttls")) =>
+        {
+            e(
+                "fail",
+                "Refused: the mail app did not log in before sending".into(),
+                t.reply.clone(),
+                "In the mail app's outgoing (SMTP) settings, turn on \"requires authentication\" and use the mailbox address and password; port 587 or 465.",
+                "",
+                "",
+            )
+        }
         "rejected" if reply_l.contains("relay access denied") => {
             if t.direction == "out" {
                 e(
@@ -369,6 +406,19 @@ fn explain(t: &MailTrace) -> Explanation {
             "",
             "",
         ),
+        "rejected"
+            if !reply_l.contains("spam")
+                && t.spam.as_ref().is_none_or(|s| s.action != "reject") =>
+        {
+            e(
+                "fail",
+                format!("Refused: mail from {}", t.from),
+                t.reply.clone(),
+                "The reply above says why. If it is unclear, ask the server admin.",
+                "",
+                "",
+            )
+        }
         "rejected" => {
             let detail = if reasons.is_empty() {
                 t.reply.clone()
@@ -392,6 +442,21 @@ fn explain(t: &MailTrace) -> Explanation {
             "",
             "",
         ),
+        "junk" if t.direction == "out" => {
+            let score = t.spam.as_ref().map(|s| s.score).unwrap_or(0.0);
+            e(
+                "warn",
+                format!("Delivered to Junk at {} (spam score {score:.1})", t.to.join(", ")),
+                if reasons.is_empty() {
+                    "Their spam filter thought it looked like spam.".into()
+                } else {
+                    format!("Why: {reasons}.")
+                },
+                "They can allow you as a sender. Check that your domain's SPF, DKIM and DMARC records are right.",
+                "fix-dns",
+                "",
+            )
+        }
         "junk" => {
             let score = t.spam.as_ref().map(|s| s.score).unwrap_or(0.0);
             e(
@@ -407,6 +472,14 @@ fn explain(t: &MailTrace) -> Explanation {
                 &t.from,
             )
         }
+        "delivered" if t.direction == "out" => e(
+            "ok",
+            format!("Delivered to {}", t.to.join(", ")),
+            String::new(),
+            "",
+            "",
+            "",
+        ),
         "delivered" => e(
             "ok",
             format!("Delivered to the inbox: mail from {}", t.from),
@@ -451,6 +524,21 @@ fn explain(t: &MailTrace) -> Explanation {
             let what = if t.direction == "out" || !local { hint.summary } else { String::new() };
             e(level, head, format!("{what} Reply: {}", t.reply).trim().to_string(), fix, action, "")
         }
+        _ if other.is_empty() => e(
+            "wait",
+            format!(
+                "Accepted, not sent yet: mail from {}",
+                match t.via.as_str() {
+                    "mail-app" => "a mail app",
+                    "website" => "a website",
+                    _ => "outside",
+                }
+            ),
+            "It is waiting in the queue, or held for review by the outgoing spam guard.".into(),
+            "If it stays like this, ask the server admin to look at the mail queue.",
+            "",
+            "",
+        ),
         _ => e(
             "wait",
             format!("Still in the queue: mail {} {other}", if t.direction == "out" { "to" } else { "from" }),
@@ -517,7 +605,12 @@ pub fn build_report(
                             .unwrap_or_default(),
                         status: "rejected".into(),
                         reply: reject_text(rest),
-                        via: "internet".into(),
+                        via: if app_port(&l.ident) {
+                            "mail-app"
+                        } else {
+                            "internet"
+                        }
+                        .into(),
                         ..Default::default()
                     });
                 }
@@ -698,7 +791,11 @@ pub fn build_report(
             peer.is_none_or(|p| matches_peer(&t.from, p) || t.to.iter().any(|a| matches_peer(a, p)))
         })
         .map(|mut t| {
-            t.direction = if t.from == address && !t.to.contains(&address) {
+            // Sent by this address (or by a mail app logged in as it, for
+            // example through an alias), unless it is also a recipient.
+            let sent_by = t.from == address || t.sasl == address;
+            let to_me = t.to.contains(&address) && t.from != address;
+            t.direction = if (sent_by && !to_me) || (t.via == "mail-app" && t.queue_id.is_empty()) {
                 "out".into()
             } else {
                 "in".into()
@@ -807,6 +904,15 @@ mod tests {
             // 8. Mailbox full on local delivery.
             pf(800, "qmgr", "AB7B8C9DAE: from=<x@y.example>, size=500, nrcpt=1 (queue active)"),
             pf(801, "lmtp", "AB7B8C9DAE: to=<info@example.com>, relay=mx.example.com[private/dovecot-lmtp], delay=1, delays=0/0/0/1, dsn=4.2.2, status=deferred (host mx.example.com[private/dovecot-lmtp] said: 452 4.2.2 <info@example.com> Quota exceeded (mailbox for user is full) (in reply to end of DATA command))"),
+            // From the live run: a mail app without login, a spoofed sender,
+            // mail sent through an alias, and held mail (only two lines).
+            LogLine { ts: 860, ident: "postfix/submission/smtpd".into(), msg: "NOQUEUE: reject: RCPT from localhost[127.0.0.1]: 554 5.7.1 <localhost[127.0.0.1]>: Client host rejected: Access denied; from=<info@example.com> to=<x@elsewhere.example> proto=ESMTP helo=<h>".into() },
+            LogLine { ts: 861, ident: "postfix/submission/smtpd".into(), msg: "NOQUEUE: reject: RCPT from localhost[127.0.0.1]: 553 5.7.1 <boss@other.example>: Sender address rejected: not owned by user info@example.com; from=<boss@other.example> to=<info@example.com> proto=ESMTP helo=<h>".into() },
+            LogLine { ts: 862, ident: "postfix/submission/smtpd".into(), msg: "6536D58500: client=localhost[127.0.0.1], sasl_method=PLAIN, sasl_username=info@example.com".into() },
+            pf(862, "qmgr", "6536D58500: from=<sales@example.com>, size=500, nrcpt=1 (queue active)"),
+            pf(863, "lmtp", "6536D58500: to=<x@junky.example>, relay=mx[private/dovecot-lmtp], delay=1, delays=0/0/0/1, dsn=2.0.0, status=sent (250 2.0.0 <x@junky.example> Saved)"),
+            LogLine { ts: 864, ident: "postfix/submission/smtpd".into(), msg: "CFB2258500: client=localhost[127.0.0.1], sasl_method=PLAIN, sasl_username=info@example.com".into() },
+            pf(864, "cleanup", "CFB2258500: message-id=<s1@example.com>"),
             // Unrelated noise and other people's mail.
             pf(900, "smtpd", "warning: hostname x does not resolve to address 203.0.113.1"),
             pf(901, "qmgr", "BC8C9DAEBF: from=<other@example.org>, size=1, nrcpt=1 (queue active)"),
@@ -845,7 +951,7 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(r.messages.len(), 7, "{:#?}", r.messages);
+        assert_eq!(r.messages.len(), 11, "{:#?}", r.messages);
         assert!(!r.messages.iter().any(|m| m.from == "other@example.org"));
         assert!(
             r.messages.windows(2).all(|w| w[0].ts >= w[1].ts),
@@ -888,14 +994,55 @@ mod tests {
         );
 
         // Mail refused before it was queued shows up for the address it was for.
-        assert!(!by.contains_key("NOQUEUE"));
-        let sales = build_report(&lines, &spam, "sales@example.com", None, 50);
-        assert_eq!(sales.messages.len(), 1);
-        assert_eq!(sales.messages[0].status, "rejected");
-        assert!(sales.messages[0]
+        let app = r
+            .messages
+            .iter()
+            .find(|m| m.reply.contains("Client host rejected"))
+            .unwrap();
+        assert_eq!(
+            (app.direction.as_str(), app.via.as_str()),
+            ("out", "mail-app")
+        );
+        assert!(
+            app.explanation.headline.contains("did not log in"),
+            "{:?}",
+            app.explanation
+        );
+        let spoof = r
+            .messages
+            .iter()
+            .find(|m| m.reply.contains("not owned by user"))
+            .unwrap();
+        assert_eq!(spoof.direction, "out");
+        assert_eq!(
+            spoof.explanation.headline,
+            "Refused: info@example.com may not send as boss@other.example"
+        );
+        let alias = by["6536D58500"];
+        assert_eq!(
+            (alias.direction.as_str(), alias.status.as_str()),
+            ("out", "delivered")
+        );
+        assert_eq!(alias.explanation.headline, "Delivered to x@junky.example");
+        let held = by["CFB2258500"];
+        assert_eq!(
+            (held.direction.as_str(), held.status.as_str()),
+            ("out", "queued")
+        );
+        assert!(held
             .explanation
             .headline
-            .contains("no mailbox"));
+            .starts_with("Accepted, not sent yet: mail from a mail app"));
+        // sales@ sent mail through the alias and got refused mail before it
+        // was queued; both show up for sales@.
+        let sales = build_report(&lines, &spam, "sales@example.com", None, 50);
+        assert_eq!(sales.messages.len(), 2);
+        let refused = sales
+            .messages
+            .iter()
+            .find(|m| m.status == "rejected")
+            .unwrap();
+        assert!(refused.explanation.headline.contains("no mailbox"));
 
         let m = by["7D4E5F6A7B"];
         assert_eq!(

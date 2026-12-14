@@ -979,7 +979,8 @@
         const top = el("div", "card-top");
         const pill = { ok: "pill-pass", fail: "pill-fail" }[ex.level] || "pill-warn";
         top.append(el("strong", "", ex.headline || m.status), el("span", "pill " + pill, m.status));
-        const who = m.direction === "out" ? "to " + (m.to || []).join(", ") : "from " + m.from;
+        const peers = m.direction === "out" ? (m.to || []).join(", ") : m.from;
+        const who = peers ? (m.direction === "out" ? "to " : "from ") + peers : (m.direction === "out" ? "outgoing" : "incoming");
         const via = { "mail-app": " \u2022 sent from a mail app", website: " \u2022 sent by a website" }[m.via] || "";
         card.append(top, el("div", "msg", new Date(m.ts * 1000).toLocaleString() + " \u2022 " + who + via));
         if (ex.detail) card.append(el("div", "", ex.detail));
