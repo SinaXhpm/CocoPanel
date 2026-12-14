@@ -41,6 +41,9 @@ type Session struct {
 	TOTPVerified bool   `json:"totp_verified"`
 	SourceIP     string `json:"source_ip"`
 	ExpiresAt    int64  `json:"expires_at"`
+	// MFASetupRequired is set for admins and resellers who have not turned on
+	// TOTP. Such a session may only set up 2FA, read its own identity and log out.
+	MFASetupRequired bool `json:"mfa_setup_required"`
 }
 
 type AuditEntry struct {
@@ -70,7 +73,8 @@ type ManagedAccount struct {
 }
 
 type Store struct {
-	db *sql.DB
+	db  *sql.DB
+	box *secretBox
 }
 
 var (
@@ -197,7 +201,110 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	if err = addColumnIfMissing(db, "users", "last_totp_step", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	key, err := loadSecretKey(abs)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("panel secrets key: %w", err)
+	}
+	box, err := newSecretBox(key)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	st := &Store{db: db, box: box}
+	if err = st.checkSecretKey(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = st.sealLegacySecrets(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return st, nil
+}
+
+// addColumnIfMissing upgrades tables created by older releases.
+func addColumnIfMissing(db *sql.DB, table, column, decl string) error {
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?", table, column).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	_, err := db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, decl))
+	return err
+}
+
+const keyCheckPlain = "adios-panel-secrets-key-check"
+
+// checkSecretKey makes sure this process holds the key the database was
+// sealed with. A process started with another key (for example a command run
+// outside systemd while the service uses credentials) stops here instead of
+// sealing secrets that the service could never open.
+func (s *Store) checkSecretKey(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS panel_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"); err != nil {
+		return err
+	}
+	var stored string
+	err := s.db.QueryRowContext(ctx, "SELECT value FROM panel_meta WHERE key='secrets_check'").Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		sealed, err := s.box.seal(keyCheckPlain, "meta:secrets_check")
+		if err != nil {
+			return err
+		}
+		_, err = s.db.ExecContext(ctx, "INSERT INTO panel_meta(key, value) VALUES('secrets_check', ?)", sealed)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if got, err := s.box.open(stored, "meta:secrets_check"); err != nil || got != keyCheckPlain {
+		return errors.New("panel secrets key does not match this database")
+	}
+	return nil
+}
+
+// sealLegacySecrets encrypts TOTP secrets stored in plain text by older releases.
+func (s *Store) sealLegacySecrets(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, "SELECT username, totp_secret FROM users WHERE totp_secret <> '' AND substr(totp_secret,1,5) <> ?", sealedPrefix)
+	if err != nil {
+		return err
+	}
+	type pending struct{ user, secret string }
+	var todo []pending
+	for rows.Next() {
+		var p pending
+		if err := rows.Scan(&p.user, &p.secret); err != nil {
+			rows.Close()
+			return err
+		}
+		todo = append(todo, p)
+	}
+	rows.Close()
+	for _, p := range todo {
+		sealed, err := s.box.seal(p.secret, totpAAD(p.user))
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE users SET totp_secret=? WHERE username=?", sealed, p.user); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) totpSecret(username, stored string) (string, error) {
+	return s.box.open(stored, totpAAD(username))
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -235,10 +342,14 @@ func (s *Store) CreateUser(ctx context.Context, username, role, owner, password,
 	if err != nil {
 		return "", err
 	}
+	sealed, err := s.box.seal(totpSecret, totpAAD(username))
+	if err != nil {
+		return "", err
+	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO users(username,role,owner,password_hash,totp_secret,totp_enabled,allow_cidr,created_at)
 		VALUES(?,?,?,?,?,0,?,?)`,
-		username, role, owner, pwHash, totpSecret, allowCIDR, time.Now().Unix(),
+		username, role, owner, pwHash, sealed, allowCIDR, time.Now().Unix(),
 	)
 	if err != nil {
 		return "", err
@@ -248,14 +359,20 @@ func (s *Store) CreateUser(ctx context.Context, username, role, owner, password,
 }
 
 func (s *Store) EnableTOTP(ctx context.Context, username, code string) error {
-	var secret string
-	if err := s.db.QueryRowContext(ctx, "SELECT totp_secret FROM users WHERE username=?", username).Scan(&secret); err != nil {
+	var stored string
+	var lastStep int64
+	if err := s.db.QueryRowContext(ctx, "SELECT totp_secret, last_totp_step FROM users WHERE username=?", username).Scan(&stored, &lastStep); err != nil {
 		return err
 	}
-	if !VerifyTOTP(secret, code, time.Now()) {
+	secret, err := s.totpSecret(username, stored)
+	if err != nil {
+		return err
+	}
+	step, ok := MatchTOTP(secret, code, time.Now())
+	if !ok || step <= lastStep {
 		return errors.New("invalid TOTP verification code")
 	}
-	if _, err := s.db.ExecContext(ctx, "UPDATE users SET totp_enabled=1 WHERE username=?", username); err != nil {
+	if _, err := s.db.ExecContext(ctx, "UPDATE users SET totp_enabled=1, last_totp_step=? WHERE username=?", step, username); err != nil {
 		return err
 	}
 	return s.AppendAudit(ctx, username, RoleUser, "enable-totp", username, "local", "ok")
@@ -274,7 +391,11 @@ func (s *Store) SetupTOTP(ctx context.Context, username string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	if _, err := s.db.ExecContext(ctx, "UPDATE users SET totp_secret=? WHERE username=? AND totp_enabled=0", secret, username); err != nil {
+	sealed, err := s.box.seal(secret, totpAAD(username))
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE users SET totp_secret=? WHERE username=? AND totp_enabled=0", sealed, username); err != nil {
 		return "", err
 	}
 	return TOTPURI("AdiosPanel", username, secret), nil
@@ -296,15 +417,17 @@ func (s *Store) Login(ctx context.Context, username, password, totpCode string, 
 	}
 	defer tx.Rollback()
 
-	var role, owner, pwHash, totpSecret, allowCIDR string
+	var role, owner, pwHash, storedTOTP, allowCIDR string
 	var totpEnabled, failedAttempts int
-	var lockedUntil int64
+	var lockedUntil, lastStep int64
 	err = tx.QueryRowContext(ctx, `
-		SELECT role,owner,password_hash,totp_secret,totp_enabled,allow_cidr,failed_attempts,locked_until
+		SELECT role,owner,password_hash,totp_secret,totp_enabled,allow_cidr,failed_attempts,locked_until,last_totp_step
 		FROM users WHERE username=?`, username).
-		Scan(&role, &owner, &pwHash, &totpSecret, &totpEnabled, &allowCIDR, &failedAttempts, &lockedUntil)
+		Scan(&role, &owner, &pwHash, &storedTOTP, &totpEnabled, &allowCIDR, &failedAttempts, &lockedUntil, &lastStep)
 	if err != nil {
 		_ = tx.Rollback()
+		// Take as long as a real password check, so usernames cannot be probed by timing.
+		burnPasswordCheck(password)
 		_ = s.AppendAudit(ctx, username, "unknown", "login", username, peer.String(), "denied-unknown")
 		return "", Session{}, ErrUnauthorized
 	}
@@ -341,14 +464,31 @@ func (s *Store) Login(ctx context.Context, username, password, totpCode string, 
 		return "", Session{}, ErrUnauthorized
 	}
 
-	totpOK := totpEnabled == 0
+	// Admins and resellers must use 2FA. Until they turn it on, their
+	// session can only set it up.
+	totpOK := totpEnabled == 0 && role == RoleUser
 	if totpEnabled == 1 {
-		if totpCode == "" || !VerifyTOTP(totpSecret, totpCode, now) {
+		secret, err := s.totpSecret(username, storedTOTP)
+		if err != nil {
+			return "", Session{}, err
+		}
+		step, ok := MatchTOTP(secret, totpCode, now)
+		if totpCode == "" || !ok || step <= lastStep {
 			_ = tx.Rollback()
 			_ = s.AppendAudit(ctx, username, role, "login", username, peer.String(), "denied-totp")
 			return "", Session{}, ErrTOTPRequired
 		}
+		if _, err = tx.ExecContext(ctx, "UPDATE users SET last_totp_step=? WHERE username=?", step, username); err != nil {
+			return "", Session{}, err
+		}
 		totpOK = true
+	}
+	if NeedsRehash(pwHash) {
+		if upgraded, err := HashPanelPassword(password); err == nil {
+			if _, err = tx.ExecContext(ctx, "UPDATE users SET password_hash=? WHERE username=?", upgraded, username); err != nil {
+				return "", Session{}, err
+			}
+		}
 	}
 
 	rawToken, err := RandomToken(32)
@@ -375,14 +515,21 @@ func (s *Store) Login(ctx context.Context, username, password, totpCode string, 
 	}
 	_ = s.AppendAudit(ctx, username, role, "login", username, peer.String(), "ok")
 	return rawToken, Session{
-		Username:     username,
-		Role:         role,
-		Owner:        owner,
-		CSRFToken:    csrf,
-		TOTPVerified: totpOK,
-		SourceIP:     peer.Unmap().String(),
-		ExpiresAt:    exp,
+		Username:         username,
+		Role:             role,
+		Owner:            owner,
+		CSRFToken:        csrf,
+		TOTPVerified:     totpOK,
+		SourceIP:         peer.Unmap().String(),
+		ExpiresAt:        exp,
+		MFASetupRequired: !totpOK,
 	}, nil
+}
+
+// MarkSessionVerified upgrades a session after its user turns on 2FA.
+func (s *Store) MarkSessionVerified(ctx context.Context, rawToken string) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE sessions SET totp_verified=1 WHERE digest=?", DigestToken(rawToken))
+	return err
 }
 
 func (s *Store) ValidateSession(ctx context.Context, rawToken string, now time.Time) (Session, error) {
@@ -396,6 +543,7 @@ func (s *Store) ValidateSession(ctx context.Context, rawToken string, now time.T
 		return Session{}, ErrUnauthorized
 	}
 	sess.TOTPVerified = totpInt == 1
+	sess.MFASetupRequired = !sess.TOTPVerified
 	return sess, nil
 }
 
@@ -476,6 +624,15 @@ func (s *Store) VerifyAuditChain(ctx context.Context) (int, error) {
 		count++
 	}
 	return count, rows.Err()
+}
+
+// CountRecentAudit counts successful audit entries by one actor for one action since a time.
+func (s *Store) CountRecentAudit(ctx context.Context, actor, action string, since time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM audit_log WHERE actor=? AND action=? AND status='ok' AND ts>=?",
+		actor, action, since.Unix()).Scan(&n)
+	return n, err
 }
 
 func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error) {

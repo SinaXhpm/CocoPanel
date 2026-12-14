@@ -12,20 +12,23 @@ use crate::store::{
     record_failed, record_planned,
 };
 use crate::tx::ConfigTransaction;
+use adios_agent_core::account_backup::RestoreMode;
 use adios_agent_core::db::{
     parse_db_sizes_tsv, render_db_usage_query_sql, render_drop_sql, sum_account_db_bytes, DbEngine,
 };
 use adios_agent_core::mail::{
-    diagnose_mail_deliverability, parse_postqueue_json_lines, DeliverabilityInput,
+    diagnose_mail_deliverability, parse_postqueue_json_lines, render_combined_postfix_maps,
+    render_sender_maps, AccountMailMaps, DeliverabilityInput, MailSecurityPolicy,
 };
 use adios_agent_core::policy::AgentPolicy;
 use adios_agent_core::protocol::{
-    AgentRequest, AgentResponse, DomainKind, MailControlAction, MAX_REQUEST_BYTES,
+    AgentRequest, AgentResponse, DomainKind, MailControlAction, MalwareFileOp, MAX_REQUEST_BYTES,
 };
 use adios_agent_core::render::{AccountPaths, CronUnitPaths};
 use adios_agent_core::snapshot::{
     plan_snapshot_paths, PreMigrationSnapshotManifest, SnapshotScope,
 };
+use adios_agent_core::spamfilter::RenderedSpamFilter;
 use adios_agent_core::state::{
     plan_mutation, render_configs, AccountRecord, AccountStatus, MutationKind, PlannedMutation,
     RenderedConfigs, RenderedContainerUnit, StoreSnapshot,
@@ -47,6 +50,7 @@ use std::io::{self, Read};
 use std::os::fd::AsFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -228,6 +232,105 @@ fn apply_firewall_tx(deadline: Instant, policy: &AgentPolicy, ruleset: &str) -> 
     Ok(())
 }
 
+fn apply_waf_tx(deadline: Instant, policy: &AgentPolicy, rules: &str, snippet: &str) -> Result<()> {
+    if let Some(dir) = Path::new(&policy.waf_audit_log).parent() {
+        // The nginx master opens the audit log as root before dropping
+        // privileges. The guard daemon reads it through Debian's static `adm`
+        // log group (GID 4); setgid keeps new files in that group.
+        fs::create_dir_all(dir)?;
+        std::os::unix::fs::chown(dir, Some(0), Some(4))?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o2750))?;
+    }
+    let mut tx = ConfigTransaction::default();
+    let res = (|| -> Result<()> {
+        tx.write_atomic(&policy.waf_rules_path, rules.as_bytes(), 0o644)?;
+        tx.write_atomic(&policy.waf_nginx_snippet_path, snippet.as_bytes(), 0o644)?;
+        if policy.manage_services {
+            run_timeout(
+                deadline,
+                "/usr/sbin/nginx",
+                &["-t", "-c", &policy.customer_nginx_conf],
+                None,
+            )?;
+            run_timeout(
+                deadline,
+                "/usr/bin/systemctl",
+                &["reload", &policy.customer_nginx_unit],
+                None,
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = tx.rollback();
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Runs `adios-guard` as the account's own user, in the account's slice, with
+/// no network and only the home visible. Scans get the home read-only.
+fn run_tenant_guard(
+    deadline: Instant,
+    policy: &AgentPolicy,
+    rec: &AccountRecord,
+    paths: &AccountPaths,
+    writable: bool,
+    args: &[&str],
+) -> Result<serde_json::Value> {
+    let uid = format!("--uid={}", rec.uid);
+    let gid = format!("--gid={}", rec.uid);
+    let slice = format!("--slice={}", paths.slice_name);
+    let bind = format!("--property=BindPaths={}", paths.home_dir);
+    let access = if writable {
+        format!("--property=ReadWritePaths={}", paths.home_dir)
+    } else {
+        format!("--property=ReadOnlyPaths={}", paths.home_dir)
+    };
+    let mut cmd: Vec<&str> = vec![
+        "--quiet",
+        "--wait",
+        "--pipe",
+        "--collect",
+        &uid,
+        &gid,
+        &slice,
+        "--property=NoNewPrivileges=yes",
+        "--property=PrivateNetwork=yes",
+        "--property=PrivateTmp=yes",
+        "--property=ProtectSystem=strict",
+        "--property=ProtectHome=tmpfs",
+        &bind,
+        &access,
+        "--property=Nice=10",
+        "--property=IOSchedulingClass=idle",
+        "--",
+        &policy.guard_bin,
+    ];
+    cmd.extend_from_slice(args);
+    let out = run_timeout(deadline, "/usr/bin/systemd-run", &cmd, None)?;
+    serde_json::from_str(&out).map_err(|_| "malware helper returned invalid output".into())
+}
+
+/// Reports whether each PHP version of the account has Snuffleupagus loaded.
+fn php_guard_status(deadline: Instant, cfg: &RenderedConfigs) -> serde_json::Value {
+    let mut loaded = serde_json::Map::new();
+    for pool in &cfg.php_pools {
+        let bin = format!("/usr/sbin/php-fpm{}", pool.paths.version);
+        let present = run_timeout(deadline, &bin, &["-m"], None)
+            .map(|out| {
+                out.lines()
+                    .any(|l| l.trim().eq_ignore_ascii_case("snuffleupagus"))
+            })
+            .unwrap_or(false);
+        loaded.insert(pool.paths.version.clone(), serde_json::Value::Bool(present));
+    }
+    serde_json::json!({
+        "rules_written": cfg.php_guard_rules.is_some(),
+        "extension_loaded": loaded,
+    })
+}
+
 fn prepare_docroots_for_record(
     deadline: Instant,
     policy: &AgentPolicy,
@@ -279,6 +382,10 @@ fn apply_configs_tx(
             cfg.sandbox_manifest.as_bytes(),
             0o644,
         )?;
+        // Written before the pools are tested, so `php-fpm -t` checks the rules too.
+        if let Some(rules) = &cfg.php_guard_rules {
+            tx.write_atomic(&cfg.paths.php_guard_rules_path, rules.as_bytes(), 0o644)?;
+        }
 
         if let Some((domain, cert_pem, key_pem)) = tls_material {
             let (cert_path, key_path) = cfg.paths.tls_cert_and_key(domain);
@@ -693,6 +800,147 @@ fn apply_postfix_sender_hold_tx(
             &["reload", "postfix.service"],
             None,
         );
+    }
+    Ok(())
+}
+
+/// Rebuilds the server-wide Postfix maps (`_all.domains`, `_all.vmailbox`,
+/// `_all.valias`, `_all.senders`) from every account's map files, when they
+/// changed. Postfix notices rebuilt tables on its own.
+fn refresh_postfix_maps(policy: &AgentPolicy) -> Result<()> {
+    if !policy.manage_mail {
+        return Ok(());
+    }
+    let dir = Path::new(&policy.postfix_virtual_dir);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    let mut accounts: BTreeMap<String, AccountMailMaps> = BTreeMap::new();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some((acct, kind)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if !matches!(kind, "domains" | "vmailbox" | "valias")
+            || adios_agent_core::validate::validate_account_name(acct).is_err()
+            || !e.file_type().map(|t| t.is_file()).unwrap_or(false)
+        {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&read_optional_regular_bounded(&e.path(), 16 << 20)?)
+            .into_owned();
+        let m = accounts
+            .entry(acct.to_string())
+            .or_insert_with(|| AccountMailMaps {
+                account: acct.to_string(),
+                ..Default::default()
+            });
+        match kind {
+            "domains" => m.domains = text,
+            "vmailbox" => m.vmailbox = text,
+            _ => m.valias = text,
+        }
+    }
+    let all: Vec<AccountMailMaps> = accounts.into_values().collect();
+    let m = render_combined_postfix_maps(&all);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    for (name, text) in [
+        ("_all.domains", m.domains),
+        ("_all.vmailbox", m.vmailbox),
+        ("_all.valias", m.valias),
+        ("_all.senders", m.senders),
+    ] {
+        let p = dir.join(name);
+        let built = dir.join(format!("{name}.db")).exists();
+        if built && fs::read_to_string(&p).ok().as_deref() == Some(text.as_str()) {
+            continue;
+        }
+        let mut tx = ConfigTransaction::default();
+        tx.write_atomic(&p, text.as_bytes(), 0o644)?;
+        let table = format!("hash:{}", p.to_str().ok_or("non-UTF8 postfix map path")?);
+        if let Err(e) = run_timeout(deadline, "/usr/sbin/postmap", &[&table], None) {
+            let _ = tx.rollback();
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites Rspamd's per-domain sender maps from every account, when they
+/// changed. Rspamd re-reads changed map files by itself, without a reload.
+fn refresh_sender_maps(
+    policy: &AgentPolicy,
+    snapshot: &StoreSnapshot,
+    changed: Option<&AccountRecord>,
+) -> Result<()> {
+    if !policy.manage_mail {
+        return Ok(());
+    }
+    let mut recs: BTreeMap<&str, &AccountRecord> = snapshot
+        .accounts
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    if let Some(r) = changed {
+        recs.insert(r.account.as_str(), r);
+    }
+    let lists: Vec<(Vec<String>, &MailSecurityPolicy)> = recs
+        .values()
+        .filter(|r| r.status != AccountStatus::Terminated && !r.account.starts_with("__"))
+        .map(|r| (r.mail_domains(), &r.mail_policy))
+        .collect();
+    let (allow, block) = render_sender_maps(lists.iter().map(|(d, p)| (d.as_slice(), *p)));
+    let dir = Path::new(&policy.rspamd_maps_dir);
+    DirBuilder::new().recursive(true).mode(0o755).create(dir)?;
+    let mut tx = ConfigTransaction::default();
+    for (name, text) in [("user-allow.map", allow), ("user-block.map", block)] {
+        let p = dir.join(name);
+        if fs::read_to_string(&p).ok().as_deref() != Some(text.as_str()) {
+            tx.write_atomic(&p, text.as_bytes(), 0o644)?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the server-wide blocklist settings and lists, checks Rspamd's
+/// configuration and reloads it; on any error the old files come back.
+fn apply_spam_filter_tx(
+    deadline: Instant,
+    policy: &AgentPolicy,
+    r: &RenderedSpamFilter,
+) -> Result<()> {
+    let maps = Path::new(&policy.rspamd_maps_dir);
+    let local = Path::new(&policy.rspamd_local_dir);
+    DirBuilder::new().recursive(true).mode(0o755).create(maps)?;
+    let mut tx = ConfigTransaction::default();
+    let res = (|| -> Result<()> {
+        tx.write_atomic(local.join("rbl.conf"), r.rbl_conf.as_bytes(), 0o644)?;
+        tx.write_atomic(
+            local.join("rbl_group.conf"),
+            r.rbl_group_conf.as_bytes(),
+            0o644,
+        )?;
+        tx.write_atomic(maps.join("global-allow.map"), r.allow_map.as_bytes(), 0o644)?;
+        tx.write_atomic(maps.join("global-block.map"), r.block_map.as_bytes(), 0o644)?;
+        tx.write_atomic(
+            maps.join("global-block-ip.map"),
+            r.block_ip_map.as_bytes(),
+            0o644,
+        )?;
+        if policy.manage_services {
+            run_timeout(deadline, "/usr/bin/rspamadm", &["configtest"], None)?;
+            run_timeout(
+                deadline,
+                "/usr/bin/systemctl",
+                &["reload", "rspamd.service"],
+                None,
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = tx.rollback();
+        return Err(e);
     }
     Ok(())
 }
@@ -1596,8 +1844,110 @@ fn execute_mutation(
             )?;
         }
 
+        MutationKind::ConfigureWaf {
+            rules,
+            nginx_snippet,
+        } => {
+            apply_waf_tx(deadline, policy, rules, nginx_snippet)?;
+        }
+
+        MutationKind::ConfigureSpamFilter { rendered } => {
+            if policy.manage_mail {
+                apply_spam_filter_tx(deadline, policy, rendered)?;
+            }
+        }
+
+        MutationKind::ConfigurePhpGuard => {
+            let configs = planned
+                .configs
+                .as_ref()
+                .ok_or("missing rendered configs for PHP protection")?;
+            apply_configs_tx(
+                deadline,
+                policy,
+                rec,
+                configs,
+                rec.status == AccountStatus::Active,
+                None,
+                &[],
+            )?;
+            if policy.manage_services {
+                return Ok(Some(php_guard_status(deadline, configs)));
+            }
+        }
+
+        MutationKind::ScanMalware => {
+            let details = run_tenant_guard(
+                deadline,
+                policy,
+                rec,
+                &paths,
+                false,
+                &["scan-tree", &paths.home_dir, "--budget-secs", "25"],
+            )?;
+            return Ok(Some(details));
+        }
+
+        MutationKind::MalwareFileAction {
+            file_action,
+            path,
+            quarantine_id,
+        } => {
+            let (op, arg) = match (file_action, path, quarantine_id) {
+                (MalwareFileOp::Quarantine, Some(p), None) => ("quarantine", p.as_str()),
+                (MalwareFileOp::Clean, Some(p), None) => ("clean", p.as_str()),
+                (MalwareFileOp::Restore, None, Some(id)) => ("restore", id.as_str()),
+                _ => return Err("invalid malware file action".into()),
+            };
+            let details = run_tenant_guard(
+                deadline,
+                policy,
+                rec,
+                &paths,
+                true,
+                &["file-action", op, &paths.home_dir, arg],
+            )?;
+            return Ok(Some(details));
+        }
+
+        MutationKind::StartBackup { format } => {
+            let d = crate::backupjob::start(
+                policy,
+                rec,
+                crate::backupjob::JobKind::Backup(*format),
+                None,
+            )?;
+            return Ok(Some(d));
+        }
+
+        MutationKind::StartRestore { backup_id, mode } => {
+            let kind = match mode {
+                RestoreMode::Inspect => crate::backupjob::JobKind::Inspect,
+                RestoreMode::Unpack => crate::backupjob::JobKind::Restore,
+            };
+            let d = crate::backupjob::start(policy, rec, kind, Some(backup_id))?;
+            return Ok(Some(d));
+        }
+
+        MutationKind::ListBackups { with_result } => {
+            return Ok(Some(crate::backupjob::list(
+                policy,
+                rec,
+                with_result.as_deref(),
+            )?));
+        }
+
+        MutationKind::DeleteBackup { backup_id } => {
+            return Ok(Some(crate::backupjob::delete(policy, rec, backup_id)?));
+        }
+
+        MutationKind::ImportBackupFile { file_name } => {
+            return Ok(Some(crate::backupjob::import_file(policy, rec, file_name)?));
+        }
+
         MutationKind::Terminate => {
             cleanup_terminated_account(deadline, policy, rec, &paths)?;
+            let _ = fs::remove_file(&paths.php_guard_rules_path);
         }
     }
     Ok(None)
@@ -2002,19 +2352,42 @@ pub fn run() -> Result<RunOutput> {
         return Err("root privileges required".into());
     }
 
+    let _ = crate::backupjob::JOB_CONTEXT.set((cfg.policy_path.clone(), cfg.state_dir.clone()));
     let request = match cfg.mode {
         CliMode::Serve => {
             let initial_bytes = load_root_file(&cfg.policy_path, 1 << 20)?;
             let panel_uid = AgentPolicy::from_json_bytes(&initial_bytes)?.panel_uid;
             Some((panel_uid, receive_request(panel_uid)?))
         }
-        CliMode::Reconcile | CliMode::Usage | CliMode::Snapshot { .. } => None,
+        CliMode::Reconcile | CliMode::Usage | CliMode::Snapshot { .. } | CliMode::Job { .. } => {
+            None
+        }
         CliMode::Scan { .. } => unreachable!(),
     };
 
     let (_lock, mut db) = open_state(&cfg.state_dir)?;
     let policy_bytes = load_root_file(&cfg.policy_path, 1 << 20)?;
     let policy = AgentPolicy::from_json_bytes(&policy_bytes)?;
+
+    if let CliMode::Job { ref spec } = cfg.mode {
+        let (kind, account, id) = crate::backupjob::parse_job(spec)?;
+        let snapshot = load_snapshot(&db)?;
+        let rec = snapshot
+            .accounts
+            .get(&account)
+            .filter(|r| r.status != AccountStatus::Terminated)
+            .cloned()
+            .ok_or("unknown account")?;
+        // A job can run for hours; other requests must not wait on the state lock.
+        drop(snapshot);
+        drop(db);
+        drop(_lock);
+        crate::backupjob::run_job(&policy, &rec, kind, &id)?;
+        return Ok(RunOutput {
+            exit_code: 0,
+            json: "{\"ok\":true}".to_string(),
+        });
+    }
 
     if let CliMode::Snapshot { ref id, ref reason } = cfg.mode {
         let snapshot = load_snapshot(&db)?;
@@ -2053,6 +2426,54 @@ pub fn run() -> Result<RunOutput> {
             return Err("panel UID changed while waiting".into());
         }
         let snapshot = load_snapshot(&db)?;
+        // Listing backups is read-only and polled, so it bypasses generations.
+        if let AgentRequest::ListBackups {
+            account,
+            owner,
+            with_result,
+            ..
+        } = &req
+        {
+            let rec = snapshot
+                .accounts
+                .get(account)
+                .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
+                .ok_or("unknown account")?;
+            let details = crate::backupjob::list(&policy, rec, with_result.as_deref())?;
+            let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
+        // The Mail Doctor only reads logs, so it bypasses generations too.
+        if let AgentRequest::TraceMail {
+            account,
+            owner,
+            address,
+            peer,
+            hours,
+            ..
+        } = &req
+        {
+            let rec = snapshot
+                .accounts
+                .get(account)
+                .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
+                .ok_or("unknown account")?;
+            let (address, peer) = adios_agent_core::mailtrace::validate_trace(
+                &rec.mail_domains(),
+                address,
+                peer.as_deref(),
+                *hours,
+            )?;
+            let details = crate::mailtrace::trace(&address, peer.as_deref(), *hours)?;
+            let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
         let planned = plan_mutation(&policy, &snapshot, &req)?;
         if planned.is_idempotent_noop {
             let account = Some(planned.next_record.summary());
@@ -2082,6 +2503,13 @@ pub fn run() -> Result<RunOutput> {
         match execute_mutation(&cfg.state_dir, &db, &snapshot, &policy, &planned, &req) {
             Ok(details) => {
                 record_applied(&mut db, policy.panel_uid, &planned)?;
+                if let Err(e) = refresh_sender_maps(&policy, &snapshot, Some(&planned.next_record))
+                {
+                    eprintln!("sender maps: {e}");
+                }
+                if let Err(e) = refresh_postfix_maps(&policy) {
+                    eprintln!("postfix maps: {e}");
+                }
                 let resp = match details {
                     Some(d) => {
                         AgentResponse::ok_with_details(Some(planned.next_record.summary()), d)
@@ -2107,6 +2535,14 @@ pub fn run() -> Result<RunOutput> {
             eprintln!("{}: {e}", rec.account);
             failed = true;
         }
+    }
+    if let Err(e) = refresh_sender_maps(&policy, &snapshot, None) {
+        eprintln!("sender maps: {e}");
+        failed = true;
+    }
+    if let Err(e) = refresh_postfix_maps(&policy) {
+        eprintln!("postfix maps: {e}");
+        failed = true;
     }
     if let Some(ruleset) = load_firewall_ruleset(&db)? {
         if let Err(e) =

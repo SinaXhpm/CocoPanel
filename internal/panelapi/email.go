@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/adios-panel/adiospanel/internal/acctbackup"
 	"github.com/adios-panel/adiospanel/internal/agentclient"
 	"github.com/adios-panel/adiospanel/internal/panelauth"
 )
@@ -799,8 +800,9 @@ func (s *Server) handleEmailPolicy(w http.ResponseWriter, r *http.Request, sess 
 		OutboundHourlyLimit uint32   `json:"outbound_hourly_limit"`
 		OutboundHold        bool     `json:"outbound_hold"`
 		DkimSelector        string   `json:"dkim_selector"`
-		Allowlist           []string `json:"allowlist"`
-		Blocklist           []string `json:"blocklist"`
+		// Omitted lists are kept; the sender list endpoint edits them.
+		Allowlist *[]string `json:"allowlist"`
+		Blocklist *[]string `json:"blocklist"`
 	}
 	if err := decodeJSON(r, 32<<10, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid mail policy payload")
@@ -835,36 +837,30 @@ func (s *Server) handleEmailPolicy(w http.ResponseWriter, r *http.Request, sess 
 		Account: acct.Account, Owner: acct.Owner, SpamPreset: body.SpamPreset,
 		Greylist: body.Greylist, QuarantineTenths: qT, RejectTenths: rT,
 		OutboundHourlyLimit: limit, OutboundHold: body.OutboundHold,
-		DkimSelector: sel, Allowlist: body.Allowlist, Blocklist: body.Blocklist,
+		DkimSelector: sel, Allowlist: nonNil(prev.Allowlist), Blocklist: nonNil(prev.Blocklist),
+	}
+	for _, l := range []struct {
+		in  *[]string
+		out *[]string
+	}{{body.Allowlist, &pol.Allowlist}, {body.Blocklist, &pol.Blocklist}} {
+		if l.in == nil {
+			continue
+		}
+		clean := []string{}
+		for _, raw := range *l.in {
+			n := acctbackup.NormalizeSender(raw)
+			if n == "" {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("%q is not an email address or domain", raw))
+				return
+			}
+			clean = append(clean, n)
+		}
+		*l.out = clean
 	}
 	ip := peerIP(r).String()
-	if s.agentReady() == nil {
-		nextGen := acct.Gen + 1
-		req := agentclient.ConfigureMailPolicyRequest{
-			Action: "configure-mail-policy", Account: acct.Account, Owner: acct.Owner,
-			Policy: agentclient.MailSecurityPolicy{
-				Preset:              pol.SpamPreset,
-				GreylistEnabled:     pol.Greylist,
-				QuarantineTenths:    pol.QuarantineTenths,
-				RejectTenths:        pol.RejectTenths,
-				OutboundHourlyLimit: pol.OutboundHourlyLimit,
-				OutboundSpamHold:    pol.OutboundHold,
-				DkimSelector:        pol.DkimSelector,
-				AllowlistSenders:    pol.Allowlist,
-				BlocklistSenders:    pol.Blocklist,
-			},
-			Generation: nextGen,
-		}
-		if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
-			_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "mail-policy", acct.Account, ip, "failed")
-			writeErr(w, http.StatusBadRequest, "agent rejected mail policy")
-			return
-		}
-		acct.Gen = nextGen
-		_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), acct)
-	}
-	if err := s.cfg.Auth.UpsertMailPolicy(r.Context(), pol); err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed to store mail policy")
+	if err := applyMailPolicy(r.Context(), s.cfg.Auth, s.agentApply(), &acct, pol); err != nil {
+		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "mail-policy", acct.Account, ip, "failed")
+		writeErr(w, http.StatusBadRequest, "agent rejected mail policy")
 		return
 	}
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "mail-policy", acct.Account, ip, "ok")

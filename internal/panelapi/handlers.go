@@ -32,9 +32,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if err == panelauth.ErrRateLimited {
 			code = http.StatusTooManyRequests
 		}
+		s.logAuthEvent(false, ip, body.Username)
 		writeErr(w, code, err.Error())
 		return
 	}
+	s.logAuthEvent(true, ip, body.Username)
 	http.SetCookie(w, &http.Cookie{
 		Name:     "adios_session",
 		Value:    tok,
@@ -45,11 +47,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   8 * 3600,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"username":   sess.Username,
-		"role":       sess.Role,
-		"owner":      sess.Owner,
-		"csrf_token": sess.CSRFToken,
+		"ok":                 true,
+		"username":           sess.Username,
+		"role":               sess.Role,
+		"owner":              sess.Owner,
+		"csrf_token":         sess.CSRFToken,
+		"mfa_setup_required": sess.MFASetupRequired,
 	})
 }
 
@@ -61,11 +64,12 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, _ panelaut
 
 func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, sess panelauth.Session, _ string) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"username":   sess.Username,
-		"role":       sess.Role,
-		"owner":      sess.Owner,
-		"csrf_token": sess.CSRFToken,
+		"ok":                 true,
+		"username":           sess.Username,
+		"role":               sess.Role,
+		"owner":              sess.Owner,
+		"csrf_token":         sess.CSRFToken,
+		"mfa_setup_required": sess.MFASetupRequired,
 	})
 }
 
@@ -78,7 +82,7 @@ func (s *Server) handleSetupTOTP(w http.ResponseWriter, r *http.Request, sess pa
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "otpauth_uri": uri})
 }
 
-func (s *Server) handleEnableTOTP(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+func (s *Server) handleEnableTOTP(w http.ResponseWriter, r *http.Request, sess panelauth.Session, token string) {
 	var body struct {
 		Code string `json:"code"`
 	}
@@ -88,6 +92,11 @@ func (s *Server) handleEnableTOTP(w http.ResponseWriter, r *http.Request, sess p
 	}
 	if err := s.cfg.Auth.EnableTOTP(r.Context(), sess.Username, body.Code); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// The code just proved possession of the second factor.
+	if err := s.cfg.Auth.MarkSessionVerified(r.Context(), token); err != nil {
+		writeErr(w, http.StatusInternalServerError, "cannot update session")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

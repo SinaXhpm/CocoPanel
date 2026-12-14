@@ -127,3 +127,38 @@ button.secondary { background: var(--card); color: var(--fg); border-color: var(
 .filter-bar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-bottom: 0.85rem; }
 .adv-box { border: 1px dashed var(--border); border-radius: 6px; padding: 0.65rem 0.85rem; margin-top: 0.35rem; }
 .adv-box summary { cursor: pointer; font-weight: 600; font-size: 0.88rem; }
+.notice { border: 1px solid var(--accent); border-radius: 8px; padding: 0.75rem 0.9rem; margin-bottom: 1rem; }
+.sec-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+.sec-table th, .sec-table td { border-bottom: 1px solid var(--border); padding: 0.35rem 0.5rem; text-align: left; vertical-align: top; }
+.sec-table td button { padding: 0.2rem 0.6rem; font-size: 0.8rem; }
+.chip-x { background: none; border: none; color: var(--muted, inherit); padding: 0 0.15rem; margin: 0; font-size: 0.95rem; line-height: 1; cursor: pointer; }
+.chip-x:hover { color: var(--danger, #c0392b); }
+
+/* Mail Doctor */
+.doctor { max-width: 52rem; }
+.doctor-choice { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 0.75rem; margin-bottom: 1rem; }
+.doctor-btn { display: flex; flex-direction: column; align-items: flex-start; gap: 0.25rem; text-align: left; padding: 1rem 1.1rem; border: 2px solid var(--border); border-radius: 10px; background: var(--card); color: var(--fg); cursor: pointer; }
+.doctor-btn strong { font-size: 1.05rem; }
+.doctor-btn.active { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.doctor-icon { font-size: 1.6rem; line-height: 1; color: var(--accent); }
+.doctor-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0.75rem; align-items: end; margin-bottom: 1rem; }
+.doctor-form label { display: flex; flex-direction: column; gap: 0.3rem; font-weight: 600; }
+.doctor-verdict { display: flex; gap: 0.9rem; align-items: flex-start; padding: 1rem 1.1rem; border-radius: 10px; border: 1px solid var(--border); margin-bottom: 1rem; }
+.doctor-verdict .big { font-size: 1.8rem; line-height: 1; }
+.doctor-verdict h3 { margin: 0 0 0.25rem; }
+.lvl-ok { background: var(--good-bg); border-color: var(--good); }
+.lvl-ok .big { color: var(--good); }
+.lvl-warn, .lvl-wait { background: var(--warn-bg); border-color: var(--warn); }
+.lvl-warn .big, .lvl-wait .big { color: var(--warn); }
+.lvl-fail { background: var(--bad-bg); border-color: var(--bad); }
+.lvl-fail .big { color: var(--bad); }
+.lvl-info { background: var(--bg); }
+.doctor-list { list-style: none; padding: 0; margin: 0 0 1rem; display: grid; gap: 0.5rem; }
+.doctor-list li { display: grid; grid-template-columns: 1.4rem 1fr; gap: 0.5rem; padding: 0.55rem 0.7rem; border: 1px solid var(--border); border-radius: 8px; background: var(--card); }
+.doctor-dot { font-weight: 700; }
+.doctor-dot.ok { color: var(--good); }
+.doctor-dot.warn, .doctor-dot.wait { color: var(--warn); }
+.doctor-dot.fail { color: var(--bad); }
+.doctor-dot.info { color: var(--muted); }
+.doctor-fix { margin-top: 0.3rem; font-size: 0.9rem; }
+.doctor-act { margin-top: 0.45rem; }

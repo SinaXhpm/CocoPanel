@@ -4,12 +4,13 @@ set -euo pipefail
 
 ADIOS_PROFILE="full"     # full | web-only
 ADIOS_HOME_BASE="/home"
+ADIOS_PUBLIC_IPS=""
 ADIOS_ADMIN_USER="admin"
 ADIOS_REBOOT_POLICY=--manual-reboots
 
 usage() {
   cat <<'EOF'
-Usage: sudo bash deploy/install.sh [--profile full|web-only] [--home-base /home] [--admin-user admin] [--scheduled-reboots]
+Usage: sudo bash deploy/install.sh [--profile full|web-only] [--home-base /home] [--public-ip IP[,IP]] [--admin-user admin] [--scheduled-reboots]
 Requires a clean Debian 13 (trixie) host with ext4 + prjquota support on home storage.
 EOF
 }
@@ -18,6 +19,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) ADIOS_PROFILE="${2:-}"; shift 2 ;;
     --home-base) ADIOS_HOME_BASE="${2:-}"; shift 2 ;;
+    --public-ip) ADIOS_PUBLIC_IPS="${2:-}"; shift 2 ;;
     --admin-user) ADIOS_ADMIN_USER="${2:-}"; shift 2 ;;
     --scheduled-reboots) ADIOS_REBOOT_POLICY=--scheduled-reboots; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -105,14 +107,47 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=2 update
 base_pkgs=(nginx php8.4-fpm openssl acl quota e2fsprogs libsqlite3-0 nftables openssh-server cron ca-certificates curl)
 if [[ "$ADIOS_PROFILE" == "full" ]]; then
-  base_pkgs+=(mariadb-server postgresql pdns-server pdns-backend-sqlite3 postfix postfix-pcre dovecot-imapd dovecot-pop3d pure-ftpd unbound podman)
+  base_pkgs+=(mariadb-server postgresql pdns-server pdns-backend-sqlite3 postfix postfix-pcre dovecot-imapd dovecot-pop3d pure-ftpd unbound dns-root-data podman)
 fi
 apt-get install -y --no-install-recommends "${base_pkgs[@]}"
+
+if [[ "$ADIOS_PROFILE" == "full" ]]; then
+  echo "==> Adding Rspamd's signed package repository (Debian's copy lags)..."
+  # The key is trusted only if its fingerprint matches this pinned value.
+  rspamd_fpr="3FA347D5E599BE4595CA2576FFA232EDBF21E25E"
+  apt-get install -y --no-install-recommends gnupg
+  install -d -m 0755 /etc/apt/keyrings
+  key_tmp="$(mktemp)"
+  curl -fsSL --proto '=https' --tlsv1.2 -o "$key_tmp" https://rspamd.com/apt-stable/gpg.key
+  key_fpr="$(gpg --show-keys --with-colons "$key_tmp" | awk -F: '$1 == "fpr" { print $10; exit }')"
+  if [[ "$key_fpr" != "$rspamd_fpr" ]]; then
+    rm -f "$key_tmp"
+    echo "ERROR: Rspamd's signing key has fingerprint ${key_fpr:-none}, expected ${rspamd_fpr}." >&2
+    exit 1
+  fi
+  gpg --dearmor < "$key_tmp" > /etc/apt/keyrings/rspamd.gpg
+  rm -f "$key_tmp"
+  chmod 0644 /etc/apt/keyrings/rspamd.gpg
+  echo "deb [signed-by=/etc/apt/keyrings/rspamd.gpg] https://rspamd.com/apt-stable/ trixie main" > /etc/apt/sources.list.d/rspamd.list
+  # Only Rspamd itself may come from that repository.
+  cat > /etc/apt/preferences.d/adios-rspamd <<'PIN'
+Package: *
+Pin: origin rspamd.com
+Pin-Priority: 1
+
+Package: rspamd
+Pin: origin rspamd.com
+Pin-Priority: 990
+PIN
+  apt-get -o Acquire::Retries=2 update
+  apt-get install -y --no-install-recommends rspamd redis-server dovecot-lmtpd dovecot-sieve
+fi
 
 echo "==> Creating isolated panel & billing accounts..."
 id -u adios-panel >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin adios-panel
 id -u adios-billing >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin adios-billing
 id -u adios-management >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin adios-management
+id -u adios-guard >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin adios-guard
 panel_uid="$(id -u adios-panel)"
 
 echo "==> Building or installing binaries..."
@@ -121,7 +156,8 @@ cd "$repo_root"
 cargo build --workspace --release --locked
 install -m 0755 target/release/adios-agent /usr/local/sbin/adios-agent
 install -m 0755 target/release/adios-quota-agent /usr/local/sbin/adios-quota-agent
-for cmd in adios-panel adios-billing adios-account-id adios-web-access adios-fpm-plan; do
+install -m 0755 target/release/adios-guard /usr/local/sbin/adios-guard
+for cmd in adios-panel adios-billing adios-account-id adios-web-access adios-fpm-plan adios-backup; do
   CGO_ENABLED=0 go build -o "/usr/local/bin/${cmd}" "./cmd/${cmd}"
   chmod 0755 "/usr/local/bin/${cmd}"
 done
@@ -131,6 +167,10 @@ install -d -m 0700 -o root -g root /var/lib/adios-agent /var/lib/adios-quota-age
 install -d -m 0700 -o adios-panel -g adios-panel /var/lib/adios-panel /var/lib/adios-account-id
 install -d -m 0711 -o adios-panel -g adios-panel /var/lib/adios-web-access
 install -d -m 0700 -o adios-billing -g adios-billing /var/lib/adios-billing
+# Account backups (root-only) and the panel's incoming folder for migrations.
+# Both must be on the same filesystem: the agent moves files, never copies.
+install -d -m 0700 -o root -g root /var/backups/adios
+install -d -m 0700 -o adios-panel -g adios-panel /var/backups/adios-incoming
 
 if [[ ! -f /var/lib/adios-account-id/identities.sqlite3 ]]; then
   runuser -u adios-panel -- /usr/local/bin/adios-account-id init -state /var/lib/adios-account-id -uid-range 40000-49999 -project-range 100000-109999
@@ -142,6 +182,10 @@ if [[ ! -f /etc/adios/management-chain.pem ]]; then
     -keyout /etc/adios/management-key.pem \
     -out /etc/adios/management-chain.pem
   chmod 0600 /etc/adios/management-key.pem
+fi
+
+if [[ ! -f /etc/adios/guard.json ]]; then
+  install -m 0640 -o root -g adios-guard deploy/guard.json.example /etc/adios/guard.json
 fi
 
 if [[ ! -f /etc/adios/agent.json ]]; then
@@ -158,14 +202,50 @@ PY
   chmod 0600 /etc/adios/agent.json
 fi
 
+if [[ "$ADIOS_PROFILE" == "full" ]]; then
+  echo "==> Configuring mail: Dovecot folders, Rspamd spam filter and its resolver..."
+  install -d -m 0755 /etc/dovecot/sieve /etc/rspamd/adios /etc/rspamd/local.d /etc/rspamd/lua.local.d
+  install -m 0644 deploy/mail/dovecot/99-adios.conf /etc/dovecot/conf.d/99-adios.conf
+  install -m 0644 deploy/mail/dovecot/adios-spam.sieve /etc/dovecot/sieve/adios-spam.sieve
+  sievec /etc/dovecot/sieve/adios-spam.sieve
+  for f in options.inc settings.conf milter_headers.conf dkim_signing.conf; do
+    install -m 0644 "deploy/mail/rspamd/local.d/$f" "/etc/rspamd/local.d/$f"
+  done
+  install -m 0644 deploy/mail/rspamd/lua.local.d/adios_senders.lua /etc/rspamd/lua.local.d/adios_senders.lua
+  for m in user-allow user-block global-allow global-block global-block-ip; do
+    [[ -f "/etc/rspamd/adios/$m.map" ]] || printf '# AdiosPanel: managed by adios-agent\n' > "/etc/rspamd/adios/$m.map"
+  done
+  install -m 0644 deploy/mail/unbound/adios-rspamd.conf /etc/unbound/unbound.conf.d/adios-rspamd.conf
+  # Postfix: hosted domains and mailboxes from the agent's maps, Rspamd,
+  # Dovecot LMTP delivery, and logged-in sending on 587 and 465.
+  bash deploy/mail/postfix.sh
+  unbound-checkconf
+  doveconf -n > /dev/null
+  rspamadm configtest
+  postfix check
+  systemctl restart unbound rspamd dovecot postfix
+fi
+
+# The panel's public addresses, for servers behind NAT (the Mail Doctor
+# compares them with MX records). Interface addresses are found on their own.
+if [[ -n "$ADIOS_PUBLIC_IPS" || ! -f /etc/adios/panel.env ]]; then
+  if [[ -n "$ADIOS_PUBLIC_IPS" && ! "$ADIOS_PUBLIC_IPS" =~ ^[0-9A-Fa-f.:,]+$ ]]; then
+    echo "ERROR: --public-ip takes IP addresses separated by commas." >&2
+    exit 1
+  fi
+  printf 'ADIOS_PUBLIC_IPS=%s\n' "$ADIOS_PUBLIC_IPS" > /etc/adios/panel.env
+  chmod 0644 /etc/adios/panel.env
+fi
+
 echo "==> Installing hardened systemd slices, sockets, and management proxy..."
 install -m 0644 deploy/systemd/*.slice deploy/systemd/*.socket deploy/systemd/*.service /etc/systemd/system/
 install -m 0644 deploy/nginx/adios-management.conf /etc/adios/management-nginx.conf
 install -m 0644 deploy/nginx/adios-customer-routes.conf /etc/nginx/conf.d/adios-customer-routes.conf
+install -m 0644 deploy/nginx/adios-guard.conf /etc/nginx/conf.d/adios-guard.conf
 nginx -t -c /etc/nginx/nginx.conf
 systemctl reload-or-restart nginx.service
 systemctl daemon-reload
-systemctl enable --now adios-agent.socket adios-quota.socket adios-panel.socket adios-billing@whm.socket adios-billing@directadmin.socket adios-management-nginx.service
+systemctl enable --now adios-agent.socket adios-quota.socket adios-panel.socket adios-billing@whm.socket adios-billing@directadmin.socket adios-management-nginx.service adios-guard.service
 
 echo "==> Applying initial §13 hardware auto-tuning..."
 cores="$(nproc)"

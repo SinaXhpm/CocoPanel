@@ -40,6 +40,7 @@
         <button type="button" class="tab" data-tab="services">Services &amp; Containers</button>
         <button type="button" class="tab" data-tab="monitoring">Monitoring</button>
         <button type="button" class="tab" data-tab="migrate">cPanel / DA Migration &amp; WHMCS</button>
+        <button type="button" class="tab" data-tab="backups">Backups</button>
         <button type="button" class="tab" data-tab="security">Security &amp; Audit</button>
       </nav>
 
@@ -153,14 +154,57 @@
         </div>
 
         <nav class="subtabs" role="tablist">
-          <button type="button" class="subtab active" data-email-view="diagnose">Auto-Diagnose &amp; Fix</button>
+          <button type="button" class="subtab active" data-email-view="doctor">Mail Doctor</button>
+          <button type="button" class="subtab" data-email-view="diagnose">DNS Check &amp; Fix</button>
           <button type="button" class="subtab" data-email-view="scanner">MailScanner: Logs &amp; Queue</button>
           <button type="button" class="subtab" data-email-view="outgoing">Outgoing Spam Check</button>
           <button type="button" class="subtab" data-email-view="policy">Mailboxes &amp; Spam Slider</button>
           <button type="button" class="subtab" data-email-view="reports">DMARC &amp; TLS-RPT Reports</button>
         </nav>
 
-        <div id="email-view-diagnose" class="email-subview">
+        <div id="email-view-doctor" class="email-subview">
+          <div class="doctor">
+            <h3>What is the problem?</h3>
+            <div class="doctor-choice">
+              <button type="button" class="doctor-btn active" data-problem="send" aria-pressed="true">
+                <span class="doctor-icon" aria-hidden="true">&#8599;</span>
+                <strong>I can't send email</strong>
+                <span class="msg">Mail I send bounces, is late or never arrives</span>
+              </button>
+              <button type="button" class="doctor-btn" data-problem="receive" aria-pressed="false">
+                <span class="doctor-icon" aria-hidden="true">&#8601;</span>
+                <strong>I can't receive email</strong>
+                <span class="msg">Mail sent to me never shows up</span>
+              </button>
+            </div>
+            <form id="doctorForm" class="doctor-form">
+              <label>Your email address
+                <input id="doctorAddress" list="doctorMailboxes" placeholder="you@yourdomain.com" autocomplete="off" required>
+                <datalist id="doctorMailboxes"></datalist>
+              </label>
+              <label><span id="doctorOtherLabel">Who were you writing to?</span>
+                <input id="doctorOther" placeholder="Optional, e.g. gmail.com" autocomplete="off">
+              </label>
+              <label>When did it happen?
+                <select id="doctorHours">
+                  <option value="1">In the last hour</option>
+                  <option value="24" selected>In the last 24 hours</option>
+                  <option value="72">In the last 3 days</option>
+                </select>
+              </label>
+              <button type="submit" id="doctorRunBtn">Find the problem</button>
+            </form>
+            <div id="doctorResult" class="hidden" aria-live="polite">
+              <div id="doctorVerdict" class="doctor-verdict"></div>
+              <h4>What was checked</h4>
+              <ul id="doctorChecks" class="doctor-list"></ul>
+              <h4 id="doctorMsgTitle">Recent mail</h4>
+              <div id="doctorMessages" class="card-stack"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="email-view-diagnose" class="email-subview hidden">
           <div class="chip-row" id="diagScenarioChips">
             <button type="button" class="chip active" data-scenario="all">Full Auto-Diagnose</button>
             <button type="button" class="chip" data-scenario="spam">Mail Goes to Spam</button>
@@ -273,11 +317,9 @@
                 Hold all outbound email for this account (Emergency / Compromised Sender Lock)
               </label>
               <details class="adv-box">
-                <summary>Advanced Rspamd Scores &amp; Sender Lists</summary>
+                <summary>Advanced</summary>
                 <div class="grid">
                   <input name="dkim_selector" value="default" placeholder="DKIM selector">
-                  <input name="allowlist_csv" placeholder="Allowlist emails/@domains (comma-separated)">
-                  <input name="blocklist_csv" placeholder="Blocklist emails/@domains (comma-separated)">
                 </div>
               </details>
               <button type="submit">Save Central Email Policy</button>
@@ -300,6 +342,40 @@
                 <button type="submit">Save Forwarder</button>
               </form>
             </div>
+          </div>
+          <div class="split-grid">
+            <div class="card" id="senderListsCard">
+              <h3>Blocked and allowed senders</h3>
+              <p class="msg">Block a sender and their mail is refused. Allow a sender and their mail skips the spam filter, but only when it really comes from them (SPF or DKIM). Type an address (<span class="mono">news@shop.example</span>) or a whole domain (<span class="mono">shop.example</span>, which also covers its subdomains).</p>
+              <div class="row">
+                <input id="senderAccount" placeholder="Account">
+                <button id="senderLoadBtn" type="button" class="secondary">Show lists</button>
+              </div>
+              <form id="senderForm" class="row">
+                <input id="senderInput" placeholder="Email address or domain" autocomplete="off">
+                <button type="submit" data-list="block">Block</button>
+                <button type="submit" data-list="allow" class="secondary">Allow</button>
+              </form>
+              <h4>Blocked</h4>
+              <div id="senderBlockList" class="chip-row"><span class="msg">Nothing blocked.</span></div>
+              <h4>Allowed</h4>
+              <div id="senderAllowList" class="chip-row"><span class="msg">Nothing allowed.</span></div>
+            </div>
+            <form class="card grid admin-only hidden" id="spamFilterForm">
+              <h3>Server-wide spam blocklists</h3>
+              <p class="msg">The spam filter already checks Spamhaus, Mailspike, SURBL, URIBL and other public blocklists through this server's own DNS resolver. Spamhaus is free only for small, non-commercial servers; for anything else get a free Data Query Service key and enter it here.</p>
+              <label>Spamhaus DQS key
+                <input name="dqs_key" type="password" autocomplete="off" placeholder="Not set">
+              </label>
+              <div id="extraBlocklists" class="grid"></div>
+              <label>Senders blocked on the whole server (one per line: address, domain, IP or network)
+                <textarea name="global_block" rows="4" placeholder="spam.example&#10;198.51.100.0/24"></textarea>
+              </label>
+              <label>Senders allowed on the whole server (one per line, checked with SPF or DKIM)
+                <textarea name="global_allow" rows="3" placeholder="partner.example"></textarea>
+              </label>
+              <button type="submit">Save blocklists</button>
+            </form>
           </div>
           <div class="split-grid">
             <div class="card">
@@ -460,7 +536,84 @@
         </form>
       </section>
 
+      <section id="tab-backups" class="panel card hidden">
+        <h2>Account Backups</h2>
+        <p class="msg">A backup holds the account's files, mail, databases, DNS and settings. An AdiosPanel backup is one plain folder per account (files, mail, databases, dns, ssl, account.json). cPanel and DirectAdmin backups can also be restored on those panels.</p>
+        <form id="backupForm" class="row">
+          <input name="account" placeholder="Account" required>
+          <select name="format" aria-label="Backup format">
+            <option value="adios">AdiosPanel (simple folder)</option>
+            <option value="cpanel">cPanel (cpmove)</option>
+            <option value="directadmin">DirectAdmin</option>
+          </select>
+          <button type="submit">Back up now</button>
+          <button type="button" id="backupListBtn" class="secondary">Show backups</button>
+        </form>
+        <div id="backupList" class="mono"></div>
+        <div id="backupPlan" class="mono"></div>
+      </section>
+
       <section id="tab-security" class="panel card hidden">
+        <p id="mfaNotice" class="notice hidden">Admin and reseller accounts must use two-factor authentication. Generate a secret below, add it to your authenticator app, then enter a code to continue.</p>
+        <h2>Login Protection</h2>
+        <div class="row">
+          <span id="myIpOut" class="msg">Checking your address…</span>
+          <button id="liftMyIpBtn" type="button" class="secondary hidden">Lift the block on my address</button>
+        </div>
+        <div id="guardAdmin" class="hidden">
+          <div class="row">
+            <button id="guardRefreshBtn" type="button" class="secondary">Refresh</button>
+            <span id="guardStatusOut" class="msg"></span>
+          </div>
+          <h3>Blocked and challenged addresses</h3>
+          <div id="guardActiveTable" class="mono"></div>
+          <form id="guardBanForm" class="row">
+            <input name="ip" placeholder="IP address" required>
+            <input name="minutes" type="number" min="1" max="525600" value="60" aria-label="Minutes">
+            <label class="row"><input type="checkbox" name="all_ports"> Include panel ports</label>
+            <button type="submit">Block address</button>
+          </form>
+          <h3>Recent security events</h3>
+          <div id="guardIncidents" class="mono"></div>
+        </div>
+        <h2>Malware Scan</h2>
+        <form id="malwareScanForm" class="row">
+          <input name="account" placeholder="Account" required>
+          <button type="submit">Scan files</button>
+        </form>
+        <div id="malwareOut" class="mono"></div>
+        <form id="malwareRestoreForm" class="row">
+          <input name="account" placeholder="Account" required>
+          <input name="quarantine_id" placeholder="Quarantine ID" required>
+          <button type="submit" class="secondary">Restore file</button>
+        </form>
+        <form id="phpGuardForm" class="grid staff-only hidden">
+          <h3>PHP Runtime Protection (Snuffleupagus)</h3>
+          <input name="account" placeholder="Account" required>
+          <select name="Mode">
+            <option value="detect-only">Detect only (log, do not block)</option>
+            <option value="enforce">Enforce (block)</option>
+            <option value="off">Off</option>
+          </select>
+          <select name="Profile">
+            <option value="standard">Standard</option>
+            <option value="strict">Strict (also blocks shell functions)</option>
+          </select>
+          <input name="AllowFunctions" placeholder="Functions to allow (comma-separated, optional)">
+          <button type="submit">Apply PHP protection</button>
+        </form>
+        <form id="wafForm" class="grid admin-only hidden">
+          <h3>Web Application Firewall (ModSecurity + OWASP CRS)</h3>
+          <select name="DefaultMode">
+            <option value="detect-only">Detect only</option>
+            <option value="on">On (block)</option>
+            <option value="off">Off</option>
+          </select>
+          <input name="CrsDir" placeholder="CRS directory (e.g. /usr/share/adios/crs/4.10.0)" required>
+          <input name="CrsVersion" placeholder="CRS version (e.g. 4.10.0)" required>
+          <textarea name="Domains" rows="4" placeholder='Per-site settings as JSON (optional), e.g. [{"Domain":"blog.example","Mode":"on","Cms":["wordpress"]}]'></textarea>
+          <button type="submit">Apply WAF settings</button>
+        </form>
         <h2>2FA Enrollment &amp; Tamper-Evident Audit Chain</h2>
         <div class="row">
           <button id="setupTotpBtn" type="button">Generate TOTP 2FA Secret</button>

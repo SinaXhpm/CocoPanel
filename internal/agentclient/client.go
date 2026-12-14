@@ -471,7 +471,8 @@ func applyDial(ctx context.Context, dial func(context.Context) (net.Conn, error)
 		}
 	}
 
-	const maxReply = 64 << 10
+	// Scan reports can list many files; the reply comes from the root agent.
+	const maxReply = 1 << 20
 	data, err := io.ReadAll(io.LimitReader(conn, maxReply+1))
 	if err != nil {
 		return Response{}, err

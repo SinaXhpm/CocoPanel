@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"strings"
 	"time"
 
 	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/adios-panel/adiospanel/internal/guardclient"
 	"github.com/adios-panel/adiospanel/internal/panelauth"
 )
 
@@ -23,6 +25,18 @@ type Config struct {
 	ApplyAgent  func(context.Context, string, any) (agentclient.Response, error)
 	ReserveID   func(context.Context, string, string, string) (uint32, uint32, error)
 	ReadUsage   func(context.Context) ([]byte, error)
+	// AuthEvents receives one line per login result for adios-guard
+	// ("auth-failure ip=... user=..."). The service sends it to the journal.
+	AuthEvents io.Writer
+	// GuardSocket is the adios-guard control socket; empty turns the
+	// security endpoints for bans and incidents off.
+	GuardSocket string
+	GuardCall   func(context.Context, string, any) (json.RawMessage, error)
+	// Mail Doctor lookups: ordinary DNS, the spam filter's own resolver for
+	// public blocklists, and this server's public addresses.
+	DoctorDNS    DNSResolver
+	BlocklistDNS DNSResolver
+	LocalIPs     func() []netip.Addr
 }
 
 type Server struct {
@@ -39,6 +53,18 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.ReserveID == nil {
 		cfg.ReserveID = agentclient.ReserveIdentity
+	}
+	if cfg.GuardCall == nil {
+		cfg.GuardCall = guardclient.Call
+	}
+	if cfg.DoctorDNS == nil {
+		cfg.DoctorDNS = net.DefaultResolver
+	}
+	if cfg.BlocklistDNS == nil {
+		cfg.BlocklistDNS = spamResolver()
+	}
+	if cfg.LocalIPs == nil {
+		cfg.LocalIPs = publicIPs
 	}
 	s := &Server{cfg: cfg, mux: http.NewServeMux()}
 	s.registerRoutes()
@@ -79,6 +105,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/email/diagnose", s.withSession(true, s.handleEmailDiagnose))
 	s.mux.HandleFunc("POST /api/v1/email/spam-check", s.withSession(true, s.handleEmailSpamCheck))
 	s.mux.HandleFunc("POST /api/v1/email/policy", s.withSession(true, s.handleEmailPolicy))
+	s.mux.HandleFunc("POST /api/v1/email/doctor", s.withSession(true, s.handleMailDoctor))
+	s.mux.HandleFunc("GET /api/v1/email/senders", s.withSession(false, s.handleGetSenders))
+	s.mux.HandleFunc("POST /api/v1/email/senders", s.withSession(true, s.handleSetSenders))
+	s.mux.HandleFunc("GET /api/v1/email/spam-filter", s.withSession(false, s.handleGetSpamFilter))
+	s.mux.HandleFunc("POST /api/v1/email/spam-filter", s.withSession(true, s.handleSetSpamFilter))
 	s.mux.HandleFunc("POST /api/v1/email/mailbox", s.withSession(true, s.handleEmailMailbox))
 	s.mux.HandleFunc("POST /api/v1/email/action", s.withSession(true, s.handleEmailAction))
 	s.mux.HandleFunc("POST /api/v1/email/reports", s.withSession(true, s.handleEmailIngestReport))
@@ -86,6 +117,22 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/migrations/execute", s.withSession(true, s.handleExecuteMigration))
 	s.mux.HandleFunc("POST /api/v1/whmcs/connect", s.withSession(true, s.handleWHMCSConnect))
 	s.mux.HandleFunc("GET /api/v1/audit", s.withSession(false, s.handleAudit))
+
+	s.mux.HandleFunc("GET /api/v1/security/overview", s.withSession(false, s.handleSecurityOverview))
+	s.mux.HandleFunc("GET /api/v1/security/incidents", s.withSession(false, s.handleSecurityIncidents))
+	s.mux.HandleFunc("GET /api/v1/security/my-ip", s.withSession(false, s.handleSecurityMyIP))
+	s.mux.HandleFunc("POST /api/v1/security/lift", s.withSession(true, s.handleSecurityLift))
+	s.mux.HandleFunc("POST /api/v1/security/ban", s.withSession(true, s.handleSecurityBan))
+	s.mux.HandleFunc("POST /api/v1/security/waf", s.withSession(true, s.handleSecurityWaf))
+	s.mux.HandleFunc("POST /api/v1/security/php-guard", s.withSession(true, s.handleSecurityPhpGuard))
+	s.mux.HandleFunc("POST /api/v1/security/malware/scan", s.withSession(true, s.handleMalwareScan))
+	s.mux.HandleFunc("POST /api/v1/security/malware/action", s.withSession(true, s.handleMalwareAction))
+
+	s.mux.HandleFunc("GET /api/v1/backups", s.withSession(false, s.handleListBackups))
+	s.mux.HandleFunc("POST /api/v1/backups", s.withSession(true, s.handleStartBackup))
+	s.mux.HandleFunc("POST /api/v1/backups/restore", s.withSession(true, s.handleStartRestore))
+	s.mux.HandleFunc("GET /api/v1/backups/plan", s.withSession(false, s.handleBackupPlan))
+	s.mux.HandleFunc("POST /api/v1/backups/delete", s.withSession(true, s.handleDeleteBackup))
 
 	if s.cfg.StaticFS != nil {
 		fsHandler := http.FileServer(s.cfg.StaticFS)
@@ -127,6 +174,43 @@ func decodeJSON(r *http.Request, maxBytes int64, dst any) error {
 
 type authedHandler func(http.ResponseWriter, *http.Request, panelauth.Session, string)
 
+// mfaSetupPaths are the only endpoints open to an admin or reseller who has
+// not turned on two-factor authentication yet.
+var mfaSetupPaths = map[string]bool{
+	"/api/v1/auth/me":          true,
+	"/api/v1/auth/logout":      true,
+	"/api/v1/auth/totp/setup":  true,
+	"/api/v1/auth/totp/enable": true,
+}
+
+// logAuthEvent writes a login result for adios-guard. The username is reduced
+// to a safe character set so it cannot inject fields or lines.
+func (s *Server) logAuthEvent(success bool, ip netip.Addr, username string) {
+	if s.cfg.AuthEvents == nil {
+		return
+	}
+	var b strings.Builder
+	for _, r := range username {
+		if b.Len() >= 64 {
+			break
+		}
+		if r < 0x80 && (r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("._@+-", r)) {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('?')
+		}
+	}
+	user := b.String()
+	if user == "" {
+		user = "-"
+	}
+	kind := "auth-failure"
+	if success {
+		kind = "auth-success"
+	}
+	_, _ = io.WriteString(s.cfg.AuthEvents, kind+" ip="+ip.Unmap().String()+" user="+user+"\n")
+}
+
 func (s *Server) withSession(requireCSRF bool, next authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cookie, err := r.Cookie("adios_session")
@@ -145,6 +229,10 @@ func (s *Server) withSession(requireCSRF bool, next authedHandler) http.HandlerF
 				writeErr(w, http.StatusForbidden, "invalid CSRF token")
 				return
 			}
+		}
+		if sess.MFASetupRequired && !mfaSetupPaths[r.URL.Path] {
+			writeErr(w, http.StatusForbidden, "two-factor authentication must be set up first")
+			return
 		}
 		next(w, r, sess, cookie.Value)
 	}

@@ -1,0 +1,1040 @@
+//! Account backup and restore jobs.
+//!
+//! A request only validates and starts a job: `systemd-run` launches this
+//! binary again (`-job=...`) as a transient unit with its own time limit and
+//! idle IO priority, because a backup can run far longer than a request.
+//!
+//! Layout, all root-only:
+//!   <backup_dir>/<account>/<id>/<archive>     the backup
+//!   <backup_dir>/<account>/<id>/status.json   backup job state
+//!   <backup_dir>/<account>/<id>/inspect.json  what the backup holds
+//!   <backup_dir>/<account>/<id>/restore.json  restore job state
+//!
+//! Website files and mail are packed and unpacked by `adios-backup` running
+//! as the account's own user. Root only dumps and imports databases.
+
+use crate::exec::run_timeout;
+use crate::fs_ops::{load_etc_file, read_optional_regular_bounded};
+use adios_agent_core::account_backup::{
+    archive_suffix, backup_id_at, render_bundle, shadow_hash, strip_definer, validate_backup_id,
+    validate_incoming_name, BackupFormat, BackupInputs, ARCHIVE_SUFFIXES,
+};
+use adios_agent_core::db::DbEngine;
+use adios_agent_core::policy::AgentPolicy;
+use adios_agent_core::render::AccountPaths;
+use adios_agent_core::state::AccountRecord;
+use adios_agent_core::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Policy and state paths, so a job can start this binary again.
+pub static JOB_CONTEXT: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+
+const MAX_REPORT: u64 = 8 << 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobKind {
+    Backup(BackupFormat),
+    Inspect,
+    Restore,
+}
+
+impl JobKind {
+    fn name(&self) -> &'static str {
+        match self {
+            JobKind::Backup(_) => "backup",
+            JobKind::Inspect => "inspect",
+            JobKind::Restore => "restore",
+        }
+    }
+    fn status_file(&self) -> &'static str {
+        match self {
+            JobKind::Backup(_) => "status.json",
+            JobKind::Inspect => "inspect.json",
+            JobKind::Restore => "restore.json",
+        }
+    }
+}
+
+/// Parses `-job=<kind>:<account>:<id>[:<format>]`.
+pub fn parse_job(spec: &str) -> Result<(JobKind, String, String)> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    let kind = match (parts.first().copied(), parts.len()) {
+        (Some("backup"), 4) => JobKind::Backup(match parts[3] {
+            "adios" => BackupFormat::Adios,
+            "cpanel" => BackupFormat::Cpanel,
+            "directadmin" => BackupFormat::Directadmin,
+            _ => return Err("unknown backup format".into()),
+        }),
+        (Some("inspect"), 3) => JobKind::Inspect,
+        (Some("restore"), 3) => JobKind::Restore,
+        _ => return Err("invalid job specification".into()),
+    };
+    adios_agent_core::validate::validate_account_name(parts[1])?;
+    validate_backup_id(parts[2])?;
+    Ok((kind, parts[1].to_string(), parts[2].to_string()))
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct JobStatus {
+    pub id: String,
+    pub kind: String,
+    pub state: String, // queued, running, done, failed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    pub started: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Inspect: the backup's contents. Restore: what was restored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn root_dir(p: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(p)?;
+    fs::set_permissions(p, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// A root-owned folder others may pass through but not list, so an account's
+/// user can reach its own staging folder inside it.
+fn traverse_dir(p: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o711)
+        .create(p)?;
+    fs::set_permissions(p, fs::Permissions::from_mode(0o711))?;
+    Ok(())
+}
+
+fn account_dir(policy: &AgentPolicy, account: &str) -> PathBuf {
+    Path::new(&policy.backup_dir).join(account)
+}
+
+fn new_backup_id(acct_dir: &Path) -> String {
+    let mut id = backup_id_at(now());
+    let mut n = 1;
+    while acct_dir.join(&id).exists() {
+        n += 1;
+        id = format!("{}-{n}", backup_id_at(now()));
+    }
+    id
+}
+
+fn write_status(dir: &Path, kind: &JobKind, st: &JobStatus) -> Result<()> {
+    write_status_file(dir, kind.status_file(), st)
+}
+
+fn write_status_file(dir: &Path, file: &str, st: &JobStatus) -> Result<()> {
+    let tmp = dir.join(format!(".{file}.tmp"));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    f.write_all(&serde_json::to_vec_pretty(st)?)?;
+    f.sync_all()?;
+    fs::rename(&tmp, dir.join(file))?;
+    Ok(())
+}
+
+fn read_status(dir: &Path, file: &str) -> Option<JobStatus> {
+    let raw = read_optional_regular_bounded(&dir.join(file), MAX_REPORT).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+/// The archive inside a backup folder.
+fn find_archive(dir: &Path) -> Result<PathBuf> {
+    let mut found = None;
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !e.file_type()?.is_file() {
+            continue;
+        }
+        if ARCHIVE_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+            if found.is_some() {
+                return Err("the backup folder holds more than one archive".into());
+            }
+            found = Some(e.path());
+        }
+    }
+    found.ok_or_else(|| "the backup folder has no archive".into())
+}
+
+/// Takes a file from the incoming folder as a new backup of the account,
+/// for example one copied from an old server during a migration. The file is
+/// moved, never copied or followed: it must be a plain file of the panel user
+/// with a single link. Afterwards it belongs to root.
+pub fn import_file(policy: &AgentPolicy, rec: &AccountRecord, name: &str) -> Result<Value> {
+    validate_incoming_name(name)?;
+    let suffix = archive_suffix(name).ok_or("unknown archive type")?;
+    let plain_file_of_panel =
+        |m: &fs::Metadata| m.is_file() && m.uid() == policy.panel_uid && m.nlink() == 1;
+    let incoming = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_PATH | nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
+        .open(&policy.backup_incoming_dir)?;
+    if incoming.metadata()?.uid() != policy.panel_uid {
+        return Err("the incoming folder must belong to the panel user".into());
+    }
+    let src = format!("/proc/self/fd/{}/{name}", incoming.as_raw_fd());
+    if !plain_file_of_panel(&fs::symlink_metadata(&src)?) {
+        return Err("the incoming file must be a plain file of the panel user".into());
+    }
+    let acct_dir = account_dir(policy, &rec.account);
+    root_dir(Path::new(&policy.backup_dir))?;
+    root_dir(&acct_dir)?;
+    let id = new_backup_id(&acct_dir);
+    let dir = acct_dir.join(&id);
+    root_dir(&dir)?;
+    let file = format!("{}-import{suffix}", rec.account);
+    let dest = dir.join(&file);
+    if let Err(e) = fs::rename(&src, &dest) {
+        let _ = fs::remove_dir(&dir);
+        if e.raw_os_error() == Some(nix::libc::EXDEV) {
+            return Err(
+                "the incoming folder must be on the same filesystem as the backup folder".into(),
+            );
+        }
+        return Err(e.into());
+    }
+    // The panel user could swap the file between the check and the move, so
+    // check what arrived. The folder is root-only from here on.
+    let arrived = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&dest)
+        .ok()
+        .and_then(|f| {
+            let m = f.metadata().ok()?;
+            plain_file_of_panel(&m).then_some((f, m.len()))
+        });
+    let Some((f, bytes)) = arrived else {
+        let _ = fs::remove_file(&dest).or_else(|_| fs::remove_dir_all(&dest));
+        let _ = fs::remove_dir_all(&dir);
+        return Err("the incoming file changed while it was moved".into());
+    };
+    std::os::unix::fs::fchown(&f, Some(0), Some(0))?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    write_status_file(
+        &dir,
+        "status.json",
+        &JobStatus {
+            id: id.clone(),
+            kind: "import".into(),
+            state: "done".into(),
+            file: Some(file.clone()),
+            bytes: Some(bytes),
+            started: now(),
+            finished: Some(now()),
+            ..Default::default()
+        },
+    )?;
+    Ok(json!({"backup_id": id, "file": file, "bytes": bytes}))
+}
+
+/// Starts a job unit and returns at once.
+pub fn start(
+    policy: &AgentPolicy,
+    rec: &AccountRecord,
+    kind: JobKind,
+    id: Option<&str>,
+) -> Result<Value> {
+    let acct_dir = account_dir(policy, &rec.account);
+    root_dir(Path::new(&policy.backup_dir))?;
+    root_dir(&acct_dir)?;
+    let id = match (&kind, id) {
+        (JobKind::Backup(_), _) => new_backup_id(&acct_dir),
+        (_, Some(id)) => {
+            validate_backup_id(id)?;
+            find_archive(&acct_dir.join(id))?;
+            id.to_string()
+        }
+        _ => return Err("a restore needs a backup ID".into()),
+    };
+    let dir = acct_dir.join(&id);
+    root_dir(&dir)?;
+    if let Some(st) = read_status(&dir, kind.status_file()) {
+        if st.state == "running" || st.state == "queued" {
+            return Err("a job for this backup is already running".into());
+        }
+    }
+    let format = match &kind {
+        JobKind::Backup(f) => Some(f.as_str().to_string()),
+        _ => None,
+    };
+    write_status(
+        &dir,
+        &kind,
+        &JobStatus {
+            id: id.clone(),
+            kind: kind.name().into(),
+            state: "queued".into(),
+            format: format.clone(),
+            started: now(),
+            ..Default::default()
+        },
+    )?;
+    let (policy_path, state_dir) = JOB_CONTEXT.get().ok_or("job context not set")?;
+    let exe = std::env::current_exe()?;
+    let spec = match &format {
+        Some(f) => format!("-job={}:{}:{id}:{f}", kind.name(), rec.account),
+        None => format!("-job={}:{}:{id}", kind.name(), rec.account),
+    };
+    let unit = format!("--unit=adios-{}-{}-{id}", kind.name(), rec.account);
+    let policy_arg = format!("-policy={}", policy_path.display());
+    let state_arg = format!("-state={}", state_dir.display());
+    let exe = exe.to_str().ok_or("non-UTF-8 agent path")?;
+    if policy.manage_services {
+        run_timeout(
+            Instant::now() + Duration::from_secs(20),
+            "/usr/bin/systemd-run",
+            &[
+                "--no-block",
+                "--collect",
+                "--quiet",
+                &unit,
+                "--property=RuntimeMaxSec=86400",
+                "--property=Nice=10",
+                "--property=IOSchedulingClass=idle",
+                "--property=Slice=adios-system.slice",
+                "--",
+                exe,
+                &policy_arg,
+                &state_arg,
+                &spec,
+            ],
+            None,
+        )?;
+    }
+    Ok(json!({"job": id, "kind": kind.name(), "state": "queued"}))
+}
+
+/// Lists backups and job states. Results (with password hashes) only for `with_result`.
+pub fn list(policy: &AgentPolicy, rec: &AccountRecord, with_result: Option<&str>) -> Result<Value> {
+    let acct_dir = account_dir(policy, &rec.account);
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(&acct_dir) else {
+        return Ok(json!({"backups": []}));
+    };
+    for e in entries.flatten() {
+        let id = e.file_name().to_string_lossy().into_owned();
+        if validate_backup_id(&id).is_err() || !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let dir = e.path();
+        let archive = find_archive(&dir).ok();
+        let size = archive
+            .as_ref()
+            .and_then(|a| fs::metadata(a).ok())
+            .map(|m| m.len());
+        let mut item = json!({
+            "id": id,
+            "file": archive.as_ref().and_then(|a| a.file_name()).map(|n| n.to_string_lossy().into_owned()),
+            "bytes": size,
+        });
+        for file in ["status.json", "inspect.json", "restore.json"] {
+            if let Some(mut st) = read_status(&dir, file) {
+                if with_result != Some(id.as_str()) || file != "inspect.json" {
+                    st.result = None;
+                }
+                item[file.trim_end_matches(".json")] = serde_json::to_value(st)?;
+            }
+        }
+        out.push(item);
+    }
+    out.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+    Ok(json!({"backups": out}))
+}
+
+pub fn delete(policy: &AgentPolicy, rec: &AccountRecord, id: &str) -> Result<Value> {
+    validate_backup_id(id)?;
+    let dir = account_dir(policy, &rec.account).join(id);
+    for file in ["status.json", "inspect.json", "restore.json"] {
+        if read_status(&dir, file).is_some_and(|s| s.state == "running" || s.state == "queued") {
+            return Err("a job for this backup is still running".into());
+        }
+    }
+    fs::remove_dir_all(&dir)?;
+    Ok(json!({"deleted": id}))
+}
+
+/// Runs a job inside its transient unit.
+pub fn run_job(policy: &AgentPolicy, rec: &AccountRecord, kind: JobKind, id: &str) -> Result<()> {
+    let dir = account_dir(policy, &rec.account).join(id);
+    let mut st = read_status(&dir, kind.status_file()).unwrap_or_default();
+    st.id = id.to_string();
+    st.kind = kind.name().into();
+    st.state = "running".into();
+    write_status(&dir, &kind, &st)?;
+    let staging =
+        Path::new(&policy.backup_staging_dir).join(format!("{}-{id}-{}", rec.account, kind.name()));
+    let outcome = match &kind {
+        JobKind::Backup(f) => backup(policy, rec, &dir, &staging, *f),
+        JobKind::Inspect => inspect(policy, &dir),
+        JobKind::Restore => restore(policy, rec, &dir, &staging),
+    };
+    let _ = fs::remove_dir_all(&staging);
+    st.finished = Some(now());
+    match outcome {
+        Ok(done) => {
+            st.state = "done".into();
+            st.file = done.file;
+            st.bytes = done.bytes;
+            st.warnings = done.warnings;
+            st.result = done.result;
+        }
+        Err(e) => {
+            st.state = "failed".into();
+            st.error = Some(e.to_string());
+            if let JobKind::Backup(_) = kind {
+                if let Ok(a) = find_archive(&dir) {
+                    let _ = fs::remove_file(a);
+                }
+            }
+        }
+    }
+    write_status(&dir, &kind, &st)
+}
+
+#[derive(Default)]
+struct Done {
+    file: Option<String>,
+    bytes: Option<u64>,
+    warnings: Vec<String>,
+    result: Option<Value>,
+}
+
+fn staging_for_tenant(staging: &Path, uid: u32) -> Result<()> {
+    traverse_dir(staging.parent().ok_or("staging has no parent")?)?;
+    let _ = fs::remove_dir_all(staging);
+    fs::DirBuilder::new().mode(0o700).create(staging)?;
+    std::os::unix::fs::chown(staging, Some(uid), Some(uid))?;
+    Ok(())
+}
+
+fn random_hex(n: usize) -> Result<String> {
+    let mut b = vec![0u8; n];
+    File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// `systemd-run` arguments that run adios-backup as the account's user.
+fn tenant_cmd(
+    policy: &AgentPolicy,
+    rec: &AccountRecord,
+    paths: &AccountPaths,
+    staging: &Path,
+    home_writable: bool,
+) -> Vec<String> {
+    let home_bind = if home_writable {
+        "BindPaths"
+    } else {
+        "BindReadOnlyPaths"
+    };
+    vec![
+        "--quiet".into(),
+        "--wait".into(),
+        "--pipe".into(),
+        "--collect".into(),
+        format!("--uid={}", rec.uid),
+        format!("--gid={}", rec.uid),
+        format!("--slice={}", paths.slice_name),
+        "--property=NoNewPrivileges=yes".into(),
+        "--property=PrivateNetwork=yes".into(),
+        "--property=PrivateTmp=yes".into(),
+        "--property=ProtectSystem=strict".into(),
+        "--property=ProtectHome=tmpfs".into(),
+        format!("--property={home_bind}={}", paths.home_dir),
+        format!("--property=BindPaths={}", staging.display()),
+        "--property=Nice=10".into(),
+        "--property=IOSchedulingClass=idle".into(),
+        "--".into(),
+        policy.backup_bin.clone(),
+    ]
+}
+
+fn run_capture(args: &[String], stdin: Option<File>, stdout: Option<File>) -> Result<Vec<u8>> {
+    let mut cmd = Command::new("/usr/bin/systemd-run");
+    cmd.args(args)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin")
+        .stderr(Stdio::piped());
+    cmd.stdin(stdin.map(Stdio::from).unwrap_or_else(Stdio::null));
+    let to_file = stdout.is_some();
+    cmd.stdout(stdout.map(Stdio::from).unwrap_or_else(Stdio::piped));
+    let mut child = cmd.spawn()?;
+    let mut out = Vec::new();
+    if !to_file {
+        if let Some(o) = child.stdout.take() {
+            o.take(MAX_REPORT).read_to_end(&mut out)?;
+        }
+    }
+    let mut err = String::new();
+    if let Some(e) = child.stderr.take() {
+        let _ = e.take(64 << 10).read_to_string(&mut err);
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        let msg = err
+            .lines()
+            .rev()
+            .find(|l| l.contains("adios-backup:"))
+            .unwrap_or("backup helper failed")
+            .trim();
+        return Err(msg.to_string().into());
+    }
+    Ok(if to_file { err.into_bytes() } else { out })
+}
+
+fn dump_database(engine: DbEngine, db: &str, out: File) -> Result<()> {
+    let mut cmd = match engine {
+        DbEngine::MariaDb => {
+            let mut c = Command::new("/usr/bin/mariadb-dump");
+            c.args([
+                "--single-transaction",
+                "--quick",
+                "--routines",
+                "--triggers",
+                "--events",
+                "--hex-blob",
+                "--default-character-set=utf8mb4",
+                "--",
+                db,
+            ]);
+            c
+        }
+        DbEngine::PostgreSql => {
+            let mut c = Command::new("/usr/sbin/runuser");
+            c.args([
+                "-u",
+                "postgres",
+                "--",
+                "/usr/bin/pg_dump",
+                "--no-owner",
+                "--no-privileges",
+                "--format=plain",
+                "--",
+                db,
+            ]);
+            c
+        }
+    };
+    let status = cmd
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(format!("dumping database {db} failed").into());
+    }
+    Ok(())
+}
+
+fn safe_ident(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn backup(
+    policy: &AgentPolicy,
+    rec: &AccountRecord,
+    dir: &Path,
+    staging: &Path,
+    format: BackupFormat,
+) -> Result<Done> {
+    let paths = AccountPaths::for_account(policy, rec);
+    traverse_dir(Path::new(&policy.backup_staging_dir))?;
+    let _ = fs::remove_dir_all(staging);
+    root_dir(staging)?;
+
+    // Databases: one dump each, made by root.
+    let mut inputs = BackupInputs::default();
+    for b in &rec.databases {
+        if !safe_ident(&b.db_name) {
+            return Err(format!("unsafe database name {}", b.db_name).into());
+        }
+        let sub = match b.engine {
+            DbEngine::MariaDb => "mysql",
+            DbEngine::PostgreSql => "postgresql",
+        };
+        root_dir(&staging.join(sub))?;
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(staging.join(sub).join(format!("{}.sql", b.db_name)))?;
+        dump_database(b.engine, &b.db_name, f)?;
+        inputs.dumped.push(b.db_name.clone());
+        if b.engine == DbEngine::MariaDb
+            && safe_ident(&b.db_user)
+            && b.host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-%:".contains(&c))
+        {
+            let sql = format!(
+                "SELECT authentication_string FROM mysql.user WHERE User='{}' AND Host='{}'",
+                b.db_user, b.host
+            );
+            if let Ok(h) = run_timeout(
+                Instant::now() + Duration::from_secs(20),
+                "/usr/bin/mariadb",
+                &["-N", "-B", "-e", &sql],
+                None,
+            ) {
+                if !h.is_empty() {
+                    inputs.db_hashes.insert(
+                        (b.db_user.clone(), b.host.clone()),
+                        h.lines().next().unwrap_or("").to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    // Settings the agent keeps outside its own records.
+    let shadow =
+        String::from_utf8_lossy(&load_etc_file(Path::new("/etc/shadow"), 16 << 20)?).into_owned();
+    inputs.account_hash = shadow_hash(&shadow, &rec.account);
+    inputs.dovecot_passwd = String::from_utf8_lossy(&read_optional_regular_bounded(
+        Path::new(&policy.dovecot_passwd_file),
+        64 << 20,
+    )?)
+    .into_owned();
+    inputs.valias = String::from_utf8_lossy(&read_optional_regular_bounded(
+        &Path::new(&policy.postfix_virtual_dir).join(format!("{}.valias", rec.account)),
+        16 << 20,
+    )?)
+    .into_owned();
+    inputs.ftp_passwd = String::from_utf8_lossy(&read_optional_regular_bounded(
+        Path::new(&policy.pureftpd_passwd_file),
+        64 << 20,
+    )?)
+    .into_owned();
+    for zone in &rec.dns_zones {
+        let z = read_optional_regular_bounded(
+            &Path::new(&policy.dns_zone_dir).join(format!("{zone}.zone")),
+            4 << 20,
+        )?;
+        if !z.is_empty() {
+            inputs
+                .zones
+                .push((zone.clone(), String::from_utf8_lossy(&z).into_owned()));
+        }
+    }
+    for d in rec.all_domains() {
+        if d.has_tls {
+            let (cert, key) = paths.tls_cert_and_key(&d.domain);
+            let (c, k) = (
+                read_optional_regular_bounded(Path::new(&cert), 1 << 20)?,
+                read_optional_regular_bounded(Path::new(&key), 1 << 20)?,
+            );
+            if !c.is_empty() && !k.is_empty() {
+                inputs.tls.push((
+                    d.domain.clone(),
+                    String::from_utf8_lossy(&c).into_owned(),
+                    String::from_utf8_lossy(&k).into_owned(),
+                ));
+            }
+        }
+    }
+    let bundle = render_bundle(rec, &inputs, now())?;
+    let mut warnings: Vec<String> = bundle["warnings"]
+        .as_array()
+        .map(|w| {
+            w.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let bundle_path = staging.join("account.json");
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&bundle_path)?;
+    f.write_all(&serde_json::to_vec(&bundle)?)?;
+    drop(f);
+
+    // Hand the staging folder to the account's user for packing.
+    for entry in walk_files(staging)? {
+        std::os::unix::fs::chown(&entry, Some(rec.uid), Some(rec.uid))?;
+    }
+
+    let name = format.file_name(&rec.account, &rec.owner);
+    let archive = dir.join(&name);
+    let out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&archive)?;
+    let mut args = tenant_cmd(policy, rec, &paths, staging, false);
+    args.extend([
+        "pack".into(),
+        "--format".into(),
+        format.as_str().into(),
+        "--bundle".into(),
+        bundle_path.display().to_string(),
+        "--home".into(),
+        paths.home_dir.clone(),
+        "--dumps".into(),
+        staging.display().to_string(),
+    ]);
+    let stats = run_capture(&args, None, Some(out))?;
+    if let Ok(v) = serde_json::from_slice::<Value>(&stats) {
+        if let Some(w) = v["warnings"].as_array() {
+            warnings.extend(w.iter().filter_map(|x| x.as_str().map(String::from)));
+        }
+    }
+    let bytes = fs::metadata(&archive)?.len();
+    Ok(Done {
+        file: Some(name),
+        bytes: Some(bytes),
+        warnings,
+        result: None,
+    })
+}
+
+fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = vec![root.to_path_buf()];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d)? {
+            let e = e?;
+            let t = e.file_type()?;
+            if t.is_symlink() {
+                continue;
+            }
+            if t.is_dir() {
+                stack.push(e.path());
+            }
+            out.push(e.path());
+        }
+    }
+    Ok(out)
+}
+
+fn inspect(policy: &AgentPolicy, dir: &Path) -> Result<Done> {
+    let archive = File::open(find_archive(dir)?)?;
+    // No account is needed to read a backup: a throwaway user does it.
+    let args: Vec<String> = vec![
+        "--quiet".into(),
+        "--wait".into(),
+        "--pipe".into(),
+        "--collect".into(),
+        "--property=DynamicUser=yes".into(),
+        "--property=PrivateNetwork=yes".into(),
+        "--property=ProtectSystem=strict".into(),
+        "--property=ProtectHome=yes".into(),
+        "--property=Nice=10".into(),
+        "--property=IOSchedulingClass=idle".into(),
+        "--".into(),
+        policy.backup_bin.clone(),
+        "inspect".into(),
+    ];
+    let report = run_capture(&args, Some(archive), None)?;
+    let v: Value =
+        serde_json::from_slice(&report).map_err(|_| "backup helper returned invalid output")?;
+    let warnings = v["bundle"]["warnings"]
+        .as_array()
+        .map(|w| {
+            w.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Done {
+        warnings,
+        result: Some(v),
+        ..Default::default()
+    })
+}
+
+/// Opens a file in a folder the account owns without following links.
+fn open_nofollow(base: &Path, rel: &str) -> Result<File> {
+    let flags = nix::libc::O_PATH | nix::libc::O_NOFOLLOW;
+    let mut fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags | nix::libc::O_DIRECTORY)
+        .open(base)?;
+    let parts: Vec<&str> = rel.split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() || *part == "." || *part == ".." {
+            return Err("unsafe dump path".into());
+        }
+        let p = format!("/proc/self/fd/{}/{part}", fd.as_raw_fd());
+        fd = if i + 1 == parts.len() {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(p)?
+        } else {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(flags | nix::libc::O_DIRECTORY)
+                .open(p)?
+        };
+    }
+    if !fd.metadata()?.is_file() {
+        return Err("dump is not a regular file".into());
+    }
+    Ok(fd)
+}
+
+/// Imports a dump with a temporary user limited to `db`, so the dump cannot
+/// touch any other database. DEFINER clauses are removed on the way.
+fn import_mysql(db: &str, dump: File) -> Result<()> {
+    if !safe_ident(db) {
+        return Err("unsafe database name".into());
+    }
+    let user = format!("adios_imp_{}", random_hex(5)?);
+    let pass = random_hex(16)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    run_timeout(deadline, "/usr/bin/mariadb", &[], Some(format!(
+        "CREATE USER '{user}'@'localhost' IDENTIFIED BY '{pass}';\nGRANT ALL PRIVILEGES ON `{db}`.* TO '{user}'@'localhost';\n"
+    ).as_bytes()))?;
+    let cnf = PathBuf::from(format!("/run/adios-import-{user}.cnf"));
+    let result = (|| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&cnf)?;
+        f.write_all(format!("[client]\nuser={user}\npassword={pass}\n").as_bytes())?;
+        drop(f);
+        let mut child = Command::new("/usr/bin/mariadb")
+            .arg(format!("--defaults-extra-file={}", cnf.display()))
+            .args([
+                "--binary-mode",
+                "--default-character-set=utf8mb4",
+                "--database",
+                db,
+            ])
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+        let mut r = BufReader::with_capacity(1 << 20, dump);
+        let mut line = Vec::with_capacity(1 << 16);
+        loop {
+            line.clear();
+            if r.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            let definer = line.starts_with(b"CREATE") || line.starts_with(b"/*!500");
+            if definer && line.windows(8).any(|w| w == b"DEFINER=") {
+                stdin.write_all(strip_definer(&String::from_utf8_lossy(&line)).as_bytes())?;
+            } else {
+                stdin.write_all(&line)?;
+            }
+        }
+        drop(stdin);
+        let mut err = String::new();
+        if let Some(e) = child.stderr.take() {
+            let _ = e.take(4096).read_to_string(&mut err);
+        }
+        if !child.wait()?.success() {
+            return Err(format!(
+                "importing {db} failed: {}",
+                err.lines().next().unwrap_or("").trim()
+            )
+            .into());
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&cnf);
+    let _ = run_timeout(
+        Instant::now() + Duration::from_secs(30),
+        "/usr/bin/mariadb",
+        &[],
+        Some(format!("DROP USER IF EXISTS '{user}'@'localhost';\n").as_bytes()),
+    );
+    result
+}
+
+fn restore(policy: &AgentPolicy, rec: &AccountRecord, dir: &Path, staging: &Path) -> Result<Done> {
+    let paths = AccountPaths::for_account(policy, rec);
+    let archive = File::open(find_archive(dir)?)?;
+    staging_for_tenant(staging, rec.uid)?;
+    let mut args = tenant_cmd(policy, rec, &paths, staging, true);
+    args.extend([
+        "unpack".into(),
+        "--home".into(),
+        paths.home_dir.clone(),
+        "--dumps".into(),
+        staging.display().to_string(),
+        "--account".into(),
+        rec.account.clone(),
+    ]);
+    let report = run_capture(&args, Some(archive), None)?;
+    let v: Value =
+        serde_json::from_slice(&report).map_err(|_| "backup helper returned invalid output")?;
+    let mut warnings: Vec<String> = v["bundle"]["warnings"]
+        .as_array()
+        .map(|w| {
+            w.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Databases: only into databases this account already owns.
+    let mut imported = Vec::new();
+    for d in v["dumps"].as_array().cloned().unwrap_or_default() {
+        let (Some(engine), Some(name), Some(path)) =
+            (d["engine"].as_str(), d["name"].as_str(), d["path"].as_str())
+        else {
+            continue;
+        };
+        let owned = rec
+            .databases
+            .iter()
+            .any(|b| b.db_name == name && b.engine == DbEngine::MariaDb);
+        if engine != "mysql" || !owned {
+            warnings.push(format!("database {name} was not imported: create it in the account first, then restore again"));
+            continue;
+        }
+        let dump = open_nofollow(staging, path)?;
+        import_mysql(name, dump)?;
+        imported.push(name.to_string());
+    }
+    let summary = json!({
+        "product": v["product"], "files": v["files"], "bytes": v["bytes"],
+        "skipped": v["skipped"], "databases_imported": imported,
+    });
+    Ok(Done {
+        warnings,
+        result: Some(summary),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_specs() {
+        assert_eq!(
+            parse_job("backup:alice:20261214-100000:cpanel").unwrap().0,
+            JobKind::Backup(BackupFormat::Cpanel)
+        );
+        assert_eq!(
+            parse_job("restore:alice:upload-1").unwrap().0,
+            JobKind::Restore
+        );
+        for bad in [
+            "backup:alice:x",
+            "restore:../x:1",
+            "inspect:alice:../1",
+            "backup:alice:1:plesk",
+            "nope:alice:1",
+        ] {
+            assert!(parse_job(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Needs root (it changes file owners): `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn import_takes_only_plain_files_of_the_panel_user() {
+        use std::os::unix::fs::{chown, symlink};
+        let base = std::env::temp_dir().join(format!("adios-import-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (incoming, backups) = (base.join("incoming"), base.join("backups"));
+        fs::create_dir_all(&incoming).unwrap();
+        let panel_uid = 65534;
+        chown(&incoming, Some(panel_uid), Some(panel_uid)).unwrap();
+        let mut policy: AgentPolicy = serde_json::from_value(json!({
+            "PanelUID": panel_uid, "VolumeUUID": "00000000-0000-4000-8000-000000000001",
+            "UIDRange": {"First": 40000, "Last": 49999}, "ProjectRange": {"First": 100000, "Last": 109999},
+            "PhpVersions": ["8.4"], "Plans": {}
+        }))
+        .unwrap();
+        policy.backup_dir = backups.to_string_lossy().into_owned();
+        policy.backup_incoming_dir = incoming.to_string_lossy().into_owned();
+        let rec: AccountRecord = serde_json::from_value(json!({
+            "account": "alice", "owner": "root", "uid": 40001, "project": 100001, "domain": "example.com",
+            "docroot_rel": "public_html", "plan": "starter", "shell": "sftp", "php_version": null,
+            "htaccess": null, "status": "active", "suspend_reason": "", "keep_dns": false, "generation": 1
+        }))
+        .unwrap();
+        let put = |name: &str, uid: u32| {
+            let p = incoming.join(name);
+            fs::write(&p, b"archive").unwrap();
+            chown(&p, Some(uid), Some(uid)).unwrap();
+            p
+        };
+
+        // A plain file of the panel user is moved in and becomes root's.
+        put("r1-alice.tar.zst", panel_uid);
+        let v = import_file(&policy, &rec, "r1-alice.tar.zst").unwrap();
+        let id = v["backup_id"].as_str().unwrap().to_string();
+        let dest = backups.join("alice").join(&id).join("alice-import.tar.zst");
+        let m = fs::symlink_metadata(&dest).unwrap();
+        assert!(m.is_file() && m.uid() == 0 && m.mode() & 0o777 == 0o600);
+        assert!(!incoming.join("r1-alice.tar.zst").exists());
+        assert_eq!(
+            read_status(&dest.parent().unwrap().to_path_buf(), "status.json")
+                .unwrap()
+                .state,
+            "done"
+        );
+        assert_eq!(find_archive(dest.parent().unwrap()).unwrap(), dest);
+
+        // A link to a root file, a hard link, another user's file and a
+        // path with folders are all refused, and the target is untouched.
+        let secret = base.join("secret");
+        fs::write(&secret, b"root only").unwrap();
+        symlink(&secret, incoming.join("r2-alice.tar.zst")).unwrap();
+        assert!(import_file(&policy, &rec, "r2-alice.tar.zst").is_err());
+        let own = put("r3-alice.tar.zst", panel_uid);
+        fs::hard_link(&own, incoming.join("r4-alice.tar.zst")).unwrap();
+        assert!(import_file(&policy, &rec, "r4-alice.tar.zst").is_err());
+        put("r5-alice.tar.zst", 0);
+        assert!(import_file(&policy, &rec, "r5-alice.tar.zst").is_err());
+        assert!(import_file(&policy, &rec, "../secret.tar").is_err());
+        assert_eq!(fs::read(&secret).unwrap(), b"root only");
+        assert_eq!(fs::read_dir(backups.join("alice")).unwrap().count(), 1);
+
+        // An incoming folder that is not the panel user's is refused.
+        chown(&incoming, Some(0), Some(0)).unwrap();
+        put("r6-alice.tar.zst", panel_uid);
+        assert!(import_file(&policy, &rec, "r6-alice.tar.zst").is_err());
+        fs::remove_dir_all(&base).unwrap();
+    }
+}

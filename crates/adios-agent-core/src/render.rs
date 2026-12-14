@@ -56,6 +56,10 @@ pub struct AccountPaths {
     pub tls_dir: String,
     pub customer_http_port: u16,
     pub customer_https_port: u16,
+    /// Snuffleupagus rules for this account.
+    pub php_guard_rules_path: String,
+    /// Brute-force gate socket, when the guard is enabled in policy.
+    pub guard_gate_socket: Option<String>,
 }
 
 impl AccountPaths {
@@ -147,6 +151,8 @@ impl AccountPaths {
             customer_http_port: policy.customer_http_port,
             customer_nginx_group: policy.customer_nginx_group.clone(),
             customer_https_port: policy.customer_https_port,
+            php_guard_rules_path: format!("{}/{a}.rules", policy.php_guard_dir),
+            guard_gate_socket: policy.guard_gate_socket.clone(),
             home_dir,
             run_dir,
         }
@@ -314,8 +320,8 @@ ProtectKernelTunables=yes\n\
 ProtectControlGroups=yes\n\
 ProtectKernelModules=yes\n\
 RestrictSUIDSGID=yes\n\
-ExecStartPre=/usr/sbin/php-fpm{php_ver} -t -y {conf}\n\
-ExecStart=/usr/sbin/php-fpm{php_ver} --nodaemonize --fpm-config {conf}\n\
+ExecStartPre=/usr/sbin/php-fpm{php_ver}{guard} -t -y {conf}\n\
+ExecStart=/usr/sbin/php-fpm{php_ver}{guard} --nodaemonize --fpm-config {conf}\n\
 Restart=on-failure\n\
 RestartSec=2s\n\
 \n\
@@ -327,7 +333,19 @@ WantedBy=multi-user.target\n",
         home_dir = paths.home_dir,
         run_dir = paths.run_dir,
         conf = pool.conf_path,
+        guard = php_guard_flag(paths, rec),
     )
+}
+
+/// `-d sp.configuration_file=...` when the account has PHP protection on.
+/// The flag applies at startup, so `php-fpm -t` also checks the rules.
+fn php_guard_flag(paths: &AccountPaths, rec: &AccountRecord) -> String {
+    match &rec.php_guard {
+        Some(p) if p.mode != adios_guard_core::phpguard::PhpGuardMode::Off => {
+            format!(" -d sp.configuration_file={}", paths.php_guard_rules_path)
+        }
+        _ => String::new(),
+    }
 }
 
 pub fn render_account_nginx_conf(paths: &AccountPaths, rec: &AccountRecord) -> Result<String> {
@@ -457,21 +475,30 @@ WantedBy=multi-user.target\n",
     )
 }
 
-fn render_proxy_location(web_sock: &str) -> String {
+fn render_proxy_directives(web_sock: &str) -> String {
     format!(
-        "    location / {{\n\
-        proxy_set_header Host $host;\n\
+        "        proxy_set_header Host $host;\n\
         proxy_set_header X-Real-IP $remote_addr;\n\
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
         proxy_set_header X-Forwarded-Proto $scheme;\n\
-        proxy_pass http://unix:{web_sock};\n\
-    }}\n"
+        proxy_pass http://unix:{web_sock};\n"
     )
+}
+
+fn render_proxy_location(paths: &AccountPaths) -> String {
+    let directives = render_proxy_directives(&paths.web_socket);
+    // Login URLs go through the brute-force gate first, when it is enabled.
+    let gate = paths
+        .guard_gate_socket
+        .as_deref()
+        .and_then(|sock| adios_guard_core::gate::render_nginx_locations(sock, &directives).ok())
+        .unwrap_or_default();
+    format!("{gate}    location / {{\n{directives}    }}\n")
 }
 
 pub fn render_customer_vhost(paths: &AccountPaths, rec: &AccountRecord) -> String {
     let mut out = String::new();
-    let proxy = render_proxy_location(&paths.web_socket);
+    let proxy = render_proxy_location(paths);
 
     for dom in rec.all_domains() {
         let http_body = if dom.kind == DomainKind::Redirect {
@@ -615,6 +642,7 @@ mod tests {
             container_names: vec![],
             db_read_only: false,
             mail_policy: Default::default(),
+            php_guard: None,
             status: AccountStatus::Active,
             suspend_reason: String::new(),
             keep_dns: false,

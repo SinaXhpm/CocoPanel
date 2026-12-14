@@ -1,0 +1,650 @@
+package acctbackup
+
+import (
+	"archive/tar"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/zstd"
+)
+
+// WriteOptions controls Write.
+type WriteOptions struct {
+	Product Product
+	Bundle  *Bundle
+	HomeDir string // account home to include; empty for none
+	DumpDir string // directory holding the Database.Dump files
+	// Exclude lists home-relative paths left out (a directory excludes its tree).
+	Exclude []string
+	Now     time.Time
+}
+
+// WriteStats reports what Write stored.
+type WriteStats struct {
+	Files    int      `json:"files"`
+	Bytes    int64    `json:"bytes"`
+	Skipped  int      `json:"skipped"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+func (s *WriteStats) warn(format string, args ...any) {
+	if len(s.Warnings) < 200 {
+		s.Warnings = append(s.Warnings, fmt.Sprintf(format, args...))
+	}
+}
+
+// ArchiveName is the file name each panel's restore tool expects.
+func ArchiveName(p Product, b *Bundle, now time.Time) string {
+	owner := b.Owner
+	if owner == "" {
+		owner = "admin"
+	}
+	switch p {
+	case ProductCPanel:
+		return "cpmove-" + b.Account + ".tar.gz"
+	case ProductDirectAdmin:
+		return "user." + owner + "." + b.Account + ".tar.gz"
+	}
+	return b.Account + "-backup-" + now.UTC().Format("2006-01-02-150405") + ".tar.zst"
+}
+
+// DefaultExcludes are home paths never worth backing up.
+var DefaultExcludes = []string{".adios-quarantine", ".cache", ".trash", "tmp"}
+
+type tarOut struct {
+	t     *tar.Writer
+	stats *WriteStats
+	now   time.Time
+}
+
+func (o *tarOut) header(name string, typ byte, size int64, mode int64, mtime time.Time) *tar.Header {
+	if mtime.IsZero() {
+		mtime = o.now
+	}
+	return &tar.Header{Name: name, Typeflag: typ, Size: size, Mode: mode, ModTime: mtime, Format: tar.FormatPAX}
+}
+
+func (o *tarOut) dir(name string) error {
+	return o.t.WriteHeader(o.header(strings.TrimSuffix(name, "/")+"/", tar.TypeDir, 0, 0o755, time.Time{}))
+}
+
+func (o *tarOut) data(name string, body string, mode int64) error {
+	if err := o.t.WriteHeader(o.header(name, tar.TypeReg, int64(len(body)), mode, time.Time{})); err != nil {
+		return err
+	}
+	_, err := io.WriteString(o.t, body)
+	o.stats.Files++
+	o.stats.Bytes += int64(len(body))
+	return err
+}
+
+// copyFile writes exactly fi.Size() bytes. A file that shrinks while being
+// read is padded and reported, so the archive stays valid.
+func (o *tarOut) copyFile(name string, f fs.File, fi fs.FileInfo) error {
+	size := fi.Size()
+	if err := o.t.WriteHeader(o.header(name, tar.TypeReg, size, int64(fi.Mode().Perm()), fi.ModTime())); err != nil {
+		return err
+	}
+	n, err := io.Copy(o.t, io.LimitReader(f, size))
+	if err != nil {
+		return err
+	}
+	if n < size {
+		o.stats.warn("%s changed while it was backed up", name)
+		if _, err := io.CopyN(o.t, zeroReader{}, size-n); err != nil {
+			return err
+		}
+	}
+	o.stats.Files++
+	o.stats.Bytes += size
+	return nil
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// walkHome adds the home tree. mapPath returns the archive name for a
+// home-relative path, or false to leave it out (and, for a directory, its
+// whole tree).
+func (o *tarOut) walkHome(root *os.Root, start string, mapPath func(rel string, dir bool) (string, bool)) error {
+	fsys := root.FS()
+	return fs.WalkDir(fsys, start, func(rel string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if rel == start {
+				if errors.Is(err, fs.ErrNotExist) {
+					return fs.SkipDir
+				}
+				return err
+			}
+			o.stats.Skipped++
+			o.stats.warn("%s: %v", rel, err)
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if rel == "." {
+			return nil
+		}
+		name, ok := mapPath(rel, d.IsDir())
+		if !ok {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		switch {
+		case d.IsDir():
+			return o.dir(name)
+		case d.Type()&fs.ModeSymlink != 0:
+			target, err := root.Readlink(rel)
+			if err != nil {
+				o.stats.Skipped++
+				return nil
+			}
+			return o.t.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: target, Mode: 0o777, ModTime: o.now, Format: tar.FormatPAX})
+		case d.Type().IsRegular():
+			f, err := root.Open(rel)
+			if err != nil {
+				o.stats.Skipped++
+				o.stats.warn("%s: %v", rel, err)
+				return nil
+			}
+			defer f.Close()
+			fi, err := f.Stat()
+			if err != nil || !fi.Mode().IsRegular() {
+				o.stats.Skipped++
+				return nil
+			}
+			return o.copyFile(name, f, fi)
+		default:
+			o.stats.Skipped++ // sockets, FIFOs, devices
+			return nil
+		}
+	})
+}
+
+func excluded(rel string, list []string) bool {
+	for _, e := range list {
+		if rel == e || strings.HasPrefix(rel, e+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func compressor(w io.Writer, p Product) (io.WriteCloser, error) {
+	if p == ProductNative {
+		return zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(runtime.GOMAXPROCS(0)))
+	}
+	return gzip.NewWriterLevel(w, gzip.DefaultCompression)
+}
+
+// Write produces a backup archive of opt.Bundle in opt.Product's format.
+func Write(w io.Writer, opt WriteOptions) (*WriteStats, error) {
+	b := opt.Bundle
+	if b == nil {
+		return nil, errors.New("no account to back up")
+	}
+	if err := b.Validate(); err != nil {
+		return nil, err
+	}
+	if opt.Now.IsZero() {
+		opt.Now = time.Now()
+	}
+	stats := &WriteStats{}
+	var home *os.Root
+	if opt.HomeDir != "" {
+		r, err := os.OpenRoot(opt.HomeDir)
+		if err != nil {
+			return nil, err
+		}
+		defer r.Close()
+		home = r
+	}
+	var dumps *os.Root
+	if opt.DumpDir != "" {
+		r, err := os.OpenRoot(opt.DumpDir)
+		if err != nil {
+			return nil, err
+		}
+		defer r.Close()
+		dumps = r
+	}
+	cw, err := compressor(w, opt.Product)
+	if err != nil {
+		return nil, err
+	}
+	out := &tarOut{t: tar.NewWriter(cw), stats: stats, now: opt.Now}
+	switch opt.Product {
+	case ProductNative:
+		err = writeNative(out, opt, home, dumps)
+	case ProductCPanel:
+		err = writeCPanel(out, opt, home, dumps)
+	case ProductDirectAdmin:
+		err = writeDirectAdmin(out, opt, home, dumps)
+	default:
+		err = fmt.Errorf("writing %q backups is not supported", opt.Product)
+	}
+	if err != nil {
+		return stats, err
+	}
+	if err := out.t.Close(); err != nil {
+		return stats, err
+	}
+	return stats, cw.Close()
+}
+
+// addDump copies one dump file into the archive.
+func addDump(out *tarOut, dumps *os.Root, src, name string) error {
+	if dumps == nil || src == "" {
+		return nil
+	}
+	f, err := dumps.Open(src)
+	if err != nil {
+		return fmt.Errorf("database dump %s: %w", src, err)
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return fmt.Errorf("database dump %s is not a regular file", src)
+	}
+	return out.copyFile(name, f, fi)
+}
+
+// NativeDBFile is a database dump's file name in the native layout.
+func NativeDBFile(db Database) string {
+	if db.Engine == "postgresql" {
+		return db.Name + ".pg.sql"
+	}
+	return db.Name + ".sql"
+}
+
+const nativeReadme = `AdiosPanel account backup: %[1]s
+Created: %[2]s
+
+account.json   Account settings: domains, mailboxes, forwarders, databases and
+               their users, FTP accounts, SSH keys and the spam filter's allow
+               and block lists. Passwords are stored only as hashes.
+home/          An exact copy of /home/%[1]s, the account's home folder.
+               Websites are in their document roots (home/public_html) and
+               mailboxes in home/mail/<domain>/<user>/, where they live on
+               the server too.
+databases/     One SQL dump per database: databases/<name>.sql
+dns/           DNS zones in BIND format: dns/<domain>.zone
+ssl/           Certificates and keys: ssl/<domain>.crt and ssl/<domain>.key
+cron.txt       Scheduled jobs in crontab format.
+
+Restore it in AdiosPanel (Backups > Restore). AdiosPanel can also turn this
+backup into a cPanel or DirectAdmin backup.
+
+Keep this backup private: it contains private keys and password hashes.
+`
+
+func writeNative(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
+	src := opt.Bundle
+	top := src.Account + "/"
+	if err := out.dir(top); err != nil {
+		return err
+	}
+	// account.json holds settings only; zones, certificates and cron jobs
+	// are plain files beside it.
+	b := *src
+	b.FormatVersion = FormatVersion
+	b.SourceProduct = string(ProductNative)
+	b.CreatedAt = opt.Now.Unix()
+	b.DNSZones, b.TLS, b.Cron, b.Warnings = nil, nil, nil, nil
+	b.Databases = append([]Database(nil), src.Databases...)
+	for i := range b.Databases {
+		b.Databases[i].Dump = ""
+		if src.Databases[i].Dump != "" {
+			b.Databases[i].Dump = "databases/" + NativeDBFile(b.Databases[i])
+		}
+	}
+	manifest, err := json.MarshalIndent(&b, "", "  ")
+	if err != nil {
+		return err
+	}
+	// account.json comes first so a reader recognizes the format at once.
+	if err := out.data(top+"account.json", string(manifest)+"\n", 0o600); err != nil {
+		return err
+	}
+	readme := fmt.Sprintf(nativeReadme, src.Account, opt.Now.UTC().Format("2006-01-02 15:04 MST"))
+	if err := out.data(top+"README.txt", readme, 0o644); err != nil {
+		return err
+	}
+	for _, z := range src.DNSZones {
+		if err := out.data(top+"dns/"+z.Domain+".zone", z.Zone, 0o644); err != nil {
+			return err
+		}
+	}
+	for _, t := range src.TLS {
+		if err := out.data(top+"ssl/"+t.Domain+".crt", t.CertPEM, 0o644); err != nil {
+			return err
+		}
+		if err := out.data(top+"ssl/"+t.Domain+".key", t.KeyPEM, 0o600); err != nil {
+			return err
+		}
+		if t.ChainPEM != "" {
+			if err := out.data(top+"ssl/"+t.Domain+".chain.crt", t.ChainPEM, 0o644); err != nil {
+				return err
+			}
+		}
+	}
+	if len(src.Cron) > 0 {
+		if err := out.data(top+"cron.txt", strings.Join(src.Cron, "\n")+"\n", 0o644); err != nil {
+			return err
+		}
+	}
+	for _, db := range src.Databases {
+		if err := addDump(out, dumps, db.Dump, top+"databases/"+NativeDBFile(db)); err != nil {
+			return err
+		}
+	}
+	if home != nil {
+		excl := append(append([]string(nil), DefaultExcludes...), opt.Exclude...)
+		// home/ mirrors /home/<account> one to one, mail included.
+		if err := out.dir(top + "home"); err != nil {
+			return err
+		}
+		if err := out.walkHome(home, ".", func(rel string, _ bool) (string, bool) {
+			return top + "home/" + rel, !excluded(rel, excl)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func writeCPanel(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
+	b := opt.Bundle
+	top := "cpmove-" + b.Account + "/"
+	if err := out.dir(top); err != nil {
+		return err
+	}
+	meta := renderCPanelMeta(b, cpanelReal)
+	for _, k := range sortedKeys(meta) {
+		if err := out.data(top+k, meta[k], 0o600); err != nil {
+			return err
+		}
+	}
+	for _, db := range b.Databases {
+		if db.Engine != "mysql" {
+			out.stats.warn("PostgreSQL database %s is not included in the cPanel format", db.Name)
+			continue
+		}
+		if err := addDump(out, dumps, db.Dump, top+"mysql/"+db.Name+".sql"); err != nil {
+			return err
+		}
+	}
+	if home != nil {
+		excl := append(append([]string(nil), DefaultExcludes...), opt.Exclude...)
+		if err := out.walkHome(home, ".", func(rel string, _ bool) (string, bool) {
+			if excluded(rel, excl) {
+				return "", false
+			}
+			// Mailbox metadata was rendered from the account above.
+			if _, ok := meta["homedir/"+rel]; ok {
+				return "", false
+			}
+			return top + "homedir/" + rel, true
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeDirectAdmin(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
+	b := opt.Bundle
+	owner := b.Owner
+	if owner == "" {
+		owner = "admin"
+	}
+	files := map[string]string{}
+	var uc strings.Builder
+	fmt.Fprintf(&uc, "username=%s\ndomain=%s\ncreator=%s\npackage=%s\nemail=%s\nsuspended=%s\nssh=%s\n",
+		b.Account, b.PrimaryDomain, owner, b.Plan, b.ContactEmail, yesNo(b.Suspended), onOff(b.Shell == "jailed"))
+	if b.QuotaMiB > 0 {
+		fmt.Fprintf(&uc, "quota=%d\n", b.QuotaMiB)
+	}
+	if b.PHPVersion != "" {
+		fmt.Fprintf(&uc, "php1_release=%s\n", b.PHPVersion)
+	}
+	files["backup/user.conf"] = uc.String()
+	if b.PasswordHash != "" {
+		files["backup/user.passwd"] = b.Account + ":" + b.PasswordHash + "\n"
+	}
+
+	// Main and addon domains become DirectAdmin domains; aliases and
+	// redirects become pointers; subdomains stay under their parent.
+	docroots := map[string]string{} // home docroot -> archive public_html
+	var list []string
+	parentOf := func(name string) string {
+		best := ""
+		for _, d := range b.Domains {
+			if (d.Kind == KindMain || d.Kind == KindAddon) && strings.HasSuffix(name, "."+d.Name) && len(d.Name) > len(best) {
+				best = d.Name
+			}
+		}
+		return best
+	}
+	for _, d := range b.Domains {
+		switch d.Kind {
+		case KindMain, KindAddon:
+			if d.Kind == KindAddon {
+				list = append(list, d.Name)
+			}
+			files["backup/"+d.Name+"/domain.conf"] = fmt.Sprintf("domain=%s\nforce_ssl=%s\nphp1_release=%s\n", d.Name, yesNo(d.ForceHTTPS), d.PHPVersion)
+			if _, taken := docroots[d.DocrootRel]; !taken {
+				docroots[d.DocrootRel] = "domains/" + d.Name + "/public_html"
+			}
+		case KindSubdomain:
+			if parent := parentOf(d.Name); parent != "" {
+				label := strings.TrimSuffix(d.Name, "."+parent)
+				files["backup/"+parent+"/subdomain.list"] += label + "\n"
+			}
+		case KindAlias, KindRedirect:
+			parent := b.PrimaryDomain
+			for _, p := range b.Domains {
+				if (p.Kind == KindMain || p.Kind == KindAddon) && p.DocrootRel == d.DocrootRel {
+					parent = p.Name
+					break
+				}
+			}
+			typ := "alias"
+			if d.Kind == KindRedirect {
+				typ = "pointer"
+			}
+			files["backup/"+parent+"/domain.pointers"] += d.Name + "=type=" + typ + "\n"
+		}
+	}
+	files["backup/domains.list"] = strings.Join(append([]string{b.PrimaryDomain}, list...), "\n") + "\n"
+	for _, z := range b.DNSZones {
+		files["backup/"+z.Domain+"/"+z.Domain+".db"] = z.Zone
+	}
+	for _, t := range b.TLS {
+		files["backup/"+t.Domain+"/domain.cert"] = t.CertPEM
+		files["backup/"+t.Domain+"/domain.key"] = t.KeyPEM
+		if t.ChainPEM != "" {
+			files["backup/"+t.Domain+"/domain.cacert"] = t.ChainPEM
+		}
+	}
+	for _, m := range b.Mailboxes {
+		local, dom, _ := strings.Cut(m.Address, "@")
+		files["backup/"+dom+"/email/passwd"] += local + ":" + m.PasswordHash + "\n"
+		if m.QuotaMiB > 0 {
+			files["backup/"+dom+"/email/quota"] += fmt.Sprintf("%s=%d\n", local, m.QuotaMiB)
+		}
+	}
+	for _, fw := range b.Forwarders {
+		local, dom, _ := strings.Cut(fw.Source, "@")
+		if local == "" {
+			local = "*"
+		}
+		files["backup/"+dom+"/email/aliases"] += local + ":" + strings.Join(fw.Destinations, ",") + "\n"
+	}
+	for _, a := range b.FTP {
+		p := "/home/" + b.Account
+		if a.DirRel != "." && a.DirRel != "" {
+			p += "/" + a.DirRel
+		}
+		files["backup/"+b.PrimaryDomain+"/ftp.passwd"] += a.Login + "=passwd=" + a.PasswordHash + "&path=" + p + "\n"
+	}
+	for _, db := range b.Databases {
+		if db.Engine != "mysql" {
+			out.stats.warn("PostgreSQL database %s is not included in the DirectAdmin format", db.Name)
+			continue
+		}
+		var sb strings.Builder
+		sb.WriteString("accesshosts=0=localhost\n")
+		for _, u := range db.Users {
+			fmt.Fprintf(&sb, "%s=alter_priv=Y&create_priv=Y&delete_priv=Y&drop_priv=Y&index_priv=Y&insert_priv=Y&lock_tables_priv=Y&select_priv=Y&update_priv=Y&passwd=%s\n", u.Name, u.PasswordHash)
+		}
+		files["backup/"+db.Name+".conf"] = sb.String()
+	}
+	if len(b.Cron) > 0 {
+		var sb strings.Builder
+		for i, c := range b.Cron {
+			fmt.Fprintf(&sb, "%d=%s\n", i+1, c)
+		}
+		files["backup/crontab.conf"] = sb.String()
+	}
+	if len(b.SSHKeys) > 0 {
+		files["backup/ssh_keys"] = strings.Join(b.SSHKeys, "\n") + "\n"
+	}
+	for _, k := range sortedKeys(files) {
+		if err := out.data(k, files[k], 0o600); err != nil {
+			return err
+		}
+	}
+	for _, db := range b.Databases {
+		if db.Engine == "mysql" {
+			if err := addDump(out, dumps, db.Dump, "backup/"+db.Name+".sql"); err != nil {
+				return err
+			}
+		}
+	}
+	if home == nil {
+		return nil
+	}
+
+	excl := append(append([]string(nil), DefaultExcludes...), opt.Exclude...)
+	// Document roots go to domains/<domain>/public_html.
+	roots := make([]string, 0, len(docroots))
+	for r := range docroots {
+		roots = append(roots, r)
+	}
+	sort.Strings(roots)
+	for _, r := range roots {
+		dest := docroots[r]
+		if err := out.walkHome(home, r, func(rel string, _ bool) (string, bool) {
+			if excluded(rel, excl) {
+				return "", false
+			}
+			// A document root inside this one belongs to its own domain.
+			for _, other := range roots {
+				if other != r && (rel == other || strings.HasPrefix(rel, other+"/")) {
+					return "", false
+				}
+			}
+			return dest + strings.TrimPrefix(rel, r), true
+		}); err != nil {
+			return err
+		}
+	}
+	// Mail: mail/<domain>/<user>/... -> imap/<domain>/<user>/Maildir/...
+	if err := out.walkHome(home, "mail", func(rel string, _ bool) (string, bool) {
+		parts := strings.Split(rel, "/")
+		switch len(parts) {
+		case 1:
+			return "imap", true
+		case 2:
+			return "imap/" + parts[1], true
+		}
+		return path.Join(append([]string{"imap", parts[1], parts[2], "Maildir"}, parts[3:]...)...), true
+	}); err != nil {
+		return err
+	}
+
+	// Everything else goes into backup/home.tar.gz, which DirectAdmin
+	// restores into the home directory.
+	tmp, err := os.CreateTemp("", "adios-da-home-*.tar.gz")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	gz, err := gzip.NewWriterLevel(tmp, gzip.DefaultCompression)
+	if err != nil {
+		return err
+	}
+	inner := &tarOut{t: tar.NewWriter(gz), stats: &WriteStats{}, now: out.now}
+	if err := inner.walkHome(home, ".", func(rel string, dir bool) (string, bool) {
+		if excluded(rel, excl) || rel == "mail" || strings.HasPrefix(rel, "mail/") {
+			return "", false
+		}
+		for _, r := range roots {
+			if rel == r || strings.HasPrefix(rel, r+"/") {
+				return "", false
+			}
+		}
+		return rel, true
+	}); err != nil {
+		return err
+	}
+	if err := inner.t.Close(); err != nil {
+		return err
+	}
+	if err := gz.Close(); err != nil {
+		return err
+	}
+	out.stats.Files += inner.stats.Files
+	out.stats.Skipped += inner.stats.Skipped
+	out.stats.Warnings = append(out.stats.Warnings, inner.stats.Warnings...)
+	fi, err := tmp.Stat()
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	return out.copyFile("backup/home.tar.gz", tmp, fi)
+}
+
+func yesNo(v bool) string {
+	if v {
+		return "yes"
+	}
+	return "no"
+}
+
+func onOff(v bool) string {
+	if v {
+		return "ON"
+	}
+	return "OFF"
+}

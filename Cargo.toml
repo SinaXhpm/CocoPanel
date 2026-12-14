@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/adios-agent-core",
+    "crates/adios-guard-core",
     "cmd/adios-quota-agent",
     "cmd/adios-agent",
+    "cmd/adios-guard",
 ]

@@ -3,6 +3,7 @@
 //! Platform-independent policy, validation, protocol, state-machine, and
 //! configuration rendering logic shared by AdiosPanel's privileged Linux agents.
 
+pub mod account_backup;
 pub mod backup;
 pub mod containers;
 pub mod cron;
@@ -14,12 +15,14 @@ pub mod ftp;
 pub mod htaccess;
 pub mod inventory;
 pub mod mail;
+pub mod mailtrace;
 pub mod migrate;
 pub mod policy;
 pub mod protocol;
 pub mod quota;
 pub mod render;
 pub mod snapshot;
+pub mod spamfilter;
 pub mod ssh;
 pub mod state;
 pub mod tuning;

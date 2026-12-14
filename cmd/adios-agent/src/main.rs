@@ -5,9 +5,13 @@ mod cli;
 #[cfg(unix)]
 mod agent;
 #[cfg(unix)]
+mod backupjob;
+#[cfg(unix)]
 mod exec;
 #[cfg(unix)]
 mod fs_ops;
+#[cfg(unix)]
+mod mailtrace;
 #[cfg(unix)]
 mod scanner;
 #[cfg(unix)]

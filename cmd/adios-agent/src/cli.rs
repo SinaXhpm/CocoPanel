@@ -7,8 +7,17 @@ pub enum CliMode {
     Serve,
     Reconcile,
     Usage,
-    Scan { root: String },
-    Snapshot { id: String, reason: String },
+    Scan {
+        root: String,
+    },
+    Snapshot {
+        id: String,
+        reason: String,
+    },
+    /// A backup or restore job started by systemd-run: `-job=kind:account:id[:format]`.
+    Job {
+        spec: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +69,14 @@ where
                 "-usage" | "--usage" => {
                     if value.parse::<bool>()? {
                         cfg.mode = CliMode::Usage;
+                    }
+                }
+                "-job" | "--job" => {
+                    if value.is_empty() || value.len() > 200 {
+                        return Err("invalid job specification".into());
+                    }
+                    cfg.mode = CliMode::Job {
+                        spec: value.to_string(),
                     }
                 }
                 _ => return Err("unknown argument".into()),

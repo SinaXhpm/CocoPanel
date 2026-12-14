@@ -17,6 +17,25 @@ dependencies = [
 name = "adios-agent-core"
 version = "0.1.0"
 dependencies = [
+ "adios-guard-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "adios-guard"
+version = "0.1.0"
+dependencies = [
+ "adios-guard-core",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "adios-guard-core"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
 ]

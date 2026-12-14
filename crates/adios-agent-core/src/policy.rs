@@ -264,6 +264,36 @@ const fn default_true() -> bool {
 const fn default_false() -> bool {
     false
 }
+fn default_waf_rules_path() -> String {
+    "/etc/adios/waf/main.conf".into()
+}
+fn default_waf_nginx_snippet_path() -> String {
+    "/etc/nginx/conf.d/adios-waf.conf".into()
+}
+fn default_waf_audit_log() -> String {
+    "/var/log/adios/waf/audit.log".into()
+}
+fn default_php_guard_dir() -> String {
+    "/etc/adios/php-guard".into()
+}
+fn default_backup_dir() -> String {
+    "/var/backups/adios".into()
+}
+fn default_backup_staging_dir() -> String {
+    "/var/lib/adios/backup-staging".into()
+}
+fn default_rspamd_maps_dir() -> String {
+    "/etc/rspamd/adios".into()
+}
+fn default_backup_incoming_dir() -> String {
+    "/var/backups/adios-incoming".into()
+}
+fn default_backup_bin() -> String {
+    "/usr/local/bin/adios-backup".into()
+}
+fn default_guard_bin() -> String {
+    "/usr/local/sbin/adios-guard".into()
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
@@ -347,6 +377,43 @@ pub struct AgentPolicy {
     pub php_versions: Vec<String>,
     #[serde(default)]
     pub plans: HashMap<String, PlanPolicy>,
+    /// ModSecurity rules file loaded by the front nginx.
+    #[serde(default = "default_waf_rules_path")]
+    pub waf_rules_path: String,
+    /// nginx `http` snippet that turns ModSecurity on and loads the rules.
+    #[serde(default = "default_waf_nginx_snippet_path")]
+    pub waf_nginx_snippet_path: String,
+    #[serde(default = "default_waf_audit_log")]
+    pub waf_audit_log: String,
+    /// Guard gate socket. When set, customer vhosts send login URLs through
+    /// the brute-force gate (and fall back to the site if it is down).
+    #[serde(default)]
+    pub guard_gate_socket: Option<String>,
+    /// Per-account Snuffleupagus rules.
+    #[serde(default = "default_php_guard_dir")]
+    pub php_guard_dir: String,
+    /// The `adios-guard` binary, run as an account's own user to scan and
+    /// quarantine that account's files.
+    #[serde(default = "default_guard_bin")]
+    pub guard_bin: String,
+    /// Account backups: `<backup_dir>/<account>/<id>/`, root-only.
+    #[serde(default = "default_backup_dir")]
+    pub backup_dir: String,
+    /// Per-job folders handed to the account's user while packing or unpacking.
+    #[serde(default = "default_backup_staging_dir")]
+    pub backup_staging_dir: String,
+    /// The `adios-backup` binary, run as the account's own user.
+    #[serde(default = "default_backup_bin")]
+    pub backup_bin: String,
+    /// Folder the panel user owns, where it puts backup files to import
+    /// (migrations). Must be on the same filesystem as `backup_dir`, because
+    /// files are moved, not copied.
+    #[serde(default = "default_backup_incoming_dir")]
+    pub backup_incoming_dir: String,
+    /// Sender and IP maps read by the AdiosPanel Rspamd rule
+    /// (`lua.local.d/adios_senders.lua` expects `$LOCAL_CONFDIR/adios`).
+    #[serde(default = "default_rspamd_maps_dir")]
+    pub rspamd_maps_dir: String,
 }
 
 fn validate_unit_name(unit: &str) -> Result<()> {
@@ -404,6 +471,29 @@ impl AgentPolicy {
             validate_abs_clean_path(tpath)?;
             if !seen_dirs.insert(tpath.as_str()) {
                 return Err("policy file paths must be distinct".into());
+            }
+        }
+        for (p, what) in [
+            (&policy.waf_rules_path, "WAF rules path"),
+            (&policy.waf_nginx_snippet_path, "WAF nginx snippet path"),
+            (&policy.waf_audit_log, "WAF audit log"),
+            (&policy.php_guard_dir, "PHP guard directory"),
+            (&policy.guard_bin, "guard binary"),
+            (&policy.backup_dir, "backup directory"),
+            (&policy.backup_staging_dir, "backup staging directory"),
+            (&policy.backup_bin, "backup binary"),
+            (&policy.backup_incoming_dir, "backup incoming directory"),
+            (&policy.rspamd_maps_dir, "Rspamd maps directory"),
+        ] {
+            validate_abs_clean_path(p).map_err(|e| format!("{what}: {e}"))?;
+            if !seen_dirs.insert(p.as_str()) {
+                return Err("policy file paths must be distinct".into());
+            }
+        }
+        if let Some(sock) = &policy.guard_gate_socket {
+            validate_abs_clean_path(sock)?;
+            if sock.len() > 100 {
+                return Err("guard gate socket path is too long".into());
             }
         }
         if policy.customer_http_port == 0

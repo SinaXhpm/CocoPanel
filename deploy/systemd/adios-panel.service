@@ -6,7 +6,8 @@ After=adios-panel.socket adios-system.slice
 [Service]
 User=adios-panel
 Group=adios-panel
-ExecStart=/usr/local/bin/adios-panel serve -systemd-socket -state /var/lib/adios-panel -agent-socket /run/adios-agent.sock -identity-dir /var/lib/adios-account-id
+EnvironmentFile=-/etc/adios/panel.env
+ExecStart=/usr/local/bin/adios-panel serve -systemd-socket -state /var/lib/adios-panel -agent-socket /run/adios-agent.sock -identity-dir /var/lib/adios-account-id -public-ip=${ADIOS_PUBLIC_IPS}
 Restart=on-failure
 RestartSec=2s
 Slice=adios-system.slice

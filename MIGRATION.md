@@ -1,6 +1,71 @@
 # Migration compatibility map
 
-AdiosPanel can inspect account archives and export selected account metadata. The acceptance checks below track the work required for a complete restore.
+AdiosPanel can move accounts from a live cPanel or DirectAdmin server, import backup files, inspect account archives and export selected account metadata. The acceptance checks below track the work required for a complete restore.
+
+## Moving accounts from a live server
+
+Migration runs side by side: AdiosPanel, on a new Debian 13 server, copies accounts from the old cPanel or DirectAdmin server over SSH. The old server keeps serving and is not changed. You switch DNS only after checking each site. Converting a running cPanel or DirectAdmin server in place is not supported.
+
+Each account keeps its username. On AdiosPanel it is its own Linux user with its home at `/home/<user>`, the same place cPanel and DirectAdmin use. SSH, SFTP and the web terminal open that home, inside the account's sandbox. If the old home was elsewhere (for example `/home2/<user>`), the report says so, because settings files that name the old path must be updated.
+
+**One-time setup on the new server**
+
+```sh
+sudo -u adios-panel ssh-keygen -t ed25519 -N '' -f /var/lib/adios-panel/migrate_key
+# Add migrate_key.pub to /root/.ssh/authorized_keys on the old server.
+# On the old server, read its host key fingerprint:
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+**Commands** (run on the new server; `OLD` is the old server, `FP` its `SHA256:...` fingerprint)
+
+```sh
+M="sudo -u adios-panel adios-panel migrate -from cpanel -host OLD -key /var/lib/adios-panel/migrate_key -host-key FP"
+$M -list                      # accounts on the old server
+$M                            # dry run: copy and check; changes nothing
+$M -execute                   # create and restore the accounts
+$M -execute -resync           # just before switching DNS: copy recent changes again
+```
+
+Use `-from directadmin` for DirectAdmin and `-accounts alice,bob` to move a few accounts at a time. For backup files that are already on the new server (cPanel, DirectAdmin, HestiaCP/VestaCP, CyberPanel or AdiosPanel), use `-from local -dir FOLDER`. The original files stay where they are.
+
+**What runs on the old server**
+
+| Step | cPanel | DirectAdmin |
+|---|---|---|
+| Identify the panel | `cat /usr/local/cpanel/version` | `directadmin v` |
+| List accounts | `whmapi1 listaccts` (read-only) | reads `data/users/*/user.conf` |
+| Check free space | `df -Pm` before writing anything | `df -Pm` before writing anything |
+| Settings and databases | `pkgacct --skiphomedir` into a new private folder | DirectAdmin's own backup task into a new private folder |
+| Home folder | streamed with `tar`, never copied on the old disk | part of DirectAdmin's backup |
+| Clean-up | `rm -f` of the named files, then `rmdir` of the folder | same |
+
+Heavy commands run with `nice -n 19 ionice -c3`, so visitors are served first. Nothing is deleted on the old server except the files the migration created there.
+
+**Safety rules**
+- **Dry run by default.** Without `-execute`, nothing changes on either server.
+- **Verified server.** The old server's host key must be given (`-host-key` or `-known-hosts`); an unknown key is refused and its fingerprint shown.
+- **Disk space.** The old server needs room for the account's settings and databases (cPanel) or about 1.1 times the account (DirectAdmin), plus 1 GiB. The new server needs about twice the account plus 1 GiB.
+- **No overwrites.** An account that already exists on AdiosPanel is held, never replaced. Planner holds also stop an account.
+- **Safety snapshot.** Before the first new account, the agent snapshots AdiosPanel's own state, databases and DNS.
+- **Resumable.** Progress is saved per account under `/var/lib/adios-panel/migrate/<run>/`. Running the same command again continues; a second copy of the same run is refused while one is active.
+- **Restore sandbox.** Copies are restored by the same backup job as the Backups tab: files and mail as the account's own user, databases only into that account's databases.
+
+**Mail**
+- **Kept:** every folder, read and answered flags, IMAP UIDs and UIDVALIDITY, so mail apps keep their copies. Folder names stay as on cPanel and DirectAdmin (`INBOX.Sent`).
+- **Dropped:** Dovecot's index, cache and quota files. Dovecot rebuilds them on first login.
+- **Spam folder:** cPanel's `spam`, DirectAdmin's `INBOX.spam` or Hestia's `Spam` becomes `Junk`, where AdiosPanel files spam, unless the mailbox already has a `Junk`.
+- **Spam settings:** SpamAssassin's allowed and blocked senders become the account's allow and block lists. Wildcard patterns such as `*.example.com` are listed in the report instead.
+- **Stops the account:** mailboxes in Dovecot's mdbox format. Convert them to Maildir on the old server first (WHM: Mailbox Conversion).
+- **Reported:** messages in a cPanel account's own mailbox (`~/mail/cur`), which has no address on AdiosPanel. The files are kept in the home.
+
+**Before switching DNS**
+1. Check each site on the new server, for example with a hosts-file entry.
+2. Run `-execute -resync` to copy recent changes. Files deleted on the old server since the first copy are not deleted on the new one.
+3. Lower the DNS TTL a day before, then point DNS at the new server. Use `-new-ipv4`/`-new-ipv6` to rewrite the old IP in copied zones.
+4. Keep the old server running for at least 48 hours.
+
+**Not verified yet:** runs against real cPanel and DirectAdmin servers (tests use a simulated cPanel server over real SSH), and the exact DirectAdmin backup task options. PostgreSQL databases are copied but not imported.
 
 ## Checking an archive before migration
 

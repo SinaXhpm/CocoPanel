@@ -4,7 +4,7 @@
 
 ## Features
 
-- **Role-based authentication (`internal/panelauth`):** PBKDF2-HMAC-SHA512 passwords, RFC 6238 TOTP 2FA enrollment/verification, login rate limits with exponential backoff, per-user CIDR allowlists, strict `SameSite=Strict` + `HttpOnly` sessions, constant-time CSRF tokens, and a SHA-256 hash-chained tamper-evident audit log.
+- **Role-based authentication (`internal/panelauth`):** Argon2id passwords (19 MiB, 2 passes; at most 4 hashed at once). Older PBKDF2 hashes are checked with the standard library and upgraded at the next login. TOTP secrets are sealed with AES-256-GCM (key in `<state>/secrets.key`, or the `panel-secrets.key` systemd credential). Admins and resellers must turn on TOTP before they can do anything else. Each TOTP code works only once. An unknown username takes as long as a wrong password. RFC 6238 TOTP 2FA enrollment/verification, login rate limits with exponential backoff, per-user CIDR allowlists, strict `SameSite=Strict` + `HttpOnly` sessions, constant-time CSRF tokens, and a SHA-256 hash-chained tamper-evident audit log.
 - **API & UI (`internal/panelapi` + embedded `web/`):** CSP-strict (`script-src 'self'`), zero-external-dependency UI (~15 KB JS+CSS) supporting cPanel/DirectAdmin terminology search (`Addon Domains`, `Domain Pointers`, `MultiPHP`, `Zone Editor`, `WHMCS`), pre-migration snapshots, domain/DNS management, WHMCS server pairing, and audit verification.
 - **Isolation:** Can serve directly over TLS (`MinVersion: TLSv1.2`) on port `2087`/`2083` or behind management nginx via `-systemd-socket` (`X-Adios-Client-IP`).
 
@@ -61,3 +61,57 @@ domain in the report. It accepts a single XML or JSON report, including gzip
 or single-file ZIP attachments, with limits of 2 MiB per message and 1 MiB per
 expanded report. Permanent input errors exit with code 65 and storage failures
 exit with code 75 for deferred delivery.
+
+## Security endpoints
+
+Every login result goes to stderr as `auth-failure ip=… user=…` or `auth-success …`, and systemd sends it to the journal. [`adios-guard`](../adios-guard/README.md) counts these lines toward bans. Usernames are reduced to `[A-Za-z0-9._@+-]`, so they cannot add fields or lines.
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/security/my-ip` | anyone signed in | The block on the caller's own address, if any |
+| `POST /api/v1/security/lift` | anyone signed in | Lift an automatic service block on the caller's own address (3 a day). Admins may lift any address. |
+| `GET /api/v1/security/overview` | admin | Guard counters, active blocks, sites and logins under attack |
+| `GET /api/v1/security/incidents` | admin | Login, WAF and PHP protection events |
+| `POST /api/v1/security/ban` | admin | Block an address (not the caller's own) |
+| `POST /api/v1/security/waf` | admin | ModSecurity/CRS settings through the agent |
+| `POST /api/v1/security/php-guard` | admin, reseller | Snuffleupagus policy for an account in scope |
+| `POST /api/v1/security/malware/scan` | account in scope | Scan the account's files |
+| `POST /api/v1/security/malware/action` | account in scope | `quarantine`, `clean` or `restore` one file |
+
+`serve -guard-socket` sets the guard control socket (default `/run/adios-guard/control.sock`). Every change is written to the audit log.
+
+## Account backups
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/backups?account=` | account in scope | Backups and the state of their jobs |
+| `POST /api/v1/backups` | account in scope | Start a backup: `format` is `adios`, `cpanel` or `directadmin` |
+| `POST /api/v1/backups/restore` | account in scope | `mode` `inspect` checks a backup; `unpack` restores it into the account |
+| `GET /api/v1/backups/plan?account=&backup_id=` | account in scope | What a checked backup holds, as the restore planner's report (no hashes or keys) |
+| `POST /api/v1/backups/delete` | account in scope | Delete a backup |
+
+Backups run in the background on the server; see [adios-backup](../adios-backup/README.md).
+
+## Mail Doctor
+
+`POST /api/v1/email/doctor` `{address, problem: "send" or "receive", other?, hours?}` checks one address on the caller's own domains and returns:
+- `verdict`: a headline and the fix;
+- `checks`: plain-words results, each with an optional `action` (`unblock-sender`, `allow-sender`, `lift-ban`, `fix-dns`, `mailbox-settings`);
+- `messages`: what happened to recent mail, from the mail logs over the last `hours` (24 by default, at most 72).
+
+Recent mail comes from the agent's read-only `trace-mail` action. Without the agent only the quick checks run. Behind NAT, give the server's public addresses with `serve -public-ip=203.0.113.5,2001:db8::5` (the unit reads `ADIOS_PUBLIC_IPS` from `/etc/adios/panel.env`), so the MX check can tell whether mail is routed here.
+
+## Spam filter lists
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/email/senders?account=` | account in scope | The account's blocked and allowed senders |
+| `POST /api/v1/email/senders` | account in scope | `{account, list: "block" or "allow", add: [...], remove: [...]}`; adding to one list removes from the other |
+| `GET /api/v1/email/spam-filter` | admin | Server-wide blocklist settings (the Spamhaus key is never returned) |
+| `POST /api/v1/email/spam-filter` | admin | `{spamhaus_dqs_key, extra_blocklists, global_allow, global_block}`; omit the key to keep it |
+
+A sender is an address, `@domain` or `domain`; a domain also covers its subdomains. `POST /api/v1/email/policy` keeps the lists when they are left out.
+
+## Migrating accounts
+
+`adios-panel migrate` moves accounts from a live cPanel or DirectAdmin server over SSH, or imports backup files already on this server. Run it as the panel user. It is a dry run unless `-execute` is given; `-help` lists the flags. See the [migration guide](../../MIGRATION.md#moving-accounts-from-a-live-server).

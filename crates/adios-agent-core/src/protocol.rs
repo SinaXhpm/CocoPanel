@@ -1,3 +1,4 @@
+use crate::account_backup::{BackupFormat, RestoreMode};
 use crate::containers::ContainerWorkloadSpec;
 use crate::cron::CronJobSpec;
 use crate::db::DbEngine;
@@ -7,8 +8,11 @@ use crate::ftp::FtpAccountSpec;
 use crate::mail::{MailForwarderSpec, MailSecurityPolicy, MailboxSpec};
 use crate::policy::ShellMode;
 use crate::quota::Billing;
+use crate::spamfilter::SpamFilterSpec;
 use crate::tuning::{HostHardwareProfile, PinnedOverrides};
 use crate::Result;
+use adios_guard_core::phpguard::PhpGuardPolicy;
+use adios_guard_core::waf::WafSpec;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_REQUEST_BYTES: usize = 512 * 1024;
@@ -327,6 +331,112 @@ pub enum AgentRequest {
         apply_sysctl: bool,
         generation: i64,
     },
+    /// Host-wide ModSecurity/CRS settings for the front web server.
+    #[serde(rename_all = "PascalCase")]
+    ConfigureWaf {
+        owner: String,
+        spec: WafSpec,
+        generation: i64,
+    },
+    /// Mail Doctor: what happened to recent mail of one address (read-only).
+    #[serde(rename_all = "PascalCase")]
+    TraceMail {
+        account: String,
+        owner: String,
+        address: String,
+        #[serde(default)]
+        peer: Option<String>,
+        hours: u32,
+        generation: i64,
+    },
+    /// Server-wide spam filter: public blocklists and the admin's lists.
+    #[serde(rename_all = "PascalCase")]
+    ConfigureSpamFilter {
+        owner: String,
+        spec: SpamFilterSpec,
+        generation: i64,
+    },
+    /// Snuffleupagus policy for one account's PHP.
+    #[serde(rename_all = "PascalCase")]
+    ConfigurePhpGuard {
+        account: String,
+        owner: String,
+        policy: PhpGuardPolicy,
+        generation: i64,
+    },
+    /// Scans the account's files for malware. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    ScanMalware {
+        account: String,
+        owner: String,
+        generation: i64,
+    },
+    /// Quarantines, restores or cleans one file in the account.
+    #[serde(rename_all = "PascalCase")]
+    MalwareFileAction {
+        account: String,
+        owner: String,
+        file_action: MalwareFileOp,
+        /// Path relative to the account's home, for quarantine and clean.
+        #[serde(default)]
+        path: Option<String>,
+        /// Quarantine entry, for restore.
+        #[serde(default)]
+        quarantine_id: Option<String>,
+        generation: i64,
+    },
+    /// Starts a background job that backs up the whole account.
+    #[serde(rename_all = "PascalCase")]
+    StartBackup {
+        account: String,
+        owner: String,
+        format: BackupFormat,
+        generation: i64,
+    },
+    /// Starts a background job that reads (inspect) or restores (unpack) a
+    /// backup stored under the account's backup folder.
+    #[serde(rename_all = "PascalCase")]
+    StartRestore {
+        account: String,
+        owner: String,
+        backup_id: String,
+        mode: RestoreMode,
+        generation: i64,
+    },
+    /// Lists the account's backups and job states. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    ListBackups {
+        account: String,
+        owner: String,
+        #[serde(default)]
+        with_result: Option<String>,
+        generation: i64,
+    },
+    #[serde(rename_all = "PascalCase")]
+    DeleteBackup {
+        account: String,
+        owner: String,
+        backup_id: String,
+        generation: i64,
+    },
+    /// Takes a backup file the panel placed in the incoming folder (for
+    /// example one copied from an old server) as a new backup of the account.
+    #[serde(rename_all = "PascalCase")]
+    ImportBackupFile {
+        account: String,
+        owner: String,
+        file_name: String,
+        generation: i64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MalwareFileOp {
+    Quarantine,
+    Restore,
+    /// Remove injected code if the rest of the file scans clean; otherwise quarantine.
+    Clean,
 }
 
 impl AgentRequest {
@@ -362,8 +472,19 @@ impl AgentRequest {
             | AgentRequest::ConfigureMailPolicy { account, .. }
             | AgentRequest::ManageMailEntry { account, .. }
             | AgentRequest::DiagnoseMail { account, .. }
-            | AgentRequest::MailQueueAction { account, .. } => account,
+            | AgentRequest::MailQueueAction { account, .. }
+            | AgentRequest::ConfigurePhpGuard { account, .. }
+            | AgentRequest::ScanMalware { account, .. }
+            | AgentRequest::MalwareFileAction { account, .. }
+            | AgentRequest::StartBackup { account, .. }
+            | AgentRequest::StartRestore { account, .. }
+            | AgentRequest::ListBackups { account, .. }
+            | AgentRequest::DeleteBackup { account, .. }
+            | AgentRequest::ImportBackupFile { account, .. }
+            | AgentRequest::TraceMail { account, .. } => account,
             AgentRequest::ApplyFirewall { .. } => "__host_firewall__",
+            AgentRequest::ConfigureWaf { .. } => "__host_waf__",
+            AgentRequest::ConfigureSpamFilter { .. } => "__host_spam__",
             AgentRequest::ApplyHostTuning { .. } => "__host_tuning__",
             AgentRequest::CreateSnapshot { account, .. } => {
                 account.as_deref().unwrap_or("__system_snapshot__")
@@ -398,7 +519,18 @@ impl AgentRequest {
             | AgentRequest::ManageMailEntry { owner, .. }
             | AgentRequest::DiagnoseMail { owner, .. }
             | AgentRequest::MailQueueAction { owner, .. }
-            | AgentRequest::ApplyHostTuning { owner, .. } => owner,
+            | AgentRequest::ApplyHostTuning { owner, .. }
+            | AgentRequest::ConfigureWaf { owner, .. }
+            | AgentRequest::ConfigureSpamFilter { owner, .. }
+            | AgentRequest::ConfigurePhpGuard { owner, .. }
+            | AgentRequest::ScanMalware { owner, .. }
+            | AgentRequest::MalwareFileAction { owner, .. }
+            | AgentRequest::StartBackup { owner, .. }
+            | AgentRequest::StartRestore { owner, .. }
+            | AgentRequest::ListBackups { owner, .. }
+            | AgentRequest::DeleteBackup { owner, .. }
+            | AgentRequest::ImportBackupFile { owner, .. }
+            | AgentRequest::TraceMail { owner, .. } => owner,
         }
     }
 
@@ -429,7 +561,18 @@ impl AgentRequest {
             | AgentRequest::ManageMailEntry { generation, .. }
             | AgentRequest::DiagnoseMail { generation, .. }
             | AgentRequest::MailQueueAction { generation, .. }
-            | AgentRequest::ApplyHostTuning { generation, .. } => *generation,
+            | AgentRequest::ApplyHostTuning { generation, .. }
+            | AgentRequest::ConfigureWaf { generation, .. }
+            | AgentRequest::ConfigureSpamFilter { generation, .. }
+            | AgentRequest::ConfigurePhpGuard { generation, .. }
+            | AgentRequest::ScanMalware { generation, .. }
+            | AgentRequest::MalwareFileAction { generation, .. }
+            | AgentRequest::StartBackup { generation, .. }
+            | AgentRequest::StartRestore { generation, .. }
+            | AgentRequest::ListBackups { generation, .. }
+            | AgentRequest::DeleteBackup { generation, .. }
+            | AgentRequest::ImportBackupFile { generation, .. }
+            | AgentRequest::TraceMail { generation, .. } => *generation,
         }
     }
 
@@ -461,6 +604,17 @@ impl AgentRequest {
             AgentRequest::DiagnoseMail { .. } => "diagnose-mail",
             AgentRequest::MailQueueAction { .. } => "mail-queue-action",
             AgentRequest::ApplyHostTuning { .. } => "apply-host-tuning",
+            AgentRequest::ConfigureWaf { .. } => "configure-waf",
+            AgentRequest::ConfigureSpamFilter { .. } => "configure-spam-filter",
+            AgentRequest::ConfigurePhpGuard { .. } => "configure-php-guard",
+            AgentRequest::ScanMalware { .. } => "scan-malware",
+            AgentRequest::MalwareFileAction { .. } => "malware-file-action",
+            AgentRequest::StartBackup { .. } => "start-backup",
+            AgentRequest::StartRestore { .. } => "start-restore",
+            AgentRequest::ListBackups { .. } => "list-backups",
+            AgentRequest::DeleteBackup { .. } => "delete-backup",
+            AgentRequest::ImportBackupFile { .. } => "import-backup-file",
+            AgentRequest::TraceMail { .. } => "trace-mail",
         }
     }
 }
@@ -558,6 +712,114 @@ mod tests {
         assert_eq!(req.op_name(), "create-account");
         assert_eq!(req.account(), "alice");
         assert_eq!(req.generation(), 1);
+    }
+
+    #[test]
+    fn parses_security_requests() {
+        let waf = br#"{"Action":"configure-waf","Owner":"root","Generation":3,
+            "Spec":{"DefaultMode":"on","CrsDir":"/usr/share/adios/crs/4.10.0","CrsVersion":"4.10.0",
+            "Domains":[{"Domain":"blog.example","Mode":"detect-only","Cms":["wordpress"]}]}}"#;
+        let req = AgentRequest::parse(waf).unwrap();
+        assert_eq!(
+            (req.op_name(), req.account()),
+            ("configure-waf", "__host_waf__")
+        );
+        let php =
+            br#"{"Action":"configure-php-guard","Account":"alice","Owner":"seller","Generation":4,
+            "Policy":{"Mode":"enforce","Profile":"strict","AllowFunctions":["exec"]}}"#;
+        assert_eq!(
+            AgentRequest::parse(php).unwrap().op_name(),
+            "configure-php-guard"
+        );
+        let act =
+            br#"{"Action":"malware-file-action","Account":"alice","Owner":"seller","Generation":5,
+            "FileAction":"quarantine","Path":"public_html/x.php"}"#;
+        assert_eq!(AgentRequest::parse(act).unwrap().account(), "alice");
+        let bad = br#"{"Action":"scan-malware","Account":"alice","Owner":"seller","Generation":6,"Path":"x"}"#;
+        assert!(AgentRequest::parse(bad).is_err());
+    }
+
+    /// The exact JSON the Go panel client produces (internal/panelapi/security_test.go).
+    #[test]
+    fn parses_go_client_security_requests() {
+        let cases: [(&str, &str, &str); 4] = [
+            (
+                r#"{"Action":"configure-waf","Owner":"root","Spec":{"DefaultMode":"on","CrsDir":"/usr/share/adios/crs/4.10.0","CrsVersion":"4.10.0","Domains":[{"Domain":"blog.example","Mode":"detect-only","Cms":["wordpress"],"Exclusions":[{"RuleId":942100,"PathPrefix":"/wp-admin/post.php","Target":"ARGS:content"}]}]},"Generation":7}"#,
+                "configure-waf",
+                "__host_waf__",
+            ),
+            (
+                r#"{"Action":"configure-php-guard","Account":"alice","Owner":"seller1","Policy":{"Mode":"enforce","Profile":"strict","AllowFunctions":["exec"]},"Generation":8}"#,
+                "configure-php-guard",
+                "alice",
+            ),
+            (
+                r#"{"Action":"scan-malware","Account":"alice","Owner":"seller1","Generation":9}"#,
+                "scan-malware",
+                "alice",
+            ),
+            (
+                r#"{"Action":"malware-file-action","Account":"alice","Owner":"seller1","FileAction":"restore","QuarantineId":"1700000000-abcdef012345","Generation":10}"#,
+                "malware-file-action",
+                "alice",
+            ),
+        ];
+        for (json, op, account) in cases {
+            let req = AgentRequest::parse(json.as_bytes()).unwrap();
+            assert_eq!((req.op_name(), req.account()), (op, account));
+        }
+    }
+
+    /// The exact JSON the Go panel sends for backups (internal/panelapi/backups_test.go).
+    #[test]
+    fn parses_go_client_backup_requests() {
+        for (json, op) in [
+            (
+                r#"{"Action":"start-backup","Account":"alice","Owner":"seller1","Format":"cpanel","Generation":11}"#,
+                "start-backup",
+            ),
+            (
+                r#"{"Action":"start-restore","Account":"alice","Owner":"seller1","BackupId":"20261214-100000","Mode":"inspect","Generation":12}"#,
+                "start-restore",
+            ),
+            (
+                r#"{"Action":"list-backups","Account":"alice","Owner":"seller1","WithResult":"20261214-100000","Generation":13}"#,
+                "list-backups",
+            ),
+            (
+                r#"{"Action":"delete-backup","Account":"alice","Owner":"seller1","BackupId":"20261214-100000","Generation":14}"#,
+                "delete-backup",
+            ),
+            (
+                r#"{"Action":"import-backup-file","Account":"alice","Owner":"seller1","FileName":"m1-alice.tar.zst","Generation":15}"#,
+                "import-backup-file",
+            ),
+            (
+                r#"{"Action":"trace-mail","Account":"alice","Owner":"seller1","Address":"info@alice.example","Peer":"@gmail.com","Hours":24,"Generation":16}"#,
+                "trace-mail",
+            ),
+        ] {
+            let req = AgentRequest::parse(json.as_bytes()).unwrap();
+            assert_eq!((req.op_name(), req.account()), (op, "alice"));
+        }
+    }
+
+    /// The exact JSON the Go panel sends (internal/panelapi/senders_test.go).
+    #[test]
+    fn parses_go_client_spam_filter_request() {
+        let json = r#"{"Action":"configure-spam-filter","Owner":"root","Spec":{"SpamhausDqsKey":"abcdefghijklmnop1234567890","ExtraBlocklists":["spamcop"],"GlobalAllow":["@partner.test"],"GlobalBlock":["192.0.2.7","@spam.test"]},"Generation":3}"#;
+        let req = AgentRequest::parse(json.as_bytes()).unwrap();
+        assert_eq!(
+            (req.op_name(), req.account(), req.generation()),
+            ("configure-spam-filter", "__host_spam__", 3)
+        );
+        match req {
+            AgentRequest::ConfigureSpamFilter { spec, .. } => {
+                assert_eq!(spec.global_block, vec!["192.0.2.7", "@spam.test"]);
+                assert!(crate::spamfilter::render_spam_filter(&spec).is_ok());
+            }
+            _ => panic!("wrong variant"),
+        }
     }
 
     #[test]

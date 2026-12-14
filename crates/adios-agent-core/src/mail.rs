@@ -102,8 +102,10 @@ pub fn render_dovecot_passwd_line(
     } else {
         String::new()
     };
+    // Dovecot 2.4 keeps INBOX in a ".INBOX" subfolder unless told otherwise;
+    // Maildir++ (and every migrated mailbox) has it in the mailbox root.
     let line = format!(
-        "{addr}:{scheme_hash}:{uid}:{uid}::{home_base}/{account}::userdb_mail_driver=maildir userdb_mail_path={mail_path}{extra_quota}\n"
+        "{addr}:{scheme_hash}:{uid}:{uid}::{home_base}/{account}::userdb_mail_driver=maildir userdb_mail_path={mail_path} userdb_mail_inbox_path={mail_path}{extra_quota}\n"
     );
     Ok((addr, line))
 }
@@ -187,6 +189,88 @@ pub fn render_postfix_valias_map(
         valias_txt.push_str(&format!("{src_key} {}\n", clean_dests.join(", ")));
     }
     Ok(valias_txt)
+}
+
+/// One account's Postfix map files as the agent writes them
+/// (`<account>.domains`, `.vmailbox`, `.valias`).
+#[derive(Debug, Clone, Default)]
+pub struct AccountMailMaps {
+    pub account: String,
+    pub domains: String,
+    pub vmailbox: String,
+    pub valias: String,
+}
+
+/// The server-wide maps Postfix reads (`_all.domains`, `_all.vmailbox`,
+/// `_all.valias`, `_all.senders`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CombinedPostfixMaps {
+    pub domains: String,
+    pub vmailbox: String,
+    pub valias: String,
+    /// `smtpd_sender_login_maps`: which logins may send as an address. A
+    /// mailbox may send as any address of its own account, never as another
+    /// account's.
+    pub senders: String,
+}
+
+fn map_keys(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines().filter_map(|l| {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with('#') {
+            return None;
+        }
+        let (k, v) = l.split_once(char::is_whitespace)?;
+        Some((k, v.trim()))
+    })
+}
+
+/// Joins every account's maps into the server-wide ones. A key claimed by
+/// two accounts (which the agent never writes) keeps the first account's
+/// value, in account name order.
+pub fn render_combined_postfix_maps(accounts: &[AccountMailMaps]) -> CombinedPostfixMaps {
+    let mut sorted: Vec<&AccountMailMaps> = accounts.iter().collect();
+    sorted.sort_by(|a, b| a.account.cmp(&b.account));
+    let mut seen = [
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+    ];
+    let mut out = [String::new(), String::new(), String::new(), String::new()];
+    for o in out.iter_mut() {
+        o.push_str("# AdiosPanel: managed by adios-agent\n");
+    }
+    for a in sorted {
+        let logins: Vec<&str> = map_keys(&a.vmailbox).map(|(k, _)| k).collect();
+        for (i, text) in [&a.domains, &a.vmailbox, &a.valias].into_iter().enumerate() {
+            for (k, v) in map_keys(text) {
+                if seen[i].insert(k.to_string()) {
+                    out[i].push_str(&format!("{k} {v}\n"));
+                }
+            }
+        }
+        if logins.is_empty() {
+            continue;
+        }
+        let owners = logins.join(",");
+        let addrs = map_keys(&a.vmailbox)
+            .chain(map_keys(&a.valias))
+            .map(|(k, _)| k.to_string())
+            .chain(map_keys(&a.domains).map(|(k, _)| format!("@{k}")));
+        for k in addrs {
+            if seen[3].insert(k.clone()) {
+                out[3].push_str(&format!("{k} {owners}\n"));
+            }
+        }
+    }
+    let [domains, vmailbox, valias, senders] = out;
+    CombinedPostfixMaps {
+        domains,
+        vmailbox,
+        valias,
+        senders,
+    }
 }
 
 /// Renders Postfix virtual domain/mailbox/alias map files scoped strictly to owned domains.
@@ -289,7 +373,7 @@ pub fn validate_dkim_selector(sel: &str) -> Result<String> {
     Ok(trimmed)
 }
 
-fn validate_sender_filter_entry(raw: &str) -> Result<String> {
+pub(crate) fn validate_sender_filter_entry(raw: &str) -> Result<String> {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.is_empty() || trimmed.len() > 253 {
         return Err("mail filter entry length out of bounds".into());
@@ -318,18 +402,27 @@ impl MailSecurityPolicy {
         if self.outbound_hourly_limit > plan.max_outbound_mail_per_hour {
             return Err("outbound hourly limit exceeds plan policy ceiling".into());
         }
-        if self.allowlist_senders.len() > 64 || self.blocklist_senders.len() > 64 {
-            return Err("allowlist/blocklist exceeds 64 entries per account".into());
+        if self.allowlist_senders.len() > MAX_SENDER_LIST
+            || self.blocklist_senders.len() > MAX_SENDER_LIST
+        {
+            return Err("allowlist/blocklist exceeds 500 entries per account".into());
         }
         let dkim_selector = validate_dkim_selector(&self.dkim_selector)?;
-        let mut allowlist_senders = Vec::with_capacity(self.allowlist_senders.len());
-        for s in &self.allowlist_senders {
-            allowlist_senders.push(validate_sender_filter_entry(s)?);
-        }
-        let mut blocklist_senders = Vec::with_capacity(self.blocklist_senders.len());
-        for s in &self.blocklist_senders {
-            blocklist_senders.push(validate_sender_filter_entry(s)?);
-        }
+        let clean = |list: &[String]| -> Result<Vec<String>> {
+            let mut out = Vec::with_capacity(list.len());
+            for s in list {
+                out.push(validate_sender_filter_entry(s)?);
+            }
+            out.sort();
+            out.dedup();
+            Ok(out)
+        };
+        let blocklist_senders = clean(&self.blocklist_senders)?;
+        // Blocking wins when an entry is on both lists.
+        let allowlist_senders: Vec<String> = clean(&self.allowlist_senders)?
+            .into_iter()
+            .filter(|s| blocklist_senders.binary_search(s).is_err())
+            .collect();
         Ok(Self {
             preset: self.preset,
             greylist_enabled: self.greylist_enabled,
@@ -353,7 +446,13 @@ fn fmt_tenths(tenths: u16) -> String {
     format!("{}.{}", tenths / 10, tenths % 10)
 }
 
-/// Renders an isolated Rspamd settings fragment for one tenant account (`/etc/rspamd/local.d/adios_acct_<acct>.conf`).
+/// Most entries an account's allow or block list may hold.
+pub const MAX_SENDER_LIST: usize = 500;
+
+/// Renders one account's Rspamd settings entry
+/// (`/etc/rspamd/local.d/adios_acct_<acct>.conf`, included from
+/// `local.d/settings.conf`): the spam slider's thresholds for mail to the
+/// account's domains. Allow and block lists live in the sender maps instead.
 pub fn render_rspamd_account_conf(
     account: &str,
     owned_domains: &[String],
@@ -362,7 +461,7 @@ pub fn render_rspamd_account_conf(
     validate_account_name(account)?;
     let mut rcpts = Vec::with_capacity(owned_domains.len());
     for dom in owned_domains {
-        rcpts.push(format!("\"@*{}\"", normalize_domain(dom)?));
+        rcpts.push(format!("\"@{}\"", normalize_domain(dom)?));
     }
     let grey = if policy.greylist_enabled {
         fmt_tenths(policy.effective_greylist_tenths())
@@ -371,59 +470,58 @@ pub fn render_rspamd_account_conf(
     };
     let add_hdr = fmt_tenths(policy.quarantine_tenths);
     let reject = fmt_tenths(policy.reject_tenths);
-
-    let mut out = format!(
-        "# AdiosPanel managed central email security policy for account {account}\n\
-         settings {{\n\
-         \tadios_acct_{account} {{\n\
-         \t\tpriority = medium;\n\
-         \t\trcpt = [{}];\n\
-         \t\tapply {{\n\
-         \t\t\tactions {{\n\
-         \t\t\t\treject = {reject};\n\
-         \t\t\t\t\"add header\" = {add_hdr};\n\
-         \t\t\t\tgreylist = {grey};\n\
-         \t\t\t}}\n\
+    if rcpts.is_empty() {
+        return Ok(format!(
+            "# AdiosPanel spam settings for account {account}: no mail domains\n"
+        ));
+    }
+    Ok(format!(
+        "# AdiosPanel spam settings for account {account}\n\
+         adios_acct_{account} {{\n\
+         \tpriority = medium;\n\
+         \trcpt = [{}];\n\
+         \tapply {{\n\
+         \t\tactions {{\n\
+         \t\t\treject = {reject};\n\
+         \t\t\t\"add header\" = {add_hdr};\n\
+         \t\t\tgreylist = {grey};\n\
          \t\t}}\n\
-         \t}}\n",
+         \t}}\n\
+         }}\n",
         rcpts.join(", ")
-    );
-    if !policy.allowlist_senders.is_empty() {
-        let list: Vec<String> = policy
-            .allowlist_senders
-            .iter()
-            .map(|s| format!("\"{s}\""))
-            .collect();
-        out.push_str(&format!(
-            "\tadios_allow_{account} {{\n\
-             \t\tpriority = high;\n\
-             \t\tfrom = [{}];\n\
-             \t\trcpt = [{}];\n\
-             \t\tapply {{ want_spam = no; actions {{ reject = 999.0; \"add header\" = 999.0; }} }}\n\
-             \t}}\n",
-            list.join(", "),
-            rcpts.join(", ")
-        ));
+    ))
+}
+
+/// Renders the sender maps the AdiosPanel Rspamd rule reads
+/// (`user-allow.map`, `user-block.map`): one `<recipient domain>|<sender>`
+/// line per mail domain and list entry, where the sender is `user@domain`
+/// or `@domain`. Lines are sorted so unchanged lists give identical files.
+pub fn render_sender_maps<'a, I>(accounts: I) -> (String, String)
+where
+    I: IntoIterator<Item = (&'a [String], &'a MailSecurityPolicy)>,
+{
+    let mut allow = std::collections::BTreeSet::new();
+    let mut block = std::collections::BTreeSet::new();
+    for (domains, pol) in accounts {
+        for d in domains {
+            let Ok(d) = normalize_domain(d) else { continue };
+            for s in &pol.allowlist_senders {
+                allow.insert(format!("{d}|{s}"));
+            }
+            for s in &pol.blocklist_senders {
+                block.insert(format!("{d}|{s}"));
+            }
+        }
     }
-    if !policy.blocklist_senders.is_empty() {
-        let list: Vec<String> = policy
-            .blocklist_senders
-            .iter()
-            .map(|s| format!("\"{s}\""))
-            .collect();
-        out.push_str(&format!(
-            "\tadios_block_{account} {{\n\
-             \t\tpriority = high;\n\
-             \t\tfrom = [{}];\n\
-             \t\trcpt = [{}];\n\
-             \t\tapply {{ actions {{ reject = 0.0; }} }}\n\
-             \t}}\n",
-            list.join(", "),
-            rcpts.join(", ")
-        ));
-    }
-    out.push_str("}\n");
-    Ok(out)
+    let join = |set: std::collections::BTreeSet<String>| {
+        let mut out = String::from("# AdiosPanel: managed by adios-agent\n");
+        for line in set {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
+    };
+    (join(allow), join(block))
 }
 
 /// Renders Postfix `check_sender_access` hold lines when an account's outbound mail is held.
@@ -1690,6 +1788,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn combines_account_maps_for_postfix() {
+        let accts = vec![
+            AccountMailMaps {
+                account: "bob".into(),
+                domains: "bob.test OK\n".into(),
+                vmailbox: "me@bob.test bob.test/me/\n".into(),
+                valias: "".into(),
+            },
+            AccountMailMaps {
+                account: "alice".into(),
+                domains: "alice.test OK\nshop.test OK\n".into(),
+                vmailbox: "info@alice.test alice.test/info/\nsales@shop.test shop.test/sales/\n"
+                    .into(),
+                valias: "hello@alice.test info@alice.test\n@shop.test sales@shop.test\n".into(),
+            },
+            AccountMailMaps {
+                account: "carol".into(),
+                domains: "carol.test OK\n".into(),
+                vmailbox: "".into(),
+                valias: "x@carol.test someone@else.test\n".into(),
+            },
+        ];
+        let m = render_combined_postfix_maps(&accts);
+        assert_eq!(
+            m.domains,
+            "# AdiosPanel: managed by adios-agent\nalice.test OK\nshop.test OK\nbob.test OK\ncarol.test OK\n"
+        );
+        assert!(m.vmailbox.contains("\ninfo@alice.test alice.test/info/\n"));
+        assert!(m.valias.contains("\n@shop.test sales@shop.test\n"));
+        // Alice's mailboxes may send as any of Alice's addresses and domains.
+        for line in [
+            "info@alice.test info@alice.test,sales@shop.test",
+            "hello@alice.test info@alice.test,sales@shop.test",
+            "@shop.test info@alice.test,sales@shop.test",
+            "@bob.test me@bob.test",
+        ] {
+            assert!(
+                m.senders.contains(&format!("\n{line}\n")),
+                "{line}\n{}",
+                m.senders
+            );
+        }
+        // An account without mailboxes gives nobody the right to send as it.
+        assert!(!m.senders.contains("carol.test"));
+    }
+
+    #[test]
     fn preserves_mailbox_hashes_and_prevents_cross_tenant_mail_hijack() {
         let domains = vec!["alice.example.test".to_string()];
         let mailboxes = vec![MailboxSpec {
@@ -1700,7 +1845,8 @@ mod tests {
         let dovecot = render_dovecot_passwd("alice", 40000, "/home", &domains, &mailboxes).unwrap();
         assert!(dovecot.contains("info@alice.example.test:{CRYPT}$6$"));
         assert!(dovecot.contains(
-            "userdb_mail_driver=maildir userdb_mail_path=/home/alice/mail/alice.example.test/info"
+            "userdb_mail_driver=maildir userdb_mail_path=/home/alice/mail/alice.example.test/info \
+             userdb_mail_inbox_path=/home/alice/mail/alice.example.test/info "
         ));
         assert!(dovecot.contains("userdb_quota_storage_size=2048M"));
 
@@ -1833,8 +1979,32 @@ mod tests {
         let domains = vec!["alice.example.test".to_string()];
         let conf = render_rspamd_account_conf("alice", &domains, &pol).unwrap();
         assert!(conf.contains("add header"));
-        assert!(conf.contains("adios_allow_alice"));
-        assert!(conf.contains("adios_block_alice"));
+        assert!(conf.starts_with("# AdiosPanel") && conf.contains("\nadios_acct_alice {\n"));
+        assert!(conf.contains("rcpt = [\"@alice.example.test\"]"));
+        assert!(
+            !conf.contains("partner.test"),
+            "lists live in the sender maps"
+        );
+        let (allow, block) = render_sender_maps([(&domains[..], &pol)]);
+        assert!(allow.contains("\nalice.example.test|trusted@partner.test\n"));
+        assert!(block.contains("\nalice.example.test|@spammer.bad\n"));
+        // Blocking wins over allowing; entries are normalized and deduplicated.
+        let both = MailSecurityPolicy {
+            allowlist_senders: vec!["X@Both.test".into(), "ok.test".into()],
+            blocklist_senders: vec!["x@both.test".into(), "x@both.test".into()],
+            ..MailSecurityPolicy::default()
+        }
+        .validate(&plan)
+        .unwrap();
+        assert_eq!(both.allowlist_senders, vec!["@ok.test".to_string()]);
+        assert_eq!(both.blocklist_senders, vec!["x@both.test".to_string()]);
+        let too_many = MailSecurityPolicy {
+            blocklist_senders: (0..=MAX_SENDER_LIST)
+                .map(|i| format!("s{i}@x.test"))
+                .collect(),
+            ..MailSecurityPolicy::default()
+        };
+        assert!(too_many.validate(&plan).is_err());
         let hold_map = render_postfix_sender_policy(
             "alice",
             &domains,

@@ -1,3 +1,6 @@
+use crate::account_backup::{
+    validate_backup_id, validate_incoming_name, BackupFormat, RestoreMode,
+};
 use crate::containers::{render_rootless_container_service, validate_container_workloads};
 use crate::cron::{validate_cron_jobs, CronJobSpec};
 use crate::db::{
@@ -16,7 +19,7 @@ use crate::mail::{
 };
 use crate::policy::{AgentPolicy, PlanPolicy, ShellMode};
 use crate::protocol::{
-    AccountSummary, AgentRequest, DomainKind, MailControlAction, MailEntryAction,
+    AccountSummary, AgentRequest, DomainKind, MailControlAction, MailEntryAction, MalwareFileOp,
 };
 use crate::render::{
     render_account_cron_units, render_account_nginx_conf_with_cap, render_account_nginx_service,
@@ -25,6 +28,7 @@ use crate::render::{
     render_systemd_slice, render_user_slice_dropin, AccountPaths, CronUnitPaths, PhpPoolPaths,
 };
 use crate::snapshot::{plan_snapshot_paths, SnapshotScope};
+use crate::spamfilter::{render_spam_filter, RenderedSpamFilter};
 use crate::ssh::render_authorized_keys;
 use crate::tuning::{compute_host_tuning, render_tuned_sysctl_conf};
 use crate::validate::{
@@ -34,6 +38,11 @@ use crate::validate::{
     validate_ssh_key,
 };
 use crate::Result;
+use adios_guard_core::phpguard::PhpGuardPolicy;
+use adios_guard_core::waf::{
+    render_nginx_snippet as render_waf_nginx_snippet, render_rules as render_waf_rules, WafMode,
+    WafPaths,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -121,6 +130,9 @@ pub struct AccountRecord {
     pub db_read_only: bool,
     #[serde(default)]
     pub mail_policy: MailSecurityPolicy,
+    /// Snuffleupagus policy; `None` means PHP protection was never configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub php_guard: Option<PhpGuardPolicy>,
     pub status: AccountStatus,
     pub suspend_reason: String,
     pub keep_dns: bool,
@@ -128,6 +140,15 @@ pub struct AccountRecord {
 }
 
 impl AccountRecord {
+    /// Domains that receive mail: every domain except redirects.
+    pub fn mail_domains(&self) -> Vec<String> {
+        self.all_domains()
+            .into_iter()
+            .filter(|d| d.kind != DomainKind::Redirect)
+            .map(|d| d.domain)
+            .collect()
+    }
+
     pub fn all_domains(&self) -> Vec<DomainEntry> {
         let mut all = Vec::with_capacity(1 + self.extra_domains.len());
         all.push(DomainEntry {
@@ -213,6 +234,8 @@ pub struct RenderedConfigs {
     pub cron_units: Vec<(CronUnitPaths, String, String)>,
     pub sshd_dropin: String,
     pub sandbox_manifest: String,
+    /// Snuffleupagus rules, when PHP protection is on.
+    pub php_guard_rules: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,6 +341,36 @@ pub enum MutationKind {
         host_slice_dropin: String,
         parent_slice_dropin: String,
     },
+    ConfigureSpamFilter {
+        rendered: RenderedSpamFilter,
+    },
+    ConfigureWaf {
+        rules: String,
+        nginx_snippet: String,
+    },
+    ConfigurePhpGuard,
+    ScanMalware,
+    MalwareFileAction {
+        file_action: MalwareFileOp,
+        path: Option<String>,
+        quarantine_id: Option<String>,
+    },
+    StartBackup {
+        format: BackupFormat,
+    },
+    StartRestore {
+        backup_id: String,
+        mode: RestoreMode,
+    },
+    ListBackups {
+        with_result: Option<String>,
+    },
+    DeleteBackup {
+        backup_id: String,
+    },
+    ImportBackupFile {
+        file_name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,6 +414,10 @@ pub fn render_configs(
         cron_units,
         sshd_dropin,
         sandbox_manifest: render_sandbox_manifest(&paths, rec),
+        php_guard_rules: match &rec.php_guard {
+            Some(p) => adios_guard_core::phpguard::render_rules(&rec.account, p)?,
+            None => None,
+        },
         paths,
     })
 }
@@ -455,6 +512,7 @@ fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
         container_names: Vec::new(),
         db_read_only: false,
         mail_policy: MailSecurityPolicy::default(),
+        php_guard: None,
         status: AccountStatus::Active,
         suspend_reason: String::new(),
         keep_dns: false,
@@ -556,6 +614,67 @@ pub fn plan_mutation(
             fingerprint: fp,
             is_idempotent_noop: completed,
             next_record: dummy_host_record("__host_tuning__", owner, generation),
+            disk_mib: 0,
+            inodes: 0,
+            configs: None,
+            web_enabled: false,
+        });
+    }
+
+    if let AgentRequest::ConfigureWaf { owner, spec, .. } = req {
+        let paths = WafPaths {
+            rules_file: policy.waf_rules_path.clone(),
+            audit_log: policy.waf_audit_log.clone(),
+        };
+        let rules = render_waf_rules(spec, &paths)?;
+        let enabled = spec.default_mode != WafMode::Off
+            || spec.domains.iter().any(|d| d.mode != WafMode::Off);
+        // When everything is off, the rule set is not loaded at all.
+        let nginx_snippet = if enabled {
+            render_waf_nginx_snippet(&paths)?
+        } else {
+            "# Managed by AdiosPanel. The WAF is off.\n".to_string()
+        };
+        let fp = build_fingerprint(&[owner, &rules, &nginx_snippet]);
+        let completed = check_generation(store, "__host_waf__", generation, op_name, &fp)?;
+        return Ok(PlannedMutation {
+            kind: MutationKind::ConfigureWaf {
+                rules,
+                nginx_snippet,
+            },
+            op_name,
+            fingerprint: fp,
+            is_idempotent_noop: completed,
+            next_record: dummy_host_record("__host_waf__", owner, generation),
+            disk_mib: 0,
+            inodes: 0,
+            configs: None,
+            web_enabled: false,
+        });
+    }
+
+    if let AgentRequest::TraceMail { .. } = req {
+        // Read-only: the agent answers it without a mutation.
+        return Err("trace-mail is answered without planning".into());
+    }
+
+    if let AgentRequest::ConfigureSpamFilter { owner, spec, .. } = req {
+        let rendered = render_spam_filter(spec)?;
+        let fp = build_fingerprint(&[
+            owner,
+            &rendered.rbl_conf,
+            &rendered.rbl_group_conf,
+            &rendered.allow_map,
+            &rendered.block_map,
+            &rendered.block_ip_map,
+        ]);
+        let completed = check_generation(store, "__host_spam__", generation, op_name, &fp)?;
+        return Ok(PlannedMutation {
+            kind: MutationKind::ConfigureSpamFilter { rendered },
+            op_name,
+            fingerprint: fp,
+            is_idempotent_noop: completed,
+            next_record: dummy_host_record("__host_spam__", owner, generation),
             disk_mib: 0,
             inodes: 0,
             configs: None,
@@ -727,6 +846,7 @@ pub fn plan_mutation(
                 container_names: Vec::new(),
                 db_read_only: false,
                 mail_policy: MailSecurityPolicy::default(),
+                php_guard: None,
                 status: AccountStatus::Active,
                 suspend_reason: String::new(),
                 keep_dns: false,
@@ -1359,8 +1479,193 @@ pub fn plan_mutation(
             })
         }
 
+        AgentRequest::ConfigurePhpGuard {
+            account,
+            owner,
+            policy: guard,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            guard.validate()?;
+            let guard_json = serde_json::to_string(guard).unwrap_or_default();
+            let fp = build_fingerprint(&[owner, &guard_json]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.php_guard = Some(guard.clone());
+            next_record.generation = generation;
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigurePhpGuard,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: Some(configs),
+            })
+        }
+
+        AgentRequest::ScanMalware { account, owner, .. } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let fp = build_fingerprint(&[owner, "scan"]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ScanMalware,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+
+        AgentRequest::MalwareFileAction {
+            account,
+            owner,
+            file_action,
+            path,
+            quarantine_id,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let (path, quarantine_id) = match file_action {
+                MalwareFileOp::Quarantine | MalwareFileOp::Clean => {
+                    let p = path.as_deref().ok_or("file path is required")?;
+                    validate_rel_clean_path(p)?;
+                    if quarantine_id.is_some() {
+                        return Err("quarantine ID is only used to restore".into());
+                    }
+                    (Some(p.to_string()), None)
+                }
+                MalwareFileOp::Restore => {
+                    let id = quarantine_id
+                        .as_deref()
+                        .ok_or("quarantine ID is required")?;
+                    if id.is_empty()
+                        || id.len() > 64
+                        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        return Err("invalid quarantine ID".into());
+                    }
+                    if path.is_some() {
+                        return Err("restore uses the path stored with the quarantine entry".into());
+                    }
+                    (None, Some(id.to_string()))
+                }
+            };
+            let action_name = serde_json::to_string(file_action).unwrap_or_default();
+            let fp = build_fingerprint(&[
+                owner,
+                &action_name,
+                path.as_deref().unwrap_or(""),
+                quarantine_id.as_deref().unwrap_or(""),
+            ]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::MalwareFileAction {
+                    file_action: *file_action,
+                    path,
+                    quarantine_id,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+
+        AgentRequest::StartBackup { account, owner, .. }
+        | AgentRequest::StartRestore { account, owner, .. }
+        | AgentRequest::ListBackups { account, owner, .. }
+        | AgentRequest::DeleteBackup { account, owner, .. }
+        | AgentRequest::ImportBackupFile { account, owner, .. } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let kind = match req {
+                AgentRequest::StartBackup { format, .. } => {
+                    MutationKind::StartBackup { format: *format }
+                }
+                AgentRequest::StartRestore {
+                    backup_id, mode, ..
+                } => {
+                    validate_backup_id(backup_id)?;
+                    MutationKind::StartRestore {
+                        backup_id: backup_id.clone(),
+                        mode: *mode,
+                    }
+                }
+                AgentRequest::ListBackups { with_result, .. } => {
+                    if let Some(id) = with_result {
+                        validate_backup_id(id)?;
+                    }
+                    MutationKind::ListBackups {
+                        with_result: with_result.clone(),
+                    }
+                }
+                AgentRequest::DeleteBackup { backup_id, .. } => {
+                    validate_backup_id(backup_id)?;
+                    MutationKind::DeleteBackup {
+                        backup_id: backup_id.clone(),
+                    }
+                }
+                AgentRequest::ImportBackupFile { file_name, .. } => {
+                    validate_incoming_name(file_name)?;
+                    MutationKind::ImportBackupFile {
+                        file_name: file_name.clone(),
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let fp = build_fingerprint(&[owner, op_name, &format!("{kind:?}")]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+
         AgentRequest::ApplyFirewall { .. }
         | AgentRequest::ApplyHostTuning { .. }
+        | AgentRequest::ConfigureWaf { .. }
+        | AgentRequest::ConfigureSpamFilter { .. }
+        | AgentRequest::TraceMail { .. }
         | AgentRequest::CreateSnapshot { .. } => unreachable!(),
         AgentRequest::ConfigureFtp {
             account,
@@ -1655,7 +1960,11 @@ pub fn plan_mutation(
                 validated_mail.outbound_spam_hold,
                 &existing.mailbox_addresses,
             )?;
-            let fp = build_fingerprint(&[owner, &rspamd_conf, &postfix_hold_lines]);
+            let lists = format!(
+                "{:?}{:?}",
+                validated_mail.allowlist_senders, validated_mail.blocklist_senders
+            );
+            let fp = build_fingerprint(&[owner, &rspamd_conf, &postfix_hold_lines, &lists]);
             let completed = check_generation(store, account, generation, op_name, &fp)?;
             let mut next_record = existing.clone();
             next_record.mail_policy = validated_mail;
@@ -1989,6 +2298,92 @@ mod tests {
         store.by_uid.insert(rec.uid, retired.clone());
         store.by_project.insert(rec.project, retired);
         store.accounts.insert(rec.account.clone(), rec);
+    }
+
+    #[test]
+    fn plans_security_actions() {
+        let mut policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        policy.guard_gate_socket = Some("/run/adios-guard/gate.sock".into());
+        let mut store = StoreSnapshot::default();
+        let create = AgentRequest::parse(
+            br#"{"Action":"create-account","Account":"alice","Owner":"seller","UID":40000,
+                "Project":100000,"Domain":"alice.example.test","Plan":"starter","PhpVersion":"8.4",
+                "Generation":1}"#,
+        )
+        .unwrap();
+        let planned = plan_mutation(&policy, &store, &create).unwrap();
+        let cfg = planned.configs.as_ref().unwrap();
+        // Login URLs go through the gate; PHP protection is off until configured.
+        assert!(cfg.customer_vhost.contains("auth_request /__adios_gate;"));
+        assert!(cfg.customer_vhost.contains("location @adios_open {"));
+        assert!(cfg.php_guard_rules.is_none());
+        assert!(!cfg.php_pools[0]
+            .service_unit
+            .contains("sp.configuration_file"));
+        apply_to_snapshot(&mut store, &planned);
+
+        let guard = AgentRequest::parse(
+            br#"{"Action":"configure-php-guard","Account":"alice","Owner":"seller","Generation":2,
+                "Policy":{"Mode":"detect-only"}}"#,
+        )
+        .unwrap();
+        let planned = plan_mutation(&policy, &store, &guard).unwrap();
+        assert_eq!(planned.kind, MutationKind::ConfigurePhpGuard);
+        let cfg = planned.configs.as_ref().unwrap();
+        assert!(cfg
+            .php_guard_rules
+            .as_deref()
+            .unwrap()
+            .contains(".drop().simulation();"));
+        assert!(cfg.php_pools[0]
+            .service_unit
+            .contains("/usr/sbin/php-fpm8.4 -d sp.configuration_file=/etc/adios/php-guard/alice.rules --nodaemonize"));
+        apply_to_snapshot(&mut store, &planned);
+        assert!(store.accounts["alice"].php_guard.is_some());
+
+        // Another owner cannot scan or touch alice's files.
+        let foreign = AgentRequest::parse(
+            br#"{"Action":"scan-malware","Account":"alice","Owner":"other","Generation":3}"#,
+        )
+        .unwrap();
+        assert!(plan_mutation(&policy, &store, &foreign).is_err());
+        for bad in [
+            br#"{"Action":"malware-file-action","Account":"alice","Owner":"seller","Generation":3,"FileAction":"quarantine","Path":"../bob/x.php"}"#.as_slice(),
+            br#"{"Action":"malware-file-action","Account":"alice","Owner":"seller","Generation":3,"FileAction":"clean","Path":"/etc/passwd"}"#,
+            br#"{"Action":"malware-file-action","Account":"alice","Owner":"seller","Generation":3,"FileAction":"restore","QuarantineId":"../x"}"#,
+            br#"{"Action":"malware-file-action","Account":"alice","Owner":"seller","Generation":3,"FileAction":"quarantine"}"#,
+        ] {
+            let req = AgentRequest::parse(bad).unwrap();
+            assert!(plan_mutation(&policy, &store, &req).is_err());
+        }
+        let ok = AgentRequest::parse(
+            br#"{"Action":"malware-file-action","Account":"alice","Owner":"seller","Generation":3,"FileAction":"clean","Path":"public_html/index.php"}"#,
+        )
+        .unwrap();
+        let planned = plan_mutation(&policy, &store, &ok).unwrap();
+        assert!(matches!(
+            planned.kind,
+            MutationKind::MalwareFileAction {
+                file_action: MalwareFileOp::Clean,
+                ..
+            }
+        ));
+
+        let waf = AgentRequest::parse(
+            br#"{"Action":"configure-waf","Owner":"root","Generation":1,
+                "Spec":{"DefaultMode":"off","CrsDir":"/usr/share/adios/crs/4.10.0","CrsVersion":"4.10.0"}}"#,
+        )
+        .unwrap();
+        match plan_mutation(&policy, &store, &waf).unwrap().kind {
+            MutationKind::ConfigureWaf {
+                nginx_snippet,
+                rules,
+            } => {
+                assert!(!nginx_snippet.contains("modsecurity on"));
+                assert!(rules.contains("SecRuleEngine Off"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -2454,11 +2849,15 @@ mod tests {
                 postfix_hold_lines,
             } => {
                 assert!(rspamd_conf.contains("adios_acct_alice"));
-                assert!(rspamd_conf.contains("vip@partner.test"));
+                assert!(!rspamd_conf.contains("vip@partner.test"));
                 assert!(postfix_hold_lines.contains("HOLD Outbound mail held"));
             }
             _ => panic!("expected ConfigureMailPolicy"),
         }
+        assert_eq!(
+            p_mp.next_record.mail_policy.allowlist_senders,
+            vec!["vip@partner.test".to_string()]
+        );
         apply_to_snapshot(&mut store, &p_mp);
 
         let diag_req = AgentRequest::parse(

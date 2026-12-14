@@ -35,7 +35,12 @@ func TestPanelAPILifecycleCSRFResellerScopeAndAudit(t *testing.T) {
 	if err := auth.EnableTOTP(ctx, "admin1", code); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := auth.CreateUser(ctx, "seller2", panelauth.RoleReseller, "seller2", "SellerStrong!123", ""); err != nil {
+	sellerSec, err := auth.CreateUser(ctx, "seller2", panelauth.RoleReseller, "seller2", "SellerStrong!123", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sellerCode, _ := panelauth.ComputeTOTP(sellerSec, time.Now())
+	if err := auth.EnableTOTP(ctx, "seller2", sellerCode); err != nil {
 		t.Fatal(err)
 	}
 
@@ -77,8 +82,8 @@ func TestPanelAPILifecycleCSRFResellerScopeAndAudit(t *testing.T) {
 		return rec
 	}
 
-	// Admin TOTP login.
-	codeNow, _ := panelauth.ComputeTOTP(totpSec, time.Now())
+	// Admin TOTP login. The enrollment code was already used, so take the next window's code.
+	codeNow, _ := panelauth.ComputeTOTP(totpSec, time.Now().Add(30*time.Second))
 	loginRec := doReq("POST", "/api/v1/auth/login", map[string]string{
 		"username":  "admin1",
 		"password":  "AdminStrong!123",
@@ -116,7 +121,8 @@ func TestPanelAPILifecycleCSRFResellerScopeAndAudit(t *testing.T) {
 	}
 
 	// Reseller2 cannot touch seller1's alice account.
-	s2Login := doReq("POST", "/api/v1/auth/login", map[string]string{"username": "seller2", "password": "SellerStrong!123"}, nil, "")
+	s2Code, _ := panelauth.ComputeTOTP(sellerSec, time.Now().Add(30*time.Second))
+	s2Login := doReq("POST", "/api/v1/auth/login", map[string]string{"username": "seller2", "password": "SellerStrong!123", "totp_code": s2Code}, nil, "")
 	s2Cookie := s2Login.Result().Cookies()[0]
 	var s2Out struct {
 		CSRF string `json:"csrf_token"`

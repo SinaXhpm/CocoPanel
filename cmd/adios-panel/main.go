@@ -85,14 +85,17 @@ func serveManagementSocket(srv *http.Server) error {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("expected bootstrap, backup-db, inspect-migration, export-metadata, ingest-mail-report, or serve")
+		return errors.New("expected bootstrap, backup-db, inspect-migration, export-metadata, ingest-mail-report, migrate, or serve")
 	}
 	cmd := args[0]
+	if cmd == "migrate" {
+		return runMigrate(args[1:], out, os.Stderr, os.Stdin)
+	}
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	stateDir := f.String("state", "/var/lib/adios-panel", "private panel state directory")
 
 	var username, role, owner, allowCIDR, dest string
-	var listen, cert, key, agentSocket, identityDir string
+	var listen, cert, key, agentSocket, identityDir, guardSocket, publicIPs string
 	var socketMode bool
 	var account, recipient string
 	var product, archivePath string
@@ -120,6 +123,8 @@ func run(args []string, out io.Writer) error {
 		f.BoolVar(&socketMode, "systemd-socket", false, "serve via systemd management Unix socket")
 		f.StringVar(&agentSocket, "agent-socket", "/run/adios-agent.sock", "root agent Unix socket path")
 		f.StringVar(&identityDir, "identity-dir", "/var/lib/adios-account-id", "adios-account-id state directory")
+		f.StringVar(&guardSocket, "guard-socket", "/run/adios-guard/control.sock", "adios-guard control socket (empty to turn off)")
+		f.StringVar(&publicIPs, "public-ip", "", "this server's public IP addresses, comma-separated (needed behind NAT)")
 	default:
 		return errors.New("unknown subcommand")
 	}
@@ -219,11 +224,19 @@ func run(args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+		extraIPs, err := panelapi.ParseIPList(publicIPs)
+		if err != nil {
+			return fmt.Errorf("-public-ip: %w", err)
+		}
 		apiSrv, err := panelapi.NewServer(panelapi.Config{
 			Auth:        store,
 			AgentSocket: agentSocket,
 			IdentityDir: identityDir,
 			StaticFS:    staticFS,
+			// systemd sends stderr to the journal, where adios-guard reads it.
+			AuthEvents:  os.Stderr,
+			GuardSocket: guardSocket,
+			LocalIPs:    panelapi.LocalIPsWith(extraIPs),
 		})
 		if err != nil {
 			return err

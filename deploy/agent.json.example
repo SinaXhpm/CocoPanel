@@ -26,6 +26,7 @@
   "CustomerNginxGroup": "www-data",
   "CustomerHttpPort": 80,
   "CustomerHttpsPort": 443,
+  "GuardGateSocket": "/run/adios-guard/gate.sock",
   "ManageServices": true,
   "ManageFirewall": true,
   "ManageDatabases": true,

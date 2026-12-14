@@ -52,6 +52,15 @@
     "snapshot": "migrate",
     "2fa": "security",
     "audit": "security",
+    "malware": "security",
+    "backup": "backups",
+    "restore": "backups",
+    "cpmove": "backups",
+    "brute force": "security",
+    "ban": "security",
+    "waf": "security",
+    "modsecurity": "security",
+    "snuffleupagus": "security",
     "accounts": "accounts"
   };
 
@@ -83,6 +92,8 @@
       refreshEmailHub();
     } else if (name === "monitoring") {
       refreshMonitoring();
+    } else if (name === "security") {
+      refreshGuard();
     }
   }
 
@@ -93,6 +104,10 @@
     document.querySelectorAll(".email-subview").forEach((v) => {
       v.classList.toggle("hidden", v.id !== "email-view-" + name);
     });
+    if (name === "policy") {
+      loadSenders();
+      loadSpamFilter();
+    }
   }
 
   function setStatus(text) {
@@ -156,6 +171,14 @@
     $("navControls").classList.remove("hidden");
     $("roleBadge").textContent = `${info.username} (${info.role})`;
     $("roleBadge").classList.remove("hidden");
+    document.querySelectorAll(".admin-only").forEach((n) => n.classList.toggle("hidden", sessionRole !== "admin"));
+    document.querySelectorAll(".staff-only").forEach((n) => n.classList.toggle("hidden", sessionRole === "user"));
+    if (info.mfa_setup_required) {
+      // Admins and resellers can do nothing else until 2FA is on.
+      $("mfaNotice").classList.remove("hidden");
+      showTab("security");
+      return;
+    }
     refreshAccounts();
   }
 
@@ -350,9 +373,293 @@
     try {
       await api("POST", "/api/v1/auth/totp/enable", Object.fromEntries(new FormData(ev.target)));
       setStatus("TOTP 2FA enabled.");
+      if (!$("mfaNotice").classList.contains("hidden")) {
+        $("mfaNotice").classList.add("hidden");
+        refreshAccounts();
+        refreshGuard();
+      }
     } catch (e) {
       setStatus("Error: " + e.message);
     }
+  });
+
+  // --- Login protection, malware scan, PHP protection and WAF ---
+
+  const fmtTime = (secs) => (secs ? new Date(secs * 1000).toLocaleString() : "");
+
+  // Builds a table from rows of cell values; strings become text nodes.
+  function table(headers, rows) {
+    const t = el("table", "sec-table");
+    const head = el("tr");
+    headers.forEach((h) => head.appendChild(el("th", "", h)));
+    t.appendChild(head);
+    rows.forEach((cells) => {
+      const tr = el("tr");
+      cells.forEach((c) => {
+        const td = el("td");
+        if (c instanceof Node) td.appendChild(c); else td.textContent = c === undefined || c === null ? "" : String(c);
+        tr.appendChild(td);
+      });
+      t.appendChild(tr);
+    });
+    return t;
+  }
+
+  function button(label, onClick, cls) {
+    const b = el("button", cls || "secondary", label);
+    b.type = "button";
+    b.addEventListener("click", onClick);
+    return b;
+  }
+
+  function describeStep(d) {
+    if (!d || !d.step) return "";
+    const s = d.step;
+    const mins = Math.round((s.secs || 0) / 60);
+    return s.step === "ban" ? `blocked ${mins} min` : s.step === "challenge" ? `browser check ${mins} min` : `slowed ${mins} min`;
+  }
+
+  async function refreshMyIp() {
+    try {
+      const res = await api("GET", "/api/v1/security/my-ip");
+      const d = res.decision;
+      $("myIpOut").textContent = d
+        ? `Your address ${res.ip} is ${describeStep(d)} (${d.reason}, ${d.family}) until ${fmtTime(d.until)}.`
+        : `Your address ${res.ip} is not blocked.`;
+      $("liftMyIpBtn").classList.toggle("hidden", !d);
+    } catch (e) {
+      $("myIpOut").textContent = e.message;
+      $("liftMyIpBtn").classList.add("hidden");
+    }
+  }
+
+  async function refreshGuard() {
+    refreshMyIp();
+    if (sessionRole !== "admin") return;
+    $("guardAdmin").classList.remove("hidden");
+    try {
+      const o = await api("GET", "/api/v1/security/overview");
+      const st = (o.status && o.status.stats) || {};
+      $("guardStatusOut").textContent = `Bans so far: ${st.bans || 0} · challenges: ${st.challenges || 0} · tracked sources: ${o.status.tracked || 0}`;
+      const rows = (o.active || []).map((a) => [
+        a.source,
+        describeStep(a.decision),
+        a.decision.reason,
+        a.decision.family,
+        fmtTime(a.decision.until),
+        button("Lift", async () => {
+          try {
+            await api("POST", "/api/v1/security/lift", { ip: a.source.replace(/\/64$/, "") });
+            setStatus(`Lifted ${a.source}.`);
+            refreshGuard();
+          } catch (e) {
+            setStatus("Error: " + e.message);
+          }
+        }),
+      ]);
+      const box = $("guardActiveTable");
+      box.textContent = "";
+      box.appendChild(rows.length ? table(["Source", "Response", "Reason", "Service", "Until", ""], rows) : el("span", "msg", "Nothing is blocked."));
+      const inc = await api("GET", "/api/v1/security/incidents?limit=50");
+      const irows = (inc.incidents || []).slice().reverse().map((i) => [
+        fmtTime(i.at),
+        i.kind,
+        i.source || i.client_ip || i.account || "",
+        i.target || i.host || "",
+        i.kind === "auth" ? `${i.reason} ${describeStep({ step: i.response })}` : i.kind === "waf" ? `${i.blocked ? "blocked" : "logged"} ${i.method} ${i.path}` : `${i.action}: ${i.message}`,
+      ]);
+      const ibox = $("guardIncidents");
+      ibox.textContent = "";
+      ibox.appendChild(irows.length ? table(["Time", "Kind", "Source", "Target", "Details"], irows) : el("span", "msg", "No events yet."));
+    } catch (e) {
+      $("guardStatusOut").textContent = e.message;
+    }
+  }
+
+  $("guardRefreshBtn").addEventListener("click", refreshGuard);
+
+  $("liftMyIpBtn").addEventListener("click", async () => {
+    try {
+      await api("POST", "/api/v1/security/lift", {});
+      setStatus("The block on your address was lifted.");
+      refreshMyIp();
+    } catch (e) {
+      setStatus("Error: " + e.message);
+    }
+  });
+
+  $("guardBanForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    try {
+      await api("POST", "/api/v1/security/ban", {
+        ip: fd.get("ip").trim(),
+        secs: Number(fd.get("minutes")) * 60,
+        all_ports: fd.get("all_ports") === "on",
+      });
+      setStatus("Address blocked.");
+      ev.target.reset();
+      refreshGuard();
+    } catch (e) {
+      setStatus("Error: " + e.message);
+    }
+  });
+
+  async function fileAction(account, action, path) {
+    try {
+      const res = await api("POST", "/api/v1/security/malware/action", { account, action, path });
+      const r = res.result || {};
+      setStatus(r.action === "none" ? r.reason : `${path}: ${r.action}${r.quarantine_id ? " (quarantine ID " + r.quarantine_id + ")" : ""}`);
+    } catch (e) {
+      setStatus("Error: " + e.message);
+    }
+  }
+
+  $("malwareScanForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const account = new FormData(ev.target).get("account").trim();
+    const out = $("malwareOut");
+    out.textContent = "Scanning…";
+    try {
+      const res = await api("POST", "/api/v1/security/malware/scan", { account });
+      const r = res.report || {};
+      out.textContent = "";
+      out.appendChild(el("p", "msg", `Scanned ${r.files_scanned || 0} files in ${r.elapsed_ms || 0} ms${r.truncated ? " (stopped early: " + r.truncated + ")" : ""}.`));
+      const rows = (r.flagged || []).map((f) => [
+        f.path,
+        f.verdict,
+        f.score,
+        (f.findings || []).concat(f.signals || []).join(", "),
+        f.suggested === "review" ? "review by hand" : button(f.suggested === "clean" ? "Clean" : "Quarantine", () => fileAction(account, f.suggested, f.path)),
+      ]);
+      out.appendChild(rows.length ? table(["File", "Verdict", "Score", "Evidence", "Action"], rows) : el("span", "msg", "No malware found."));
+    } catch (e) {
+      out.textContent = e.message;
+    }
+  });
+
+  $("malwareRestoreForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    try {
+      const res = await api("POST", "/api/v1/security/malware/action", {
+        account: fd.get("account").trim(),
+        action: "restore",
+        quarantine_id: fd.get("quarantine_id").trim(),
+      });
+      setStatus(`Restored ${res.result && res.result.path}.`);
+    } catch (e) {
+      setStatus("Error: " + e.message);
+    }
+  });
+
+  const splitList = (v) => (v || "").split(",").map((x) => x.trim()).filter(Boolean);
+
+  bindJsonForm("phpGuardForm", "/api/v1/security/php-guard", (f) => {
+    const fd = new FormData(f);
+    return {
+      account: fd.get("account").trim(),
+      policy: { Mode: fd.get("Mode"), Profile: fd.get("Profile"), AllowFunctions: splitList(fd.get("AllowFunctions")) },
+    };
+  }, "PHP protection applied.");
+
+  $("wafForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    const spec = { DefaultMode: fd.get("DefaultMode"), CrsDir: fd.get("CrsDir").trim(), CrsVersion: fd.get("CrsVersion").trim() };
+    const domains = (fd.get("Domains") || "").trim();
+    try {
+      if (domains) spec.Domains = JSON.parse(domains);
+      await api("POST", "/api/v1/security/waf", { spec });
+      setStatus("WAF settings applied.");
+    } catch (e) {
+      setStatus("Error: " + e.message);
+    }
+  });
+
+  // --- Account backups ---
+
+  let backupPoll = null;
+  const fmtBytes = (n) => (n ? (n >= 1 << 30 ? (n / (1 << 30)).toFixed(1) + " GiB" : n >= 1 << 20 ? (n / (1 << 20)).toFixed(1) + " MiB" : Math.max(1, Math.round(n / 1024)) + " KiB") : "");
+  const jobState = (j) => (j ? j.state + (j.error ? ": " + j.error : "") : "");
+
+  async function backupAction(path, body, msg, account) {
+    try {
+      await api("POST", path, body);
+      setStatus(msg);
+      refreshBackups(account);
+    } catch (e) {
+      setStatus("Error: " + e.message);
+    }
+  }
+
+  async function showPlan(account, id) {
+    const box = $("backupPlan");
+    box.textContent = "Reading the backup…";
+    try {
+      const res = await api("GET", `/api/v1/backups/plan?account=${encodeURIComponent(account)}&backup_id=${encodeURIComponent(id)}`);
+      const r = res.report;
+      box.textContent = "";
+      box.appendChild(el("h3", "", `What backup ${id} holds (${res.source_format} format)`));
+      box.appendChild(table(["Item", "Count or detail"], [
+        ["Domains", (r.domains || []).map((d) => `${d.domain} (${d.kind})`).join(", ")],
+        ["Mailboxes", r.mailboxes_preserved],
+        ["Forwarders", r.forwarders_count],
+        ["Databases", (r.databases || []).map((d) => d.db_name).join(", ")],
+        ["DNS zones", (r.dns_zones || []).join(", ")],
+        ["SSL certificates", r.tls_certs_count],
+        ["Cron jobs", r.cron_jobs_count],
+        ["Needs attention", (r.holds || []).concat(r.warnings || []).join(" · ") || "nothing"],
+      ]));
+    } catch (e) {
+      box.textContent = e.message;
+    }
+  }
+
+  async function refreshBackups(account) {
+    if (!account) return;
+    const box = $("backupList");
+    try {
+      const res = await api("GET", "/api/v1/backups?account=" + encodeURIComponent(account));
+      const list = res.backups || [];
+      let busy = false;
+      const rows = list.map((b) => {
+        const jobs = [b.status, b.inspect, b.restore];
+        if (jobs.some((j) => j && (j.state === "queued" || j.state === "running"))) busy = true;
+        const actions = el("span");
+        const ready = b.file && (!b.status || b.status.state === "done");
+        if (ready) {
+          actions.appendChild(button("Check", () => backupAction("/api/v1/backups/restore", { account, backup_id: b.id, mode: "inspect" }, "Checking the backup…", account)));
+          if (b.inspect && b.inspect.state === "done") actions.appendChild(button("What's inside", () => showPlan(account, b.id)));
+          actions.appendChild(button("Restore", () => {
+            if (confirm(`Restore backup ${b.id} into ${account}? Files with the same names are replaced.`)) {
+              backupAction("/api/v1/backups/restore", { account, backup_id: b.id, mode: "unpack" }, "Restoring…", account);
+            }
+          }));
+        }
+        actions.appendChild(button("Delete", () => {
+          if (confirm(`Delete backup ${b.id}?`)) backupAction("/api/v1/backups/delete", { account, backup_id: b.id }, "Backup deleted.", account);
+        }));
+        return [b.id, b.file || "", fmtBytes(b.bytes), jobState(b.status), jobState(b.inspect), jobState(b.restore), actions];
+      });
+      box.textContent = "";
+      box.appendChild(rows.length ? table(["Backup", "File", "Size", "Backup job", "Check", "Restore", ""], rows) : el("span", "msg", "No backups yet."));
+      clearTimeout(backupPoll);
+      if (busy) backupPoll = setTimeout(() => refreshBackups(account), 5000);
+    } catch (e) {
+      box.textContent = e.message;
+    }
+  }
+
+  $("backupForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    const account = fd.get("account").trim();
+    await backupAction("/api/v1/backups", { account, format: fd.get("format") }, "Backup started. It runs in the background.", account);
+  });
+
+  $("backupListBtn").addEventListener("click", () => {
+    refreshBackups(new FormData($("backupForm")).get("account").trim());
   });
 
   $("verifyAuditBtn").addEventListener("click", async () => {
@@ -453,6 +760,14 @@
           btn.addEventListener("click", () => runEmailAction(act, ev.id, ev.account));
           actRow.appendChild(btn);
         });
+        if (ev.direction === "inbound" && ev.sender) {
+          [["block", "Block sender"], ["allow", "Allow sender"]].forEach(([list, lbl]) => {
+            const btn = el("button", "secondary", lbl);
+            btn.type = "button";
+            btn.addEventListener("click", () => changeSenders(ev.account, list, [ev.sender], []));
+            actRow.appendChild(btn);
+          });
+        }
         const holdBtn = el("button", "secondary", ev.status === "held" ? "Unhold Account" : "Hold Account");
         holdBtn.type = "button";
         holdBtn.addEventListener("click", () => runEmailAction(ev.status === "held" ? "unhold-sender" : "hold-sender", ev.id, ev.account));
@@ -479,6 +794,13 @@
         card.append(top, delBtn);
         return card;
       });
+      const boxes = (data.mailboxes || []).map((m) => m.email);
+      $("doctorMailboxes").replaceChildren(...boxes.map((addr) => {
+        const o = document.createElement("option");
+        o.value = addr;
+        return o;
+      }));
+      if (boxes.length === 1 && !$("doctorAddress").value) $("doctorAddress").value = boxes[0];
       if (mbNodes.length === 0) {
         $("mailboxList").textContent = "No mailboxes configured yet.";
       } else {
@@ -557,6 +879,246 @@
       setStatus("Error: " + e.message);
     }
   });
+  // ---------- Mail Doctor ----------
+  let doctorProblem = "send";
+  const LEVEL_ICON = { ok: "\u2714", info: "i", wait: "\u231B", warn: "!", fail: "\u2716" };
+  const ACTION_LABEL = {
+    "unblock-sender": "Unblock this sender",
+    "allow-sender": "Always allow this sender",
+    "lift-ban": "Lift the block",
+    "fix-dns": "Check and fix DNS",
+    "mailbox-settings": "Open mailbox settings"
+  };
+  // An address and the "@domain" entries that would block it.
+  const blockKeys = (v) => {
+    const out = [v];
+    const parts = (v.includes("@") ? v.split("@")[1] : v.replace(/^@/, "")).split(".");
+    for (let i = 0; i < parts.length - 1; i++) out.push("@" + parts.slice(i).join("."));
+    return out;
+  };
+  document.querySelectorAll(".doctor-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      doctorProblem = btn.dataset.problem;
+      document.querySelectorAll(".doctor-btn").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+        b.setAttribute("aria-pressed", String(b === btn));
+      });
+      $("doctorOtherLabel").textContent = doctorProblem === "send" ? "Who were you writing to?" : "Who was writing to you?";
+      $("doctorResult").classList.add("hidden");
+    });
+  });
+  function doctorAction(action, value, ctx) {
+    if (!ACTION_LABEL[action]) return null;
+    const btn = el("button", "secondary doctor-act", ACTION_LABEL[action]);
+    btn.type = "button";
+    btn.addEventListener("click", async () => {
+      try {
+        if (action === "fix-dns") {
+          $("diagAccount").value = ctx.account;
+          $("diagDomain").value = value || ctx.address.split("@")[1];
+          showEmailView("diagnose");
+          runDiagnose(false);
+          return;
+        }
+        if (action === "mailbox-settings") {
+          $("mbAccount").value = ctx.account;
+          showEmailView("policy");
+          return;
+        }
+        if (action === "unblock-sender") {
+          await api("POST", "/api/v1/email/senders", { account: ctx.account, list: "block", remove: blockKeys(value) });
+        } else if (action === "allow-sender") {
+          await api("POST", "/api/v1/email/senders", { account: ctx.account, list: "allow", add: [value] });
+        } else if (action === "lift-ban") {
+          await api("POST", "/api/v1/security/lift", { ip: value });
+        }
+        setStatus("Done. Checking again...");
+        runDoctor();
+      } catch (e) {
+        setStatus("Error: " + e.message);
+      }
+    });
+    return btn;
+  }
+  function renderDoctor(res) {
+    const ctx = { account: res.account, address: res.address };
+    const v = res.verdict || {};
+    const lvl = v.level || "info";
+    const text = el("div", "");
+    text.append(el("h3", "", v.headline || ""));
+    if (v.fix) text.append(el("p", "msg", v.fix));
+    $("doctorVerdict").className = "doctor-verdict lvl-" + lvl;
+    $("doctorVerdict").replaceChildren(el("span", "big", LEVEL_ICON[lvl] || "i"), text);
+
+    $("doctorChecks").replaceChildren(...(res.checks || []).map((c) => {
+      const li = document.createElement("li");
+      const body = el("div", "");
+      body.append(el("strong", "", c.title));
+      if (c.detail) body.append(el("div", "msg", c.detail));
+      if (c.level !== "ok") {
+        if (c.fix) body.append(el("div", "doctor-fix", c.fix));
+        const b = doctorAction(c.action, c.action_value, ctx);
+        if (b) body.append(b);
+      }
+      li.append(el("span", "doctor-dot " + c.level, LEVEL_ICON[c.level] || "-"), body);
+      return li;
+    }));
+
+    const dir = res.problem === "send" ? "out" : "in";
+    const msgs = (res.messages || []).filter((m) => m.direction === dir);
+    $("doctorMsgTitle").textContent = res.problem === "send" ? "Mail you sent recently" : "Mail sent to you recently";
+    const box = $("doctorMessages");
+    if (!res.traced) {
+      box.replaceChildren(el("p", "msg", "The mail logs could not be read right now, so only the quick checks ran."));
+    } else if (msgs.length === 0) {
+      box.replaceChildren(el("p", "msg", "No matching mail in this time."));
+    } else {
+      box.replaceChildren(...msgs.map((m) => {
+        const ex = m.explanation || {};
+        const card = el("div", "check-card");
+        const top = el("div", "card-top");
+        const pill = { ok: "pill-pass", fail: "pill-fail" }[ex.level] || "pill-warn";
+        top.append(el("strong", "", ex.headline || m.status), el("span", "pill " + pill, m.status));
+        const who = m.direction === "out" ? "to " + (m.to || []).join(", ") : "from " + m.from;
+        const via = { "mail-app": " \u2022 sent from a mail app", website: " \u2022 sent by a website" }[m.via] || "";
+        card.append(top, el("div", "msg", new Date(m.ts * 1000).toLocaleString() + " \u2022 " + who + via));
+        if (ex.detail) card.append(el("div", "", ex.detail));
+        if (ex.fix && ex.level !== "ok") card.append(el("div", "hint-box", ex.fix));
+        if (ex.level !== "ok") {
+          const b = doctorAction(ex.action, ex.action_value, ctx);
+          if (b) card.append(b);
+        }
+        return card;
+      }));
+    }
+    if (res.truncated) box.append(el("p", "msg", "The log was very large; only its newest part was read."));
+    $("doctorResult").classList.remove("hidden");
+  }
+  async function runDoctor() {
+    const address = $("doctorAddress").value.trim();
+    if (!address) {
+      setStatus("Enter your email address.");
+      return;
+    }
+    const btn = $("doctorRunBtn");
+    btn.disabled = true;
+    btn.textContent = "Checking...";
+    try {
+      const res = await api("POST", "/api/v1/email/doctor", {
+        address,
+        problem: doctorProblem,
+        other: $("doctorOther").value.trim(),
+        hours: Number($("doctorHours").value)
+      });
+      renderDoctor(res);
+      setStatus("");
+    } catch (e) {
+      setStatus("Mail Doctor: " + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Find the problem";
+    }
+  }
+  $("doctorForm").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    runDoctor();
+  });
+
+  // ---------- Blocked and allowed senders ----------
+  function renderSenders(res) {
+    $("senderAccount").value = res.account;
+    [["block", "senderBlockList", "Nothing blocked."], ["allow", "senderAllowList", "Nothing allowed."]].forEach(([list, id, empty]) => {
+      const items = res[list] || [];
+      if (items.length === 0) {
+        $(id).replaceChildren(el("span", "msg", empty));
+        return;
+      }
+      $(id).replaceChildren(...items.map((entry) => {
+        const chip = el("span", "chip", entry + " ");
+        const x = el("button", "chip-x", "\u00d7");
+        x.type = "button";
+        x.title = "Remove";
+        x.addEventListener("click", () => changeSenders(res.account, list, [], [entry]));
+        chip.appendChild(x);
+        return chip;
+      }));
+    });
+  }
+  async function loadSenders() {
+    const account = $("senderAccount").value.trim();
+    if (!account) return;
+    try {
+      renderSenders(await api("GET", "/api/v1/email/senders?account=" + encodeURIComponent(account)));
+    } catch (e) {
+      setStatus("Sender lists: " + e.message);
+    }
+  }
+  async function changeSenders(account, list, add, remove) {
+    try {
+      const res = await api("POST", "/api/v1/email/senders", { account, list, add, remove });
+      renderSenders(res);
+      setStatus(add.length ? `${add.join(", ")} ${list === "block" ? "blocked" : "allowed"} for ${account}.` : "Sender list updated.");
+    } catch (e) {
+      setStatus("Sender lists: " + e.message);
+    }
+  }
+  $("senderLoadBtn").addEventListener("click", loadSenders);
+  $("senderForm").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const entry = $("senderInput").value.trim();
+    const account = $("senderAccount").value.trim();
+    if (!entry || !account) {
+      setStatus("Enter the account and an email address or domain.");
+      return;
+    }
+    const list = (ev.submitter && ev.submitter.dataset.list) || "block";
+    changeSenders(account, list, [entry], []).then(() => { $("senderInput").value = ""; });
+  });
+
+  // ---------- Server-wide blocklists (admin) ----------
+  async function loadSpamFilter() {
+    if (sessionRole !== "admin") return;
+    try {
+      const res = await api("GET", "/api/v1/email/spam-filter");
+      const f = $("spamFilterForm");
+      const st = res.settings || {};
+      f.elements.dqs_key.value = "";
+      f.elements.dqs_key.placeholder = st.spamhaus_dqs_key_set ? "Saved (type a new key to replace it)" : "Not set";
+      f.elements.global_block.value = (st.global_block || []).join("\n");
+      f.elements.global_allow.value = (st.global_allow || []).join("\n");
+      $("extraBlocklists").replaceChildren(...(res.available_blocklists || []).map((b) => {
+        const lab = el("label", "row");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.name = "extra";
+        cb.value = b.name;
+        cb.checked = (st.extra_blocklists || []).includes(b.name);
+        lab.append(cb, document.createTextNode(" " + b.note));
+        return lab;
+      }));
+    } catch (e) {
+      setStatus("Blocklists: " + e.message);
+    }
+  }
+  $("spamFilterForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const f = ev.target;
+    const lines = (v) => v.split("\n").map((x) => x.trim()).filter(Boolean);
+    const body = {
+      extra_blocklists: [...f.querySelectorAll("input[name=extra]:checked")].map((c) => c.value),
+      global_block: lines(f.elements.global_block.value),
+      global_allow: lines(f.elements.global_allow.value)
+    };
+    if (f.elements.dqs_key.value.trim()) body.spamhaus_dqs_key = f.elements.dqs_key.value.trim();
+    try {
+      await api("POST", "/api/v1/email/spam-filter", body);
+      setStatus("Spam blocklists saved.");
+      loadSpamFilter();
+    } catch (e) {
+      setStatus("Blocklists: " + e.message);
+    }
+  });
+
   $("refreshEmailBtn").addEventListener("click", refreshEmailHub);
   $("filterMailBtn").addEventListener("click", refreshEmailHub);
   $("flushQueueBtn").addEventListener("click", () => runEmailAction("flush-queue", 0, $("diagAccount").value));
@@ -600,16 +1162,13 @@
     "/api/v1/email/policy",
     (form) => {
       const fd = Object.fromEntries(new FormData(form));
-      const splitList = (s) => (s || "").split(",").map((v) => v.trim()).filter(Boolean);
       return {
         account: fd.account,
         spam_preset: fd.spam_preset,
         greylist: form.elements.greylist.checked,
         outbound_hourly_limit: Number(fd.outbound_hourly_limit),
         outbound_hold: form.elements.outbound_hold.checked,
-        dkim_selector: fd.dkim_selector || "default",
-        allowlist: splitList(fd.allowlist_csv),
-        blocklist: splitList(fd.blocklist_csv)
+        dkim_selector: fd.dkim_selector || "default"
       };
     },
     "Central email policy saved cleanly.",
