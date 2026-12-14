@@ -11,6 +11,8 @@ mod exec;
 #[cfg(unix)]
 mod fs_ops;
 #[cfg(unix)]
+mod mailhost;
+#[cfg(unix)]
 mod mailtrace;
 #[cfg(unix)]
 mod scanner;
