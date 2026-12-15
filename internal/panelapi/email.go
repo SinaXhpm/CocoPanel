@@ -792,14 +792,14 @@ func (s *Server) handleEmailSpamCheck(w http.ResponseWriter, r *http.Request, se
 
 func (s *Server) handleEmailPolicy(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
 	var body struct {
-		Account             string   `json:"account"`
-		SpamPreset          string   `json:"spam_preset"`
-		Greylist            bool     `json:"greylist"`
-		QuarantineTenths    uint16   `json:"quarantine_tenths"`
-		RejectTenths        uint16   `json:"reject_tenths"`
-		OutboundHourlyLimit uint32   `json:"outbound_hourly_limit"`
-		OutboundHold        bool     `json:"outbound_hold"`
-		DkimSelector        string   `json:"dkim_selector"`
+		Account             string `json:"account"`
+		SpamPreset          string `json:"spam_preset"`
+		Greylist            bool   `json:"greylist"`
+		QuarantineTenths    uint16 `json:"quarantine_tenths"`
+		RejectTenths        uint16 `json:"reject_tenths"`
+		OutboundHourlyLimit uint32 `json:"outbound_hourly_limit"`
+		OutboundHold        bool   `json:"outbound_hold"`
+		DkimSelector        string `json:"dkim_selector"`
 		// Omitted lists are kept; the sender list endpoint edits them.
 		Allowlist *[]string `json:"allowlist"`
 		Blocklist *[]string `json:"blocklist"`
@@ -948,6 +948,15 @@ func (s *Server) handleEmailMailbox(w http.ResponseWriter, r *http.Request, sess
 		writeJSON(w, http.StatusCreated, map[string]any{"ok": true})
 
 	case "delete":
+		// The mailbox's filter script goes with it.
+		if f, _ := s.cfg.Auth.GetMailFilters(r.Context(), body.Email); f != "" && s.agentReady() == nil {
+			if _, err := s.applyNextGen(r, &acct, func(gen int64) any {
+				return agentclient.ConfigureMailFiltersRequest{Action: "configure-mail-filters", Account: acct.Account, Owner: acct.Owner,
+					Email: strings.ToLower(body.Email), Filters: agentclient.MailFilters{Rules: []agentclient.FilterRule{}}, Generation: gen}
+			}); err == nil {
+				_ = s.cfg.Auth.SaveMailFilters(r.Context(), acct.Account, body.Email, "")
+			}
+		}
 		if s.agentReady() == nil {
 			nextGen := acct.Gen + 1
 			req := agentclient.ManageMailEntryRequest{

@@ -8,6 +8,7 @@ use crate::ftp::FtpAccountSpec;
 use crate::mail::{MailForwarderSpec, MailSecurityPolicy, MailboxSpec};
 use crate::policy::ShellMode;
 use crate::quota::Billing;
+use crate::sieve::MailFilters;
 use crate::spamfilter::SpamFilterSpec;
 use crate::tuning::{HostHardwareProfile, PinnedOverrides};
 use crate::Result;
@@ -260,6 +261,15 @@ pub enum AgentRequest {
         read_only: bool,
         generation: i64,
     },
+    /// Filters and autoreply for one mailbox (a Sieve script).
+    #[serde(rename_all = "PascalCase")]
+    ConfigureMailFilters {
+        account: String,
+        owner: String,
+        email: String,
+        filters: MailFilters,
+        generation: i64,
+    },
     #[serde(rename_all = "PascalCase")]
     ConfigureMailPolicy {
         account: String,
@@ -481,7 +491,8 @@ impl AgentRequest {
             | AgentRequest::ListBackups { account, .. }
             | AgentRequest::DeleteBackup { account, .. }
             | AgentRequest::ImportBackupFile { account, .. }
-            | AgentRequest::TraceMail { account, .. } => account,
+            | AgentRequest::TraceMail { account, .. }
+            | AgentRequest::ConfigureMailFilters { account, .. } => account,
             AgentRequest::ApplyFirewall { .. } => "__host_firewall__",
             AgentRequest::ConfigureWaf { .. } => "__host_waf__",
             AgentRequest::ConfigureSpamFilter { .. } => "__host_spam__",
@@ -530,7 +541,8 @@ impl AgentRequest {
             | AgentRequest::ListBackups { owner, .. }
             | AgentRequest::DeleteBackup { owner, .. }
             | AgentRequest::ImportBackupFile { owner, .. }
-            | AgentRequest::TraceMail { owner, .. } => owner,
+            | AgentRequest::TraceMail { owner, .. }
+            | AgentRequest::ConfigureMailFilters { owner, .. } => owner,
         }
     }
 
@@ -572,7 +584,8 @@ impl AgentRequest {
             | AgentRequest::ListBackups { generation, .. }
             | AgentRequest::DeleteBackup { generation, .. }
             | AgentRequest::ImportBackupFile { generation, .. }
-            | AgentRequest::TraceMail { generation, .. } => *generation,
+            | AgentRequest::TraceMail { generation, .. }
+            | AgentRequest::ConfigureMailFilters { generation, .. } => *generation,
         }
     }
 
@@ -615,6 +628,7 @@ impl AgentRequest {
             AgentRequest::DeleteBackup { .. } => "delete-backup",
             AgentRequest::ImportBackupFile { .. } => "import-backup-file",
             AgentRequest::TraceMail { .. } => "trace-mail",
+            AgentRequest::ConfigureMailFilters { .. } => "configure-mail-filters",
         }
     }
 }
@@ -797,6 +811,10 @@ mod tests {
             (
                 r#"{"Action":"trace-mail","Account":"alice","Owner":"seller1","Address":"info@alice.example","Peer":"@gmail.com","Hours":24,"Generation":16}"#,
                 "trace-mail",
+            ),
+            (
+                r#"{"Action":"configure-mail-filters","Account":"alice","Owner":"seller1","Email":"info@alice.example","Filters":{"Rules":[{"Field":"from","Op":"is","Value":"boss@corp.example","Action":"move","Target":"Work"}],"Autoreply":{"Enabled":true,"Subject":"Away","Message":"Back soon","Days":1,"Start":"","End":""}},"Generation":17}"#,
+                "configure-mail-filters",
             ),
         ] {
             let req = AgentRequest::parse(json.as_bytes()).unwrap();

@@ -96,11 +96,16 @@ print("subscriptions after unpack:", repr(open("/home/bob/mail/example.com/info/
 
 with open("/etc/dovecot/local.conf", "w") as f:
     f.write("""# test only
-protocols = imap lmtp
+protocols = imap lmtp sieve
 listen = 127.0.0.1
 ssl = no
 auth_allow_cleartext = yes
 log_path = /var/log/dovecot-test.log
+service managesieve-login {
+  inet_listener sieve {
+    port = 14190
+  }
+}
 service imap-login {
   inet_listener imap {
     port = 10143
@@ -116,6 +121,23 @@ open("/etc/postfix/main.cf", "w").write("compatibility_level = 3.6\n")
 sh("postfix", "check", ok=False)
 conf = sh("doveconf", "-n", ok=False)
 check("doveconf accepts the AdiosPanel drop-in", conf.returncode == 0, conf.stderr[-400:])
+# Filters and autoreply rendered by adios-agent-core (sieve::render_sieve,
+# `cargo test -- --ignored write_sieve_samples`), placed as the agent does.
+SIEVE = "/tmp/adios-sieve"
+have_sieve = os.path.exists(SIEVE + "/always.sieve")
+if have_sieve:
+    for name in ("sample.sieve", "always.sieve"):
+        r = sh("sievec", f"{SIEVE}/{name}", f"/tmp/{name}.svbin", ok=False)
+        check(f"Pigeonhole compiles the rendered {name}", r.returncode == 0, r.stderr[-400:])
+    d = "/home/bob/.sieve/info@example.com"
+    os.makedirs(d, exist_ok=True)
+    sh("cp", f"{SIEVE}/always.sieve", d + "/adios.sieve")
+    if os.path.lexists("/home/bob/.sieve/info@example.com.sieve"):
+        os.remove("/home/bob/.sieve/info@example.com.sieve")
+    os.symlink("info@example.com/adios.sieve", "/home/bob/.sieve/info@example.com.sieve")
+    sh("chown", "-R", "-h", f"{UID}:{UID}", "/home/bob/.sieve")
+else:
+    print("SKIP mailbox filters -- no rendered scripts in " + SIEVE)
 sh("sievec", "/etc/dovecot/sieve/adios-spam.sieve")
 dove = subprocess.Popen(["dovecot", "-F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
@@ -162,6 +184,52 @@ try:
     check("LMTP: spam filed into Junk", j[0] == b"2", j)
     check("LMTP: other mail in INBOX", i[0] == b"3", i)
     m.logout()
+
+    if have_sieve:
+        # The mailbox's own rules run after the spam rule.
+        def lmtp(frm, subject, body="hello"):
+            msg = f"From: {frm}\r\nTo: info@example.com\r\nSubject: {subject}\r\nMessage-ID: <f{time.time_ns()}@x.example>\r\n\r\n{body}\r\n"
+            with smtplib.LMTP("/run/dovecot/lmtp") as l:
+                l.sendmail(frm, ["info@example.com"], msg)
+        lmtp("boss@corp.example", "filter move")
+        lmtp("a@x.example", "invoice 42 filter copy")
+        lmtp("someone@noise.example", "filter discard")
+        lmtp("list@x.example", "filter read", "click to unsubscribe")
+        m = imaplib.IMAP4("127.0.0.1", 10143)
+        m.login("info@example.com", "secret")
+        def find(box, subject):
+            if m.select(box, readonly=True)[0] != "OK":
+                return []
+            return m.search(None, "SUBJECT", f'"{subject}"')[1][0].split()
+        check("filter: moved to Work", len(find("INBOX.Work", "filter move")) == 1 and not find("INBOX", "filter move"))
+        check("filter: copied to Finance.2026 and kept in INBOX", len(find("INBOX.Finance.2026", "filter copy")) == 1 and len(find("INBOX", "filter copy")) == 1)
+        check("filter: discarded", not find("INBOX", "filter discard"))
+        ids = find("INBOX", "filter read")
+        flags = m.fetch(ids[0], "(FLAGS)")[1][0].decode() if ids else ""
+        check("filter: marked as read", "\\Seen" in flags, flags)
+        m.logout()
+        # The autoreply went out through sendmail (Postfix's maildrop queue).
+        drops = subprocess.run(["sh", "-c", "cat /var/spool/postfix/maildrop/* 2>/dev/null"], capture_output=True).stdout
+        check("autoreply sent", b"Away until Monday" in drops and b"auto-replied" in drops.lower(), drops[:200])
+        # ManageSieve (Roundcube, mail apps) sees the panel's script as active.
+        import base64
+        ms = socket.create_connection(("127.0.0.1", 14190), 5)
+        f = ms.makefile("rb")
+        def until_ok():
+            lines = []
+            while True:
+                line = f.readline().decode(errors="replace").strip()
+                lines.append(line)
+                if line.startswith(("OK", "NO", "BYE")) or not line:
+                    return lines
+        until_ok()
+        ms.sendall(b'AUTHENTICATE "PLAIN" "' + base64.b64encode(b"\0info@example.com\0secret") + b'"\r\n')
+        auth = until_ok()
+        ms.sendall(b"LISTSCRIPTS\r\n")
+        listing = until_ok()
+        ms.sendall(b"LOGOUT\r\n")
+        ms.close()
+        check("ManageSieve lists the panel's script as active", auth[-1].startswith("OK") and any('"adios" ACTIVE' in x for x in listing), (auth, listing))
 finally:
     dove.terminate()
     dove.wait(10)

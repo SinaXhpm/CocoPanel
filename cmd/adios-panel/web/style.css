@@ -162,3 +162,9 @@ button.secondary { background: var(--card); color: var(--fg); border-color: var(
 .doctor-dot.info { color: var(--muted); }
 .doctor-fix { margin-top: 0.3rem; font-size: 0.9rem; }
 .doctor-act { margin-top: 0.45rem; }
+
+/* Filters and autoreply */
+.filter-rule { align-items: center; }
+.filter-rule input { min-width: 9rem; flex: 1; }
+.autoreply { border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem; margin: 0.75rem 0; display: grid; gap: 0.5rem; }
+.autoreply #arDays { width: 5rem; }

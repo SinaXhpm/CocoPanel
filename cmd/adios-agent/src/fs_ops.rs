@@ -325,6 +325,62 @@ pub fn write_authorized_keys_body(paths: &AccountPaths, uid: u32, content: &str)
     write_keys_in_home(&home, uid, content)
 }
 
+/// Writes one mailbox's Sieve script to `/home/<account>/.sieve/<email>/adios.sieve`
+/// and points the active link `.sieve/<email>.sieve` at it, as the account's
+/// user and without following links (see Dovecot's `sieve_script personal`).
+/// `None` removes the script and the link.
+pub fn write_sieve_script(
+    home_dir: &str,
+    uid: u32,
+    email: &str,
+    script: Option<&str>,
+) -> Result<()> {
+    let home = open_account_home(home_dir, uid)?;
+    let sieve = ensure_child_dir(&home, ".sieve", uid, uid, 0o700)?;
+    let link = at(&sieve, &format!("{email}.sieve"))?;
+    let Some(text) = script else {
+        for p in [
+            link,
+            at(
+                &ensure_child_dir(&sieve, email, uid, uid, 0o700)?,
+                "adios.sieve",
+            )?,
+        ] {
+            match fs::remove_file(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        return Ok(());
+    };
+    let dir = ensure_child_dir(&sieve, email, uid, uid, 0o700)?;
+    let tmp = at(&dir, &format!(".adios.sieve.tmp.{}", std::process::id()))?;
+    let _ = fs::remove_file(&tmp);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    std::os::unix::fs::fchown(&f, Some(uid), Some(uid))?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, at(&dir, "adios.sieve")?)?;
+    // The link is replaced, never followed: a new link renamed over it.
+    let tmp_link = at(
+        &sieve,
+        &format!(".{email}.sieve.tmp.{}", std::process::id()),
+    )?;
+    let _ = fs::remove_file(&tmp_link);
+    std::os::unix::fs::symlink(format!("{email}/adios.sieve"), &tmp_link)?;
+    std::os::unix::fs::lchown(&tmp_link, Some(uid), Some(uid))?;
+    fs::rename(&tmp_link, &link)?;
+    sieve.sync_all()?;
+    Ok(())
+}
+
 /// Writes `authorized_keys` through an open handle on `.ssh`: the temporary
 /// file is created with `O_EXCL` and renamed within that directory, so a
 /// symlink the account placed there is replaced, never followed.
@@ -508,6 +564,64 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Runs as root (the agent check on Debian); skipped otherwise.
+    #[test]
+    fn sieve_script_is_written_as_the_account_without_following_links() {
+        if !nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        let root = scratch("sieve");
+        let base = root.join("home");
+        fs::create_dir(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+        let home = base.join("alice");
+        fs::create_dir(&home).unwrap();
+        std::os::unix::fs::chown(&home, Some(4242), Some(4242)).unwrap();
+        let home_dir = home.to_str().unwrap();
+        let (email, sieve) = ("info@example.com", home.join(".sieve"));
+        let (script, link) = (
+            sieve.join(email).join("adios.sieve"),
+            sieve.join("info@example.com.sieve"),
+        );
+
+        write_sieve_script(home_dir, 4242, email, Some("keep;\n")).unwrap();
+        assert_eq!(fs::read_to_string(&script).unwrap(), "keep;\n");
+        let m = fs::metadata(&script).unwrap();
+        assert_eq!((m.uid(), m.mode() & 0o777), (4242, 0o600));
+        assert_eq!(
+            fs::read_link(&link).unwrap().to_str(),
+            Some("info@example.com/adios.sieve")
+        );
+        assert_eq!(fs::symlink_metadata(&link).unwrap().uid(), 4242);
+
+        // A link the account points at a root file is replaced, not followed.
+        let outside = root.join("outside.txt");
+        fs::write(&outside, "root data").unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&outside, &link).unwrap();
+        write_sieve_script(home_dir, 4242, email, Some("discard;\n")).unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "root data");
+        assert_eq!(
+            fs::read_link(&link).unwrap().to_str(),
+            Some("info@example.com/adios.sieve")
+        );
+
+        // A script folder swapped for a link to another folder is refused.
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::remove_dir_all(sieve.join(email)).unwrap();
+        symlink(&elsewhere, sieve.join(email)).unwrap();
+        assert!(write_sieve_script(home_dir, 4242, email, Some("keep;\n")).is_err());
+        assert!(!elsewhere.join("adios.sieve").exists());
+        fs::remove_file(sieve.join(email)).unwrap();
+
+        // No filters: script and link go away.
+        write_sieve_script(home_dir, 4242, email, Some("keep;\n")).unwrap();
+        write_sieve_script(home_dir, 4242, email, None).unwrap();
+        assert!(!script.exists() && fs::symlink_metadata(&link).is_err());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

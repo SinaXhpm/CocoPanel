@@ -1025,6 +1025,92 @@
     runDoctor();
   });
 
+  // ---------- Filters and autoreply ----------
+  const FILTER_FIELDS = [["from", "From"], ["to", "To or Cc"], ["subject", "Subject"], ["body", "Message text"]];
+  const FILTER_OPS = [["contains", "contains"], ["is", "is exactly"]];
+  const FILTER_ACTIONS = [
+    ["move", "move to folder"], ["copy", "copy to folder"], ["forward", "forward to"],
+    ["forward-copy", "forward a copy to"], ["discard", "delete"], ["mark-read", "mark as read"]
+  ];
+  const needsTarget = (a) => ["move", "copy", "forward", "forward-copy"].includes(a);
+  function selectOf(options, value) {
+    const sel = document.createElement("select");
+    options.forEach(([v, label]) => {
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = label;
+      sel.appendChild(o);
+    });
+    if (value) sel.value = value;
+    return sel;
+  }
+  function filterRow(rule) {
+    const r = rule || { Field: "from", Op: "contains", Value: "", Action: "move", Target: "" };
+    const row = el("div", "row filter-rule");
+    const field = selectOf(FILTER_FIELDS, r.Field);
+    const op = selectOf(FILTER_OPS, r.Op);
+    const value = document.createElement("input");
+    value.placeholder = "value, e.g. boss@company.com";
+    value.value = r.Value || "";
+    const action = selectOf(FILTER_ACTIONS, r.Action);
+    const target = document.createElement("input");
+    target.value = r.Target || "";
+    const del = el("button", "secondary", "\u00d7");
+    del.type = "button";
+    del.title = "Remove this rule";
+    del.addEventListener("click", () => row.remove());
+    const sync = () => {
+      target.classList.toggle("hidden", !needsTarget(action.value));
+      target.placeholder = action.value.startsWith("forward") ? "address" : "folder, e.g. Work";
+    };
+    action.addEventListener("change", sync);
+    sync();
+    row.append(el("span", "", "If"), field, op, value, el("span", "", "then"), action, target, del);
+    row.read = () => ({ Field: field.value, Op: op.value, Value: value.value.trim(), Action: action.value, Target: needsTarget(action.value) ? target.value.trim() : "" });
+    return row;
+  }
+  async function loadFilters() {
+    const email = $("filterMailbox").value.trim();
+    if (!email) return;
+    try {
+      const res = await api("GET", "/api/v1/email/filters?email=" + encodeURIComponent(email));
+      const f = res.filters || {};
+      $("filterRules").replaceChildren(...(f.Rules || []).map(filterRow));
+      const a = f.Autoreply || {};
+      $("arEnabled").checked = !!a.Enabled;
+      $("arSubject").value = a.Subject || "";
+      $("arMessage").value = a.Message || "";
+      $("arStart").value = a.Start || "";
+      $("arEnd").value = a.End || "";
+      $("arDays").value = a.Days || 1;
+      $("filterEditor").classList.remove("hidden");
+    } catch (e) {
+      setStatus("Filters: " + e.message);
+    }
+  }
+  $("filterLoadBtn").addEventListener("click", loadFilters);
+  $("filterAddBtn").addEventListener("click", () => $("filterRules").appendChild(filterRow()));
+  $("filterSaveBtn").addEventListener("click", async () => {
+    const rules = [...document.querySelectorAll("#filterRules .filter-rule")].map((r) => r.read()).filter((r) => r.Value);
+    const filters = { Rules: rules };
+    if ($("arEnabled").checked || $("arSubject").value.trim()) {
+      filters.Autoreply = {
+        Enabled: $("arEnabled").checked,
+        Subject: $("arSubject").value.trim(),
+        Message: $("arMessage").value,
+        Days: Number($("arDays").value) || 1,
+        Start: $("arStart").value,
+        End: $("arEnd").value
+      };
+    }
+    try {
+      await api("POST", "/api/v1/email/filters", { email: $("filterMailbox").value.trim(), filters });
+      setStatus("Filters saved for " + $("filterMailbox").value.trim() + ".");
+    } catch (e) {
+      setStatus(e.message);
+    }
+  });
+
   // ---------- Blocked and allowed senders ----------
   function renderSenders(res) {
     $("senderAccount").value = res.account;

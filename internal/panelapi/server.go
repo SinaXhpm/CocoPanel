@@ -106,6 +106,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/email/spam-check", s.withSession(true, s.handleEmailSpamCheck))
 	s.mux.HandleFunc("POST /api/v1/email/policy", s.withSession(true, s.handleEmailPolicy))
 	s.mux.HandleFunc("POST /api/v1/email/doctor", s.withSession(true, s.handleMailDoctor))
+	s.mux.HandleFunc("GET /api/v1/email/filters", s.withSession(false, s.handleGetFilters))
+	s.mux.HandleFunc("POST /api/v1/email/filters", s.withSession(true, s.handleSetFilters))
 	s.mux.HandleFunc("GET /api/v1/email/senders", s.withSession(false, s.handleGetSenders))
 	s.mux.HandleFunc("POST /api/v1/email/senders", s.withSession(true, s.handleSetSenders))
 	s.mux.HandleFunc("GET /api/v1/email/spam-filter", s.withSession(false, s.handleGetSpamFilter))

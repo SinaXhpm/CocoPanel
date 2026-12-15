@@ -28,6 +28,7 @@ use crate::render::{
     render_php_fpm_pool_for_count, render_php_fpm_service, render_sandbox_manifest,
     render_systemd_slice, render_user_slice_dropin, AccountPaths, CronUnitPaths, PhpPoolPaths,
 };
+use crate::sieve::render_sieve;
 use crate::snapshot::{plan_snapshot_paths, SnapshotScope};
 use crate::spamfilter::{render_spam_filter, RenderedSpamFilter};
 use crate::ssh::render_authorized_keys;
@@ -383,6 +384,11 @@ pub enum MutationKind {
     },
     ImportBackupFile {
         file_name: String,
+    },
+    /// `script` is None when the mailbox has no filters left.
+    ConfigureMailFilters {
+        email: String,
+        script: Option<String>,
     },
 }
 
@@ -2068,6 +2074,47 @@ pub fn plan_mutation(
             next_record.generation = generation;
             Ok(PlannedMutation {
                 kind: MutationKind::EnforceDbQuota { sql_ops },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+        AgentRequest::ConfigureMailFilters {
+            account,
+            owner,
+            email,
+            filters,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let email = email.trim().to_ascii_lowercase();
+            if !existing
+                .mailbox_addresses
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&email))
+            {
+                return Err("no such mailbox in this account".into());
+            }
+            let script = if filters.is_empty() {
+                None
+            } else {
+                Some(render_sieve(filters, &email)?)
+            };
+            let fp = build_fingerprint(&[owner, op_name, &email, script.as_deref().unwrap_or("")]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureMailFilters { email, script },
                 op_name,
                 fingerprint: fp,
                 is_idempotent_noop: completed,

@@ -112,6 +112,15 @@ Recent mail comes from the agent's read-only `trace-mail` action. Without the ag
 
 A sender is an address, `@domain` or `domain`; a domain also covers its subdomains. `POST /api/v1/email/policy` keeps the lists when they are left out.
 
+## Mail filters and autoreply
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/email/filters?email=` | mailbox's account in scope | The mailbox's rules and autoreply |
+| `POST /api/v1/email/filters` | mailbox's account in scope | `{email, filters: {Rules: [...], Autoreply?}}` replaces them; empty rules and no autoreply removes the script |
+
+A rule is `{Field: from, to, subject or body, Op: contains or is, Value, Action: move, copy, forward, forward-copy, discard or mark-read, Target}`; `Target` is a folder or an address. At most 50 rules. The autoreply is `{Enabled, Subject, Message, Days, Start?, End?}` with dates as `YYYY-MM-DD`. Deleting a mailbox removes its filters.
+
 ## Migrating accounts
 
 `adios-panel migrate` moves accounts from a live cPanel or DirectAdmin server over SSH, or imports backup files already on this server. Run it as the panel user. It is a dry run unless `-execute` is given; `-help` lists the flags. See the [migration guide](../../MIGRATION.md#moving-accounts-from-a-live-server).

@@ -51,7 +51,7 @@ for svc in nginx apache2 httpd lsws postfix exim4 dovecot pdns mariadb postgresq
   fi
 done
 
-for port in 80 443 2083 2087 2222 25 465 587 993 53 3306 5432; do
+for port in 80 443 2083 2087 2222 25 465 587 993 4190 53 3306 5432; do
   if ss -H -ltn "sport = :${port}" 2>/dev/null | grep -q .; then
     echo "ERROR: Required port ${port}/tcp is already in use." >&2
     exit 1
@@ -148,7 +148,7 @@ Pin: origin rspamd.com
 Pin-Priority: 990
 PIN
   apt-get -o Acquire::Retries=2 update
-  apt-get install -y --no-install-recommends rspamd redis-server dovecot-lmtpd dovecot-sieve
+  apt-get install -y --no-install-recommends rspamd redis-server dovecot-lmtpd dovecot-sieve dovecot-managesieved
 fi
 
 echo "==> Creating isolated panel & billing accounts..."

@@ -181,6 +181,10 @@ func Open(dir string) (*Store, error) {
 	  dkim_selector TEXT NOT NULL, allowlist_json TEXT NOT NULL, blocklist_json TEXT NOT NULL,
 	  updated_at INTEGER NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS mail_filters (
+	  email TEXT PRIMARY KEY, account TEXT NOT NULL, filters_json TEXT NOT NULL,
+	  updated_at INTEGER NOT NULL
+	);
 	CREATE TABLE IF NOT EXISTS mail_events (
 	  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
 	  account TEXT NOT NULL, owner TEXT NOT NULL, domain TEXT NOT NULL,

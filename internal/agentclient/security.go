@@ -148,3 +148,41 @@ type TraceMailRequest struct {
 	Hours      uint32 `json:"Hours"`
 	Generation int64  `json:"Generation"`
 }
+
+// FilterRule mirrors adios_agent_core::sieve::FilterRule. Field: from, to,
+// subject or body; Op: contains or is; Action: move, copy, forward,
+// forward-copy, discard or mark-read; Target: folder or address.
+type FilterRule struct {
+	Field  string `json:"Field"`
+	Op     string `json:"Op"`
+	Value  string `json:"Value"`
+	Action string `json:"Action"`
+	Target string `json:"Target"`
+}
+
+// Autoreply mirrors adios_agent_core::sieve::Autoreply. Start and End are
+// YYYY-MM-DD or empty.
+type Autoreply struct {
+	Enabled bool   `json:"Enabled"`
+	Subject string `json:"Subject"`
+	Message string `json:"Message"`
+	Days    uint32 `json:"Days"`
+	Start   string `json:"Start"`
+	End     string `json:"End"`
+}
+
+// MailFilters is one mailbox's filters and autoreply.
+type MailFilters struct {
+	Rules     []FilterRule `json:"Rules"`
+	Autoreply *Autoreply   `json:"Autoreply,omitempty"`
+}
+
+// ConfigureMailFiltersRequest writes a mailbox's Sieve script.
+type ConfigureMailFiltersRequest struct {
+	Action     string      `json:"Action"` // configure-mail-filters
+	Account    string      `json:"Account"`
+	Owner      string      `json:"Owner"`
+	Email      string      `json:"Email"`
+	Filters    MailFilters `json:"Filters"`
+	Generation int64       `json:"Generation"`
+}

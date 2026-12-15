@@ -3,7 +3,7 @@ use crate::exec::{probe_nss, run_timeout};
 use crate::fs_ops::{
     ensure_owned_dir, ensure_run_base, load_etc_file, load_root_file, prepare_account_storage,
     read_optional_regular_bounded, remove_account_storage, remove_domain_tls_dir,
-    remove_web_access_state, verify_ext4_prjquota, write_authorized_keys_body,
+    remove_web_access_state, verify_ext4_prjquota, write_authorized_keys_body, write_sieve_script,
     write_web_access_state,
 };
 use crate::scanner::scan_document_root;
@@ -1960,6 +1960,12 @@ fn execute_mutation(
                         stop_db_statements(deadline, DbEngine::MariaDb, &ids, true);
                     }
                 }
+            }
+        }
+
+        MutationKind::ConfigureMailFilters { email, script } => {
+            if policy.manage_mail {
+                write_sieve_script(&paths.home_dir, rec.uid, email, script.as_deref())?;
             }
         }
 
