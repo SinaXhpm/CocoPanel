@@ -150,8 +150,10 @@ pub enum AgentRequest {
         domain: String,
         cert_pem: String,
         key_pem: String,
+        /// Redirect HTTP to HTTPS. Left out, the domain keeps its setting:
+        /// automatic renewals must not change what the owner chose.
         #[serde(default)]
-        force_https: bool,
+        force_https: Option<bool>,
         generation: i64,
     },
     #[serde(rename_all = "PascalCase")]

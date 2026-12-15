@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adios-panel/adiospanel/internal/acmeissue"
 	"github.com/adios-panel/adiospanel/internal/agentclient"
 	"github.com/adios-panel/adiospanel/internal/guardclient"
 	"github.com/adios-panel/adiospanel/internal/panelauth"
@@ -37,11 +38,20 @@ type Config struct {
 	DoctorDNS    DNSResolver
 	BlocklistDNS DNSResolver
 	LocalIPs     func() []netip.Addr
+	// ACMEChallengeDir receives HTTP-01 answers; the front web server serves
+	// it as /.well-known/acme-challenge/ for every domain. Empty turns
+	// automatic certificates off.
+	ACMEChallengeDir string
+	// ACMEHTTPClient talks to the CAs; nil uses the default client.
+	ACMEHTTPClient *http.Client
+	// ACMECatalog replaces the list of CAs (tests); nil uses acmeissue.Catalog.
+	ACMECatalog []acmeissue.CA
 }
 
 type Server struct {
-	cfg Config
-	mux *http.ServeMux
+	cfg   Config
+	mux   *http.ServeMux
+	certs certJobs
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -106,6 +116,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/email/spam-check", s.withSession(true, s.handleEmailSpamCheck))
 	s.mux.HandleFunc("POST /api/v1/email/policy", s.withSession(true, s.handleEmailPolicy))
 	s.mux.HandleFunc("POST /api/v1/email/doctor", s.withSession(true, s.handleMailDoctor))
+	s.mux.HandleFunc("GET /api/v1/ssl", s.withSession(false, s.handleListCerts))
+	s.mux.HandleFunc("POST /api/v1/ssl/issue", s.withSession(true, s.handleIssueCert))
+	s.mux.HandleFunc("GET /api/v1/ssl/settings", s.withSession(false, s.handleGetACMESettings))
+	s.mux.HandleFunc("POST /api/v1/ssl/settings", s.withSession(true, s.handleSetACMESettings))
 	s.mux.HandleFunc("GET /api/v1/email/filters", s.withSession(false, s.handleGetFilters))
 	s.mux.HandleFunc("POST /api/v1/email/filters", s.withSession(true, s.handleSetFilters))
 	s.mux.HandleFunc("GET /api/v1/email/senders", s.withSession(false, s.handleGetSenders))

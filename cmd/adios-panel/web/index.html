@@ -94,6 +94,23 @@
           <input name="php_version" value="8.4" placeholder="PHP version">
           <button type="submit">Add Domain</button>
         </form>
+        <div class="card grid" id="sslCard">
+          <h3>Free SSL certificates</h3>
+          <p class="msg">A new domain gets a free certificate by itself once its DNS points to this server. It covers the domain and its www and mail names that point here, and renews before it expires.</p>
+          <div class="row">
+            <input id="sslAccount" placeholder="Account">
+            <button type="button" id="sslLoadBtn" class="secondary">Show certificates</button>
+          </div>
+          <div id="sslList" class="card-stack"></div>
+        </div>
+        <form id="acmeSettingsForm" class="card grid admin-only hidden">
+          <h3>Automatic SSL settings</h3>
+          <p class="msg">Certificate authorities (CAs) are tried from the top. If one fails or reaches its limit, the next one is used. Let's Encrypt needs nothing more. The others need an EAB key from their website; the steps are shown with each. Using a CA means you accept its terms.</p>
+          <p class="msg hidden" id="acmeUnavailable">Automatic certificates are not set up on this server: the panel was started without <code>-acme-webroot</code>. The installer sets it.</p>
+          <label class="row"><input type="checkbox" name="enabled"> Get and renew certificates automatically</label>
+          <div id="acmeCAs" class="card-stack"></div>
+          <button type="submit">Save SSL settings</button>
+        </form>
         <form id="tlsDomainForm" class="grid">
           <h3>Install SSL / TLS Certificate &amp; HTTPS Redirect</h3>
           <input name="account" placeholder="Account" required>

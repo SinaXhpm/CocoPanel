@@ -88,7 +88,9 @@
     document.querySelectorAll(".panel").forEach((p) => {
       p.classList.toggle("hidden", p.id !== "tab-" + name);
     });
-    if (name === "email") {
+    if (name === "domains") {
+      loadAcmeSettings();
+    } else if (name === "email") {
       refreshEmailHub();
     } else if (name === "monitoring") {
       refreshMonitoring();
@@ -1108,6 +1110,150 @@
       setStatus("Filters saved for " + $("filterMailbox").value.trim() + ".");
     } catch (e) {
       setStatus(e.message);
+    }
+  });
+
+  // ---------- Free SSL certificates ----------
+  const CA_NAMES = { letsencrypt: "Let's Encrypt", google: "Google Trust Services", zerossl: "ZeroSSL", sslcom: "SSL.com", actalis: "Actalis" };
+  const day = (unix) => (unix ? new Date(unix * 1000).toISOString().slice(0, 10) : "");
+  let sslPoll = null;
+
+  function sslRow(account, c, auto) {
+    const row = el("div", "card ssl-row");
+    const head = el("div", "row");
+    const left = c.not_after ? Math.floor((c.not_after * 1000 - Date.now()) / 86400000) : null;
+    let kind = "info";
+    let text = "No certificate";
+    if (c.state === "ok") {
+      kind = left !== null && left < 14 ? "warn" : "ok";
+      text = left !== null ? `Valid until ${day(c.not_after)} (${left} days left)` : "Installed";
+    } else if (c.state === "issuing") {
+      kind = "wait";
+      text = "Getting a certificate\u2026";
+    } else if (c.state === "failed") {
+      kind = "fail";
+      text = c.not_after ? `Renewal failed; the current one is valid until ${day(c.not_after)}` : "No certificate yet";
+    }
+    head.append(el("strong", "", c.domain), el("span", "badge ssl-state " + kind, text));
+    row.append(head);
+    if (c.source === "custom") {
+      row.append(el("p", "msg", "Uploaded certificate. It is not renewed automatically."));
+    } else if (c.ca && c.state !== "issuing") {
+      row.append(el("p", "msg", `From ${CA_NAMES[c.ca] || c.ca} for ${c.names.join(", ")}. Renews around ${day(c.renew_at)}.`));
+    }
+    if (c.state === "failed" && c.last_error) {
+      const why = /[.!?]$/.test(c.last_error) ? c.last_error : c.last_error + ".";
+      row.append(el("p", "msg", `Why: ${why}${c.renew_at ? ` It is tried again around ${day(c.renew_at)}.` : ""}`));
+    }
+    if (auto && c.state !== "issuing") {
+      const b = el("button", "secondary", c.state === "ok" && c.source === "acme" ? "Renew now" : "Get free certificate");
+      b.type = "button";
+      b.addEventListener("click", () => issueCert(account, c.domain));
+      row.append(b);
+    }
+    return row;
+  }
+
+  async function loadCerts() {
+    const account = $("sslAccount").value.trim();
+    clearTimeout(sslPoll);
+    if (!account) return;
+    try {
+      const res = await api("GET", "/api/v1/ssl?account=" + encodeURIComponent(account));
+      const rows = res.certificates.map((c) => sslRow(account, c, res.auto));
+      if (!res.auto) rows.unshift(el("p", "msg", "Automatic certificates are turned off on this server. You can still upload a certificate below."));
+      $("sslList").replaceChildren(...rows);
+      if (res.certificates.some((c) => c.state === "issuing")) sslPoll = setTimeout(loadCerts, 4000);
+    } catch (e) {
+      setStatus("SSL: " + e.message);
+    }
+  }
+
+  async function issueCert(account, domain) {
+    try {
+      await api("POST", "/api/v1/ssl/issue", { account, domain });
+      setStatus(`Getting a certificate for ${domain}. This takes up to a minute.`);
+    } catch (e) {
+      setStatus("SSL: " + e.message);
+    }
+    loadCerts();
+  }
+
+  $("sslLoadBtn").addEventListener("click", loadCerts);
+  $("sslAccount").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") loadCerts();
+  });
+
+  function caRow(ca, used) {
+    const row = el("div", "card ca-row");
+    row.dataset.ca = ca.id;
+    const head = el("div", "row");
+    const use = document.createElement("input");
+    use.type = "checkbox";
+    use.className = "ca-use";
+    use.checked = used;
+    const up = el("button", "secondary ca-move", "\u2191");
+    const down = el("button", "secondary ca-move", "\u2193");
+    up.type = down.type = "button";
+    up.title = "Try earlier";
+    down.title = "Try later";
+    up.addEventListener("click", () => row.previousElementSibling && row.parentNode.insertBefore(row, row.previousElementSibling));
+    down.addEventListener("click", () => row.nextElementSibling && row.parentNode.insertBefore(row.nextElementSibling, row));
+    const lab = el("label", "row");
+    lab.append(use, document.createTextNode(" " + ca.name));
+    head.append(lab, up, down);
+    if (ca.www_only) head.append(el("span", "badge", "domain + www only"));
+    row.append(head);
+    if (ca.needs_eab) {
+      row.append(el("p", "msg", ca.steps));
+      const kid = document.createElement("input");
+      kid.className = "ca-kid";
+      kid.autocomplete = "off";
+      kid.placeholder = ca.eab_set ? "EAB KID: saved (type to replace)" : "EAB KID";
+      const mac = document.createElement("input");
+      mac.className = "ca-mac";
+      mac.type = "password";
+      mac.autocomplete = "off";
+      mac.placeholder = ca.eab_set ? "EAB HMAC key: saved" : "EAB HMAC key";
+      row.append(kid, mac);
+    }
+    return row;
+  }
+
+  async function loadAcmeSettings() {
+    if (sessionRole !== "admin") return;
+    try {
+      const res = await api("GET", "/api/v1/ssl/settings");
+      const f = $("acmeSettingsForm");
+      f.elements.enabled.checked = res.enabled;
+      $("acmeUnavailable").classList.toggle("hidden", res.available);
+      const byId = Object.fromEntries(res.cas.map((c) => [c.id, c]));
+      const ordered = [...res.order.filter((id) => byId[id]), ...res.cas.map((c) => c.id).filter((id) => !res.order.includes(id))];
+      $("acmeCAs").replaceChildren(...ordered.map((id) => caRow(byId[id], res.order.includes(id))));
+    } catch (e) {
+      setStatus("SSL settings: " + e.message);
+    }
+  }
+
+  $("acmeSettingsForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const rows = [...$("acmeCAs").querySelectorAll(".ca-row")];
+    const body = {
+      enabled: ev.target.elements.enabled.checked,
+      order: rows.filter((r) => r.querySelector(".ca-use").checked).map((r) => r.dataset.ca),
+      eab: {}
+    };
+    rows.forEach((r) => {
+      const kid = r.querySelector(".ca-kid");
+      const mac = r.querySelector(".ca-mac");
+      if (kid && mac && kid.value.trim() && mac.value.trim()) body.eab[r.dataset.ca] = { kid: kid.value.trim(), hmac_key: mac.value.trim() };
+    });
+    try {
+      await api("POST", "/api/v1/ssl/settings", body);
+      setStatus("SSL settings saved.");
+      loadAcmeSettings();
+    } catch (e) {
+      setStatus("SSL settings: " + e.message);
     }
   });
 

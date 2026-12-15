@@ -920,7 +920,7 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 				if keyTxt, okKey := findMetaFile(inputs.Files, "backup/"+dom+"/domain.key"); okKey {
 					tlsReqs = append(tlsReqs, agentclient.InstallTLSRequest{
 						Action: "install-tls-certificate", Account: account, Owner: owner,
-						Domain: dom, CertPEM: certTxt, KeyPEM: keyTxt, ForceHTTPS: forceHTTPS,
+						Domain: dom, CertPEM: certTxt, KeyPEM: keyTxt, ForceHTTPS: new(forceHTTPS),
 					})
 				}
 			}

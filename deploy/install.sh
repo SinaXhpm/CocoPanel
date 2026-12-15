@@ -179,6 +179,8 @@ install -d -m 0755 /etc/adios /etc/adios/tls /etc/adios/nginx-accounts /etc/adio
 install -d -m 0700 -o root -g root /var/lib/adios-agent /var/lib/adios-quota-agent
 install -d -m 0700 -o adios-panel -g adios-panel /var/lib/adios-panel /var/lib/adios-account-id
 install -d -m 0711 -o adios-panel -g adios-panel /var/lib/adios-web-access
+# ACME HTTP-01 answers: written by the panel, read by the front web server.
+install -d -m 0755 -o adios-panel -g adios-panel /var/lib/adios-acme /var/lib/adios-acme/.well-known /var/lib/adios-acme/.well-known/acme-challenge
 install -d -m 0700 -o adios-billing -g adios-billing /var/lib/adios-billing
 # Account backups (root-only) and the panel's incoming folder for migrations.
 # Both must be on the same filesystem: the agent moves files, never copies.

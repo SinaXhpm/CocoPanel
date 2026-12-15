@@ -183,7 +183,7 @@ impl MigratedAccountPlan {
                 domain: cert.domain.clone(),
                 cert_pem: cert.cert_pem.clone(),
                 key_pem: cert.key_pem.clone(),
-                force_https,
+                force_https: Some(force_https),
                 generation: gen,
             });
             gen += 1;

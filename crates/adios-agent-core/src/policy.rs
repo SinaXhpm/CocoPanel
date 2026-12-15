@@ -270,6 +270,9 @@ fn default_customer_nginx_group() -> String {
 fn default_tls_dir() -> String {
     "/etc/adios/tls".to_string()
 }
+fn default_acme_webroot() -> String {
+    "/var/lib/adios-acme".to_string()
+}
 fn default_firewall_path() -> String {
     "/etc/nftables.d/adios.nft".to_string()
 }
@@ -378,6 +381,11 @@ pub struct AgentPolicy {
     pub web_access_dir: String,
     #[serde(default = "default_tls_dir")]
     pub tls_dir: String,
+    /// Web root for ACME HTTP-01 challenges, written by the panel. The front
+    /// web server answers `/.well-known/acme-challenge/` from here first and
+    /// falls back to the site, so accounts can still run their own client.
+    #[serde(default = "default_acme_webroot")]
+    pub acme_webroot: String,
     #[serde(default = "default_firewall_path")]
     pub firewall_path: String,
     #[serde(default = "default_sshd_dropin_dir")]
@@ -512,6 +520,7 @@ impl AgentPolicy {
             &policy.php_fpm_dir,
             &policy.web_access_dir,
             &policy.tls_dir,
+            &policy.acme_webroot,
             &policy.sshd_dropin_dir,
             &policy.postfix_virtual_dir,
             &policy.rspamd_local_dir,

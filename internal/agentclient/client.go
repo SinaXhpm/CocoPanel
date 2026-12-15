@@ -151,14 +151,15 @@ type RemoveDomainRequest struct {
 }
 
 type InstallTLSRequest struct {
-	Action     string `json:"Action"`
-	Account    string `json:"Account"`
-	Owner      string `json:"Owner"`
-	Domain     string `json:"Domain"`
-	CertPEM    string `json:"CertPem"`
-	KeyPEM     string `json:"KeyPem"`
-	ForceHTTPS bool   `json:"ForceHttps,omitempty"`
-	Generation int64  `json:"Generation"`
+	Action  string `json:"Action"`
+	Account string `json:"Account"`
+	Owner   string `json:"Owner"`
+	Domain  string `json:"Domain"`
+	CertPEM string `json:"CertPem"`
+	KeyPEM  string `json:"KeyPem"`
+	// ForceHTTPS left nil keeps the domain's current redirect setting.
+	ForceHTTPS *bool `json:"ForceHttps,omitempty"`
+	Generation int64 `json:"Generation"`
 }
 
 type ProvisionDatabaseRequest struct {

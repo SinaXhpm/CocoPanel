@@ -54,6 +54,7 @@ pub struct AccountPaths {
     pub user_slice_dropin_path: String,
     pub container_units: Vec<(String, String)>,
     pub tls_dir: String,
+    pub acme_webroot: String,
     pub customer_http_port: u16,
     pub customer_https_port: u16,
     /// Snuffleupagus rules for this account.
@@ -150,6 +151,7 @@ impl AccountPaths {
             ),
             container_units,
             tls_dir: policy.tls_dir.clone(),
+            acme_webroot: policy.acme_webroot.clone(),
             customer_http_port: policy.customer_http_port,
             customer_nginx_group: policy.customer_nginx_group.clone(),
             customer_https_port: policy.customer_https_port,
@@ -564,6 +566,23 @@ fn render_proxy_directives(web_sock: &str) -> String {
     )
 }
 
+/// ACME HTTP-01 challenges: the panel's challenge files first, then the site
+/// itself, so an account can still run its own ACME client. Served on plain
+/// HTTP for every domain, also redirect domains and those forcing HTTPS.
+fn render_acme_location(paths: &AccountPaths) -> String {
+    format!(
+        "    location ^~ /.well-known/acme-challenge/ {{\n\
+        root {root};\n\
+        default_type text/plain;\n\
+        disable_symlinks on;\n\
+        try_files $uri @adios_site;\n\
+    }}\n\
+    location @adios_site {{\n{directives}    }}\n",
+        root = paths.acme_webroot,
+        directives = render_proxy_directives(&paths.web_socket),
+    )
+}
+
 fn render_proxy_location(paths: &AccountPaths) -> String {
     let directives = render_proxy_directives(&paths.web_socket);
     // Login URLs go through the brute-force gate first, when it is enabled.
@@ -605,22 +624,19 @@ pub fn render_customer_vhost(
 limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
     );
     let proxy = render_proxy_location(paths);
+    let acme = render_acme_location(paths);
 
     for dom in rec.all_domains() {
         let http_body = if dom.kind == DomainKind::Redirect {
             let target = dom.redirect_target.as_deref().unwrap_or("");
-            format!("    return {} {target};\n", dom.redirect_status)
-        } else if dom.has_tls && dom.force_https {
             format!(
-                "    location /.well-known/acme-challenge/ {{\n\
-        proxy_set_header Host $host;\n\
-        proxy_pass http://unix:{web_sock};\n\
-    }}\n\
-    location / {{ return 301 https://$host$request_uri; }}\n",
-                web_sock = paths.web_socket,
+                "{acme}    location / {{ return {} {target}; }}\n",
+                dom.redirect_status
             )
+        } else if dom.has_tls && dom.force_https {
+            format!("{acme}    location / {{ return 301 https://$host$request_uri; }}\n")
         } else {
-            proxy.clone()
+            format!("{acme}{proxy}")
         };
 
         out.push_str(&format!(
@@ -810,6 +826,22 @@ mod tests {
         assert!(vhost.contains("listen 443 ssl;"));
         assert!(vhost.contains("return 301 https://$host$request_uri;"));
         assert!(vhost.contains("return 301 https://alice.example.test/;"));
+        // Every plain-HTTP server answers ACME challenges, redirects included,
+        // from the panel's web root first and then from the site.
+        let http_blocks = vhost.matches("listen 80;").count();
+        assert_eq!(http_blocks, 2);
+        assert_eq!(
+            vhost
+                .matches("location ^~ /.well-known/acme-challenge/ {\nroot /var/lib/adios-acme;\n")
+                .count(),
+            http_blocks
+        );
+        assert_eq!(
+            vhost.matches("try_files $uri @adios_site;").count(),
+            http_blocks
+        );
+        assert!(vhost.contains("disable_symlinks on;"));
+        assert!(vhost.contains("location / { return 301 https://alice.example.test/; }"));
         assert!(vhost.contains("if (!-x /var/lib/adios-web-access/100000) { return 403; }"));
         // The shared front server caps this account's connections.
         assert!(vhost.contains("limit_conn_zone $adios_fe_alice zone=adios_fe_alice:32k;"));

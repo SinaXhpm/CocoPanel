@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -95,7 +96,7 @@ func run(args []string, out io.Writer) error {
 	stateDir := f.String("state", "/var/lib/adios-panel", "private panel state directory")
 
 	var username, role, owner, allowCIDR, dest string
-	var listen, cert, key, agentSocket, identityDir, guardSocket, publicIPs string
+	var listen, cert, key, agentSocket, identityDir, guardSocket, publicIPs, acmeWebroot string
 	var socketMode bool
 	var account, recipient string
 	var product, archivePath string
@@ -125,6 +126,7 @@ func run(args []string, out io.Writer) error {
 		f.StringVar(&identityDir, "identity-dir", "/var/lib/adios-account-id", "adios-account-id state directory")
 		f.StringVar(&guardSocket, "guard-socket", "/run/adios-guard/control.sock", "adios-guard control socket (empty to turn off)")
 		f.StringVar(&publicIPs, "public-ip", "", "this server's public IP addresses, comma-separated (needed behind NAT)")
+		f.StringVar(&acmeWebroot, "acme-webroot", "", "web root the front web server serves ACME challenges from (empty turns automatic certificates off)")
 	default:
 		return errors.New("unknown subcommand")
 	}
@@ -228,18 +230,30 @@ func run(args []string, out io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("-public-ip: %w", err)
 		}
+		challengeDir := ""
+		if acmeWebroot != "" {
+			challengeDir = filepath.Join(acmeWebroot, ".well-known", "acme-challenge")
+			if err := os.MkdirAll(challengeDir, 0o755); err != nil {
+				return fmt.Errorf("-acme-webroot: %w", err)
+			}
+		}
 		apiSrv, err := panelapi.NewServer(panelapi.Config{
 			Auth:        store,
 			AgentSocket: agentSocket,
 			IdentityDir: identityDir,
 			StaticFS:    staticFS,
 			// systemd sends stderr to the journal, where adios-guard reads it.
-			AuthEvents:  os.Stderr,
-			GuardSocket: guardSocket,
-			LocalIPs:    panelapi.LocalIPsWith(extraIPs),
+			AuthEvents:       os.Stderr,
+			GuardSocket:      guardSocket,
+			LocalIPs:         panelapi.LocalIPsWith(extraIPs),
+			ACMEChallengeDir: challengeDir,
+			ACMEHTTPClient:   &http.Client{Timeout: 60 * time.Second},
 		})
 		if err != nil {
 			return err
+		}
+		if challengeDir != "" {
+			go apiSrv.RunCertRenewals(ctx)
 		}
 		srv := http.Server{
 			Addr:              listen,

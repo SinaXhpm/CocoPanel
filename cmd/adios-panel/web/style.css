@@ -163,6 +163,16 @@ button.secondary { background: var(--card); color: var(--fg); border-color: var(
 .doctor-fix { margin-top: 0.3rem; font-size: 0.9rem; }
 .doctor-act { margin-top: 0.45rem; }
 
+/* Free SSL certificates */
+.ssl-row { padding: 0.75rem; }
+.ssl-state.ok { color: var(--good); background: var(--good-bg); }
+.ssl-state.warn, .ssl-state.wait { color: var(--warn); background: var(--warn-bg); }
+.ssl-state.fail { color: var(--bad); background: var(--bad-bg); }
+.ssl-state.info { color: var(--muted); }
+.ca-row { padding: 0.75rem; display: grid; gap: 0.4rem; }
+.ca-row .row { align-items: center; }
+.ca-row .ca-move { padding: 0.1rem 0.5rem; }
+
 /* Filters and autoreply */
 .filter-rule { align-items: center; }
 .filter-rule input { min-width: 9rem; flex: 1; }

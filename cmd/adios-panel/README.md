@@ -16,8 +16,11 @@ ADIOS_PANEL_PASSWORD='StrongAdminPassword!1' ./adios-panel bootstrap \
   -state /var/lib/adios-panel -username admin -role admin -owner root
 ./adios-panel serve -state /var/lib/adios-panel \
   -listen 127.0.0.1:2087 -cert /etc/adios/panel-chain.pem -key /etc/adios/panel-key.pem \
-  -agent-socket /run/adios-agent.sock -identity-dir /var/lib/adios-account-id
+  -agent-socket /run/adios-agent.sock -identity-dir /var/lib/adios-account-id \
+  -acme-webroot /var/lib/adios-acme
 ```
+
+`-acme-webroot` turns automatic certificates on. The panel writes HTTP-01 answers to `<webroot>/.well-known/acme-challenge/`; the front nginx serves that folder for every domain (agent policy `acme_webroot`, the same path).
 
 ## Export account metadata
 
@@ -120,6 +123,17 @@ A sender is an address, `@domain` or `domain`; a domain also covers its subdomai
 | `POST /api/v1/email/filters` | mailbox's account in scope | `{email, filters: {Rules: [...], Autoreply?}}` replaces them; empty rules and no autoreply removes the script |
 
 A rule is `{Field: from, to, subject or body, Op: contains or is, Value, Action: move, copy, forward, forward-copy, discard or mark-read, Target}`; `Target` is a folder or an address. At most 50 rules. The autoreply is `{Enabled, Subject, Message, Days, Start?, End?}` with dates as `YYYY-MM-DD`. Deleting a mailbox removes its filters.
+
+## Certificates
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/ssl?account=` | account in scope | Each domain's certificate: `state` (`none`, `issuing`, `ok`, `failed`), CA, names, expiry, next renewal, last error |
+| `POST /api/v1/ssl/issue` | account in scope | `{account, domain}` gets a certificate in the background (202); at most 10 requests an hour per user, not again within a day of a successful one |
+| `GET /api/v1/ssl/settings` | admin | `{enabled, order, cas: [{id, name, needs_eab, www_only, steps, eab_set}], available}` |
+| `POST /api/v1/ssl/settings` | admin | `{enabled, order: [ca ids], eab: {ca: {kid, hmac_key}}, clear_eab: [ca ids]}`; EAB keys are never returned |
+
+Adding a domain or an account starts a request by itself. Every 6 hours the panel renews what is due, warns in the audit log 14 days before a certificate expires, and forgets domains that are gone. Uploaded certificates (`POST /api/v1/domains` with `action: "tls"`) are not renewed. Pebble tests: set `ADIOS_PEBBLE_BIN` and `ADIOS_PEBBLE_SRC` (see `internal/acmeissue/acmetest`) and run `go test -p 1 ./internal/acmeissue/... ./internal/panelapi`.
 
 ## Migrating accounts
 

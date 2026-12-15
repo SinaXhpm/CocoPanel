@@ -185,6 +185,14 @@ func Open(dir string) (*Store, error) {
 	  email TEXT PRIMARY KEY, account TEXT NOT NULL, filters_json TEXT NOT NULL,
 	  updated_at INTEGER NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS tls_certs (
+	  domain TEXT PRIMARY KEY, account TEXT NOT NULL, source TEXT NOT NULL,
+	  ca TEXT NOT NULL DEFAULT '', names_json TEXT NOT NULL DEFAULT '[]',
+	  not_before INTEGER NOT NULL DEFAULT 0, not_after INTEGER NOT NULL DEFAULT 0,
+	  renew_at INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL,
+	  last_error TEXT NOT NULL DEFAULT '', warned INTEGER NOT NULL DEFAULT 0,
+	  cert_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL
+	);
 	CREATE TABLE IF NOT EXISTS mail_events (
 	  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
 	  account TEXT NOT NULL, owner TEXT NOT NULL, domain TEXT NOT NULL,

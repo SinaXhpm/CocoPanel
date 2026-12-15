@@ -202,6 +202,9 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, ses
 		Gen:       1,
 	})
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "create-account", body.Account, ip, "ok")
+	if s.acmeOn(r.Context()) {
+		_ = s.requestIssue(r.Context(), sess, ip, body.Account, body.Domain)
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "account": resp.Account})
 }
 
@@ -352,7 +355,7 @@ func (s *Server) handleDomainAction(w http.ResponseWriter, r *http.Request, sess
 			Domain:     body.Domain,
 			CertPEM:    body.CertPEM,
 			KeyPEM:     body.KeyPEM,
-			ForceHTTPS: body.ForceHTTPS,
+			ForceHTTPS: new(body.ForceHTTPS),
 			Generation: nextGen,
 		}
 	default:
@@ -384,6 +387,16 @@ func (s *Server) handleDomainAction(w http.ResponseWriter, r *http.Request, sess
 	}
 	_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), acct)
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "domain-"+body.Action, body.Domain, ip, "ok")
+	switch body.Action {
+	case "add":
+		if s.acmeOn(r.Context()) {
+			_ = s.requestIssue(r.Context(), sess, ip, acct.Account, body.Domain)
+		}
+	case "remove":
+		_ = s.cfg.Auth.DeleteTLSCert(r.Context(), body.Domain)
+	case "tls":
+		s.recordCustomCert(r.Context(), acct.Account, strings.ToLower(body.Domain), body.CertPEM)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": nextGen})
 }
 
@@ -439,25 +452,25 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, sess pan
 		return
 	}
 	var body struct {
-		Kind       string                                `json:"kind"` // db-provision, db-lock, ftp, mail, cron, ssh, firewall, containers
-		Account    string                                `json:"account"`
-		Engine     string                                `json:"engine"`
-		DbName     string                                `json:"db_name"`
-		DbUser     string                                `json:"db_user"`
-		Host       string                                `json:"host"`
-		Secret     string                                `json:"secret"`
-		DbHash     string                                `json:"db_hash"`
-		ReadOnly   bool                                  `json:"read_only"`
-		FTP        []agentclient.FTPAccountSpec          `json:"ftp"`
-		Mailboxes  []agentclient.MailboxSpec             `json:"mailboxes"`
-		Forwarders []agentclient.MailForwarderSpec       `json:"forwarders"`
-		Jobs       []agentclient.CronJobSpec             `json:"jobs"`
-		Containers []agentclient.ContainerWorkloadSpec   `json:"containers"`
-		Shell      string                                `json:"shell"`
-		SSHKeys    []string                              `json:"ssh_keys"`
-		KeysOnly   bool                                  `json:"keys_only"`
-		Firewall   *agentclient.FirewallSpec             `json:"firewall"`
-		Generation int64                                 `json:"generation"`
+		Kind       string                              `json:"kind"` // db-provision, db-lock, ftp, mail, cron, ssh, firewall, containers
+		Account    string                              `json:"account"`
+		Engine     string                              `json:"engine"`
+		DbName     string                              `json:"db_name"`
+		DbUser     string                              `json:"db_user"`
+		Host       string                              `json:"host"`
+		Secret     string                              `json:"secret"`
+		DbHash     string                              `json:"db_hash"`
+		ReadOnly   bool                                `json:"read_only"`
+		FTP        []agentclient.FTPAccountSpec        `json:"ftp"`
+		Mailboxes  []agentclient.MailboxSpec           `json:"mailboxes"`
+		Forwarders []agentclient.MailForwarderSpec     `json:"forwarders"`
+		Jobs       []agentclient.CronJobSpec           `json:"jobs"`
+		Containers []agentclient.ContainerWorkloadSpec `json:"containers"`
+		Shell      string                              `json:"shell"`
+		SSHKeys    []string                            `json:"ssh_keys"`
+		KeysOnly   bool                                `json:"keys_only"`
+		Firewall   *agentclient.FirewallSpec           `json:"firewall"`
+		Generation int64                               `json:"generation"`
 	}
 	if err := decodeJSON(r, 256<<10, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid service configuration payload")
@@ -643,14 +656,14 @@ func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	var body struct {
-		RunID         string              `json:"run_id"`
-		SourceProduct string              `json:"source_product"`
-		SnapshotID    string              `json:"snapshot_id"`
-		Account       string              `json:"account"`
-		Owner         string              `json:"owner"`
-		PrimaryDomain string              `json:"primary_domain"`
-		Plan          string              `json:"plan"`
-		Operations    []json.RawMessage   `json:"operations"`
+		RunID         string            `json:"run_id"`
+		SourceProduct string            `json:"source_product"`
+		SnapshotID    string            `json:"snapshot_id"`
+		Account       string            `json:"account"`
+		Owner         string            `json:"owner"`
+		PrimaryDomain string            `json:"primary_domain"`
+		Plan          string            `json:"plan"`
+		Operations    []json.RawMessage `json:"operations"`
 	}
 	if err := decodeJSON(r, 2<<20, &body); err != nil || body.RunID == "" || body.Account == "" || len(body.Operations) == 0 {
 		writeErr(w, http.StatusBadRequest, "invalid migration execution payload")

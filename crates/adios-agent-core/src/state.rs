@@ -1357,20 +1357,25 @@ pub fn plan_mutation(
             validate_pem_cert_chain(cert_pem)?;
             validate_pem_private_key(key_pem)?;
             // Never record cert or private key contents in journal fingerprint.
-            let fp = build_fingerprint(&[owner, &normalized, if *force_https { "1" } else { "0" }]);
+            let force = match force_https {
+                Some(true) => "1",
+                Some(false) => "0",
+                None => "keep",
+            };
+            let fp = build_fingerprint(&[owner, &normalized, force]);
             let completed = check_generation(store, account, generation, op_name, &fp)?;
 
             let mut next_record = existing.clone();
             if next_record.domain == normalized {
                 next_record.has_tls = true;
-                next_record.force_https = *force_https;
+                next_record.force_https = force_https.unwrap_or(next_record.force_https);
             } else if let Some(entry) = next_record
                 .extra_domains
                 .iter_mut()
                 .find(|d| d.domain == normalized)
             {
                 entry.has_tls = true;
-                entry.force_https = *force_https;
+                entry.force_https = force_https.unwrap_or(entry.force_https);
             } else {
                 return Err("domain does not belong to account".into());
             }
@@ -2639,6 +2644,24 @@ mod tests {
         let vhost = &tls_plan.configs.as_ref().unwrap().customer_vhost;
         assert!(vhost.contains("listen 443 ssl;"));
         apply_to_snapshot(&mut store, &tls_plan);
+
+        // A renewal that leaves out ForceHttps keeps the owner's redirect.
+        let renew = AgentRequest::parse(
+            br#"{
+                "Action": "install-tls-certificate",
+                "Account": "alice",
+                "Owner": "seller",
+                "Domain": "shop.example.test",
+                "CertPem": "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n",
+                "KeyPem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49\n-----END PRIVATE KEY-----\n",
+                "Generation": 4
+            }"#,
+        )
+        .unwrap();
+        let renew_plan = plan_mutation(&policy, &store, &renew).unwrap();
+        let vhost = &renew_plan.configs.as_ref().unwrap().customer_vhost;
+        assert!(vhost.contains("location / { return 301 https://$host$request_uri; }"));
+        assert_ne!(renew_plan.fingerprint, tls_plan.fingerprint);
 
         // Subdomain takeover of alice's addon domain by bob must fail.
         let takeover = AgentRequest::parse(
