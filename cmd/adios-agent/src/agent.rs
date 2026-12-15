@@ -8,13 +8,15 @@ use crate::fs_ops::{
 };
 use crate::scanner::scan_document_root;
 use crate::store::{
-    backup_agent_db_to, load_firewall_ruleset, load_snapshot, open_state, record_applied,
-    record_failed, record_planned,
+    backup_agent_db_to, load_firewall_ruleset, load_snapshot, load_traffic_ledger, open_state,
+    record_applied, record_failed, record_planned, save_traffic_ledger,
 };
 use crate::tx::ConfigTransaction;
 use adios_agent_core::account_backup::RestoreMode;
 use adios_agent_core::db::{
-    parse_db_sizes_tsv, render_db_usage_query_sql, render_drop_sql, sum_account_db_bytes, DbEngine,
+    overdue_statements, parse_db_sizes_tsv, parse_running_statements, render_db_usage_query_sql,
+    render_drop_sql, render_running_statements_sql, render_sessions_sql,
+    render_stop_statements_sql, sum_account_db_bytes, DbEngine,
 };
 use adios_agent_core::mail::{
     diagnose_mail_deliverability, parse_postqueue_json_lines, render_combined_postfix_maps,
@@ -34,9 +36,9 @@ use adios_agent_core::state::{
     RenderedConfigs, RenderedContainerUnit, StoreSnapshot,
 };
 use adios_agent_core::usage::{
-    build_account_usage, parse_cgroup_cpu_stat, parse_cgroup_io_stat, parse_cgroup_memory_events,
-    parse_cgroup_u64, parse_repquota_csv, sum_nginx_access_log_bytes, AccountUsageInput,
-    AccountUsageReport, CgroupSliceUsage,
+    accumulate_traffic, build_account_usage, parse_cgroup_cpu_stat, parse_cgroup_io_stat,
+    parse_cgroup_memory_events, parse_cgroup_u64, parse_repquota_csv, slice_cgroup_relpath,
+    utc_year_month, AccountUsageInput, AccountUsageReport, CgroupSliceUsage, TrafficLedger,
 };
 use adios_agent_core::Result;
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
@@ -46,9 +48,10 @@ use std::collections::BTreeMap;
 use std::fs::DirBuilder;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::AsFd;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -201,6 +204,105 @@ fn run_db_sql(deadline: Instant, engine: DbEngine, sql: &str) -> Result<()> {
                 Some(sql.as_bytes()),
             )?;
         }
+    }
+    Ok(())
+}
+
+/// Runs a read-only query and returns its tab-separated rows.
+fn query_db_rows(deadline: Instant, engine: DbEngine, sql: &str) -> Result<String> {
+    match engine {
+        DbEngine::MariaDb => {
+            run_timeout(deadline, "/usr/bin/mariadb", &["-N", "-B", "-e", sql], None)
+        }
+        DbEngine::PostgreSql => run_timeout(
+            deadline,
+            "/usr/sbin/runuser",
+            &[
+                "-u",
+                "postgres",
+                "--",
+                "/usr/bin/psql",
+                "-A",
+                "-t",
+                "-F",
+                "\t",
+                "-c",
+                sql,
+            ],
+            None,
+        ),
+    }
+}
+
+/// Stops statements (or whole sessions) by ID. One may have ended in the
+/// meantime, so errors on single statements do not stop the rest.
+fn stop_db_statements(deadline: Instant, engine: DbEngine, ids: &[u64], whole_session: bool) {
+    if ids.is_empty() {
+        return;
+    }
+    let sql = render_stop_statements_sql(engine, ids, whole_session);
+    let res = match engine {
+        DbEngine::MariaDb => run_timeout(
+            deadline,
+            "/usr/bin/mariadb",
+            &["--force"],
+            Some(sql.as_bytes()),
+        ),
+        DbEngine::PostgreSql => run_timeout(
+            deadline,
+            "/usr/sbin/runuser",
+            &["-u", "postgres", "--", "/usr/bin/psql", "-q"],
+            Some(sql.as_bytes()),
+        ),
+    };
+    if let Err(e) = res {
+        eprintln!("stopping {} statements: {e}", engine.as_str());
+    }
+}
+
+/// Plan statement time limits of every active database user, per engine.
+fn statement_limits(
+    policy: &AgentPolicy,
+    snapshot: &StoreSnapshot,
+    engine: DbEngine,
+) -> BTreeMap<String, u32> {
+    let mut limits = BTreeMap::new();
+    for rec in snapshot.accounts.values() {
+        if rec.status == AccountStatus::Terminated {
+            continue;
+        }
+        let Some(plan) = policy.plans.get(&rec.plan) else {
+            continue;
+        };
+        for b in rec.databases.iter().filter(|b| b.engine == engine) {
+            limits.insert(b.db_user.clone(), plan.max_db_statement_secs);
+        }
+    }
+    limits
+}
+
+/// Enforces each plan's statement time limit from outside the session.
+/// MariaDB `MAX_STATEMENT_TIME` and PostgreSQL `statement_timeout` are only
+/// session defaults that the account can raise with `SET`.
+fn run_db_watchdog(policy: &AgentPolicy, snapshot: &StoreSnapshot) -> Result<()> {
+    if !policy.manage_databases {
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for engine in [DbEngine::MariaDb, DbEngine::PostgreSql] {
+        let limits = statement_limits(policy, snapshot, engine);
+        if limits.is_empty() {
+            continue;
+        }
+        let rows = match query_db_rows(deadline, engine, render_running_statements_sql(engine)) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("listing {} statements: {e}", engine.as_str());
+                continue;
+            }
+        };
+        let overdue = overdue_statements(&parse_running_statements(rows.as_bytes()), &limits);
+        stop_db_statements(deadline, engine, &overdue, false);
     }
     Ok(())
 }
@@ -503,6 +605,11 @@ fn apply_configs_tx(
                     &["reload-or-restart", &cfg.paths.web_service_name],
                     None,
                 )?;
+                // Enabled, so the site starts again after a reboot without a
+                // manual reconcile. Suspension disables them again.
+                let mut enable: Vec<&str> = vec!["enable", &cfg.paths.web_service_name];
+                enable.extend(cfg.php_pools.iter().map(|p| p.paths.service_name.as_str()));
+                run_timeout(deadline, "/usr/bin/systemctl", &enable, None)?;
                 run_timeout(
                     deadline,
                     "/usr/bin/systemctl",
@@ -537,6 +644,53 @@ fn apply_configs_tx(
     Ok(())
 }
 
+/// Stops, disables and removes PHP-FPM pools of PHP versions no domain of the
+/// account uses any more. Pools are enabled to start at boot, so a leftover
+/// pool would otherwise keep running after every reboot.
+fn remove_stale_php_pools(
+    deadline: Instant,
+    policy: &AgentPolicy,
+    snapshot: &StoreSnapshot,
+    rec: &AccountRecord,
+) -> Result<()> {
+    let Some(old) = snapshot.accounts.get(&rec.account) else {
+        return Ok(());
+    };
+    let current = AccountPaths::for_account(policy, rec);
+    let stale: Vec<_> = AccountPaths::for_account(policy, old)
+        .php_pools
+        .into_iter()
+        .filter(|p| {
+            !current
+                .php_pools
+                .iter()
+                .any(|c| c.service_name == p.service_name)
+        })
+        .collect();
+    if stale.is_empty() {
+        return Ok(());
+    }
+    let mut tx = ConfigTransaction::default();
+    for pool in &stale {
+        if policy.manage_services {
+            let _ = run_timeout(
+                deadline,
+                "/usr/bin/systemctl",
+                &["disable", "--now", &pool.service_name],
+                None,
+            );
+        }
+        tx.remove_if_exists(&pool.service_path)?;
+        tx.remove_if_exists(&pool.conf_path)?;
+    }
+    if policy.manage_services {
+        run_timeout(deadline, "/usr/bin/systemctl", &["daemon-reload"], None)?;
+    }
+    Ok(())
+}
+
+/// Stops every unit of the account and disables it, so nothing (cron jobs and
+/// containers included) starts again at the next boot while it is suspended.
 fn stop_account_services(
     deadline: Instant,
     policy: &AgentPolicy,
@@ -545,28 +699,16 @@ fn stop_account_services(
     if !policy.manage_services {
         return Ok(());
     }
-    for (svc_name, _) in &paths.container_units {
-        let _ = run_timeout(deadline, "/usr/bin/systemctl", &["stop", svc_name], None);
-    }
-    for cron in &paths.cron_units {
+    let mut units: Vec<&str> = Vec::new();
+    units.extend(paths.container_units.iter().map(|(svc, _)| svc.as_str()));
+    units.extend(paths.cron_units.iter().map(|c| c.timer_name.as_str()));
+    units.push(&paths.web_service_name);
+    units.extend(paths.php_pools.iter().map(|p| p.service_name.as_str()));
+    for unit in units {
         let _ = run_timeout(
             deadline,
             "/usr/bin/systemctl",
-            &["stop", &cron.timer_name],
-            None,
-        );
-    }
-    let _ = run_timeout(
-        deadline,
-        "/usr/bin/systemctl",
-        &["stop", &paths.web_service_name],
-        None,
-    );
-    for pool in &paths.php_pools {
-        let _ = run_timeout(
-            deadline,
-            "/usr/bin/systemctl",
-            &["stop", &pool.service_name],
+            &["disable", "--now", unit],
             None,
         );
     }
@@ -577,6 +719,33 @@ fn stop_account_services(
         None,
     );
     Ok(())
+}
+
+/// Ends everything still running as the account outside its slice: SSH and
+/// SFTP sessions, FTP sessions and anything they left behind. Run after the
+/// login is locked, so nothing new can start.
+fn end_account_sessions(deadline: Instant, rec: &AccountRecord) {
+    let _ = run_timeout(
+        deadline,
+        "/usr/bin/loginctl",
+        &["terminate-user", &rec.account],
+        None,
+    );
+    let uid = rec.uid.to_string();
+    // Processes may fork while being killed; a few passes catch the children.
+    for _ in 0..3 {
+        if run_timeout(
+            deadline,
+            "/usr/bin/pkill",
+            &["--signal", "KILL", "--euid", &uid],
+            None,
+        )
+        .is_err()
+        {
+            break; // pkill exits 1 when nothing matched
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 fn ensure_os_identity(deadline: Instant, rec: &AccountRecord, paths: &AccountPaths) -> Result<()> {
@@ -738,15 +907,26 @@ fn cleanup_terminated_account(
     }
 
     remove_web_access_state(&policy.web_access_dir, rec.project)?;
-    let _ = set_project_quota(deadline, &dev, rec.project, 0, 0);
 
     if probe_nss(deadline, "passwd", &rec.account)? {
+        // Lock the login first, then end open SSH/SFTP/FTP sessions: userdel
+        // refuses an account that still has processes.
+        let _ = run_timeout(
+            deadline,
+            "/usr/sbin/usermod",
+            &["--lock", "--expiredate", "1", &rec.account],
+            None,
+        );
+        end_account_sessions(deadline, rec);
         run_timeout(deadline, "/usr/sbin/userdel", &[&rec.account], None)?;
     }
     if probe_nss(deadline, "group", &rec.account)? {
         run_timeout(deadline, "/usr/sbin/groupdel", &[&rec.account], None)?;
     }
     remove_account_storage(&policy.home_base, &rec.account, rec.uid)?;
+    // Only now lift the project quota: while files or processes remain, the
+    // account must not be able to write without a limit.
+    let _ = set_project_quota(deadline, &dev, rec.project, 0, 0);
     Ok(())
 }
 
@@ -1476,6 +1656,9 @@ fn execute_mutation(
                 None,
             )?;
             stop_account_services(deadline, policy, &paths)?;
+            // Open SSH, SFTP and FTP sessions run outside the account slice
+            // and would otherwise keep working while suspended.
+            end_account_sessions(deadline, rec);
         }
 
         MutationKind::Resume => {
@@ -1512,9 +1695,20 @@ fn execute_mutation(
                 .as_ref()
                 .ok_or("missing rendered configs for resume")?;
             apply_configs_tx(deadline, policy, rec, configs, true, None, &[])?;
+            // Suspension disabled the containers; bring them back.
+            if policy.manage_containers && policy.manage_services {
+                for (svc_name, _) in &paths.container_units {
+                    run_timeout(
+                        deadline,
+                        "/usr/bin/systemctl",
+                        &["enable", "--now", svc_name],
+                        None,
+                    )?;
+                }
+            }
         }
 
-        MutationKind::ChangePlan => {
+        MutationKind::ChangePlan { db_limits } => {
             let dev = verify_ext4_prjquota(deadline, &policy.volume_uuid, &policy.home_base)?;
             set_project_quota(
                 deadline,
@@ -1536,6 +1730,11 @@ fn execute_mutation(
                 None,
                 &[],
             )?;
+            if policy.manage_databases {
+                for (engine, sql) in db_limits {
+                    run_db_sql(deadline, *engine, sql)?;
+                }
+            }
         }
 
         MutationKind::SetPassword => {
@@ -1560,6 +1759,7 @@ fn execute_mutation(
                 None,
                 &[],
             )?;
+            remove_stale_php_pools(deadline, policy, snapshot, rec)?;
         }
 
         MutationKind::RemoveDomain { removed_domain } => {
@@ -1576,6 +1776,7 @@ fn execute_mutation(
                 None,
                 &[],
             )?;
+            remove_stale_php_pools(deadline, policy, snapshot, rec)?;
             remove_domain_tls_dir(&policy.tls_dir, removed_domain)?;
         }
 
@@ -1735,6 +1936,30 @@ fn execute_mutation(
                 for (engine, sql) in sql_ops {
                     run_db_sql(deadline, *engine, sql)?;
                 }
+                // Open MariaDB connections keep the privileges they had until
+                // they reconnect, so end them. (The PostgreSQL lock SQL ends
+                // its own sessions.)
+                if rec.db_read_only {
+                    let users: Vec<&str> = rec
+                        .databases
+                        .iter()
+                        .filter(|b| b.engine == DbEngine::MariaDb)
+                        .map(|b| b.db_user.as_str())
+                        .collect();
+                    if !users.is_empty() {
+                        let rows = query_db_rows(
+                            deadline,
+                            DbEngine::MariaDb,
+                            render_sessions_sql(DbEngine::MariaDb),
+                        )?;
+                        let ids: Vec<u64> = parse_running_statements(rows.as_bytes())
+                            .into_iter()
+                            .filter(|s| users.contains(&s.user.as_str()))
+                            .map(|s| s.id)
+                            .collect();
+                        stop_db_statements(deadline, DbEngine::MariaDb, &ids, true);
+                    }
+                }
             }
         }
 
@@ -1832,15 +2057,23 @@ fn execute_mutation(
             sysctl_conf,
             host_slice_dropin,
             parent_slice_dropin,
+            tenant_slice_dropin,
+            system_slice_dropin,
+            io_scheduler_rule,
         } => {
             apply_host_tuning_tx(
                 deadline,
                 policy,
-                mariadb_cnf.as_deref(),
-                postgres_cnf.as_deref(),
-                sysctl_conf.as_deref(),
-                host_slice_dropin,
-                parent_slice_dropin,
+                &HostTuningFiles {
+                    mariadb_cnf: mariadb_cnf.as_deref(),
+                    postgres_cnf: postgres_cnf.as_deref(),
+                    sysctl_conf: sysctl_conf.as_deref(),
+                    host_slice_dropin,
+                    parent_slice_dropin,
+                    tenant_slice_dropin,
+                    system_slice_dropin,
+                    io_scheduler_rule: io_scheduler_rule.as_deref(),
+                },
             )?;
         }
 
@@ -2088,34 +2321,53 @@ fn apply_containers_tx(
     Ok(())
 }
 
+struct HostTuningFiles<'a> {
+    mariadb_cnf: Option<&'a str>,
+    postgres_cnf: Option<&'a str>,
+    sysctl_conf: Option<&'a str>,
+    host_slice_dropin: &'a str,
+    parent_slice_dropin: &'a str,
+    tenant_slice_dropin: &'a str,
+    system_slice_dropin: &'a str,
+    io_scheduler_rule: Option<&'a str>,
+}
+
 fn apply_host_tuning_tx(
     deadline: Instant,
     policy: &AgentPolicy,
-    mariadb_cnf: Option<&str>,
-    postgres_cnf: Option<&str>,
-    sysctl_conf: Option<&str>,
-    host_slice_dropin: &str,
-    parent_slice_dropin: &str,
+    f: &HostTuningFiles,
 ) -> Result<()> {
+    let unit_dir = Path::new(&policy.systemd_unit_dir);
     let mut tx = ConfigTransaction::default();
     let res = (|| -> Result<()> {
         tx.write_atomic(
-            Path::new(&policy.systemd_unit_dir).join("adios.slice.d/50-adios.conf"),
-            parent_slice_dropin.as_bytes(),
+            unit_dir.join("adios.slice.d/50-adios.conf"),
+            f.parent_slice_dropin.as_bytes(),
             0o644,
         )?;
         tx.write_atomic(
             &policy.host_slice_dropin_path,
-            host_slice_dropin.as_bytes(),
+            f.host_slice_dropin.as_bytes(),
             0o644,
         )?;
-        if let Some(m) = mariadb_cnf {
+        // All customer accounts together, and the core services they must not starve.
+        tx.write_atomic(
+            unit_dir.join("adios-acct.slice.d/50-adios.conf"),
+            f.tenant_slice_dropin.as_bytes(),
+            0o644,
+        )?;
+        tx.write_atomic(
+            unit_dir.join("system.slice.d/50-adios.conf"),
+            f.system_slice_dropin.as_bytes(),
+            0o644,
+        )?;
+        if let Some(m) = f.mariadb_cnf {
             tx.write_atomic(&policy.mariadb_tuning_path, m.as_bytes(), 0o644)?;
         }
-        if let Some(p) = postgres_cnf {
+        if let Some(p) = f.postgres_cnf {
             tx.write_atomic(&policy.postgres_tuning_path, p.as_bytes(), 0o644)?;
         }
-        if let Some(s) = sysctl_conf {
+        if let Some(s) = f.sysctl_conf {
             tx.write_atomic(&policy.sysctl_tuning_path, s.as_bytes(), 0o644)?;
             let _ = run_timeout(
                 deadline,
@@ -2123,6 +2375,24 @@ fn apply_host_tuning_tx(
                 &["-p", &policy.sysctl_tuning_path],
                 None,
             );
+        }
+        if let Some(rule) = f.io_scheduler_rule {
+            tx.write_atomic(&policy.io_scheduler_rule_path, rule.as_bytes(), 0o644)?;
+            if policy.manage_services {
+                // Best effort: applies to rotational disks only.
+                let _ = run_timeout(deadline, "/usr/bin/udevadm", &["control", "--reload"], None);
+                let _ = run_timeout(
+                    deadline,
+                    "/usr/bin/udevadm",
+                    &[
+                        "trigger",
+                        "--action=change",
+                        "--subsystem-match=block",
+                        "--attr-match=queue/rotational=1",
+                    ],
+                    None,
+                );
+            }
         }
         if policy.manage_services {
             run_timeout(deadline, "/usr/bin/systemctl", &["daemon-reload"], None)?;
@@ -2170,12 +2440,11 @@ fn measure_dir_bytes_bounded(root: &Path, max_entries: usize) -> u64 {
 }
 
 fn read_cgroup_slice_usage(slice_name: &str) -> Option<CgroupSliceUsage> {
-    let base = [
-        Path::new("/sys/fs/cgroup").join(slice_name),
-        Path::new("/sys/fs/cgroup/adios.slice").join(slice_name),
-    ]
-    .into_iter()
-    .find(|p| p.is_dir())?;
+    // systemd nests `adios-acct-<a>.slice` under `adios.slice/adios-acct.slice/`.
+    let base = Path::new("/sys/fs/cgroup").join(slice_cgroup_relpath(slice_name)?);
+    if !base.is_dir() {
+        return None;
+    }
 
     let read_opt = |name: &str| read_optional_regular_bounded(&base.join(name), 64 << 10).ok();
     let (cpu_usage_usec, cpu_nr_throttled) = read_opt("cpu.stat")
@@ -2257,11 +2526,117 @@ fn collect_db_sizes(deadline: Instant, policy: &AgentPolicy) -> BTreeMap<String,
     totals
 }
 
+/// Feeds complete lines of the traffic log `path`, from `offset`, into the
+/// ledger and returns the offset after the last complete line. Reads at most
+/// `budget` bytes, so one run stays short; the rest is read next time.
+fn read_traffic_log(
+    path: &Path,
+    expect: (u64, u64),
+    offset: u64,
+    budget: &mut u64,
+    ledger: &mut TrafficLedger,
+    run_base: &str,
+) -> Result<u64> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || (meta.dev(), meta.ino()) != expect {
+        return Err("traffic log changed while opening".into());
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut pos = offset;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut pending: Vec<u8> = Vec::new();
+    while *budget > 0 {
+        let want = buf
+            .len()
+            .min(usize::try_from(*budget).unwrap_or(usize::MAX));
+        let n = file.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        *budget = budget.saturating_sub(n as u64);
+        pending.extend_from_slice(&buf[..n]);
+        let used = accumulate_traffic(ledger, &pending, run_base);
+        pos += used as u64;
+        pending.drain(..used);
+        // nginx never writes lines this long; drop junk instead of buffering it.
+        if pending.len() > 64 << 10 {
+            pos += pending.len() as u64;
+            pending.clear();
+        }
+    }
+    Ok(pos)
+}
+
+/// Brings the monthly traffic counters up to date from the front web
+/// server's log. logrotate keeps the previous file as `traffic.log.1`
+/// (`delaycompress`), so lines written just before a rotation are not lost.
+fn update_traffic_ledger(policy: &AgentPolicy, ledger: &mut TrafficLedger) -> Result<()> {
+    let dir = Path::new(&policy.web_log_dir);
+    let current = dir.join("traffic.log");
+    let meta = match fs::symlink_metadata(&current) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Err("traffic log is not a regular file".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut budget: u64 = 512 << 20;
+    let id = (meta.dev(), meta.ino());
+    if id != (ledger.dev, ledger.ino) {
+        if ledger.ino != 0 {
+            let rotated = dir.join("traffic.log.1");
+            if let Ok(old) = fs::symlink_metadata(&rotated) {
+                let old_id = (old.dev(), old.ino());
+                if old.is_file() && old_id == (ledger.dev, ledger.ino) {
+                    let offset = ledger.offset;
+                    let run_base = policy.run_base.clone();
+                    let _ =
+                        read_traffic_log(&rotated, old_id, offset, &mut budget, ledger, &run_base);
+                }
+            }
+        }
+        ledger.dev = id.0;
+        ledger.ino = id.1;
+        ledger.offset = 0;
+    } else if meta.len() < ledger.offset {
+        // Truncated in place: start again from the beginning.
+        ledger.offset = 0;
+    }
+    let offset = ledger.offset;
+    let run_base = policy.run_base.clone();
+    ledger.offset = read_traffic_log(&current, id, offset, &mut budget, ledger, &run_base)?;
+    Ok(())
+}
+
 fn collect_usage(
     policy: &AgentPolicy,
     snapshot: &StoreSnapshot,
+    db: &Connection,
 ) -> Result<Vec<AccountUsageReport>> {
     let deadline = Instant::now() + Duration::from_secs(15);
+    // Traffic: a failure here must not hide disk and cgroup usage, and no
+    // account can influence it (the log is written by the front server).
+    let mut ledger = load_traffic_ledger(db)?;
+    if let Err(e) = update_traffic_ledger(policy, &mut ledger) {
+        eprintln!("traffic log: {e}");
+    }
+    ledger.accounts.retain(|name, _| {
+        snapshot
+            .accounts
+            .get(name)
+            .is_some_and(|r| r.status != AccountStatus::Terminated)
+    });
+    save_traffic_ledger(db, &ledger)?;
+    let now_month = utc_year_month(
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    );
+
     let _dev = verify_ext4_prjquota(deadline, &policy.volume_uuid, &policy.home_base)?;
     let target = run_timeout(
         deadline,
@@ -2304,11 +2679,10 @@ fn collect_usage(
             .get(&rec.plan)
             .ok_or("persisted account plan missing from policy")?;
         let quota = quotas.get(&rec.project).copied().unwrap_or_default();
-        let log_bytes = read_optional_regular_bounded(
-            &Path::new(&paths.logs_dir).join("nginx-access.log"),
-            64 << 20,
-        )?;
-        let bw = sum_nginx_access_log_bytes(&log_bytes);
+        let bw = ledger
+            .accounts
+            .get(&rec.account)
+            .map_or(0, |m| m.bytes_in_month(now_month));
         let db_used_bytes = sum_account_db_bytes(&rec.account, &db_sizes);
         let cgroup = read_cgroup_slice_usage(&paths.slice_name);
         let container_storage_bytes = measure_dir_bytes_bounded(
@@ -2359,9 +2733,11 @@ pub fn run() -> Result<RunOutput> {
             let panel_uid = AgentPolicy::from_json_bytes(&initial_bytes)?.panel_uid;
             Some((panel_uid, receive_request(panel_uid)?))
         }
-        CliMode::Reconcile | CliMode::Usage | CliMode::Snapshot { .. } | CliMode::Job { .. } => {
-            None
-        }
+        CliMode::Reconcile
+        | CliMode::Usage
+        | CliMode::DbWatchdog
+        | CliMode::Snapshot { .. }
+        | CliMode::Job { .. } => None,
         CliMode::Scan { .. } => unreachable!(),
     };
 
@@ -2412,9 +2788,21 @@ pub fn run() -> Result<RunOutput> {
         });
     }
 
+    if matches!(cfg.mode, CliMode::DbWatchdog) {
+        let snapshot = load_snapshot(&db)?;
+        // Database queries do not need the state lock.
+        drop(db);
+        drop(_lock);
+        run_db_watchdog(&policy, &snapshot)?;
+        return Ok(RunOutput {
+            exit_code: 0,
+            json: serde_json::to_string(&AgentResponse::ok(None))?,
+        });
+    }
+
     if matches!(cfg.mode, CliMode::Usage) {
         let snapshot = load_snapshot(&db)?;
-        let reports = collect_usage(&policy, &snapshot)?;
+        let reports = collect_usage(&policy, &snapshot, &db)?;
         return Ok(RunOutput {
             exit_code: 0,
             json: serde_json::to_string_pretty(&reports)?,
@@ -2559,4 +2947,88 @@ pub fn run() -> Result<RunOutput> {
         exit_code: 0,
         json: serde_json::to_string(&AgentResponse::ok(None))?,
     })
+}
+
+#[cfg(test)]
+mod traffic_tests {
+    use super::*;
+
+    fn policy_with_log_dir(dir: &Path) -> AgentPolicy {
+        AgentPolicy::from_json_bytes(
+            serde_json::json!({
+                "PanelUID": 10003,
+                "VolumeUUID": "00000000-0000-4000-8000-000000000001",
+                "WebLogDir": dir.to_str().unwrap(),
+                "UIDRange": {"First": 40000, "Last": 49999},
+                "ProjectRange": {"First": 100000, "Last": 109999},
+                "Plans": {"starter": {
+                    "DiskMiB": 1024, "Inodes": 50000, "MemoryMaxMiB": 512,
+                    "MemoryHighMiB": 384, "CPUQuotaPercent": 100, "PhpBudgetMiB": 256,
+                    "PhpReserveMiB": 64, "PhpWorkerMiB": 64, "PhpConcurrencyCap": 4
+                }}
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    fn line(account: &str, req: u64, sent: u64) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        format!("{now}.000 unix:/run/adios-accounts/{account}/web.sock {req} {sent}\n")
+    }
+
+    #[test]
+    fn traffic_survives_appends_rotation_and_truncation() {
+        let dir = std::env::temp_dir().join(format!("adios-traffic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let policy = policy_with_log_dir(&dir);
+        let log = dir.join("traffic.log");
+        let mut ledger = TrafficLedger::default();
+        let month = |l: &TrafficLedger, a: &str| l.accounts.get(a).map_or(0, |m| m.bytes);
+
+        // No log yet: nothing to count, no error.
+        update_traffic_ledger(&policy, &mut ledger).unwrap();
+        assert!(ledger.accounts.is_empty());
+
+        fs::write(&log, line("alice", 100, 900) + &line("bob", 1, 9)).unwrap();
+        update_traffic_ledger(&policy, &mut ledger).unwrap();
+        assert_eq!((month(&ledger, "alice"), month(&ledger, "bob")), (1000, 10));
+
+        // Only appended lines count on the next run.
+        let split = line("alice", 0, 40);
+        let (head, rest) = split.split_at(5);
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(line("alice", 5, 5).as_bytes()).unwrap();
+        // A partial line waits for its newline.
+        f.write_all(head.as_bytes()).unwrap();
+        drop(f);
+        update_traffic_ledger(&policy, &mut ledger).unwrap();
+        assert_eq!(month(&ledger, "alice"), 1010);
+
+        // Rotation: the tail of the old file (now traffic.log.1) is still counted.
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(rest.as_bytes()).unwrap();
+        drop(f);
+        fs::rename(&log, dir.join("traffic.log.1")).unwrap();
+        fs::write(&log, line("alice", 0, 60)).unwrap();
+        update_traffic_ledger(&policy, &mut ledger).unwrap();
+        assert_eq!(month(&ledger, "alice"), 1110);
+
+        // Truncation in place (same file, now shorter than the read position)
+        // starts over from the beginning.
+        fs::write(&log, line("bob", 0, 5)).unwrap();
+        update_traffic_ledger(&policy, &mut ledger).unwrap();
+        assert_eq!(month(&ledger, "bob"), 15);
+
+        // A symlink in place of the log is refused, not followed.
+        fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", &log).unwrap();
+        assert!(update_traffic_ledger(&policy, &mut ledger).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

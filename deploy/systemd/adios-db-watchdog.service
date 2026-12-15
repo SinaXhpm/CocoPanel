@@ -1,0 +1,14 @@
+[Unit]
+Description=AdiosPanel database statement time limits
+After=mariadb.service postgresql.service
+
+# MariaDB MAX_STATEMENT_TIME and PostgreSQL statement_timeout are session
+# defaults an account can raise with SET. This stops statements that run
+# longer than the account's plan allows.
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/adios-agent -policy /etc/adios/agent.json -state /var/lib/adios-agent -db-watchdog
+StandardOutput=null
+Slice=adios-system.slice
+Nice=5
+UMask=0077

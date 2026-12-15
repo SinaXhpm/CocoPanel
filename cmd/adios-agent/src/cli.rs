@@ -7,6 +7,8 @@ pub enum CliMode {
     Serve,
     Reconcile,
     Usage,
+    /// Stops database statements that ran past their plan's time limit.
+    DbWatchdog,
     Scan {
         root: String,
     },
@@ -94,6 +96,7 @@ where
             }
             "-reconcile" | "--reconcile" => cfg.mode = CliMode::Reconcile,
             "-usage" | "--usage" | "usage" => cfg.mode = CliMode::Usage,
+            "-db-watchdog" | "--db-watchdog" => cfg.mode = CliMode::DbWatchdog,
             "-scan" | "--scan" | "scan" => {
                 let val = iter.next().ok_or("missing scan document root path")?;
                 cfg.mode = CliMode::Scan {
@@ -156,6 +159,8 @@ mod tests {
 
         let usage = parse_args(["-usage"]).unwrap();
         assert_eq!(usage.mode, CliMode::Usage);
+        let watchdog = parse_args(["-db-watchdog"]).unwrap();
+        assert_eq!(watchdog.mode, CliMode::DbWatchdog);
 
         assert!(parse_args(["-unknown"]).is_err());
         assert!(parse_args(["-policy", "relative.json"]).is_err());

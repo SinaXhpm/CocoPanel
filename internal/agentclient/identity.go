@@ -13,7 +13,9 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-var validRegistryName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,31}$`)
+// Same rule as the agent's validate_account_name: no hyphens, because systemd
+// reads a hyphen in a slice name as nesting (foo-bar would sit inside foo).
+var validRegistryName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,31}$`)
 
 // ReserveIdentity opens adios-account-id's private registry (`identities.sqlite3`) and
 // transactionally looks up or reserves an immutable `(UID, Project)` pair for `account`.

@@ -1,0 +1,15 @@
+[Unit]
+Description=AdiosPanel Customer Accounts
+Before=slices.target
+
+# Parent of every adios-acct-<account>.slice (systemd nests slices by the
+# dashes in their names). Host auto-tuning adds adios-acct.slice.d/50-adios.conf
+# with a memory cap for all accounts together, so customer load cannot push
+# the host into a global out-of-memory kill.
+[Slice]
+MemoryAccounting=yes
+CPUAccounting=yes
+IOAccounting=yes
+TasksAccounting=yes
+CPUWeight=100
+IOWeight=100

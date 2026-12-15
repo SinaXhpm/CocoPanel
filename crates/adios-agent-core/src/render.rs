@@ -60,6 +60,8 @@ pub struct AccountPaths {
     pub php_guard_rules_path: String,
     /// Brute-force gate socket, when the guard is enabled in policy.
     pub guard_gate_socket: Option<String>,
+    /// A path on the tenant volume; systemd applies `IO*Max=` to its disk.
+    pub io_limit_path: String,
 }
 
 impl AccountPaths {
@@ -153,6 +155,7 @@ impl AccountPaths {
             customer_https_port: policy.customer_https_port,
             php_guard_rules_path: format!("{}/{a}.rules", policy.php_guard_dir),
             guard_gate_socket: policy.guard_gate_socket.clone(),
+            io_limit_path: policy.home_base.clone(),
             home_dir,
             run_dir,
         }
@@ -173,9 +176,46 @@ impl AccountPaths {
     }
 }
 
-/// Renders systemd slice limits for interactive SSH/SFTP user sessions (`user-<uid>.slice.d/50-adios.conf`)
-/// so interactive logins share the same CPU, memory, and task ceilings as the account plan.
-pub fn render_user_slice_dropin(rec: &AccountRecord, plan: &PlanPolicy) -> String {
+/// Hard disk bandwidth and IOPS caps (cgroup `io.max`) on the tenant volume.
+/// `IOWeight` alone only works with the BFQ scheduler or `io.cost`; these
+/// limits work with every scheduler. systemd resolves the path to its disk.
+fn render_io_limits(plan: &PlanPolicy, io_limit_path: &str) -> String {
+    let mut out = String::new();
+    if plan.io_read_mib_per_sec > 0 {
+        out.push_str(&format!(
+            "IOReadBandwidthMax={io_limit_path} {}M\n",
+            plan.io_read_mib_per_sec
+        ));
+    }
+    if plan.io_write_mib_per_sec > 0 {
+        out.push_str(&format!(
+            "IOWriteBandwidthMax={io_limit_path} {}M\n",
+            plan.io_write_mib_per_sec
+        ));
+    }
+    if plan.io_read_iops > 0 {
+        out.push_str(&format!(
+            "IOReadIOPSMax={io_limit_path} {}\n",
+            plan.io_read_iops
+        ));
+    }
+    if plan.io_write_iops > 0 {
+        out.push_str(&format!(
+            "IOWriteIOPSMax={io_limit_path} {}\n",
+            plan.io_write_iops
+        ));
+    }
+    out
+}
+
+/// Renders systemd slice limits for interactive SSH/SFTP user sessions (`user-<uid>.slice.d/50-adios.conf`).
+/// logind places sessions in `user-<uid>.slice`, outside the account slice, so
+/// they get the same plan limits there as a separate budget.
+pub fn render_user_slice_dropin(
+    paths: &AccountPaths,
+    rec: &AccountRecord,
+    plan: &PlanPolicy,
+) -> String {
     format!(
         "[Unit]\n\
 Description=AdiosPanel session slice limits for {account} (uid={uid})\n\
@@ -190,6 +230,7 @@ CPUQuota={cpu_quota}%\n\
 CPUWeight={cpu_weight}\n\
 IOAccounting=yes\n\
 IOWeight={io_weight}\n\
+{io_limits}\
 TasksAccounting=yes\n\
 TasksMax={tasks_max}\n",
         account = rec.account,
@@ -200,6 +241,7 @@ TasksMax={tasks_max}\n",
         cpu_quota = plan.cpu_quota_percent,
         cpu_weight = plan.cpu_weight,
         io_weight = plan.io_weight,
+        io_limits = render_io_limits(plan, &paths.io_limit_path),
         tasks_max = plan.tasks_max,
     )
 }
@@ -217,7 +259,11 @@ CPUWeight={weight}\n",
     )
 }
 
-pub fn render_systemd_slice(rec: &AccountRecord, plan: &PlanPolicy) -> String {
+pub fn render_systemd_slice(
+    paths: &AccountPaths,
+    rec: &AccountRecord,
+    plan: &PlanPolicy,
+) -> String {
     format!(
         "[Unit]\n\
 Description=AdiosPanel tenant slice for {account}\n\
@@ -233,6 +279,7 @@ CPUQuota={cpu_quota}%\n\
 CPUWeight={cpu_weight}\n\
 IOAccounting=yes\n\
 IOWeight={io_weight}\n\
+{io_limits}\
 TasksAccounting=yes\n\
 TasksMax={tasks_max}\n",
         account = rec.account,
@@ -242,6 +289,7 @@ TasksMax={tasks_max}\n",
         cpu_quota = plan.cpu_quota_percent,
         cpu_weight = plan.cpu_weight,
         io_weight = plan.io_weight,
+        io_limits = render_io_limits(plan, &paths.io_limit_path),
         tasks_max = plan.tasks_max,
     )
 }
@@ -277,14 +325,29 @@ listen.group = {account}\n\
 listen.mode = 0600\n\
 pm = ondemand\n\
 pm.max_children = {max_children}\n\
-pm.process_idle_timeout = 10s\n",
+pm.process_idle_timeout = 10s\n\
+; Uploads, temp files and sessions stay in the home, inside the disk quota.\n\
+; The system session folder is read-only in the sandbox.\n\
+php_admin_value[upload_tmp_dir] = {tmp_dir}\n\
+php_admin_value[sys_temp_dir] = {tmp_dir}\n\
+php_value[session.save_path] = {tmp_dir}/sessions\n\
+php_value[session.gc_probability] = 1\n",
         run_dir = paths.run_dir,
         tag = pool.tag,
         logs_dir = paths.logs_dir,
         account = rec.account,
         php_sock = pool.socket,
+        tmp_dir = paths.tmp_dir,
     ))
 }
+
+/// Sandbox lines shared by units that run account code. `/tmp`, `/var/tmp`
+/// and `/dev/shm` are private tmpfs mounts charged to the account's memory,
+/// so they cannot fill the host disk or be seen by other accounts. SysV IPC
+/// and POSIX message queues get their own namespace.
+pub const TENANT_PRIVATE_TMP: &str = "PrivateTmp=disconnected\n\
+PrivateIPC=yes\n\
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev\n";
 
 pub fn render_php_fpm_service(
     paths: &AccountPaths,
@@ -296,6 +359,7 @@ pub fn render_php_fpm_service(
 Description=AdiosPanel PHP {php_ver} FPM for {account}\n\
 After={slice}\n\
 Requires={slice}\n\
+RequiresMountsFor={home_dir}\n\
 \n\
 [Service]\n\
 Type=simple\n\
@@ -305,7 +369,7 @@ Group={account}\n\
 RuntimeDirectory=adios-accounts/{account}\n\
 RuntimeDirectoryPreserve=yes\n\
 RuntimeDirectoryMode=0710\n\
-PrivateTmp=yes\n\
+{private_tmp}\
 ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
 BindPaths={home_dir}\n\
@@ -334,6 +398,7 @@ WantedBy=multi-user.target\n",
         run_dir = paths.run_dir,
         conf = pool.conf_path,
         guard = php_guard_flag(paths, rec),
+        private_tmp = TENANT_PRIVATE_TMP,
     )
 }
 
@@ -395,6 +460,11 @@ pub fn render_account_nginx_conf_with_cap(
         root {docroot};\n\
         disable_symlinks if_not_owner;\n\
         limit_conn acct_entry {entry_cap};\n\
+        error_page 508 @adios_limit;\n\
+        location @adios_limit {{\n\
+            default_type text/html;\n\
+            return 508 '{LIMIT_PAGE}';\n\
+        }}\n\
 {converted}        location ~ /\\. {{ return 404; }}\n\
 {php_block}    }}\n",
             web_socket = paths.web_socket,
@@ -402,6 +472,8 @@ pub fn render_account_nginx_conf_with_cap(
         ));
     }
 
+    // One counter for the whole account: every domain shares the key, so ten
+    // domains do not get ten times the limit.
     Ok(format!(
         "pid {run_dir}/nginx.pid;\n\
 error_log {logs_dir}/nginx-error.log warn;\n\
@@ -417,14 +489,19 @@ http {{\n\
     fastcgi_temp_path {tmp_dir}/nginx-fastcgi;\n\
     uwsgi_temp_path {tmp_dir}/nginx-uwsgi;\n\
     scgi_temp_path {tmp_dir}/nginx-scgi;\n\
-    limit_conn_zone $server_name zone=acct_entry:1m;\n\
+    map $host $adios_account {{ default \"{account}\"; }}\n\
+    limit_conn_zone $adios_account zone=acct_entry:1m;\n\
     limit_conn_status 508;\n\
 {servers}}}\n",
         run_dir = paths.run_dir,
         logs_dir = paths.logs_dir,
         tmp_dir = paths.tmp_dir,
+        account = rec.account,
     ))
 }
+
+/// Body of the HTTP 508 page shown when an account has too many requests in flight.
+const LIMIT_PAGE: &str = "<!doctype html><html><head><meta charset=utf-8><title>Resource limit reached</title></head><body><h1>Resource limit reached</h1><p>This website is handling too many requests at once. Please try again in a moment.</p></body></html>";
 
 pub fn render_account_nginx_service(paths: &AccountPaths, rec: &AccountRecord) -> String {
     format!(
@@ -432,6 +509,7 @@ pub fn render_account_nginx_service(paths: &AccountPaths, rec: &AccountRecord) -
 Description=AdiosPanel per-account nginx for {account}\n\
 After={slice}\n\
 Requires={slice}\n\
+RequiresMountsFor={home_dir}\n\
 \n\
 [Service]\n\
 Type=simple\n\
@@ -441,7 +519,7 @@ Group={account}\n\
 RuntimeDirectory=adios-accounts/{account}\n\
 RuntimeDirectoryPreserve=yes\n\
 RuntimeDirectoryMode=0710\n\
-PrivateTmp=yes\n\
+{private_tmp}\
 ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
 BindPaths={home_dir}\n\
@@ -472,6 +550,7 @@ WantedBy=multi-user.target\n",
         run_dir = paths.run_dir,
         conf = paths.account_nginx_conf_path,
         frontend_group = paths.customer_nginx_group,
+        private_tmp = TENANT_PRIVATE_TMP,
     )
 }
 
@@ -496,8 +575,35 @@ fn render_proxy_location(paths: &AccountPaths) -> String {
     format!("{gate}    location / {{\n{directives}    }}\n")
 }
 
-pub fn render_customer_vhost(paths: &AccountPaths, rec: &AccountRecord) -> String {
-    let mut out = String::new();
+/// Connections one account may hold on the shared front web server. Higher
+/// than the account's own request limit, so the account server normally shows
+/// its 508 page first; static downloads to slow clients also count here.
+pub fn frontend_connection_cap(entry_processes: u32) -> u32 {
+    entry_processes.saturating_mul(4).max(64)
+}
+
+/// Front web server configuration for one account. The front server is shared
+/// by all accounts, so each account gets its own connection counter: a slow or
+/// attacked site cannot use up the connections of its neighbours.
+///
+/// Traffic is not logged here: `deploy/nginx/adios-customer-routes.conf` logs
+/// every proxied request at `http` level with `$upstream_addr`, the account's
+/// own socket. A server-level `access_log` would also stop inheriting the
+/// guard's login log.
+pub fn render_customer_vhost(
+    paths: &AccountPaths,
+    rec: &AccountRecord,
+    entry_processes: u32,
+) -> String {
+    let a = &rec.account;
+    let limits = format!(
+        "    limit_conn adios_fe_{a} {cap};\n    limit_conn_status 508;\n",
+        cap = frontend_connection_cap(entry_processes),
+    );
+    let mut out = format!(
+        "map $host $adios_fe_{a} {{ default \"{a}\"; }}\n\
+limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
+    );
     let proxy = render_proxy_location(paths);
 
     for dom in rec.all_domains() {
@@ -522,6 +628,7 @@ pub fn render_customer_vhost(paths: &AccountPaths, rec: &AccountRecord) -> Strin
     listen {http_port};\n\
     server_name {domain};\n\
     open_file_cache off;\n\
+{limits}\
     if (!-x {web_access}) {{ return 403; }}\n\
 {http_body}}}\n",
             http_port = paths.customer_http_port,
@@ -546,6 +653,7 @@ pub fn render_customer_vhost(paths: &AccountPaths, rec: &AccountRecord) -> Strin
     ssl_certificate_key {key};\n\
     ssl_protocols TLSv1.2 TLSv1.3;\n\
     open_file_cache off;\n\
+{limits}\
     if (!-x {web_access}) {{ return 403; }}\n\
 {https_body}}}\n",
                 https_port = paths.customer_https_port,
@@ -575,7 +683,9 @@ pub fn render_sandbox_manifest(paths: &AccountPaths, rec: &AccountRecord) -> Str
         "slice": paths.slice_name,
         "home": paths.home_dir,
         "domains": rec.all_domains().into_iter().map(|d| d.domain).collect::<Vec<_>>(),
-        "private_tmp": true,
+        "private_tmp": "disconnected",
+        "private_ipc": true,
+        "private_dev_shm": true,
         "protect_home": "tmpfs",
         "protect_proc": "invisible",
         "php_shims": php_shims,
@@ -651,29 +761,74 @@ mod tests {
         let paths = AccountPaths::for_account(&policy, &rec);
         let plan = &policy.plans["starter"];
 
-        let slice = render_systemd_slice(&rec, plan);
+        let slice = render_systemd_slice(&paths, &rec, plan);
         assert!(slice.contains("MemoryMax=512M"));
+        // Hard disk caps on the tenant volume, from the plan defaults.
+        assert!(slice.contains("IOReadBandwidthMax=/home 100M\n"));
+        assert!(slice.contains("IOWriteBandwidthMax=/home 50M\n"));
+        assert!(slice.contains("IOReadIOPSMax=/home 2000\n"));
+        assert!(slice.contains("IOWriteIOPSMax=/home 1000\n"));
 
         assert_eq!(paths.php_pools.len(), 1);
         let fpm = render_php_fpm_pool(&paths, &paths.php_pools[0], &rec, plan).unwrap();
         assert!(fpm.contains("pm = ondemand"));
         assert!(fpm.contains("pm.max_children = 3"));
+        assert!(fpm.contains("php_admin_value[upload_tmp_dir] = /home/alice/tmp\n"));
+        assert!(fpm.contains("php_value[session.save_path] = /home/alice/tmp/sessions\n"));
 
-        let acct_nginx = render_account_nginx_conf(&paths, &rec).unwrap();
+        // No unit that runs account code keeps /var/tmp on the host disk.
+        let fpm_unit = render_php_fpm_service(&paths, &paths.php_pools[0], &rec);
+        let web_unit = render_account_nginx_service(&paths, &rec);
+        for unit in [&fpm_unit, &web_unit] {
+            assert!(unit.contains("PrivateTmp=disconnected\n"));
+            assert!(!unit.contains("PrivateTmp=yes"));
+            assert!(unit.contains("PrivateIPC=yes\n"));
+            assert!(unit.contains("TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev\n"));
+            assert!(unit.contains("RequiresMountsFor=/home/alice\n"));
+        }
+
+        let acct_nginx = render_account_nginx_conf_with_cap(&paths, &rec, 8).unwrap();
         assert!(acct_nginx.contains("disable_symlinks if_not_owner;"));
         assert!(acct_nginx.contains("autoindex off;"));
         assert!(acct_nginx.contains("limit_conn_status 508;"));
         assert!(!acct_nginx.contains("old.example.test"));
+        // One counter per account, not per domain, and a readable limit page.
+        assert!(acct_nginx.contains("map $host $adios_account { default \"alice\"; }"));
+        assert!(acct_nginx.contains("limit_conn_zone $adios_account zone=acct_entry:1m;"));
+        assert!(!acct_nginx.contains("$server_name zone"));
+        assert!(acct_nginx.contains("limit_conn acct_entry 8;"));
+        assert!(acct_nginx.contains("error_page 508 @adios_limit;"));
+        assert!(acct_nginx.contains("Resource limit reached"));
 
-        let user_slice = render_user_slice_dropin(&rec, plan);
+        let user_slice = render_user_slice_dropin(&paths, &rec, plan);
         assert!(user_slice.contains("CPUQuota=100%"));
         assert!(user_slice.contains("MemoryMax=512M"));
+        assert!(user_slice.contains("IOWriteBandwidthMax=/home 50M\n"));
         assert!(render_host_system_slice_dropin(256, 500).contains("MemoryMin=256M"));
 
-        let vhost = render_customer_vhost(&paths, &rec);
+        let vhost = render_customer_vhost(&paths, &rec, 8);
         assert!(vhost.contains("listen 443 ssl;"));
         assert!(vhost.contains("return 301 https://$host$request_uri;"));
         assert!(vhost.contains("return 301 https://alice.example.test/;"));
         assert!(vhost.contains("if (!-x /var/lib/adios-web-access/100000) { return 403; }"));
+        // The shared front server caps this account's connections.
+        assert!(vhost.contains("limit_conn_zone $adios_fe_alice zone=adios_fe_alice:32k;"));
+        assert_eq!(vhost.matches("limit_conn adios_fe_alice 64;").count(), 3);
+        // No per-site access_log: it would drop the guard's inherited login log.
+        assert!(!vhost.contains("access_log"));
+    }
+
+    #[test]
+    fn leaves_out_disabled_disk_limits() {
+        let mut policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let plan = policy.plans.get_mut("starter").unwrap();
+        plan.io_read_mib_per_sec = 0;
+        plan.io_write_iops = 0;
+        let plan = plan.clone();
+        let rendered = render_io_limits(&plan, "/home");
+        assert!(!rendered.contains("IOReadBandwidthMax"));
+        assert!(!rendered.contains("IOWriteIOPSMax"));
+        assert!(rendered.contains("IOWriteBandwidthMax=/home 50M\n"));
+        assert!(rendered.contains("IOReadIOPSMax=/home 2000\n"));
     }
 }

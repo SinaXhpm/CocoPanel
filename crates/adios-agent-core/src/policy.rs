@@ -27,12 +27,19 @@ pub enum ShellMode {
     Jailed,
 }
 
+/// Login shell of SFTP-only accounts: `sftp-server` inside the account jail.
+pub const SFTP_SHELL: &str = "/usr/local/bin/adios-sftp-shell";
+/// Login shell of jailed-shell accounts: `bash` inside the account jail.
+pub const JAIL_SHELL: &str = "/usr/local/bin/adios-jail-shell";
+
 impl ShellMode {
+    /// The login shell decides the jail mode. sshd runs `ForceCommand` through
+    /// it, so it must be the jail wrapper; the account cannot change it.
     pub fn login_shell_path(self) -> &'static str {
         match self {
             ShellMode::None => "/usr/sbin/nologin",
-            ShellMode::Sftp => "/usr/sbin/nologin",
-            ShellMode::Jailed => "/usr/local/bin/adios-jail-shell",
+            ShellMode::Sftp => SFTP_SHELL,
+            ShellMode::Jailed => JAIL_SHELL,
         }
     }
 }
@@ -73,6 +80,18 @@ const fn default_container_storage_mib() -> u32 {
 const fn default_max_outbound_mail_per_hour() -> u32 {
     200
 }
+const fn default_io_read_mib_per_sec() -> u32 {
+    100
+}
+const fn default_io_write_mib_per_sec() -> u32 {
+    50
+}
+const fn default_io_read_iops() -> u32 {
+    2000
+}
+const fn default_io_write_iops() -> u32 {
+    1000
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
@@ -92,8 +111,21 @@ pub struct PlanPolicy {
     pub cpu_weight: u32,
     #[serde(rename = "IOWeight", default = "default_io_weight")]
     pub io_weight: u32,
+    /// Hard disk limits on the tenant volume (cgroup `io.max`). They work with
+    /// every disk scheduler, unlike `IOWeight`. 0 means no limit.
+    #[serde(rename = "IOReadMiBps", default = "default_io_read_mib_per_sec")]
+    pub io_read_mib_per_sec: u32,
+    #[serde(rename = "IOWriteMiBps", default = "default_io_write_mib_per_sec")]
+    pub io_write_mib_per_sec: u32,
+    #[serde(rename = "IOReadIOPS", default = "default_io_read_iops")]
+    pub io_read_iops: u32,
+    #[serde(rename = "IOWriteIOPS", default = "default_io_write_iops")]
+    pub io_write_iops: u32,
     #[serde(default = "default_tasks_max")]
     pub tasks_max: u32,
+    /// Concurrent requests per account. 0 derives it from `PhpConcurrencyCap`.
+    #[serde(default)]
+    pub max_entry_processes: u32,
     #[serde(rename = "PhpBudgetMiB")]
     pub php_budget_mib: u32,
     #[serde(rename = "PhpReserveMiB")]
@@ -152,8 +184,30 @@ impl PlanPolicy {
         if self.php_budget_mib > self.memory_max_mib {
             return Err("PHP pool budget exceeds account memory limit".into());
         }
+        for mibps in [self.io_read_mib_per_sec, self.io_write_mib_per_sec] {
+            if mibps > 1_000_000 {
+                return Err("plan disk bandwidth limit out of safe bounds".into());
+            }
+        }
+        for iops in [self.io_read_iops, self.io_write_iops] {
+            if iops != 0 && !(10..=10_000_000).contains(&iops) {
+                return Err("plan disk IOPS limit must be 0 or 10..=10000000".into());
+            }
+        }
+        if self.max_entry_processes != 0 && !(4..=100_000).contains(&self.max_entry_processes) {
+            return Err("plan MaxEntryProcesses must be 0 or 4..=100000".into());
+        }
         let _ = self.php_max_children()?;
         Ok(())
+    }
+
+    /// Concurrent requests one account may have in flight (CloudLinux "entry processes").
+    pub fn entry_processes(&self) -> u32 {
+        if self.max_entry_processes > 0 {
+            self.max_entry_processes
+        } else {
+            self.php_concurrency_cap.max(4).saturating_mul(2)
+        }
     }
 
     /// Mirrors `cmd/adios-fpm-plan` on-demand worker sizing for a single PHP pool.
@@ -252,6 +306,12 @@ fn default_sysctl_tuning_path() -> String {
 fn default_host_slice_dropin_path() -> String {
     "/etc/systemd/system/adios-system.slice.d/50-adios.conf".to_string()
 }
+fn default_web_log_dir() -> String {
+    "/var/log/adios-web".to_string()
+}
+fn default_io_scheduler_rule_path() -> String {
+    "/etc/udev/rules.d/60-adios-iosched.rules".to_string()
+}
 const fn default_http_port() -> u16 {
     80
 }
@@ -342,6 +402,13 @@ pub struct AgentPolicy {
     pub sysctl_tuning_path: String,
     #[serde(default = "default_host_slice_dropin_path")]
     pub host_slice_dropin_path: String,
+    /// Per-account traffic logs written by the front web server. Root-owned,
+    /// outside every home, so an account cannot edit its own traffic record.
+    #[serde(default = "default_web_log_dir")]
+    pub web_log_dir: String,
+    /// udev rule that puts BFQ on rotational disks, where `IOWeight` applies.
+    #[serde(default = "default_io_scheduler_rule_path")]
+    pub io_scheduler_rule_path: String,
     #[serde(default = "default_customer_nginx_unit")]
     pub customer_nginx_unit: String,
     #[serde(default = "default_customer_nginx_conf")]
@@ -484,6 +551,8 @@ impl AgentPolicy {
             (&policy.backup_bin, "backup binary"),
             (&policy.backup_incoming_dir, "backup incoming directory"),
             (&policy.rspamd_maps_dir, "Rspamd maps directory"),
+            (&policy.web_log_dir, "web traffic log directory"),
+            (&policy.io_scheduler_rule_path, "I/O scheduler udev rule"),
         ] {
             validate_abs_clean_path(p).map_err(|e| format!("{what}: {e}"))?;
             if !seen_dirs.insert(p.as_str()) {
@@ -575,6 +644,35 @@ pub(crate) mod tests {
         let p = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
         assert_eq!(p.plans["starter"].php_max_children().unwrap(), 3);
         assert_eq!(p.home_base, "/home");
+        // Omitted disk limits default to finite caps, not "unlimited".
+        let starter = &p.plans["starter"];
+        assert_eq!(starter.io_read_mib_per_sec, 100);
+        assert_eq!(starter.io_write_iops, 1000);
+        assert_eq!(starter.entry_processes(), 8);
+        assert_eq!(p.web_log_dir, "/var/log/adios-web");
+    }
+
+    #[test]
+    fn shipped_example_policy_parses() {
+        let p = AgentPolicy::from_json_bytes(include_bytes!("../../../deploy/agent.json.example"))
+            .unwrap();
+        assert_eq!(p.plans["starter"].io_write_mib_per_sec, 50);
+        assert_eq!(p.plans["pro"].entry_processes(), 40);
+        assert_eq!(p.web_log_dir, "/var/log/adios-web");
+    }
+
+    #[test]
+    fn rejects_out_of_range_disk_and_entry_limits() {
+        let mut v: serde_json::Value = serde_json::from_slice(&sample_policy_json()).unwrap();
+        v["Plans"]["starter"]["IOReadIOPS"] = serde_json::json!(5);
+        assert!(AgentPolicy::from_json_bytes(&serde_json::to_vec(&v).unwrap()).is_err());
+        v["Plans"]["starter"]["IOReadIOPS"] = serde_json::json!(0);
+        v["Plans"]["starter"]["MaxEntryProcesses"] = serde_json::json!(2);
+        assert!(AgentPolicy::from_json_bytes(&serde_json::to_vec(&v).unwrap()).is_err());
+        v["Plans"]["starter"]["MaxEntryProcesses"] = serde_json::json!(40);
+        let p = AgentPolicy::from_json_bytes(&serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(p.plans["starter"].entry_processes(), 40);
+        assert_eq!(p.plans["starter"].io_read_iops, 0);
     }
 
     #[test]

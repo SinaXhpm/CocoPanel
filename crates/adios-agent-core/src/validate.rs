@@ -54,9 +54,15 @@ pub fn is_valid_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-/// Validates a Linux tenant login and private group name (`1..=32` bytes).
-/// Rejects dots, leading digits/hyphens, and reserved host/panel service accounts
-/// so systemd slice/service unit names and private groups remain unambiguous.
+/// Validates a Linux tenant login and private group name (`1..=32` bytes):
+/// a letter, then letters, digits or underscores. Reserved host and panel
+/// service accounts are refused.
+///
+/// Hyphens are refused because systemd reads a hyphen in a slice name as a
+/// nesting level: `adios-acct-foo-bar.slice` would sit inside account `foo`'s
+/// slice and share its limits. They would also make unit names such as
+/// `adios-cron-<account>-<job>.service` ambiguous between two accounts.
+/// cPanel and DirectAdmin do not allow hyphens in usernames either.
 pub fn validate_account_name(s: &str) -> Result<()> {
     if !(1..=32).contains(&s.len()) {
         return Err("account name must be 1..=32 bytes".into());
@@ -67,9 +73,9 @@ pub fn validate_account_name(s: &str) -> Result<()> {
     }
     if !bytes
         .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
     {
-        return Err("account name contains unsupported characters".into());
+        return Err("account name may only contain letters, digits and underscores".into());
     }
     let lower = s.to_ascii_lowercase();
     if RESERVED_ACCOUNTS.contains(&lower.as_str()) {
@@ -565,7 +571,10 @@ mod tests {
     #[test]
     fn validates_account_names_strictly() {
         assert!(validate_account_name("alice").is_ok());
-        assert!(validate_account_name("tenant_01-a").is_ok());
+        assert!(validate_account_name("tenant_01a").is_ok());
+        // A hyphen would nest `foo-bar`'s slice inside `foo`'s.
+        assert!(validate_account_name("foo-bar").is_err());
+        assert!(validate_account_name("tenant_01-a").is_err());
         assert!(validate_account_name("01234").is_err());
         assert!(validate_account_name("root").is_err());
         assert!(validate_account_name("adios-panel").is_err());

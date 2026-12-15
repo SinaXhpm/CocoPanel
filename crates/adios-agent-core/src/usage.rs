@@ -1,6 +1,6 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProjectQuotaUsage {
@@ -92,6 +92,152 @@ pub fn parse_repquota_csv(csv_bytes: &[u8]) -> Result<HashMap<u32, ProjectQuotaU
         );
     }
     Ok(out)
+}
+
+/// Path of a systemd slice's cgroup relative to `/sys/fs/cgroup`.
+///
+/// systemd nests a slice inside the slice named by each of its dash-separated
+/// prefixes, so `adios-acct-alice.slice` lives at
+/// `adios.slice/adios-acct.slice/adios-acct-alice.slice`.
+pub fn slice_cgroup_relpath(slice: &str) -> Option<String> {
+    let stem = slice.strip_suffix(".slice")?;
+    if stem.is_empty()
+        || stem.starts_with('-')
+        || stem.ends_with('-')
+        || stem.contains("--")
+        || stem.contains('/')
+        || stem.contains('\0')
+    {
+        return None;
+    }
+    let mut out = String::new();
+    let mut prefix = String::new();
+    for part in stem.split('-') {
+        if !prefix.is_empty() {
+            prefix.push('-');
+            out.push('/');
+        }
+        prefix.push_str(part);
+        out.push_str(&prefix);
+        out.push_str(".slice");
+    }
+    Some(out)
+}
+
+/// UTC calendar month of a Unix timestamp as `yyyymm`.
+pub fn utc_year_month(epoch_secs: u64) -> u32 {
+    // Days-to-civil conversion (proleptic Gregorian calendar).
+    let days = (epoch_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year as u32) * 100 + month as u32
+}
+
+/// Web traffic of one account in one UTC month.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MonthBytes {
+    /// `yyyymm`; 0 before the first request.
+    pub month: u32,
+    /// Bytes received plus bytes sent in `month`.
+    pub bytes: u64,
+}
+
+impl MonthBytes {
+    /// Traffic for the month `now_month` (`yyyymm`); 0 if nothing was logged in it yet.
+    pub fn bytes_in_month(&self, now_month: u32) -> u64 {
+        if self.month == now_month {
+            self.bytes
+        } else {
+            0
+        }
+    }
+
+    fn add(&mut self, month: u32, bytes: u64) {
+        if month > self.month {
+            self.month = month;
+            self.bytes = 0;
+        }
+        // Lines from an earlier month (a rotated tail read late) are skipped.
+        if month == self.month {
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
+    }
+}
+
+/// Traffic counters kept between usage runs.
+///
+/// The front web server, which accounts cannot touch, writes one line per
+/// proxied request to a root-owned log (`deploy/nginx/adios-customer-routes.conf`):
+/// `<unix time with ms> <upstream> <request bytes> <response bytes>`. The
+/// upstream is the account's own socket, so a client cannot attribute traffic
+/// to another account. Each run reads only what was appended since `offset`,
+/// so the size of the log does not matter.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TrafficLedger {
+    /// Device and inode of the log file that `offset` belongs to.
+    pub dev: u64,
+    pub ino: u64,
+    /// Bytes of that file already counted.
+    pub offset: u64,
+    pub accounts: BTreeMap<String, MonthBytes>,
+}
+
+/// Account whose socket `upstream` is: `unix:<run_base>/<account>/web.sock`.
+fn account_of_upstream<'a>(upstream: &'a str, run_base: &str) -> Option<&'a str> {
+    let account = upstream
+        .strip_prefix("unix:")?
+        .strip_prefix(run_base)?
+        .strip_prefix('/')?
+        .strip_suffix("/web.sock")?;
+    crate::validate::validate_account_name(account)
+        .ok()
+        .map(|_| account)
+}
+
+/// Counts the complete lines at the start of `chunk` into `ledger` and returns
+/// how many bytes they used. A partial last line is left for the next read.
+/// Lines that are malformed or name no account socket are skipped.
+pub fn accumulate_traffic(ledger: &mut TrafficLedger, chunk: &[u8], run_base: &str) -> usize {
+    let Some(last_nl) = chunk.iter().rposition(|&b| b == b'\n') else {
+        return 0;
+    };
+    let complete = &chunk[..=last_nl];
+    for line in complete.split(|&b| b == b'\n') {
+        let Ok(text) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let mut fields = text.split_ascii_whitespace();
+        let (Some(ts), Some(upstream), Some(req), Some(sent), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        let Some(account) = account_of_upstream(upstream, run_base) else {
+            continue;
+        };
+        let secs = ts.split_once('.').map_or(ts, |(s, _)| s);
+        let (Ok(secs), Ok(req), Ok(sent)) =
+            (secs.parse::<u64>(), req.parse::<u64>(), sent.parse::<u64>())
+        else {
+            continue;
+        };
+        ledger
+            .accounts
+            .entry(account.to_string())
+            .or_default()
+            .add(utc_year_month(secs), req.saturating_add(sent));
+    }
+    complete.len()
 }
 
 /// Sums response byte counts from standard nginx combined access log lines without regex overhead.
@@ -344,5 +490,79 @@ mod tests {
 192.0.2.1 - - [05/Dec/2026:12:00:01 +0000] \"GET /x HTTP/1.1\" 404 512 \"-\" \"curl\"\n\
 malformed line ignored\n";
         assert_eq!(sum_nginx_access_log_bytes(log), 2012);
+    }
+
+    #[test]
+    fn maps_systemd_slices_to_nested_cgroup_paths() {
+        assert_eq!(
+            slice_cgroup_relpath("adios-acct-alice.slice").unwrap(),
+            "adios.slice/adios-acct.slice/adios-acct-alice.slice"
+        );
+        assert_eq!(
+            slice_cgroup_relpath("user-1000.slice").unwrap(),
+            "user.slice/user-1000.slice"
+        );
+        assert_eq!(slice_cgroup_relpath("adios.slice").unwrap(), "adios.slice");
+        assert!(slice_cgroup_relpath("-.slice").is_none());
+        assert!(slice_cgroup_relpath("a--b.slice").is_none());
+        assert!(slice_cgroup_relpath("a/b.slice").is_none());
+        assert!(slice_cgroup_relpath("a.service").is_none());
+    }
+
+    #[test]
+    fn converts_unix_time_to_utc_month() {
+        assert_eq!(utc_year_month(0), 197001);
+        assert_eq!(utc_year_month(951_782_400), 200002); // 2000-02-29
+        assert_eq!(utc_year_month(1_735_689_599), 202412); // 2024-12-31 23:59:59
+        assert_eq!(utc_year_month(1_735_689_600), 202501);
+    }
+
+    #[test]
+    fn counts_monthly_traffic_per_account_incrementally() {
+        let run = "/run/adios-accounts";
+        let mut led = TrafficLedger::default();
+        // Two December lines for alice, one for bob, and a partial line.
+        let log = b"1735600000.123 unix:/run/adios-accounts/alice/web.sock 300 1200\n\
+1735600001.000 unix:/run/adios-accounts/alice/web.sock 100 400\n\
+1735600002.000 unix:/run/adios-accounts/bob/web.sock 1 9\n\
+17356";
+        let used = accumulate_traffic(&mut led, log, run);
+        assert_eq!(used, log.len() - 5);
+        assert_eq!(
+            led.accounts["alice"],
+            MonthBytes {
+                month: 202412,
+                bytes: 2000
+            }
+        );
+        assert_eq!(led.accounts["bob"].bytes, 10);
+
+        // Malformed lines, non-account upstreams, unsafe names and other sockets are skipped.
+        let chunk = b"garbage\n1735689600.000 - 5 5\n\
+1735689600.000 unix:/run/adios-accounts/../etc/web.sock 5 5\n\
+1735689600.000 unix:/run/adios-guard/gate.sock 5 5\n\
+1735689600.000 127.0.0.1:8080 5 5\n\
+1735689600.000 unix:/run/adios-accounts/alice/web.sock 10 90\n";
+        assert_eq!(accumulate_traffic(&mut led, chunk, run), chunk.len());
+        // A January line starts a new month for alice only.
+        assert_eq!(
+            led.accounts["alice"],
+            MonthBytes {
+                month: 202501,
+                bytes: 100
+            }
+        );
+        assert_eq!(led.accounts["bob"].month, 202412);
+        assert_eq!(led.accounts.len(), 2);
+
+        // A late December line (rotated tail) does not reopen December.
+        accumulate_traffic(
+            &mut led,
+            b"1735600009.000 unix:/run/adios-accounts/alice/web.sock 5 5\n",
+            run,
+        );
+        assert_eq!(led.accounts["alice"].bytes_in_month(202501), 100);
+        assert_eq!(led.accounts["alice"].bytes_in_month(202502), 0);
+        assert_eq!(accumulate_traffic(&mut led, b"no newline yet", run), 0);
     }
 }

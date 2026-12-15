@@ -3,6 +3,7 @@ use adios_agent_core::state::{
     AccountRecord, AccountStatus, MutationKind, PlannedMutation, RecordedOp, RetiredIdentity,
     StoreSnapshot,
 };
+use adios_agent_core::usage::TrafficLedger;
 use adios_agent_core::Result;
 use nix::fcntl::Flock;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -119,6 +120,30 @@ pub fn load_snapshot(db: &Connection) -> Result<StoreSnapshot> {
         }
     }
     Ok(snap)
+}
+
+/// Monthly traffic counters and the read position in the front server's log.
+pub fn load_traffic_ledger(db: &Connection) -> Result<TrafficLedger> {
+    let raw = db
+        .query_row(
+            "SELECT value FROM host_config WHERE key='traffic'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    match raw {
+        Some(json) => Ok(serde_json::from_str(&json)?),
+        None => Ok(TrafficLedger::default()),
+    }
+}
+
+pub fn save_traffic_ledger(db: &Connection, ledger: &TrafficLedger) -> Result<()> {
+    db.execute(
+        "INSERT INTO host_config(key,generation,value) VALUES('traffic',0,?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![serde_json::to_string(ledger)?],
+    )?;
+    Ok(())
 }
 
 pub fn load_firewall_ruleset(db: &Connection) -> Result<Option<String>> {

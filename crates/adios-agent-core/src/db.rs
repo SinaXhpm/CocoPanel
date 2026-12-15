@@ -324,6 +324,15 @@ DROP ROLE IF EXISTS \"{db_user}\";\n"
     Ok(sql)
 }
 
+/// Renders SQL dropping only a database, for a user still bound to another database.
+pub fn render_drop_database_sql(engine: DbEngine, account: &str, db_name: &str) -> Result<String> {
+    validate_db_identifier(account, db_name)?;
+    Ok(match engine {
+        DbEngine::MariaDb => format!("DROP DATABASE IF EXISTS `{db_name}`;\n"),
+        DbEngine::PostgreSql => format!("DROP DATABASE IF EXISTS \"{db_name}\";\n"),
+    })
+}
+
 /// Returns read-only SQL yielding `<database>\t<bytes>` rows for per-account storage accounting.
 pub fn render_db_usage_query_sql(engine: DbEngine) -> &'static str {
     match engine {
@@ -371,8 +380,18 @@ pub fn sum_account_db_bytes(account: &str, sizes: &BTreeMap<String, u64>) -> u64
         .fold(0u64, |acc, (_, &sz)| acc.saturating_add(sz))
 }
 
-/// Renders SQL toggling read-only enforcement when an account exceeds its database storage cap
-/// (reads and DELETEs remain permitted so applications load and data can be pruned cleanly).
+/// Renders SQL that locks or unlocks writes when an account exceeds its database storage cap.
+///
+/// MariaDB keeps reads and DELETE, so sites still load and data can be pruned.
+/// Every other privilege is revoked, including INDEX, which can grow a table.
+/// Open connections keep their old privileges until they reconnect, so the
+/// agent also ends them after locking.
+///
+/// PostgreSQL has no per-role write lock that the role cannot undo: role
+/// defaults such as `default_transaction_read_only` can be switched off with
+/// `SET`, and owners can grant themselves privileges back. So an over-quota
+/// role is refused logins and its sessions are ended; an administrator raises
+/// the quota or the account drops data to unlock it.
 pub fn render_db_write_lock_sql(
     engine: DbEngine,
     account: &str,
@@ -386,22 +405,148 @@ pub fn render_db_write_lock_sql(
     let host = validate_db_host(engine, host)?;
     let sql = match (engine, read_only) {
         (DbEngine::MariaDb, true) => format!(
-            "REVOKE INSERT, UPDATE, CREATE, ALTER, DROP ON `{db_name}`.* FROM '{db_user}'@'{host}';\n\
-GRANT SELECT, DELETE ON `{db_name}`.* TO '{db_user}'@'{host}';\n\
+            "REVOKE ALL PRIVILEGES ON `{db_name}`.* FROM '{db_user}'@'{host}';\n\
+GRANT SELECT, DELETE, LOCK TABLES, SHOW VIEW ON `{db_name}`.* TO '{db_user}'@'{host}';\n\
 FLUSH PRIVILEGES;\n"
         ),
         (DbEngine::MariaDb, false) => format!(
             "GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{db_user}'@'{host}';\n\
 FLUSH PRIVILEGES;\n"
         ),
-        (DbEngine::PostgreSql, true) => {
-            format!("ALTER ROLE \"{db_user}\" SET default_transaction_read_only = on;\n")
-        }
-        (DbEngine::PostgreSql, false) => {
-            format!("ALTER ROLE \"{db_user}\" RESET default_transaction_read_only;\n")
-        }
+        (DbEngine::PostgreSql, true) => format!(
+            "ALTER ROLE \"{db_user}\" NOLOGIN;\n\
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{db_user}';\n"
+        ),
+        (DbEngine::PostgreSql, false) => format!(
+            "ALTER ROLE \"{db_user}\" LOGIN;\n\
+ALTER ROLE \"{db_user}\" RESET default_transaction_read_only;\n"
+        ),
     };
     Ok(sql)
+}
+
+/// Splits an account's connection budget per engine across its database users,
+/// so the account as a whole never holds more than `budget` connections.
+/// Per-user limits alone would let an account with five users open five times
+/// its plan and lock every other site out of the server.
+pub fn connection_share(budget: u32, users: usize) -> Result<u32> {
+    if users == 0 {
+        return Ok(budget.max(1));
+    }
+    let users = u32::try_from(users).map_err(|_| "too many database users")?;
+    if users > budget {
+        return Err(
+            "plan MaxDbConnections is smaller than the account's number of database users".into(),
+        );
+    }
+    Ok(budget / users)
+}
+
+/// Renders SQL that sets one database user's connection limit.
+pub fn render_connection_limit_sql(
+    engine: DbEngine,
+    account: &str,
+    db_user: &str,
+    host: &str,
+    limit: u32,
+) -> Result<String> {
+    validate_db_identifier(account, db_user)?;
+    let host = validate_db_host(engine, host)?;
+    Ok(match engine {
+        DbEngine::MariaDb => {
+            format!("ALTER USER '{db_user}'@'{host}' WITH MAX_USER_CONNECTIONS {limit};\n")
+        }
+        DbEngine::PostgreSql => format!("ALTER ROLE \"{db_user}\" CONNECTION LIMIT {limit};\n"),
+    })
+}
+
+/// One running statement reported by the database server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningStatement {
+    /// MariaDB thread ID or PostgreSQL backend PID.
+    pub id: u64,
+    pub user: String,
+    pub seconds: u64,
+}
+
+/// SQL listing running statements as `<id>\t<user>\t<seconds>` rows.
+///
+/// Both engines let a session raise its own statement time limit
+/// (`SET max_statement_time` / `SET statement_timeout`), so the agent's
+/// watchdog enforces the plan limit from outside the session.
+pub fn render_running_statements_sql(engine: DbEngine) -> &'static str {
+    match engine {
+        DbEngine::MariaDb => {
+            "SELECT ID, USER, TIME FROM information_schema.PROCESSLIST WHERE COMMAND = 'Query';"
+        }
+        DbEngine::PostgreSql => {
+            "SELECT pid, usename, COALESCE(EXTRACT(EPOCH FROM (now() - query_start))::bigint, 0) \
+             FROM pg_stat_activity WHERE state = 'active' AND backend_type = 'client backend' \
+             AND usename IS NOT NULL;"
+        }
+    }
+}
+
+/// SQL listing every session, idle ones included, as `<id>\t<user>\t<seconds>` rows.
+pub fn render_sessions_sql(engine: DbEngine) -> &'static str {
+    match engine {
+        DbEngine::MariaDb => "SELECT ID, USER, TIME FROM information_schema.PROCESSLIST;",
+        DbEngine::PostgreSql => {
+            "SELECT pid, usename, 0 FROM pg_stat_activity \
+             WHERE backend_type = 'client backend' AND usename IS NOT NULL;"
+        }
+    }
+}
+
+/// Parses rows from [`render_running_statements_sql`]; malformed rows are skipped.
+pub fn parse_running_statements(bytes: &[u8]) -> Vec<RunningStatement> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let id = cols.next()?.trim().parse().ok()?;
+            let user = cols.next()?.trim().to_string();
+            let seconds = cols.next()?.trim().parse::<i64>().ok()?.max(0) as u64;
+            (!user.is_empty()).then_some(RunningStatement { id, user, seconds })
+        })
+        .collect()
+}
+
+/// IDs of statements that ran longer than their user's limit. Users missing
+/// from `limits` (server and system accounts) are never touched.
+pub fn overdue_statements(
+    running: &[RunningStatement],
+    limits: &BTreeMap<String, u32>,
+) -> Vec<u64> {
+    running
+        .iter()
+        .filter(|s| {
+            limits
+                .get(&s.user)
+                .is_some_and(|&max| max > 0 && s.seconds > u64::from(max))
+        })
+        .map(|s| s.id)
+        .collect()
+}
+
+/// SQL that stops the given statements (or, with `whole_session`, ends the sessions).
+pub fn render_stop_statements_sql(engine: DbEngine, ids: &[u64], whole_session: bool) -> String {
+    let mut out = String::new();
+    for id in ids {
+        match (engine, whole_session) {
+            (DbEngine::MariaDb, false) => out.push_str(&format!("KILL QUERY {id};\n")),
+            (DbEngine::MariaDb, true) => out.push_str(&format!("KILL CONNECTION {id};\n")),
+            (DbEngine::PostgreSql, false) => {
+                out.push_str(&format!("SELECT pg_cancel_backend({id});\n"))
+            }
+            (DbEngine::PostgreSql, true) => {
+                out.push_str(&format!("SELECT pg_terminate_backend({id});\n"))
+            }
+        }
+    }
+    out
 }
 
 /// Renders hardened, fast MariaDB 11.8 configuration tuned for host RAM (`ram_mib`).
@@ -651,9 +796,12 @@ CREATE DEFINER=`root`@`localhost` VIEW v AS SELECT 1;\n";
             true,
         )
         .unwrap();
-        assert!(lock_maria.contains("REVOKE INSERT, UPDATE"));
-        assert!(lock_maria.contains("GRANT SELECT, DELETE"));
+        // Everything but reads and DELETE goes, including INDEX.
+        assert!(lock_maria
+            .contains("REVOKE ALL PRIVILEGES ON `alice_app`.* FROM 'alice_u'@'localhost';"));
+        assert!(lock_maria.contains("GRANT SELECT, DELETE, LOCK TABLES, SHOW VIEW ON"));
 
+        // A role default would be undone with SET; the lock refuses logins instead.
         let lock_pg = render_db_write_lock_sql(
             DbEngine::PostgreSql,
             "alice",
@@ -663,6 +811,61 @@ CREATE DEFINER=`root`@`localhost` VIEW v AS SELECT 1;\n";
             true,
         )
         .unwrap();
-        assert!(lock_pg.contains("default_transaction_read_only = on"));
+        assert!(lock_pg.contains("ALTER ROLE \"alice_u\" NOLOGIN;"));
+        assert!(lock_pg
+            .contains("pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'alice_u'"));
+        assert!(!lock_pg.contains("default_transaction_read_only = on"));
+        let unlock_pg = render_db_write_lock_sql(
+            DbEngine::PostgreSql,
+            "alice",
+            "alice_app",
+            "alice_u",
+            "127.0.0.1",
+            false,
+        )
+        .unwrap();
+        assert!(unlock_pg.contains("ALTER ROLE \"alice_u\" LOGIN;"));
+    }
+
+    #[test]
+    fn splits_connection_budget_across_users() {
+        assert_eq!(connection_share(20, 0).unwrap(), 20);
+        assert_eq!(connection_share(20, 1).unwrap(), 20);
+        assert_eq!(connection_share(20, 3).unwrap(), 6);
+        assert_eq!(connection_share(20, 20).unwrap(), 1);
+        assert!(connection_share(20, 21).is_err());
+        assert_eq!(
+            render_connection_limit_sql(DbEngine::MariaDb, "alice", "alice_u", "localhost", 6)
+                .unwrap(),
+            "ALTER USER 'alice_u'@'localhost' WITH MAX_USER_CONNECTIONS 6;\n"
+        );
+        assert_eq!(
+            render_connection_limit_sql(DbEngine::PostgreSql, "alice", "alice_u", "localhost", 6)
+                .unwrap(),
+            "ALTER ROLE \"alice_u\" CONNECTION LIMIT 6;\n"
+        );
+        assert!(
+            render_connection_limit_sql(DbEngine::MariaDb, "alice", "bob_u", "localhost", 6)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn finds_overdue_statements_of_tenant_users_only() {
+        let rows = parse_running_statements(
+            b"11\talice_u\t75\n12\talice_u\t5\n13\troot\t9999\n14\tbob_u\t61\nbad row\n15\tbob_u\t-3\n",
+        );
+        assert_eq!(rows.len(), 5);
+        let limits = BTreeMap::from([("alice_u".to_string(), 60), ("bob_u".to_string(), 0)]);
+        // bob_u has no limit (0); root is not a tenant user.
+        assert_eq!(overdue_statements(&rows, &limits), vec![11]);
+        assert_eq!(
+            render_stop_statements_sql(DbEngine::MariaDb, &[11, 12], false),
+            "KILL QUERY 11;\nKILL QUERY 12;\n"
+        );
+        assert_eq!(
+            render_stop_statements_sql(DbEngine::PostgreSql, &[11], true),
+            "SELECT pg_terminate_backend(11);\n"
+        );
     }
 }

@@ -102,10 +102,18 @@ if [[ "$mount_opts" != *prjquota* ]]; then
   exit 1
 fi
 
+# The SSH/SFTP account jail (bubblewrap) runs without privileges and needs
+# unprivileged user namespaces, which Debian 13 allows by default.
+if [[ "$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || echo 1)" != "1" \
+   || "$(sysctl -n user.max_user_namespaces 2>/dev/null || echo 1)" == "0" ]]; then
+  echo "ERROR: Unprivileged user namespaces are disabled; the SSH/SFTP account jail needs them." >&2
+  exit 1
+fi
+
 echo "==> Installing base Debian packages..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=2 update
-base_pkgs=(nginx php8.4-fpm openssl acl quota e2fsprogs libsqlite3-0 nftables openssh-server cron ca-certificates curl)
+base_pkgs=(nginx php8.4-fpm openssl acl quota e2fsprogs libsqlite3-0 nftables openssh-server openssh-sftp-server bubblewrap logrotate cron ca-certificates curl)
 if [[ "$ADIOS_PROFILE" == "full" ]]; then
   base_pkgs+=(mariadb-server postgresql pdns-server pdns-backend-sqlite3 postfix postfix-pcre dovecot-imapd dovecot-pop3d pure-ftpd unbound dns-root-data podman)
 fi
@@ -161,6 +169,11 @@ for cmd in adios-panel adios-billing adios-account-id adios-web-access adios-fpm
   CGO_ENABLED=0 go build -o "/usr/local/bin/${cmd}" "./cmd/${cmd}"
   chmod 0755 "/usr/local/bin/${cmd}"
 done
+# SSH/SFTP account jail: login shells for SFTP-only and jailed-shell accounts.
+install -d -m 0755 /usr/local/lib/adios
+install -m 0755 deploy/jail/adios-jail /usr/local/lib/adios/adios-jail
+install -m 0755 deploy/jail/adios-sftp-shell /usr/local/bin/adios-sftp-shell
+install -m 0755 deploy/jail/adios-jail-shell /usr/local/bin/adios-jail-shell
 
 install -d -m 0755 /etc/adios /etc/adios/tls /etc/adios/nginx-accounts /etc/adios/php-fpm /etc/nginx/adios-sites.d /etc/postfix/adios /etc/powerdns/adios-zones /etc/rspamd/local.d
 install -d -m 0700 -o root -g root /var/lib/adios-agent /var/lib/adios-quota-agent
@@ -171,6 +184,9 @@ install -d -m 0700 -o adios-billing -g adios-billing /var/lib/adios-billing
 # Both must be on the same filesystem: the agent moves files, never copies.
 install -d -m 0700 -o root -g root /var/backups/adios
 install -d -m 0700 -o adios-panel -g adios-panel /var/backups/adios-incoming
+# Front web server traffic log: root-owned, outside every home.
+install -d -m 0750 -o root -g adm /var/log/adios-web
+install -m 0644 deploy/logrotate/adios-web /etc/logrotate.d/adios-web
 
 if [[ ! -f /var/lib/adios-account-id/identities.sqlite3 ]]; then
   runuser -u adios-panel -- /usr/local/bin/adios-account-id init -state /var/lib/adios-account-id -uid-range 40000-49999 -project-range 100000-109999
@@ -238,14 +254,20 @@ if [[ -n "$ADIOS_PUBLIC_IPS" || ! -f /etc/adios/panel.env ]]; then
 fi
 
 echo "==> Installing hardened systemd slices, sockets, and management proxy..."
-install -m 0644 deploy/systemd/*.slice deploy/systemd/*.socket deploy/systemd/*.service /etc/systemd/system/
+install -m 0644 deploy/systemd/*.slice deploy/systemd/*.socket deploy/systemd/*.service deploy/systemd/*.timer /etc/systemd/system/
+# Core host services rank below customer processes for the OOM killer.
+# (Debian's postgresql@.service already sets its own, lower value.)
+for svc in mariadb.service nginx.service postfix@.service dovecot.service pdns.service unbound.service rspamd.service redis-server.service; do
+  install -d -m 0755 "/etc/systemd/system/${svc}.d"
+  install -m 0644 deploy/systemd/oom/50-adios-oom.conf "/etc/systemd/system/${svc}.d/50-adios-oom.conf"
+done
 install -m 0644 deploy/nginx/adios-management.conf /etc/adios/management-nginx.conf
 install -m 0644 deploy/nginx/adios-customer-routes.conf /etc/nginx/conf.d/adios-customer-routes.conf
 install -m 0644 deploy/nginx/adios-guard.conf /etc/nginx/conf.d/adios-guard.conf
 nginx -t -c /etc/nginx/nginx.conf
 systemctl reload-or-restart nginx.service
 systemctl daemon-reload
-systemctl enable --now adios-agent.socket adios-quota.socket adios-panel.socket adios-billing@whm.socket adios-billing@directadmin.socket adios-management-nginx.service adios-guard.service
+systemctl enable --now adios-agent.socket adios-quota.socket adios-panel.socket adios-billing@whm.socket adios-billing@directadmin.socket adios-management-nginx.service adios-guard.service adios-db-watchdog.timer adios-usage.timer
 
 echo "==> Applying initial §13 hardware auto-tuning..."
 cores="$(nproc)"

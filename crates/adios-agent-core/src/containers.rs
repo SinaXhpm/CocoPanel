@@ -258,15 +258,23 @@ pub fn render_rootless_container_service(
         "slirp4netns:allow_host_loopback=false"
     };
 
+    // `--cgroups=split` keeps conmon and the container in sub-cgroups of this
+    // unit (delegated below), so they stay inside the account slice and the
+    // --memory/--cpus/--pids-limit values apply. The cgroupfs manager is used
+    // because the account has no systemd user session.
+    //
+    // No `--userns=keep-id`: it needs /etc/subuid ranges and the setuid
+    // `newuidmap`, which NoNewPrivileges blocks. Without subordinate IDs,
+    // rootless Podman maps container root to the account's own UID.
     let mut podman_args = vec![
         "/usr/bin/podman".to_string(),
+        "--cgroup-manager=cgroupfs".to_string(),
         "run".to_string(),
         "--rm".to_string(),
         "--replace".to_string(),
         "--name".to_string(),
         format!("adios-{account}-{}", spec.name),
-        "--cgroups=no-conmon".to_string(),
-        "--userns=keep-id".to_string(),
+        "--cgroups=split".to_string(),
         "--cap-drop=ALL".to_string(),
         "--security-opt=no-new-privileges:true".to_string(),
         format!("--memory={}m", spec.memory_max_mib),
@@ -303,6 +311,7 @@ pub fn render_rootless_container_service(
 Description=AdiosPanel rootless container {name} for {account}\n\
 After={slice_name}\n\
 Requires={slice_name}\n\
+RequiresMountsFor={home_dir}\n\
 \n\
 [Service]\n\
 Type=simple\n\
@@ -310,7 +319,10 @@ Slice={slice_name}\n\
 User={account}\n\
 Group={account}\n\
 WorkingDirectory={home_dir}\n\
-PrivateTmp=yes\n\
+Delegate=yes\n\
+Environment=XDG_RUNTIME_DIR={run_dir}/podman\n\
+Environment=TMPDIR={home_dir}/tmp\n\
+PrivateTmp=disconnected\n\
 ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
 BindPaths={home_dir}\n\
@@ -321,10 +333,10 @@ NoNewPrivileges=yes\n\
 CapabilityBoundingSet=\n\
 LockPersonality=yes\n\
 ProtectKernelTunables=yes\n\
-ProtectControlGroups=yes\n\
 ProtectKernelModules=yes\n\
 RestrictSUIDSGID=yes\n\
-ExecStop=/usr/bin/podman stop -t 10 adios-{account}-{name}\n\
+ExecStartPre=/usr/bin/mkdir -p -m 0700 {run_dir}/podman\n\
+ExecStop=/usr/bin/podman --cgroup-manager=cgroupfs stop -t 10 adios-{account}-{name}\n\
 ExecStart={exec_cmd}\n\
 Restart={restart_str}\n\
 RestartSec=3s\n\
@@ -383,6 +395,13 @@ mod tests {
         )
         .unwrap();
         assert!(unit.contains("Slice=adios-acct-alice.slice"));
+        // The container's cgroups live under this unit, inside the account slice.
+        assert!(unit.contains("Delegate=yes\n"));
+        assert!(unit.contains("--cgroups=split"));
+        assert!(unit.contains("/usr/bin/podman --cgroup-manager=cgroupfs run "));
+        assert!(!unit.contains("ProtectControlGroups=yes"));
+        assert!(!unit.contains("--userns=keep-id"));
+        assert!(unit.contains("Environment=XDG_RUNTIME_DIR=/run/adios-accounts/alice/podman\n"));
         assert!(unit.contains("--cap-drop=ALL"));
         assert!(unit.contains("--security-opt=no-new-privileges:true"));
         assert!(unit.contains("--memory=128m"));

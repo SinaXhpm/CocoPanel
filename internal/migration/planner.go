@@ -538,6 +538,12 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 	}
 
 	var warnings, holds []string
+	// AdiosPanel account names have no hyphens: systemd reads a hyphen in a
+	// slice name as nesting, so the account's resource limits would land
+	// inside another account's slice. The agent refuses such names.
+	if strings.Contains(account, "-") {
+		holds = append(holds, "account name "+account+" contains a hyphen, which AdiosPanel account names cannot have; rename the account on the old server first")
+	}
 	var domains []MigratedDomainSummary
 	seenDomains := make(map[string]bool)
 	var mailboxes []agentclient.MailboxSpec

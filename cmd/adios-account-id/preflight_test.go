@@ -18,6 +18,7 @@ func TestPreflight(t *testing.T) {
 	}{
 		{"unused", "tenant", nss, passwd, group, ""},
 		{"numeric", "01234", nss, passwd, group, "unsuitable"},
+		{"hyphen", "foo-bar", nss, passwd, group, "letters, digits and underscores"},
 		{"too-long", strings.Repeat("x", 33), nss, passwd, group, "unsuitable"},
 		{"external-source", "tenant", "passwd: files ldap\ngroup: files", passwd, group, "cannot verify"},
 		{"user-name", "root", nss, passwd, group, "already in passwd"},

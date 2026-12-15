@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 
 from quota_smoke import as_user, command
 
@@ -53,6 +54,8 @@ def check(executable):
             tls_dir = work / "tls"
             firewall_path = work / "adios.nft"
             sshd_dropin_dir = work / "sshd.d"
+            web_log_dir = work / "web-log"
+            web_log_dir.mkdir(mode=0o750)
             web_access.mkdir(mode=0o711)
             os.chown(web_access, 10003, 10003)
 
@@ -72,6 +75,7 @@ def check(executable):
                         "TlsDir": str(tls_dir),
                         "FirewallPath": str(firewall_path),
                         "SshdDropinDir": str(sshd_dropin_dir),
+                        "WebLogDir": str(web_log_dir),
                         "ManageServices": False,
                         "UIDRange": {"First": 44000, "Last": 44099},
                         "ProjectRange": {"First": 104000, "Last": 104099},
@@ -415,7 +419,7 @@ def check(executable):
                     },
                     expect_ok=True,
                 )
-                assert "ForceCommand internal-sftp" in (sshd_dropin_dir / "50-adios-alice.conf").read_text()
+                assert "ForceCommand /usr/local/bin/adios-sftp-shell" in (sshd_dropin_dir / "50-adios-alice.conf").read_text()
                 assert "no-port-forwarding" in (alice_home / ".ssh" / "authorized_keys").read_text()
 
                 # Verify Rust document-root security scanner on clean vs symlinked docroots.
@@ -436,14 +440,29 @@ def check(executable):
                 assert json.loads(scan_bad.stdout)["requires_review"] is True
                 (alice_home / "public_html" / "escape").unlink()
 
-                # Verify usage metering from repquota + nginx access log.
-                (alice_home / "logs" / "nginx-access.log").write_text(
-                    '192.0.2.1 - - [05/Dec/2026:12:00:00 +0000] "GET / HTTP/1.1" 200 2048 "-" "curl"\n'
+                # Verify usage metering from repquota + the front server's traffic log.
+                # The account's own access log no longer counts, and an account
+                # cannot break the usage run by planting a link or FIFO there.
+                now = time.time()
+                sock = f"unix:{run_base}/alice/web.sock"
+                (web_log_dir / "traffic.log").write_text(
+                    f"{now:.3f} {sock} 48 2000\n{now:.3f} unix:/elsewhere/web.sock 1 1\n"
                 )
+                (alice_home / "logs" / "nginx-access.log").unlink(missing_ok=True)
+                (alice_home / "logs" / "nginx-access.log").symlink_to("/etc/shadow")
                 usage_out = subprocess.check_output([*agent_args, "-usage"], text=True)
                 usage_rows = {row["user"]: row for row in json.loads(usage_out)}
                 assert usage_rows["alice"]["monthly_bandwidth_bytes"] == 2048
                 assert usage_rows["alice"]["disk_used_bytes"] > 0
+                # A second run counts only what was appended since the first.
+                with (web_log_dir / "traffic.log").open("a") as log:
+                    log.write(f"{now:.3f} {sock} 2 100\n")
+                usage_rows = {
+                    row["user"]: row
+                    for row in json.loads(subprocess.check_output([*agent_args, "-usage"], text=True))
+                }
+                assert usage_rows["alice"]["monthly_bandwidth_bytes"] == 2150
+                (alice_home / "logs" / "nginx-access.log").unlink()
 
                 # Simulate lost kernel quota and deleted vhost, then reconcile.
                 (alice_home / "public_html" / "ok").unlink()

@@ -103,6 +103,11 @@ func preflight(ctx context.Context, id identity, etc string, lookup func(context
 	if !validName.MatchString(id.Account) || len(id.Account) > 32 || strings.Trim(id.Account, "0123456789") == "" {
 		return errors.New("reserved account is unsuitable for a Linux login and matching private group")
 	}
+	// The agent refuses hyphens and dots: systemd reads a hyphen in a slice
+	// name as nesting, which would put this account inside another's limits.
+	if strings.ContainsAny(id.Account, "-.") {
+		return errors.New("account names may only contain letters, digits and underscores")
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	config, err := os.ReadFile(filepath.Join(etc, "nsswitch.conf"))

@@ -11,6 +11,7 @@ ExecStart=/usr/local/bin/adios-panel serve -systemd-socket -state /var/lib/adios
 Restart=on-failure
 RestartSec=2s
 Slice=adios-system.slice
+OOMScoreAdjust=-500
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict

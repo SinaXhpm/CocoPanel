@@ -1,0 +1,14 @@
+[Unit]
+Description=AdiosPanel usage counters (disk, traffic, cgroup)
+After=local-fs.target
+
+# Keeps the monthly traffic counters current, so log rotation never drops
+# traffic that was not counted yet. The report itself is not kept here.
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/adios-agent -policy /etc/adios/agent.json -state /var/lib/adios-agent -usage
+StandardOutput=null
+Slice=adios-system.slice
+Nice=10
+IOSchedulingClass=idle
+UMask=0077

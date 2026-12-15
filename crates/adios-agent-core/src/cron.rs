@@ -100,6 +100,7 @@ pub fn render_cron_units(
 Description=AdiosPanel cron job {name} for {account}\n\
 After={slice_name}\n\
 Requires={slice_name}\n\
+RequiresMountsFor={home_dir}\n\
 \n\
 [Service]\n\
 Type=oneshot\n\
@@ -107,7 +108,7 @@ Slice={slice_name}\n\
 User={account}\n\
 Group={account}\n\
 WorkingDirectory={home_dir}\n\
-PrivateTmp=yes\n\
+{private_tmp}\
 ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
 BindPaths={home_dir}\n\
@@ -124,6 +125,7 @@ ProtectKernelModules=yes\n\
 RestrictSUIDSGID=yes\n\
 ExecStart={exec_line}\n",
         name = job.name,
+        private_tmp = crate::render::TENANT_PRIVATE_TMP,
     );
 
     let timer = format!(
@@ -161,6 +163,9 @@ mod tests {
             render_cron_units("alice", "/home/alice", "adios-acct-alice.slice", &job).unwrap();
         assert!(svc.contains("Slice=adios-acct-alice.slice"));
         assert!(svc.contains("ProtectHome=tmpfs"));
+        assert!(svc.contains("PrivateTmp=disconnected\n"));
+        assert!(svc.contains("PrivateIPC=yes\n"));
+        assert!(svc.contains("RequiresMountsFor=/home/alice\n"));
         assert!(tmr.contains("OnCalendar=*:0/15"));
     }
 }

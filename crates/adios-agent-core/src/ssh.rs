@@ -22,6 +22,10 @@ pub fn render_sshd_account_dropin(
         lines.push("    PasswordAuthentication no".to_string());
         lines.push("    KbdInteractiveAuthentication no".to_string());
     }
+    // SFTP and shell sessions run through the account jail
+    // (`deploy/jail/adios-jail`): only the account's own home, processes and
+    // name are visible, with a private /tmp. `internal-sftp` would instead see
+    // the whole host filesystem, /proc and /etc/passwd.
     match shell {
         ShellMode::None => {
             lines.push("    PermitTTY no".to_string());
@@ -29,7 +33,7 @@ pub fn render_sshd_account_dropin(
         }
         ShellMode::Sftp => {
             lines.push("    PermitTTY no".to_string());
-            lines.push("    ForceCommand internal-sftp".to_string());
+            lines.push(format!("    ForceCommand {}", shell.login_shell_path()));
         }
         ShellMode::Jailed => {
             lines.push(format!("    ForceCommand {}", shell.login_shell_path()));
@@ -65,7 +69,8 @@ mod tests {
     fn renders_sshd_dropin_for_all_shell_modes() {
         let sftp = render_sshd_account_dropin("alice", ShellMode::Sftp, true).unwrap();
         assert!(sftp.contains("Match User alice"));
-        assert!(sftp.contains("ForceCommand internal-sftp"));
+        assert!(sftp.contains("ForceCommand /usr/local/bin/adios-sftp-shell"));
+        assert!(!sftp.contains("internal-sftp"));
         assert!(sftp.contains("PasswordAuthentication no"));
 
         let none = render_sshd_account_dropin("bob", ShellMode::None, false).unwrap();

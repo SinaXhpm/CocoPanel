@@ -4,7 +4,8 @@ use crate::account_backup::{
 use crate::containers::{render_rootless_container_service, validate_container_workloads};
 use crate::cron::{validate_cron_jobs, CronJobSpec};
 use crate::db::{
-    render_db_write_lock_sql, render_drop_sql, render_mariadb_tuning_cnf,
+    connection_share, render_connection_limit_sql, render_db_write_lock_sql,
+    render_drop_database_sql, render_drop_sql, render_mariadb_tuning_cnf,
     render_postgres_tuning_conf, render_provision_sql_with_options, validate_db_host,
     validate_db_identifier, DbAuth, DbEngine, DbResourceLimits,
 };
@@ -30,7 +31,10 @@ use crate::render::{
 use crate::snapshot::{plan_snapshot_paths, SnapshotScope};
 use crate::spamfilter::{render_spam_filter, RenderedSpamFilter};
 use crate::ssh::render_authorized_keys;
-use crate::tuning::{compute_host_tuning, render_tuned_sysctl_conf};
+use crate::tuning::{
+    compute_host_tuning, render_io_scheduler_udev_rule, render_system_slice_protection_dropin,
+    render_tenant_parent_slice_dropin, render_tuned_sysctl_conf, system_memory_low_mib,
+};
 use crate::validate::{
     domains_overlap, is_valid_name, normalize_domain, validate_account_name,
     validate_password_hash, validate_pem_cert_chain, validate_pem_private_key,
@@ -247,7 +251,10 @@ pub enum MutationKind {
     Suspend,
     Resume,
     Terminate,
-    ChangePlan,
+    ChangePlan {
+        /// New per-user connection shares from the target plan, per engine.
+        db_limits: Vec<(DbEngine, String)>,
+    },
     SetPassword,
     ConfigureWeb,
     AddDomain,
@@ -340,6 +347,12 @@ pub enum MutationKind {
         sysctl_conf: Option<String>,
         host_slice_dropin: String,
         parent_slice_dropin: String,
+        /// `adios-acct.slice.d`: memory cap for all customer accounts together.
+        tenant_slice_dropin: String,
+        /// `system.slice.d`: memory and CPU protection for core host services.
+        system_slice_dropin: String,
+        /// udev rule selecting BFQ on rotational disks (kernel tuning only).
+        io_scheduler_rule: Option<String>,
     },
     ConfigureSpamFilter {
         rendered: RenderedSpamFilter,
@@ -403,13 +416,13 @@ pub fn render_configs(
     }
     let cron_units = render_account_cron_units(&paths, rec)?;
     let sshd_dropin = render_account_sshd_dropin(rec)?;
-    let entry_cap = plan.php_concurrency_cap.max(4) * 2;
+    let entry_cap = plan.entry_processes();
     Ok(RenderedConfigs {
-        slice_unit: render_systemd_slice(rec, plan),
-        user_slice_dropin: render_user_slice_dropin(rec, plan),
+        slice_unit: render_systemd_slice(&paths, rec, plan),
+        user_slice_dropin: render_user_slice_dropin(&paths, rec, plan),
         account_nginx_conf: render_account_nginx_conf_with_cap(&paths, rec, entry_cap)?,
         account_nginx_service: render_account_nginx_service(&paths, rec),
-        customer_vhost: render_customer_vhost(&paths, rec),
+        customer_vhost: render_customer_vhost(&paths, rec, entry_cap),
         php_pools,
         cron_units,
         sshd_dropin,
@@ -420,6 +433,57 @@ pub fn render_configs(
         },
         paths,
     })
+}
+
+/// The account's distinct database principals for one engine, as
+/// `(user, host)`. MariaDB accounts are `'user'@'host'`; a PostgreSQL role is
+/// one principal whatever the host.
+fn engine_db_users(databases: &[DatabaseBinding], engine: DbEngine) -> Vec<(String, String)> {
+    let mut users: Vec<(String, String)> = Vec::new();
+    for b in databases.iter().filter(|b| b.engine == engine) {
+        if !users
+            .iter()
+            .any(|(u, h)| same_db_principal(engine, u, h, &b.db_user, &b.host))
+        {
+            users.push((b.db_user.clone(), b.host.clone()));
+        }
+    }
+    users
+}
+
+fn same_db_principal(
+    engine: DbEngine,
+    user_a: &str,
+    host_a: &str,
+    user_b: &str,
+    host_b: &str,
+) -> bool {
+    user_a == user_b && (engine == DbEngine::PostgreSql || host_a == host_b)
+}
+
+/// SQL giving every database user of the account its share of the plan's
+/// connection budget, per engine.
+fn render_connection_shares(
+    account: &str,
+    databases: &[DatabaseBinding],
+    budget: u32,
+) -> Result<Vec<(DbEngine, String)>> {
+    let mut ops = Vec::new();
+    for engine in [DbEngine::MariaDb, DbEngine::PostgreSql] {
+        let users = engine_db_users(databases, engine);
+        if users.is_empty() {
+            continue;
+        }
+        let share = connection_share(budget, users.len())?;
+        let mut sql = String::new();
+        for (user, host) in &users {
+            sql.push_str(&render_connection_limit_sql(
+                engine, account, user, host, share,
+            )?);
+        }
+        ops.push((engine, sql));
+    }
+    Ok(ops)
 }
 
 fn check_domain_ownership(
@@ -564,10 +628,30 @@ pub fn plan_mutation(
     {
         let tuned = compute_host_tuning(profile, pins.as_ref())?;
         let ram_u32 = profile.total_ram_mib.min(u64::from(u32::MAX)) as u32;
+        // One account may hold its plan's whole connection budget. The server
+        // limit must leave room for everyone else, so it never drops below
+        // twice the largest plan budget plus a reserve.
+        let largest_plan_conns = policy
+            .plans
+            .values()
+            .map(|p| p.max_db_connections)
+            .max()
+            .unwrap_or(0);
+        let conn_floor = largest_plan_conns.saturating_mul(2).saturating_add(10);
+        let server_conns = |pinned: Option<u32>, tuned_value: u32| -> Result<u32> {
+            match pinned {
+                Some(p) if p <= largest_plan_conns.saturating_add(10) => Err(
+                    "pinned max_connections must exceed the largest plan's MaxDbConnections by more than 10"
+                        .into(),
+                ),
+                Some(p) => Ok(p),
+                None => Ok(tuned_value.max(conn_floor)),
+            }
+        };
         let mariadb_cnf = if *apply_databases {
             Some(render_mariadb_tuning_cnf(
                 ram_u32,
-                mariadb_max_connections.unwrap_or(tuned.mariadb_max_connections),
+                server_conns(*mariadb_max_connections, tuned.mariadb_max_connections)?,
             )?)
         } else {
             None
@@ -575,13 +659,21 @@ pub fn plan_mutation(
         let postgres_cnf = if *apply_databases {
             Some(render_postgres_tuning_conf(
                 ram_u32,
-                postgres_max_connections.unwrap_or(tuned.mariadb_max_connections.min(2048)),
+                server_conns(
+                    *postgres_max_connections,
+                    tuned.mariadb_max_connections.min(2048),
+                )?,
             )?)
         } else {
             None
         };
         let sysctl_conf = if *apply_sysctl {
             Some(render_tuned_sysctl_conf(&tuned))
+        } else {
+            None
+        };
+        let io_scheduler_rule = if *apply_sysctl {
+            Some(render_io_scheduler_udev_rule(&tuned))
         } else {
             None
         };
@@ -594,12 +686,24 @@ pub fn plan_mutation(
         });
         let host_slice_dropin = render_host_system_slice_dropin(mem_min, 500);
         let parent_slice_dropin = format!("[Slice]\nMemoryMin={}M\n", mem_min.max(64));
+        // All accounts together get the memory the tuner leaves for customer
+        // code (admin pins included); core services keep the rest.
+        let tenant_max = tuned.php_total_budget_mib.max(256);
+        let tenant_slice_dropin = render_tenant_parent_slice_dropin(tenant_max);
+        let system_slice_dropin = render_system_slice_protection_dropin(system_memory_low_mib(
+            profile.total_ram_mib,
+            tenant_max,
+            u64::from(mem_min.max(64)),
+        ));
         let fp = build_fingerprint(&[
             owner,
             mariadb_cnf.as_deref().unwrap_or(""),
             postgres_cnf.as_deref().unwrap_or(""),
             sysctl_conf.as_deref().unwrap_or(""),
             &host_slice_dropin,
+            &tenant_slice_dropin,
+            &system_slice_dropin,
+            io_scheduler_rule.as_deref().unwrap_or(""),
         ]);
         let completed = check_generation(store, "__host_tuning__", generation, op_name, &fp)?;
         return Ok(PlannedMutation {
@@ -609,6 +713,9 @@ pub fn plan_mutation(
                 sysctl_conf,
                 host_slice_dropin,
                 parent_slice_dropin,
+                tenant_slice_dropin,
+                system_slice_dropin,
+                io_scheduler_rule,
             },
             op_name,
             fingerprint: fp,
@@ -992,8 +1099,13 @@ pub fn plan_mutation(
             next_record.plan = plan.clone();
             next_record.generation = generation;
             let configs = render_configs(policy, &next_record, plan_policy)?;
+            let db_limits = render_connection_shares(
+                account,
+                &next_record.databases,
+                plan_policy.max_db_connections,
+            )?;
             Ok(PlannedMutation {
-                kind: MutationKind::ChangePlan,
+                kind: MutationKind::ChangePlan { db_limits },
                 op_name,
                 fingerprint: fp,
                 is_idempotent_noop: completed,
@@ -1290,17 +1402,6 @@ pub fn plan_mutation(
             validate_db_identifier(account, db_name)?;
             validate_db_identifier(account, db_user)?;
             let norm_host = validate_db_host(*engine, host)?;
-            let limits = DbResourceLimits {
-                max_connections: plan_policy.max_db_connections,
-                max_queries_per_hour: plan_policy.max_db_queries_per_hour,
-                max_updates_per_hour: 0,
-                max_statement_secs: plan_policy.max_db_statement_secs,
-                require_tls: plan_policy.require_db_tls,
-            };
-            let auth = DbAuth::from_parts(secret.as_deref(), password_hash.as_deref())?;
-            let sql = render_provision_sql_with_options(
-                *engine, account, db_name, db_user, &norm_host, auth, limits,
-            )?;
             let mode = if password_hash.is_some() {
                 "hash"
             } else {
@@ -1314,7 +1415,7 @@ pub fn plan_mutation(
                 engine: *engine,
                 db_name: db_name.clone(),
                 db_user: db_user.clone(),
-                host: norm_host,
+                host: norm_host.clone(),
             };
             let mut next_record = existing.clone();
             if !next_record.databases.contains(&binding) {
@@ -1324,6 +1425,30 @@ pub fn plan_mutation(
                 next_record.databases.push(binding);
             }
             next_record.generation = generation;
+
+            // The plan's connection budget is for the whole account: each
+            // database user of this engine gets an equal share, and the other
+            // users are adjusted in the same transaction.
+            let users = engine_db_users(&next_record.databases, *engine);
+            let share = connection_share(plan_policy.max_db_connections, users.len())?;
+            let limits = DbResourceLimits {
+                max_connections: share,
+                max_queries_per_hour: plan_policy.max_db_queries_per_hour,
+                max_updates_per_hour: 0,
+                max_statement_secs: plan_policy.max_db_statement_secs,
+                require_tls: plan_policy.require_db_tls,
+            };
+            let auth = DbAuth::from_parts(secret.as_deref(), password_hash.as_deref())?;
+            let mut sql = render_provision_sql_with_options(
+                *engine, account, db_name, db_user, &norm_host, auth, limits,
+            )?;
+            for (user, user_host) in &users {
+                if !same_db_principal(*engine, user, user_host, db_user, &norm_host) {
+                    sql.push_str(&render_connection_limit_sql(
+                        *engine, account, user, user_host, share,
+                    )?);
+                }
+            }
             Ok(PlannedMutation {
                 kind: MutationKind::ProvisionDatabase {
                     engine: *engine,
@@ -1355,7 +1480,6 @@ pub fn plan_mutation(
                 .get(&existing.plan)
                 .ok_or("account plan missing from policy")?;
             let norm_host = validate_db_host(*engine, host)?;
-            let sql = render_drop_sql(*engine, account, db_name, db_user, &norm_host)?;
             let fp = build_fingerprint(&[owner, engine.as_str(), db_name, db_user, &norm_host]);
             let completed = check_generation(store, account, generation, op_name, &fp)?;
 
@@ -1363,7 +1487,7 @@ pub fn plan_mutation(
                 engine: *engine,
                 db_name: db_name.clone(),
                 db_user: db_user.clone(),
-                host: norm_host,
+                host: norm_host.clone(),
             };
             let mut next_record = existing.clone();
             let before = next_record.databases.len();
@@ -1372,6 +1496,25 @@ pub fn plan_mutation(
                 return Err("database binding not found on account".into());
             }
             next_record.generation = generation;
+
+            let users = engine_db_users(&next_record.databases, *engine);
+            // A user still bound to another database keeps working: only the
+            // database is dropped.
+            let user_still_used = users
+                .iter()
+                .any(|(u, h)| same_db_principal(*engine, u, h, db_user, &norm_host));
+            let mut sql = if user_still_used {
+                render_drop_database_sql(*engine, account, db_name)?
+            } else {
+                render_drop_sql(*engine, account, db_name, db_user, &norm_host)?
+            };
+            // The remaining users share the freed connection budget.
+            let share = connection_share(plan_policy.max_db_connections, users.len())?;
+            for (user, user_host) in &users {
+                sql.push_str(&render_connection_limit_sql(
+                    *engine, account, user, user_host, share,
+                )?);
+            }
             Ok(PlannedMutation {
                 kind: MutationKind::DropDatabase {
                     engine: *engine,
@@ -2776,7 +2919,7 @@ mod tests {
         match &p_lock.kind {
             MutationKind::EnforceDbQuota { sql_ops } => {
                 assert_eq!(sql_ops.len(), 1);
-                assert!(sql_ops[0].1.contains("REVOKE INSERT, UPDATE"));
+                assert!(sql_ops[0].1.contains("REVOKE ALL PRIVILEGES"));
             }
             _ => panic!("expected EnforceDbQuota"),
         }
@@ -2808,6 +2951,9 @@ mod tests {
                 sysctl_conf,
                 host_slice_dropin,
                 parent_slice_dropin,
+                tenant_slice_dropin,
+                system_slice_dropin,
+                io_scheduler_rule,
             } => {
                 assert!(mariadb_cnf
                     .as_ref()
@@ -2817,9 +2963,40 @@ mod tests {
                 assert!(sysctl_conf.as_ref().unwrap().contains("vm.swappiness"));
                 assert!(host_slice_dropin.contains("MemoryMin=512M"));
                 assert!(parent_slice_dropin.contains("MemoryMin=512M"));
+                // All accounts together are capped; core services are protected.
+                assert!(tenant_slice_dropin.contains("MemoryMax="));
+                assert!(system_slice_dropin.contains("MemoryLow="));
+                assert!(io_scheduler_rule.as_ref().unwrap().contains("bfq"));
+                // 40 accounts tune to 160 connections, above the 2 x 20 + 10 floor.
+                assert!(mariadb_cnf
+                    .as_ref()
+                    .unwrap()
+                    .contains("max_connections = 160\n"));
             }
             _ => panic!("expected ApplyHostTuning"),
         }
+
+        // A pinned server limit that one account's budget could exhaust is refused.
+        let low_pin = AgentRequest::parse(
+            br#"{
+                "Action": "apply-host-tuning",
+                "Owner": "root",
+                "Profile": {
+                    "cpu_cores": 1,
+                    "total_ram_mib": 2048,
+                    "disk_kind": "ssd",
+                    "active_accounts": 1,
+                    "enable_clamav": false,
+                    "host_databases": true
+                },
+                "MariadbMaxConnections": 25,
+                "ApplyDatabases": true,
+                "ApplySysctl": false,
+                "Generation": 2
+            }"#,
+        )
+        .unwrap();
+        assert!(plan_mutation(&policy, &store, &low_pin).is_err());
 
         // Central email policy, auto-diagnose, and outbound hold actions plan cleanly.
         let mail_pol_req = AgentRequest::parse(

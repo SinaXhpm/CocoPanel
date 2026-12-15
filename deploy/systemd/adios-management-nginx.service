@@ -13,6 +13,7 @@ ExecStop=/usr/sbin/nginx -s quit -c /etc/adios/management-nginx.conf
 Restart=on-failure
 RestartSec=2s
 Slice=adios-system.slice
+OOMScoreAdjust=-500
 PrivateTmp=yes
 StateDirectory=adios-management-nginx
 
