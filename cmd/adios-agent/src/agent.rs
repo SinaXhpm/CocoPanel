@@ -2898,6 +2898,11 @@ pub fn run() -> Result<RunOutput> {
                 if let Err(e) = refresh_postfix_maps(&policy) {
                     eprintln!("postfix maps: {e}");
                 }
+                if let Err(e) =
+                    crate::mailhost::refresh(&policy, &snapshot, Some(&planned.next_record))
+                {
+                    eprintln!("mail hosts: {e}");
+                }
                 let resp = match details {
                     Some(d) => {
                         AgentResponse::ok_with_details(Some(planned.next_record.summary()), d)
@@ -2930,6 +2935,10 @@ pub fn run() -> Result<RunOutput> {
     }
     if let Err(e) = refresh_postfix_maps(&policy) {
         eprintln!("postfix maps: {e}");
+        failed = true;
+    }
+    if let Err(e) = crate::mailhost::refresh(&policy, &snapshot, None) {
+        eprintln!("mail hosts: {e}");
         failed = true;
     }
     if let Some(ruleset) = load_firewall_ruleset(&db)? {

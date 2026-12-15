@@ -15,6 +15,7 @@ pub mod ftp;
 pub mod htaccess;
 pub mod inventory;
 pub mod mail;
+pub mod mailhost;
 pub mod mailtrace;
 pub mod migrate;
 pub mod policy;

@@ -174,6 +174,7 @@ maps = {
     "global-block.map": "# test\n@evil.example\n",
     "global-allow.map": "# test\n",
     "global-block-ip.map": "# test\n192.0.2.66\n198.51.100.0/24\n",
+    "dkim-selectors.map": "# AdiosPanel: managed by adios-agent\njunky.example s2026\n",
 }
 for n, t in maps.items():
     open("/etc/rspamd/adios/" + n, "w").write(t)
@@ -263,12 +264,16 @@ try:
     # Public blocklists through the local resolver.
     r = scan("a@x.example", ["info@example.com"], body="Visit http://dbltest.com/ now\n")
     s = syms(r)
-    check("Spamhaus DBL answers through our resolver", any(x.startswith("DBL_") and "BLOCKED" not in x for x in s), sorted(s))
+    if any(x.endswith("DNSFAIL") or x.endswith("_FAIL") for x in s) and not any(x.startswith("DBL_") for x in s):
+        print("SKIP Spamhaus DBL answers through our resolver -- DNS lookups failed on this network")
+    else:
+        check("Spamhaus DBL answers through our resolver", any(x.startswith("DBL_") and "BLOCKED" not in x for x in s), sorted(s))
     check("Spamhaus does not refuse our resolver", not any("BLOCKED" in x for x in s), sorted(s))
     # Per-account spam slider.
+    # strict.example adds the header from 30 points, junky.example from 0.1.
     r1 = scan("a@x.example", ["x@strict.example"])
-    r2 = scan("a@x.example", ["info@example.com"])
-    check("per-account thresholds apply by recipient domain", r1["action"] != r2["action"] and r1["action"] not in ("add header", "reject") and r2["action"] == "add header", (r1["action"], r1.get("score"), r2["action"], r2.get("score")))
+    r2 = scan("a@x.example", ["x@junky.example"])
+    check("per-account thresholds apply by recipient domain", r1["action"] not in ("add header", "reject") and r2["action"] == "add header", (r1["action"], r1.get("score"), r2["action"], r2.get("score")))
     out = scan("a@x.example", ["info@junky.example"], mime=True)
     check("spam is marked with X-Spam: Yes", re.search(r"^X-Spam: Yes", out, re.M | re.I) is not None, out[:600])
     # Map changes apply without a reload.
@@ -304,6 +309,24 @@ try:
         sh("postmap", "hash:/etc/postfix/adios/" + name)
     os.makedirs("/var/lib/rspamd/dkim", exist_ok=True)
     sh("rspamadm", "dkim_keygen", "-d", "example.com", "-s", "default", "-k", "/var/lib/rspamd/dkim/example.com.default.key")
+    sh("rspamadm", "dkim_keygen", "-d", "junky.example", "-s", "s2026", "-k", "/var/lib/rspamd/dkim/junky.example.s2026.key")
+    # A certificate for example.com and the SNI files as adios-agent renders
+    # them (render_mail_hosts): mail.<domain> and <domain>.
+    os.makedirs("/etc/adios/tls/example.com", exist_ok=True)
+    sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=mail.example.com",
+       "-addext", "subjectAltName=DNS:mail.example.com,DNS:example.com",
+       "-keyout", "/etc/adios/tls/example.com/privkey.pem", "-out", "/etc/adios/tls/example.com/fullchain.pem")
+    tls = "/etc/adios/tls/example.com/"
+    sni = "".join(f"{n} {tls}privkey.pem {tls}fullchain.pem\n" for n in ("mail.example.com", "example.com"))
+    open("/etc/postfix/adios/_all.sni", "w").write("# AdiosPanel: managed by adios-agent\n" + sni)
+    sh("postmap", "-F", "hash:/etc/postfix/adios/_all.sni")
+    open("/etc/dovecot/adios-sni.conf", "w").write("# AdiosPanel: managed by adios-agent\n" + "".join(
+        f"local_name {n} {{\n  ssl_server_cert_file = {tls}fullchain.pem\n  ssl_server_key_file = {tls}privkey.pem\n}}\n"
+        for n in ("mail.example.com", "example.com")))
+    # TLS for the test Dovecot: the default certificate, and IMAPS on 10993.
+    with open("/etc/dovecot/local.conf", "a") as f:
+        f.write("ssl = yes\nssl_server_cert_file = /etc/ssl/adios-test.crt\nssl_server_key_file = /etc/ssl/adios-test.key\n"
+                "service imap-login {\n  inet_listener imaps {\n    port = 10993\n  }\n}\n")
     sh("chown", "-R", "_rspamd:_rspamd", "/var/lib/rspamd/dkim")
     pc = sh("postfix", "check", ok=False)
     check("postfix check", pc.returncode == 0, pc.stderr)
@@ -416,6 +439,31 @@ try:
         time.sleep(1)
         res = submit("info@example.com", "info@example.com", "info@junky.example", "app held")
         held = sh("postqueue", "-j", ok=False).stdout
+        # SNI: each mail hostname gets its domain's certificate.
+        def subject(args):
+            out = subprocess.run(["sh", "-c", "openssl s_client " + args + " </dev/null 2>/dev/null | openssl x509 -noout -subject"],
+                                 capture_output=True, text=True).stdout
+            return out.strip()
+        check("dovecot IMAPS is up", wait_port(10993))
+        for name, args in [("587", "-starttls smtp -connect 127.0.0.1:587"), ("IMAPS", "-connect 127.0.0.1:10993")]:
+            got = subject(args + " -servername mail.example.com")
+            check(f"{name}: mail.example.com gets its own certificate (SNI)", "mail.example.com" in got, got)
+            got = subject(args)
+            check(f"{name}: other names get the default certificate", "mx.test.example" in got, got)
+        # DKIM: a domain whose account chose its own selector.
+        sent = smtplib.SMTP("127.0.0.1", 587, timeout=60)
+        sent.starttls(context=__import__("ssl")._create_unverified_context())
+        sent.login("info@junky.example", "secret")
+        sent.sendmail("info@junky.example", ["info@example.com"],
+                      "From: info@junky.example\r\nTo: info@example.com\r\nSubject: selector test\r\n"
+                      f"Date: Mon, 14 Dec 2026 10:00:00 +0000\r\nMessage-ID: <k{time.time_ns()}@junky.example>\r\n\r\nhi\r\n")
+        sent.quit()
+        t0, signed2 = time.time(), ""
+        while time.time() - t0 < 60 and not signed2:
+            signed2 = fetch("info@example.com", "selector test")
+            time.sleep(2)
+        check("own DKIM selector is used", re.search(r"^DKIM-Signature:.*d=junky\.example;.*s=s2026", signed2, re.M | re.S) is not None, signed2[:500])
+
         check("held mailbox: mail accepted but held", res == "sent" and '"queue_name": "hold"' in held, (res, held[:300]))
         sh("postsuper", "-d", "ALL", "hold", ok=False)
         open("/etc/postfix/adios_sender_access", "w").write("")

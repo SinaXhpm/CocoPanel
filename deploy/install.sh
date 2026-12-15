@@ -228,10 +228,18 @@ if [[ "$ADIOS_PROFILE" == "full" ]]; then
     install -m 0644 "deploy/mail/rspamd/local.d/$f" "/etc/rspamd/local.d/$f"
   done
   install -m 0644 deploy/mail/rspamd/lua.local.d/adios_senders.lua /etc/rspamd/lua.local.d/adios_senders.lua
-  for m in user-allow user-block global-allow global-block global-block-ip; do
+  for m in user-allow user-block global-allow global-block global-block-ip dkim-selectors; do
     [[ -f "/etc/rspamd/adios/$m.map" ]] || printf '# AdiosPanel: managed by adios-agent\n' > "/etc/rspamd/adios/$m.map"
   done
   install -m 0644 deploy/mail/unbound/adios-rspamd.conf /etc/unbound/unbound.conf.d/adios-rspamd.conf
+  # Without working IPv6 (no default route), Unbound keeps waiting on IPv6
+  # name servers and the spam filter's lookups time out.
+  if ip -6 route show default 2>/dev/null | grep -q .; then
+    rm -f /etc/unbound/unbound.conf.d/adios-no-ipv6.conf
+  else
+    printf 'server:\n  do-ip6: no\n' > /etc/unbound/unbound.conf.d/adios-no-ipv6.conf
+  fi
+  [[ -f /etc/dovecot/adios-sni.conf ]] || printf '# AdiosPanel: managed by adios-agent\n' > /etc/dovecot/adios-sni.conf
   # Postfix: hosted domains and mailboxes from the agent's maps, Rspamd,
   # Dovecot LMTP delivery, and logged-in sending on 587 and 465.
   bash deploy/mail/postfix.sh

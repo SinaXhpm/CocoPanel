@@ -11,6 +11,12 @@ for m in _all.domains _all.vmailbox _all.valias _all.senders; do
 done
 # Only logged-in mail apps may relay, even from this server itself: tenant
 # scripts send through sendmail, so nobody can send as another account.
+# Certificates per mail hostname (SNI), rebuilt by adios-agent with
+# postmap -F; the table holds private keys, so it is root-only.
+[[ -f "$d/_all.sni" ]] || printf '# AdiosPanel: managed by adios-agent\n' > "$d/_all.sni"
+chmod 0600 "$d/_all.sni"
+postmap -F "hash:$d/_all.sni"
+chmod 0600 "$d/_all.sni.db"
 # Outgoing mail held by the spam guard ("<address> HOLD ...").
 [[ -f /etc/postfix/adios_sender_access ]] || : > /etc/postfix/adios_sender_access
 postmap hash:/etc/postfix/adios_sender_access
@@ -27,6 +33,7 @@ postconf -e \
   "smtpd_sasl_type = dovecot" \
   "smtpd_sasl_path = private/auth" \
   "smtpd_tls_auth_only = yes" \
+  "tls_server_sni_maps = hash:$d/_all.sni" \
   "smtpd_milters = inet:127.0.0.1:11332" \
   "non_smtpd_milters = inet:127.0.0.1:11332" \
   "milter_default_action = accept" \
