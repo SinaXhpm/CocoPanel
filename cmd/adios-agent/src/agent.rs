@@ -2889,6 +2889,25 @@ pub fn run() -> Result<RunOutput> {
         }
         // Off-server backup status and lists only read, so they bypass
         // generations too.
+        // Host health only reads, and an alert mail changes nothing.
+        if let AgentRequest::HostHealth { .. } = &req {
+            let resp = AgentResponse::ok_with_details(None, crate::health::host_health(&policy)?);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
+        if let AgentRequest::SendAlertMail {
+            to, subject, body, ..
+        } = &req
+        {
+            let details = crate::health::send_alert_mail(to, subject, body)?;
+            let resp = AgentResponse::ok_with_details(None, details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
         if let AgentRequest::OffsiteStatus { .. } = &req {
             let details = crate::offsite::status(&policy)?;
             let resp = AgentResponse::ok_with_details(None, details);

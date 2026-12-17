@@ -854,6 +854,11 @@ pub fn plan_mutation(
         });
     }
 
+    if let AgentRequest::HostHealth { .. } | AgentRequest::SendAlertMail { .. } = req {
+        // Answered without a mutation: they read the host or send one mail.
+        return Err("host health and alert mail are answered without planning".into());
+    }
+
     if let AgentRequest::OffsiteStatus { .. } | AgentRequest::ListOffsiteSnapshots { .. } = req {
         // Read-only: the agent answers them without a mutation.
         return Err("off-server backup status and lists are answered without planning".into());
@@ -1894,6 +1899,8 @@ pub fn plan_mutation(
         | AgentRequest::RunOffsiteBackup { .. }
         | AgentRequest::OffsiteStatus { .. }
         | AgentRequest::ListOffsiteSnapshots { .. }
+        | AgentRequest::HostHealth { .. }
+        | AgentRequest::SendAlertMail { .. }
         | AgentRequest::TraceMail { .. }
         | AgentRequest::CreateSnapshot { .. } => unreachable!(),
         AgentRequest::ConfigureFtp {

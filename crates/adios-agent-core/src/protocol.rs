@@ -462,6 +462,19 @@ pub enum AgentRequest {
         owner: String,
         generation: i64,
     },
+    /// Disk use, failed services and the mail queue, for the panel's alerts.
+    /// Read-only.
+    #[serde(rename_all = "PascalCase")]
+    HostHealth { owner: String, generation: i64 },
+    /// Hands one alert message to the local mail system. Changes nothing.
+    #[serde(rename_all = "PascalCase")]
+    SendAlertMail {
+        owner: String,
+        to: Vec<String>,
+        subject: String,
+        body: String,
+        generation: i64,
+    },
     /// Copies an off-server backup back to this server as a local backup of
     /// the account, ready to check and restore.
     #[serde(rename_all = "PascalCase")]
@@ -534,6 +547,9 @@ impl AgentRequest {
             AgentRequest::ConfigureOffsiteBackup { .. }
             | AgentRequest::RunOffsiteBackup { .. }
             | AgentRequest::OffsiteStatus { .. } => "__host_offsite__",
+            AgentRequest::HostHealth { .. } | AgentRequest::SendAlertMail { .. } => {
+                "__host_health__"
+            }
             AgentRequest::ApplyHostTuning { .. } => "__host_tuning__",
             AgentRequest::CreateSnapshot { account, .. } => {
                 account.as_deref().unwrap_or("__system_snapshot__")
@@ -582,6 +598,8 @@ impl AgentRequest {
             | AgentRequest::ConfigureOffsiteBackup { owner, .. }
             | AgentRequest::RunOffsiteBackup { owner, .. }
             | AgentRequest::OffsiteStatus { owner, .. }
+            | AgentRequest::HostHealth { owner, .. }
+            | AgentRequest::SendAlertMail { owner, .. }
             | AgentRequest::ListOffsiteSnapshots { owner, .. }
             | AgentRequest::FetchOffsiteSnapshot { owner, .. }
             | AgentRequest::TraceMail { owner, .. }
@@ -630,6 +648,8 @@ impl AgentRequest {
             | AgentRequest::ConfigureOffsiteBackup { generation, .. }
             | AgentRequest::RunOffsiteBackup { generation, .. }
             | AgentRequest::OffsiteStatus { generation, .. }
+            | AgentRequest::HostHealth { generation, .. }
+            | AgentRequest::SendAlertMail { generation, .. }
             | AgentRequest::ListOffsiteSnapshots { generation, .. }
             | AgentRequest::FetchOffsiteSnapshot { generation, .. }
             | AgentRequest::TraceMail { generation, .. }
@@ -678,6 +698,8 @@ impl AgentRequest {
             AgentRequest::ConfigureOffsiteBackup { .. } => "configure-offsite-backup",
             AgentRequest::RunOffsiteBackup { .. } => "run-offsite-backup",
             AgentRequest::OffsiteStatus { .. } => "offsite-status",
+            AgentRequest::HostHealth { .. } => "host-health",
+            AgentRequest::SendAlertMail { .. } => "send-alert-mail",
             AgentRequest::ListOffsiteSnapshots { .. } => "list-offsite-snapshots",
             AgentRequest::FetchOffsiteSnapshot { .. } => "fetch-offsite-snapshot",
             AgentRequest::TraceMail { .. } => "trace-mail",
@@ -921,6 +943,16 @@ mod tests {
                 r#"{"Action":"offsite-status","Owner":"root","Generation":1}"#,
                 "offsite-status",
                 "__host_offsite__",
+            ),
+            (
+                r#"{"Action":"host-health","Owner":"root","Generation":1}"#,
+                "host-health",
+                "__host_health__",
+            ),
+            (
+                r#"{"Action":"send-alert-mail","Owner":"root","To":["ops@example.com"],"Subject":"AdiosPanel web1: 1 new problem","Body":"Disk / is 91% full.","Generation":1}"#,
+                "send-alert-mail",
+                "__host_health__",
             ),
             (
                 r#"{"Action":"list-offsite-snapshots","Account":"alice","Owner":"seller1","Generation":9}"#,

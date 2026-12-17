@@ -41,6 +41,16 @@ type HostRequest struct {
 	Generation int64  `json:"Generation"`
 }
 
+// SendAlertMailRequest hands one alert message to the server's mail system.
+type SendAlertMailRequest struct {
+	Action     string   `json:"Action"` // send-alert-mail
+	Owner      string   `json:"Owner"`
+	To         []string `json:"To"`
+	Subject    string   `json:"Subject"`
+	Body       string   `json:"Body"`
+	Generation int64    `json:"Generation"`
+}
+
 // ListOffsiteSnapshotsRequest is list-offsite-snapshots.
 type ListOffsiteSnapshotsRequest struct {
 	Action     string `json:"Action"`

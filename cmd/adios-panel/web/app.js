@@ -1785,7 +1785,95 @@
     ""
   );
 
+  // --- Alerts (admin) ---
+
+  async function loadAlerts() {
+    if (sessionRole !== "admin") return;
+    try {
+      const [res, cfg] = await Promise.all([api("GET", "/api/v1/alerts"), api("GET", "/api/v1/alerts/settings")]);
+      const since = (unix) => new Date(unix * 1000).toLocaleString();
+      const items = (res.open || []).map((a) => {
+        const card = el("div", "card alert-item");
+        card.append(el("span", "badge sev-" + a.severity, a.severity), el("strong", "", " " + a.title));
+        if (a.detail) card.append(el("p", "msg", a.detail));
+        card.append(el("p", "msg", "Since " + since(a.opened_at)));
+        return card;
+      });
+      $("alertOpen").replaceChildren(...(items.length ? items : [el("p", "msg", "No problems right now.")]));
+      const d = res.delivery;
+      $("alertDelivery").textContent = d && d.results
+        ? `Last report ${since(d.time)}: ` + Object.entries(d.results).map(([k, v]) => `${k} ${v === "ok" ? "delivered" : "failed (" + v + ")"}`).join(", ")
+        : "";
+      const st = cfg.settings;
+      const f = $("alertForm").elements;
+      f.enabled.checked = st.enabled;
+      f.emails.value = (st.emails || []).join("\n");
+      f.mail_via.value = st.mail_via;
+      ["smtp_host", "smtp_port", "smtp_security", "smtp_user", "smtp_from", "telegram_chat", "webhook_url",
+        "summary_hour", "disk_warn", "disk_high", "disk_critical", "mail_queue_max", "reminder_hours"].forEach((k) => { f[k].value = st[k] ?? ""; });
+      f.daily_summary.checked = st.daily_summary;
+      f.smtp_password.value = f.telegram_token.value = f.webhook_secret.value = "";
+      f.smtp_password.placeholder = st.smtp_password_set ? "Password: saved (type to replace)" : "Password";
+      f.telegram_token.placeholder = st.telegram_token_set ? "Telegram bot token: saved (type to replace)" : "Telegram bot token from @BotFather (optional)";
+      f.webhook_secret.placeholder = st.webhook_secret_set ? "Webhook secret: saved (type to replace)" : "Webhook secret, signs each call (optional)";
+      showAlertSmtp();
+    } catch (e) {
+      setStatus("Alerts: " + e.message);
+    }
+  }
+
+  function showAlertSmtp() {
+    document.querySelector(".alert-smtp").classList.toggle("hidden", $("alertForm").elements.mail_via.value !== "smtp");
+  }
+  $("alertForm").elements.mail_via.addEventListener("change", showAlertSmtp);
+
+  $("alertForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const f = ev.target.elements;
+    const num = (k) => Number(f[k].value) || 0;
+    try {
+      await api("POST", "/api/v1/alerts/settings", {
+        enabled: f.enabled.checked,
+        emails: f.emails.value.split("\n").map((x) => x.trim()).filter(Boolean),
+        mail_via: f.mail_via.value,
+        smtp_host: f.smtp_host.value, smtp_port: num("smtp_port"), smtp_security: f.smtp_security.value,
+        smtp_user: f.smtp_user.value, smtp_password: f.smtp_password.value, smtp_from: f.smtp_from.value,
+        telegram_token: f.telegram_token.value, telegram_chat: f.telegram_chat.value,
+        webhook_url: f.webhook_url.value, webhook_secret: f.webhook_secret.value,
+        daily_summary: f.daily_summary.checked, summary_hour: num("summary_hour"),
+        disk_warn: num("disk_warn"), disk_high: num("disk_high"), disk_critical: num("disk_critical"),
+        mail_queue_max: num("mail_queue_max"), reminder_hours: num("reminder_hours"),
+      });
+      setStatus("Alert settings saved.");
+      loadAlerts();
+    } catch (e) {
+      setStatus("Alerts: " + e.message);
+    }
+  });
+
+  $("alertCheckBtn").addEventListener("click", async () => {
+    setStatus("Checking the server…");
+    try {
+      const r = await api("POST", "/api/v1/alerts/check");
+      setStatus(`Checked: ${r.open} open problem(s), ${r.new} new, ${r.solved} solved.`);
+      loadAlerts();
+    } catch (e) {
+      setStatus("Alerts: " + e.message);
+    }
+  });
+
+  $("alertTestBtn").addEventListener("click", async () => {
+    try {
+      const r = await api("POST", "/api/v1/alerts/test");
+      setStatus("Test: " + Object.entries(r.results).map(([k, v]) => `${k} ${v === "ok" ? "sent" : "failed: " + v}`).join("; "));
+      loadAlerts();
+    } catch (e) {
+      setStatus("Alerts: " + e.message);
+    }
+  });
+
   async function refreshMonitoring() {
+    loadAlerts();
     try {
       const data = await api("GET", "/api/v1/monitoring");
       const mh = data.mail_health || {};

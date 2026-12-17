@@ -551,6 +551,58 @@
           </div>
         </div>
         <div id="monUsageList" class="card-stack">Loading resource metrics...</div>
+        <div id="alertsCard" class="card grid admin-only hidden">
+          <h3>Alerts</h3>
+          <p class="msg">The panel checks disks, failed services, the mail queue, the nightly backup and certificates every 5 minutes. A problem is reported when it starts, when it gets worse, once a day while it lasts, and when it is solved.</p>
+          <div class="row">
+            <button type="button" id="alertCheckBtn" class="secondary">Check now</button>
+            <button type="button" id="alertTestBtn" class="secondary">Send a test</button>
+            <span id="alertDelivery" class="msg"></span>
+          </div>
+          <div id="alertOpen"></div>
+          <form id="alertForm" class="grid">
+            <label class="row"><input type="checkbox" name="enabled"> Check the server and send alerts</label>
+            <label>Email addresses, one per line <textarea name="emails" rows="2" placeholder="ops@example.com"></textarea></label>
+            <label>Send email
+              <select name="mail_via">
+                <option value="server">through this server's mail system</option>
+                <option value="smtp">through an SMTP server (more reliable delivery)</option>
+              </select>
+            </label>
+            <div class="alert-smtp grid">
+              <input name="smtp_host" placeholder="SMTP server, e.g. smtp.example.com" autocomplete="off">
+              <div class="row">
+                <label>Port <input name="smtp_port" type="number" min="1" max="65535" value="587"></label>
+                <select name="smtp_security" aria-label="SMTP security">
+                  <option value="starttls">STARTTLS (port 587)</option>
+                  <option value="tls">TLS (port 465)</option>
+                  <option value="none">None (only for a server on this network)</option>
+                </select>
+              </div>
+              <input name="smtp_user" placeholder="User name" autocomplete="off">
+              <input name="smtp_password" type="password" autocomplete="new-password" placeholder="Password">
+              <input name="smtp_from" placeholder="Sender address (optional)" autocomplete="off">
+            </div>
+            <input name="telegram_token" type="password" autocomplete="off" placeholder="Telegram bot token from @BotFather (optional)">
+            <input name="telegram_chat" autocomplete="off" placeholder="Telegram chat ID, e.g. -1001234567890">
+            <input name="webhook_url" autocomplete="off" placeholder="Webhook address, https://… (optional)">
+            <input name="webhook_secret" type="password" autocomplete="off" placeholder="Webhook secret, signs each call (optional)">
+            <div class="row">
+              <label><input type="checkbox" name="daily_summary"> Daily summary at</label>
+              <input name="summary_hour" type="number" min="0" max="23" aria-label="Summary hour"> o'clock
+            </div>
+            <div class="row">
+              <label>Disk alerts at % <input name="disk_warn" type="number" min="50" max="99"></label>
+              <input name="disk_high" type="number" min="50" max="99" aria-label="Disk high">
+              <input name="disk_critical" type="number" min="50" max="99" aria-label="Disk critical">
+            </div>
+            <div class="row">
+              <label>Mail queue alert at <input name="mail_queue_max" type="number" min="10" max="1000000"></label> messages
+              <label>Remind every <input name="reminder_hours" type="number" min="0" max="168"></label> hours (0: never)
+            </div>
+            <button type="submit">Save alert settings</button>
+          </form>
+        </div>
       </section>
 
       <section id="tab-migrate" class="panel card hidden">

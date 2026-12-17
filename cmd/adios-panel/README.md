@@ -162,6 +162,18 @@ A rule is `{Field: from, to, subject or body, Op: contains or is, Value, Action:
 
 Adding a domain or an account starts a request by itself. Every 6 hours the panel renews what is due, warns in the audit log 14 days before a certificate expires, and forgets domains that are gone. Uploaded certificates (`POST /api/v1/domains` with `action: "tls"`) are not renewed. Pebble tests: set `ADIOS_PEBBLE_BIN` and `ADIOS_PEBBLE_SRC` (see `internal/acmeissue/acmetest`) and run `go test -p 1 ./internal/acmeissue/... ./internal/panelapi`.
 
+## Alerts
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/alerts` | admin | Open problems (most severe first), those solved in the last week, and how the last report was delivered |
+| `POST /api/v1/alerts/check` | admin | Check now instead of waiting for the next 5-minute round |
+| `POST /api/v1/alerts/test` | admin | A test message on every channel; replies with each channel's result |
+| `GET /api/v1/alerts/settings` | admin | Settings; secrets only as `*_set` flags |
+| `POST /api/v1/alerts/settings` | admin | `{enabled, emails, mail_via: "server"/"smtp", smtp_host, smtp_port, smtp_security: "starttls"/"tls"/"none", smtp_user, smtp_password, smtp_from, telegram_token, telegram_chat, webhook_url, webhook_secret, daily_summary, summary_hour, disk_warn, disk_high, disk_critical, mail_queue_max, reminder_hours}`; empty secrets keep the saved ones |
+
+Webhooks receive `{"server", "kind": "alerts"/"summary"/"test", "opened", "worse", "reminders", "resolved", "open", "subject", "text"}`; with a secret, `X-Adios-Signature: sha256=<hex HMAC-SHA256 of the body>`. Disk, service and mail-queue data come from the agent's read-only `host-health` action; mail through this server uses its `send-alert-mail` action.
+
 ## Migrating accounts
 
 `adios-panel migrate` moves accounts from a live cPanel or DirectAdmin server over SSH, or imports backup files already on this server. Run it as the panel user. It is a dry run unless `-execute` is given; `-help` lists the flags. See the [migration guide](../../MIGRATION.md#moving-accounts-from-a-live-server).

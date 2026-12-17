@@ -185,6 +185,13 @@ func Open(dir string) (*Store, error) {
 	  email TEXT PRIMARY KEY, account TEXT NOT NULL, filters_json TEXT NOT NULL,
 	  updated_at INTEGER NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS alerts (
+	  id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, severity TEXT NOT NULL,
+	  title TEXT NOT NULL, detail TEXT NOT NULL, opened_at INTEGER NOT NULL,
+	  last_seen INTEGER NOT NULL, last_notified INTEGER NOT NULL,
+	  resolved_at INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX IF NOT EXISTS alerts_open ON alerts(key) WHERE resolved_at = 0;
 	CREATE TABLE IF NOT EXISTS backup_uploads (
 	  id TEXT PRIMARY KEY, account TEXT NOT NULL, username TEXT NOT NULL,
 	  name TEXT NOT NULL, size INTEGER NOT NULL,

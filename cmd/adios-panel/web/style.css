@@ -55,7 +55,8 @@ main { max-width: 980px; margin: 1.5rem auto; padding: 0 1rem; }
   margin-bottom: 1rem;
 }
 .narrow { max-width: 420px; margin: 3rem auto; }
-.hidden { display: none; }
+/* Wins over layout classes such as .grid and .row on the same element. */
+.hidden { display: none !important; }
 .tabs { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1rem; }
 .tab {
   background: var(--card);
@@ -163,6 +164,14 @@ button.secondary { background: var(--card); color: var(--fg); border-color: var(
 .doctor-fix { margin-top: 0.3rem; font-size: 0.9rem; }
 .doctor-act { margin-top: 0.45rem; }
 
+/* Alerts */
+.alert-item { padding: 0.6rem 0.75rem; }
+.alert-item .msg { margin: 0.25rem 0 0; white-space: pre-line; }
+.sev-critical { color: var(--bad); background: var(--bad-bg); }
+.sev-high, .sev-warning { color: var(--warn); background: var(--warn-bg); }
+#alertForm .row label { display: flex; gap: 0.35rem; align-items: center; }
+#alertForm .row input[type=number] { width: 5.5rem; }
+
 /* Backup uploads */
 #uploadProgress { width: 14rem; }
 #uploadSettingsForm .row label { display: flex; gap: 0.35rem; align-items: center; }
@@ -170,7 +179,6 @@ button.secondary { background: var(--card); color: var(--fg); border-color: var(
 
 /* Nightly off-server backups */
 .offsite-kind { display: grid; gap: 0.5rem; }
-.offsite-kind.hidden { display: none; }
 #offsiteKey { display: block; word-break: break-all; }
 #offsiteForm .row label { display: flex; gap: 0.35rem; align-items: center; }
 #offsiteForm .row input[type=number] { width: 5.5rem; }

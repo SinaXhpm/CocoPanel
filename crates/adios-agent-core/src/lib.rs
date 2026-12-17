@@ -12,6 +12,7 @@ pub mod dns;
 pub mod export;
 pub mod firewall;
 pub mod ftp;
+pub mod health;
 pub mod htaccess;
 pub mod inventory;
 pub mod mail;

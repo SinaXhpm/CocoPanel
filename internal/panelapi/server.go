@@ -51,6 +51,11 @@ type Config struct {
 	IncomingDir string
 	// FreeBytes replaces the free disk space check (tests).
 	FreeBytes func(dir string) int64
+	// AlertHTTPClient sends Telegram and webhook alerts (tests); nil uses a
+	// client that does not follow redirects.
+	AlertHTTPClient *http.Client
+	// TelegramAPI replaces https://api.telegram.org (tests).
+	TelegramAPI string
 }
 
 type Server struct {
@@ -58,6 +63,7 @@ type Server struct {
 	mux     *http.ServeMux
 	certs   certJobs
 	uploads uploadLocks
+	alerts  alertState
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -155,6 +161,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/backups/restore", s.withSession(true, s.handleStartRestore))
 	s.mux.HandleFunc("GET /api/v1/backups/plan", s.withSession(false, s.handleBackupPlan))
 	s.mux.HandleFunc("POST /api/v1/backups/delete", s.withSession(true, s.handleDeleteBackup))
+	s.mux.HandleFunc("GET /api/v1/alerts", s.withSession(false, s.handleListAlerts))
+	s.mux.HandleFunc("POST /api/v1/alerts/check", s.withSession(true, s.handleCheckAlerts))
+	s.mux.HandleFunc("POST /api/v1/alerts/test", s.withSession(true, s.handleTestAlerts))
+	s.mux.HandleFunc("GET /api/v1/alerts/settings", s.withSession(false, s.handleGetAlertSettings))
+	s.mux.HandleFunc("POST /api/v1/alerts/settings", s.withSession(true, s.handleSetAlertSettings))
 	s.mux.HandleFunc("GET /api/v1/backups/uploads", s.withSession(false, s.handleListUploads))
 	s.mux.HandleFunc("POST /api/v1/backups/uploads", s.withSession(true, s.handleStartUpload))
 	s.mux.HandleFunc("PUT /api/v1/backups/uploads/{id}", s.withSession(true, s.handleUploadChunk))

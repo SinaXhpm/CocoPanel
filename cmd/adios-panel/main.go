@@ -257,6 +257,7 @@ func run(args []string, out io.Writer) error {
 		if challengeDir != "" {
 			go apiSrv.RunCertRenewals(ctx)
 		}
+		go apiSrv.RunAlerts(ctx)
 		srv := http.Server{
 			Addr:              listen,
 			Handler:           apiSrv.Handler(),
