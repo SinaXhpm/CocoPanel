@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/adios-panel/adiospanel/billing"
 	"github.com/adios-panel/adiospanel/internal/acmeissue"
 	"github.com/adios-panel/adiospanel/internal/agentclient"
 	"github.com/adios-panel/adiospanel/internal/guardclient"
@@ -67,6 +68,9 @@ type Server struct {
 	certs   certJobs
 	uploads uploadLocks
 	alerts  alertState
+	plans   planCache
+	// whm and da serve the billing APIs (WHM API 1 and DirectAdmin).
+	whm, da http.Handler
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -92,6 +96,7 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.LocalIPs = publicIPs
 	}
 	s := &Server{cfg: cfg, mux: http.NewServeMux()}
+	s.whm, s.da = billing.WHM(s.billingAuthorize), billing.DirectAdmin(s.billingAuthorize)
 	s.registerRoutes()
 	return s, nil
 }
@@ -105,6 +110,10 @@ func (s *Server) Handler() http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			h.Set("Cache-Control", "no-store")
+		}
+		if bh := s.billingHandler(r.URL.Path); bh != nil {
+			bh.ServeHTTP(w, r)
+			return
 		}
 		s.mux.ServeHTTP(w, r)
 	})

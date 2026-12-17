@@ -83,6 +83,14 @@ Every account is a login with the account's name and password (also its SSH, SFT
 
 Tokens cannot call `/api/v1/auth/*`, `/api/v1/tokens*` or `/api/v1/users/password`. Read-only tokens may only use `GET`.
 
+## Billing systems (WHMCS, Blesta, HostBill, Paymenter, FOSSBilling)
+
+The panel serves the WHM API 1 calls billing modules use at `/json-api/` (port 2087) and the DirectAdmin calls at `/CMD_` (port 2222), through the same code as its own API. Accounts made this way appear in the panel and get their login; `create_user_session` returns a one-time login link (single sign-on).
+
+- **Credential:** an admin's or reseller's API token. WHM modules send `Authorization: whm <login>:<token>` (put the token in WHMCS's "API Token" or "Access Hash"); DirectAdmin modules use the login and the token as the password. Read-only tokens may only read.
+- **One step:** `POST /api/v1/whmcs/connect {endpoint, identifier, secret, hostname, ip_address, protocol, billing_ip}` adds or updates this server in WHMCS with a new token named `whmcs` (valid a year, limited to `billing_ip` when given).
+- **Commands:** WHM `version`, `listpkgs`, `listaccts`, `accountsummary`, `resellerstats`, `domainuserdata`, `listzones`, `dumpzone`, `showbw`, `createacct`, `suspendacct`, `unsuspendacct`, `removeacct`, `changepackage`, `passwd`, `create_user_session`; DirectAdmin `API_LOGIN_TEST`, `API_SHOW_USERS`, `API_ACCOUNT_USER`, `API_SELECT_USERS`, `API_MODIFY_USER`, `API_USER_PASSWD`, `API_PACKAGES_USER` and the other reads. Packages are the agent's plans.
+
 ## Security endpoints
 
 Every login result goes to stderr as `auth-failure ip=… user=…` or `auth-success …`, and systemd sends it to the journal. [`adios-guard`](../adios-guard/README.md) counts these lines toward bans. Usernames are reduced to `[A-Za-z0-9._@+-]`, so they cannot add fields or lines.

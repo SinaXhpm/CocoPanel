@@ -1,8 +1,11 @@
 package panelapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -121,207 +124,232 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request, sess
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": rows})
 }
 
-func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
-	if sess.Role != panelauth.RoleAdmin && sess.Role != panelauth.RoleReseller {
-		writeErr(w, http.StatusForbidden, "reseller or admin role required")
+// apiError carries the HTTP status an API caller should get.
+type apiError struct {
+	code int
+	msg  string
+}
+
+func (e *apiError) Error() string { return e.msg }
+
+func errCode(code int, msg string) error { return &apiError{code: code, msg: msg} }
+
+// writeAPIError answers with an apiError's status, or 500.
+func writeAPIError(w http.ResponseWriter, err error) {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		writeErr(w, ae.code, ae.msg)
 		return
+	}
+	writeErr(w, http.StatusInternalServerError, err.Error())
+}
+
+type createAccountInput struct {
+	Account    string   `json:"account"`
+	Owner      string   `json:"owner"`
+	Domain     string   `json:"domain"`
+	Plan       string   `json:"plan"`
+	Shell      string   `json:"shell"`
+	PhpVersion string   `json:"php_version"`
+	Password   string   `json:"password"`
+	SSHKeys    []string `json:"ssh_keys"`
+}
+
+// createAccount makes an account through the agent, records it, and gives
+// its owner a login with the account's name and password, as on cPanel.
+// Without a password (keys only) an admin or reseller can add the login
+// later. It returns the agent's summary and whether a login was made.
+func (s *Server) createAccount(ctx context.Context, sess panelauth.Session, in createAccountInput, ip string) (*agentclient.AccountSummary, bool, error) {
+	if sess.Role != panelauth.RoleAdmin && sess.Role != panelauth.RoleReseller {
+		return nil, false, errCode(http.StatusForbidden, "reseller or admin role required")
 	}
 	if err := s.agentReady(); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err.Error())
-		return
-	}
-	var body struct {
-		Account    string   `json:"account"`
-		Owner      string   `json:"owner"`
-		Domain     string   `json:"domain"`
-		Plan       string   `json:"plan"`
-		Shell      string   `json:"shell"`
-		PhpVersion string   `json:"php_version"`
-		Password   string   `json:"password"`
-		SSHKeys    []string `json:"ssh_keys"`
-	}
-	if err := decodeJSON(r, 64<<10, &body); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid create account payload")
-		return
+		return nil, false, errCode(http.StatusServiceUnavailable, err.Error())
 	}
 	owner := sess.Owner
-	if sess.Role == panelauth.RoleAdmin && body.Owner != "" {
-		owner = body.Owner
+	if sess.Role == panelauth.RoleAdmin && in.Owner != "" {
+		owner = in.Owner
 	}
 	// The account's login gets its name; a reseller or admin may hold it.
-	if u, err := s.cfg.Auth.GetUser(r.Context(), body.Account); err == nil && u.Role != panelauth.RoleUser {
-		writeErr(w, http.StatusConflict, "a reseller or admin login has this name")
-		return
+	if u, err := s.cfg.Auth.GetUser(ctx, in.Account); err == nil && u.Role != panelauth.RoleUser {
+		return nil, false, errCode(http.StatusConflict, "a reseller or admin login has this name")
 	}
-	uid, proj, err := s.cfg.ReserveID(r.Context(), s.cfg.IdentityDir, owner, body.Account)
+	uid, proj, err := s.cfg.ReserveID(ctx, s.cfg.IdentityDir, owner, in.Account)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "failed to allocate tenant identity")
-		return
+		return nil, false, errCode(http.StatusBadRequest, "failed to allocate tenant identity")
 	}
 	var pwHash string
-	if body.Password != "" {
-		pwHash, err = agentclient.HashPasswordSHA512(body.Password)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid password")
-			return
+	if in.Password != "" {
+		if pwHash, err = agentclient.HashPasswordSHA512(in.Password); err != nil {
+			return nil, false, errCode(http.StatusBadRequest, "invalid password")
 		}
 	}
-	shell := body.Shell
+	shell := in.Shell
 	if shell == "" {
 		shell = agentclient.ShellSFTP
 	}
-	req := agentclient.CreateAccountRequest{
+	resp, err := s.cfg.ApplyAgent(ctx, s.cfg.AgentSocket, agentclient.CreateAccountRequest{
 		Action:       "create-account",
-		Account:      body.Account,
+		Account:      in.Account,
 		Owner:        owner,
 		UID:          uid,
 		Project:      proj,
-		Domain:       body.Domain,
-		Plan:         body.Plan,
+		Domain:       in.Domain,
+		Plan:         in.Plan,
 		Shell:        shell,
-		PhpVersion:   body.PhpVersion,
-		SSHKeys:      body.SSHKeys,
+		PhpVersion:   in.PhpVersion,
+		SSHKeys:      in.SSHKeys,
 		PasswordHash: pwHash,
 		Generation:   1,
-	}
-	resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req)
-	ip := peerIP(r).String()
+	})
 	if err != nil {
-		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "create-account", body.Account, ip, "failed")
-		writeErr(w, http.StatusBadRequest, "agent rejected account creation")
-		return
+		_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, "create-account", in.Account, ip, "failed")
+		return nil, false, errCode(http.StatusBadRequest, "agent rejected account creation")
 	}
-	_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), panelauth.ManagedAccount{
-		Account:   body.Account,
+	_ = s.cfg.Auth.UpsertManagedAccount(ctx, panelauth.ManagedAccount{
+		Account:   in.Account,
 		Owner:     owner,
-		Domain:    body.Domain,
-		Plan:      body.Plan,
+		Domain:    in.Domain,
+		Plan:      in.Plan,
 		Shell:     shell,
 		Domains:   "[]",
 		Databases: "[]",
 		DNSZones:  "[]",
 		Gen:       1,
 	})
-	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "create-account", body.Account, ip, "ok")
-	// The owner signs in to the panel with the account's name and password,
-	// as on cPanel. Without a password (keys only) an admin or reseller can
-	// add the login later.
+	_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, "create-account", in.Account, ip, "ok")
 	login := false
-	if body.Password != "" {
-		if err := s.cfg.Auth.UpsertAccountLogin(r.Context(), body.Account, owner, body.Password); err == nil {
+	if in.Password != "" {
+		if err := s.cfg.Auth.UpsertAccountLogin(ctx, in.Account, owner, in.Password); err == nil {
 			login = true
 		} else {
-			_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "create-login", body.Account, ip, "failed")
+			_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, "create-login", in.Account, ip, "failed")
 		}
 	}
-	if s.acmeOn(r.Context()) {
-		_ = s.requestIssue(r.Context(), sess, ip, body.Account, body.Domain, false)
+	if s.acmeOn(ctx) {
+		_ = s.requestIssue(ctx, sess, ip, in.Account, in.Domain, false)
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "account": resp.Account, "login": login})
+	return resp.Account, login, nil
 }
 
-func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, sess panelauth.Session, token string) {
-	if err := s.agentReady(); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err.Error())
+func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	var body createAccountInput
+	if err := decodeJSON(r, 64<<10, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid create account payload")
 		return
 	}
-	var body struct {
-		Action   string `json:"action"`
-		Account  string `json:"account"`
-		Plan     string `json:"plan"`
-		Reason   string `json:"reason"`
-		Password string `json:"password"`
-		// CurrentPassword: users changing their own password must give it.
-		CurrentPassword string `json:"current_password"`
-		KeepDNS         bool   `json:"keep_dns"`
-	}
-	if err := decodeJSON(r, 16<<10, &body); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid account action payload")
-		return
-	}
-	acct, err := s.cfg.Auth.GetManagedAccount(r.Context(), body.Account)
+	summary, login, err := s.createAccount(r.Context(), sess, body, peerIP(r).String())
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "unknown account")
+		writeAPIError(w, err)
 		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "account": summary, "login": login})
+}
+
+type accountActionInput struct {
+	Action   string `json:"action"`
+	Account  string `json:"account"`
+	Plan     string `json:"plan"`
+	Reason   string `json:"reason"`
+	Password string `json:"password"`
+	// CurrentPassword: users changing their own password must give it.
+	CurrentPassword string `json:"current_password"`
+	KeepDNS         bool   `json:"keep_dns"`
+}
+
+// accountAction suspends, resumes, terminates, re-plans an account or sets
+// its password, and keeps its login in step. token is the caller's session,
+// kept when users change their own password. It returns the new generation.
+func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in accountActionInput, token, ip string) (int64, error) {
+	if err := s.agentReady(); err != nil {
+		return 0, errCode(http.StatusServiceUnavailable, err.Error())
+	}
+	acct, err := s.cfg.Auth.GetManagedAccount(ctx, in.Account)
+	if err != nil {
+		return 0, errCode(http.StatusNotFound, "unknown account")
 	}
 	if !canManageAccount(sess, acct) {
-		writeErr(w, http.StatusForbidden, "account outside caller scope")
-		return
+		return 0, errCode(http.StatusForbidden, "account outside caller scope")
 	}
 	nextGen := acct.Gen + 1
 	var req any
-	switch body.Action {
+	switch in.Action {
 	case "suspend":
 		if sess.Role == panelauth.RoleUser {
-			writeErr(w, http.StatusForbidden, "reseller or admin role required")
-			return
+			return 0, errCode(http.StatusForbidden, "reseller or admin role required")
 		}
-		req = agentclient.SuspendAccountRequest{Action: "suspend-account", Account: acct.Account, Owner: acct.Owner, Reason: body.Reason, Generation: nextGen}
+		req = agentclient.SuspendAccountRequest{Action: "suspend-account", Account: acct.Account, Owner: acct.Owner, Reason: in.Reason, Generation: nextGen}
 		acct.Suspended = true
 	case "resume":
 		if sess.Role == panelauth.RoleUser {
-			writeErr(w, http.StatusForbidden, "reseller or admin role required")
-			return
+			return 0, errCode(http.StatusForbidden, "reseller or admin role required")
 		}
 		req = agentclient.ResumeAccountRequest{Action: "resume-account", Account: acct.Account, Owner: acct.Owner, Generation: nextGen}
 		acct.Suspended = false
 	case "terminate":
 		if sess.Role == panelauth.RoleUser {
-			writeErr(w, http.StatusForbidden, "reseller or admin role required")
-			return
+			return 0, errCode(http.StatusForbidden, "reseller or admin role required")
 		}
-		req = agentclient.TerminateAccountRequest{Action: "terminate-account", Account: acct.Account, Owner: acct.Owner, KeepDNS: body.KeepDNS, Generation: nextGen}
+		req = agentclient.TerminateAccountRequest{Action: "terminate-account", Account: acct.Account, Owner: acct.Owner, KeepDNS: in.KeepDNS, Generation: nextGen}
 	case "change-plan":
-		if sess.Role == panelauth.RoleUser || body.Plan == "" {
-			writeErr(w, http.StatusForbidden, "valid plan and reseller/admin role required")
-			return
+		if sess.Role == panelauth.RoleUser || in.Plan == "" {
+			return 0, errCode(http.StatusForbidden, "valid plan and reseller/admin role required")
 		}
-		req = agentclient.ChangePlanRequest{Action: "change-plan", Account: acct.Account, Owner: acct.Owner, Plan: body.Plan, Generation: nextGen}
-		acct.Plan = body.Plan
+		req = agentclient.ChangePlanRequest{Action: "change-plan", Account: acct.Account, Owner: acct.Owner, Plan: in.Plan, Generation: nextGen}
+		acct.Plan = in.Plan
 	case "set-password":
-		if sess.Role == panelauth.RoleUser && !s.cfg.Auth.CheckUserPassword(r.Context(), sess.Username, body.CurrentPassword) {
-			writeErr(w, http.StatusForbidden, "the current password is wrong")
-			return
+		if sess.Role == panelauth.RoleUser && !s.cfg.Auth.CheckUserPassword(ctx, sess.Username, in.CurrentPassword) {
+			return 0, errCode(http.StatusForbidden, "the current password is wrong")
 		}
-		hash, err := agentclient.HashPasswordSHA512(body.Password)
+		hash, err := agentclient.HashPasswordSHA512(in.Password)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid password")
-			return
+			return 0, errCode(http.StatusBadRequest, "invalid password")
 		}
 		req = agentclient.SetPasswordRequest{Action: "set-password", Account: acct.Account, Owner: acct.Owner, PasswordHash: hash, Generation: nextGen}
 	default:
-		writeErr(w, http.StatusBadRequest, "unsupported account action")
-		return
+		return 0, errCode(http.StatusBadRequest, "unsupported account action")
 	}
-	ip := peerIP(r).String()
-	if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
-		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, body.Action, acct.Account, ip, "failed")
-		writeErr(w, http.StatusBadRequest, "agent rejected operation")
-		return
+	if _, err := s.cfg.ApplyAgent(ctx, s.cfg.AgentSocket, req); err != nil {
+		_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, in.Action, acct.Account, ip, "failed")
+		return 0, errCode(http.StatusBadRequest, "agent rejected operation")
 	}
-	if body.Action == "terminate" {
-		_ = s.cfg.Auth.DeleteManagedAccount(r.Context(), acct.Account)
+	if in.Action == "terminate" {
+		_ = s.cfg.Auth.DeleteManagedAccount(ctx, acct.Account)
 	} else {
 		acct.Gen = nextGen
-		_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), acct)
+		_ = s.cfg.Auth.UpsertManagedAccount(ctx, acct)
 	}
 	// The account's login follows the account.
-	if u, err := s.cfg.Auth.GetUser(r.Context(), acct.Account); err == nil && u.Role == panelauth.RoleUser {
-		switch body.Action {
+	if u, err := s.cfg.Auth.GetUser(ctx, acct.Account); err == nil && u.Role == panelauth.RoleUser {
+		switch in.Action {
 		case "terminate":
-			_ = s.cfg.Auth.DeleteUser(r.Context(), acct.Account)
+			_ = s.cfg.Auth.DeleteUser(ctx, acct.Account)
 		case "suspend":
-			_ = s.cfg.Auth.RevokeSessions(r.Context(), acct.Account, "")
+			_ = s.cfg.Auth.RevokeSessions(ctx, acct.Account, "")
 		case "set-password":
 			keep := ""
 			if sess.Username == acct.Account {
 				keep = token
 			}
-			_ = s.cfg.Auth.SetUserPassword(r.Context(), acct.Account, body.Password, keep)
+			_ = s.cfg.Auth.SetUserPassword(ctx, acct.Account, in.Password, keep)
 		}
 	}
-	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, body.Action, acct.Account, ip, "ok")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": nextGen})
+	_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, in.Action, acct.Account, ip, "ok")
+	return nextGen, nil
+}
+
+func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, sess panelauth.Session, token string) {
+	var body accountActionInput
+	if err := decodeJSON(r, 16<<10, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid account action payload")
+		return
+	}
+	gen, err := s.accountAction(r.Context(), sess, body, token, peerIP(r).String())
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": gen})
 }
 
 func (s *Server) handleDomainAction(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
@@ -770,10 +798,33 @@ func (s *Server) handleWHMCSConnect(w http.ResponseWriter, r *http.Request, sess
 		Protocol          string `json:"protocol"`
 		AccessHash        string `json:"access_hash"`
 		AllowInsecureHTTP bool   `json:"allow_insecure_http"`
+		// BillingIP limits the API token made for WHMCS to its address.
+		BillingIP string `json:"billing_ip"`
 	}
 	if err := decodeJSON(r, 8192, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid WHMCS connect payload")
 		return
+	}
+	// Without an access hash, WHMCS gets a new API token of this login
+	// (named "whmcs", replacing the previous one), valid for a year.
+	accessHash, madeToken := strings.TrimSpace(body.AccessHash), false
+	if accessHash == "" {
+		cidr := ""
+		if body.BillingIP != "" {
+			ip, err := netip.ParseAddr(strings.TrimSpace(body.BillingIP))
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid billing IP address")
+				return
+			}
+			cidr = netip.PrefixFrom(ip, ip.BitLen()).String()
+		}
+		_ = s.cfg.Auth.RevokeAPIToken(r.Context(), sess.Username, "whmcs")
+		tok, err := s.cfg.Auth.CreateAPIToken(r.Context(), sess.Username, "whmcs", false, cidr, time.Now().AddDate(1, 0, 0))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		accessHash, madeToken = tok, true
 	}
 	conn, err := billing.NewWHMCSConnector(billing.WHMCSConfig{
 		Endpoint:          body.Endpoint,
@@ -790,8 +841,8 @@ func (s *Server) handleWHMCSConnect(w http.ResponseWriter, r *http.Request, sess
 		Hostname:   body.Hostname,
 		IPAddress:  body.IPAddress,
 		Protocol:   body.Protocol,
-		Owner:      sess.Owner,
-		AccessHash: body.AccessHash,
+		Owner:      sess.Username, // WHMCS signs in as this login
+		AccessHash: accessHash,
 	})
 	ip := peerIP(r).String()
 	if err != nil {
@@ -800,7 +851,7 @@ func (s *Server) handleWHMCSConnect(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "whmcs-connect", body.Hostname, ip, "ok")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res, "token_created": madeToken})
 }
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {

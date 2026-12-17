@@ -2939,6 +2939,15 @@ pub fn run() -> Result<RunOutput> {
                 json: serde_json::to_string(&resp)?,
             });
         }
+        // The plans only read the policy.
+        if let AgentRequest::ListPlans { .. } = &req {
+            let resp =
+                AgentResponse::ok_with_details(None, serde_json::json!({ "plans": policy.plans }));
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
         // DNS-01 answers are temporary records in PowerDNS that change
         // nothing else, so they bypass generations too.
         if let AgentRequest::SetAcmeChallenge {

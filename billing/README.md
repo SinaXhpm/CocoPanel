@@ -1,5 +1,7 @@
 # Running the billing inventory service
 
+> **Installed servers use the panel instead.** Since December 2026 the panel itself serves the WHM API 1 (`/json-api/` on 2087) and DirectAdmin API (`/CMD_` on 2222) calls below, with an admin's or reseller's panel API token as the credential, so accounts a billing system creates appear in the panel and get their login. See "Billing systems" in `cmd/adios-panel/README.md`. This standalone service remains for publishing inventory from elsewhere.
+
 `adios-billing` exposes reseller-scoped inventory over the WHM API 1 and DirectAdmin legacy HTTP formats. Each process serves one protocol. Both can read the same SQLite WAL database. The executable starts listening only when invoked with `serve`. It accepts TLS connections directly and checks the client's socket address against the credential's CIDR. Deploy it where that address identifies the billing client. Forwarded-IP headers do not participate in authentication.
 
 ## Publish account inventory

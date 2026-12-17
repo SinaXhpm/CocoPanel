@@ -285,7 +285,8 @@ install -m 0644 deploy/nginx/adios-default.conf /etc/nginx/conf.d/adios-default.
 nginx -t -c /etc/nginx/nginx.conf
 systemctl reload-or-restart nginx.service
 systemctl daemon-reload
-systemctl enable --now adios-agent.socket adios-quota.socket adios-panel.socket adios-billing@whm.socket adios-billing@directadmin.socket adios-management-nginx.service adios-guard.service adios-db-watchdog.timer adios-usage.timer
+# The panel serves the WHM and DirectAdmin billing APIs itself (2087 and 2222).
+systemctl enable --now adios-agent.socket adios-quota.socket adios-panel.socket adios-management-nginx.service adios-guard.service adios-db-watchdog.timer adios-usage.timer
 
 echo "==> Applying initial §13 hardware auto-tuning..."
 cores="$(nproc)"

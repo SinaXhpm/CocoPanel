@@ -488,6 +488,9 @@ pub enum AgentRequest {
         values: Vec<String>,
         generation: i64,
     },
+    /// The hosting plans and their limits, for billing systems. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    ListPlans { owner: String, generation: i64 },
     /// Installs the server's own certificate (hostname and panel addresses)
     /// for the management web server, and for Postfix and Dovecot on mail
     /// hostnames without a certificate of their own.
@@ -576,6 +579,7 @@ impl AgentRequest {
             }
             AgentRequest::ApplyHostTuning { .. } => "__host_tuning__",
             AgentRequest::InstallHostCertificate { .. } => "__host_tls__",
+            AgentRequest::ListPlans { .. } => "__host_plans__",
             AgentRequest::CreateSnapshot { account, .. } => {
                 account.as_deref().unwrap_or("__system_snapshot__")
             }
@@ -629,6 +633,7 @@ impl AgentRequest {
             | AgentRequest::FetchOffsiteSnapshot { owner, .. }
             | AgentRequest::SetAcmeChallenge { owner, .. }
             | AgentRequest::InstallHostCertificate { owner, .. }
+            | AgentRequest::ListPlans { owner, .. }
             | AgentRequest::TraceMail { owner, .. }
             | AgentRequest::ConfigureMailFilters { owner, .. } => owner,
         }
@@ -681,6 +686,7 @@ impl AgentRequest {
             | AgentRequest::FetchOffsiteSnapshot { generation, .. }
             | AgentRequest::SetAcmeChallenge { generation, .. }
             | AgentRequest::InstallHostCertificate { generation, .. }
+            | AgentRequest::ListPlans { generation, .. }
             | AgentRequest::TraceMail { generation, .. }
             | AgentRequest::ConfigureMailFilters { generation, .. } => *generation,
         }
@@ -733,6 +739,7 @@ impl AgentRequest {
             AgentRequest::FetchOffsiteSnapshot { .. } => "fetch-offsite-snapshot",
             AgentRequest::SetAcmeChallenge { .. } => "set-acme-challenge",
             AgentRequest::InstallHostCertificate { .. } => "install-host-certificate",
+            AgentRequest::ListPlans { .. } => "list-plans",
             AgentRequest::TraceMail { .. } => "trace-mail",
             AgentRequest::ConfigureMailFilters { .. } => "configure-mail-filters",
         }
@@ -994,6 +1001,11 @@ mod tests {
                 r#"{"Action":"set-acme-challenge","Account":"alice","Owner":"seller1","Domain":"alice.example","Values":["LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0"],"Generation":9}"#,
                 "set-acme-challenge",
                 "alice",
+            ),
+            (
+                r#"{"Action":"list-plans","Owner":"root","Generation":1}"#,
+                "list-plans",
+                "__host_plans__",
             ),
             (
                 r#"{"Action":"install-host-certificate","Owner":"root","CertPem":"x","KeyPem":"y","Generation":2}"#,

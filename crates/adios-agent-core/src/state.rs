@@ -881,6 +881,10 @@ pub fn plan_mutation(
         });
     }
 
+    if let AgentRequest::ListPlans { .. } = req {
+        return Err("list-plans is answered without planning".into());
+    }
+
     if let AgentRequest::SetAcmeChallenge { .. } = req {
         // A temporary DNS record that changes nothing else.
         return Err("set-acme-challenge is answered without planning".into());
@@ -1935,6 +1939,7 @@ pub fn plan_mutation(
         | AgentRequest::SendAlertMail { .. }
         | AgentRequest::SetAcmeChallenge { .. }
         | AgentRequest::InstallHostCertificate { .. }
+        | AgentRequest::ListPlans { .. }
         | AgentRequest::TraceMail { .. }
         | AgentRequest::CreateSnapshot { .. } => unreachable!(),
         AgentRequest::ConfigureFtp {

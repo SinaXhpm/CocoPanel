@@ -315,6 +315,10 @@ func (c *WHMCSConnector) SyncServerConnection(ctx context.Context, req WHMCSSync
 	params.Set("type", serverType)
 	params.Set("username", req.Owner)
 	params.Set("accesshash", req.AccessHash)
+	if serverType == "directadmin" {
+		// WHMCS's DirectAdmin module signs in with the password field.
+		params.Set("password", req.AccessHash)
+	}
 	params.Set("secure", "on")
 	params.Set("port", strconv.Itoa(port))
 	if req.MaxAccts > 0 {
