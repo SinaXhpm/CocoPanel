@@ -57,6 +57,7 @@ pub struct AccountPaths {
     pub acme_webroot: String,
     pub customer_http_port: u16,
     pub customer_https_port: u16,
+    pub customer_ipv6: bool,
     /// Snuffleupagus rules for this account.
     pub php_guard_rules_path: String,
     /// Brute-force gate socket, when the guard is enabled in policy.
@@ -155,6 +156,7 @@ impl AccountPaths {
             customer_http_port: policy.customer_http_port,
             customer_nginx_group: policy.customer_nginx_group.clone(),
             customer_https_port: policy.customer_https_port,
+            customer_ipv6: policy.customer_ipv6,
             php_guard_rules_path: format!("{}/{a}.rules", policy.php_guard_dir),
             guard_gate_socket: policy.guard_gate_socket.clone(),
             io_limit_path: policy.home_base.clone(),
@@ -639,15 +641,24 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
             format!("{acme}{proxy}")
         };
 
+        // IPv4 and, when the server has it, IPv6 (an AAAA record would
+        // otherwise reach no site).
+        let listen = |port: u16, extra: &str| {
+            let mut l = format!("listen {port}{extra};\n");
+            if paths.customer_ipv6 {
+                l.push_str(&format!("listen [::]:{port}{extra};\n"));
+            }
+            l
+        };
         out.push_str(&format!(
             "server {{\n\
-    listen {http_port};\n\
+{listen_http}\
     server_name {domain};\n\
     open_file_cache off;\n\
 {limits}\
     if (!-x {web_access}) {{ return 403; }}\n\
 {http_body}}}\n",
-            http_port = paths.customer_http_port,
+            listen_http = listen(paths.customer_http_port, ""),
             domain = dom.domain,
             web_access = paths.web_access_file,
         ));
@@ -662,7 +673,7 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
             };
             out.push_str(&format!(
                 "server {{\n\
-    listen {https_port} ssl;\n\
+{listen_https}\
     http2 on;\n\
     server_name {domain};\n\
     ssl_certificate {cert};\n\
@@ -672,7 +683,7 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
 {limits}\
     if (!-x {web_access}) {{ return 403; }}\n\
 {https_body}}}\n",
-                https_port = paths.customer_https_port,
+                listen_https = listen(paths.customer_https_port, " ssl"),
                 domain = dom.domain,
                 web_access = paths.web_access_file,
             ));
@@ -825,6 +836,15 @@ mod tests {
 
         let vhost = render_customer_vhost(&paths, &rec, 8);
         assert!(vhost.contains("listen 443 ssl;"));
+        // Sites answer over IPv6 too, unless the server has none.
+        assert_eq!(
+            vhost.matches("listen [::]:80;").count(),
+            vhost.matches("listen 80;").count()
+        );
+        assert!(vhost.contains("listen 443 ssl;\nlisten [::]:443 ssl;\nhttp2 on;"));
+        let mut v4 = paths.clone();
+        v4.customer_ipv6 = false;
+        assert!(!render_customer_vhost(&v4, &rec, 8).contains("[::]"));
         assert!(vhost.contains("return 301 https://$host$request_uri;"));
         assert!(vhost.contains("return 301 https://alice.example.test/;"));
         // Every plain-HTTP server answers ACME challenges, redirects included,

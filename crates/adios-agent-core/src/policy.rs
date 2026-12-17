@@ -454,6 +454,10 @@ pub struct AgentPolicy {
     pub customer_http_port: u16,
     #[serde(default = "default_https_port")]
     pub customer_https_port: u16,
+    /// Sites also listen on IPv6. Off only on servers whose kernel has no
+    /// IPv6 at all, where nginx could not open `[::]` sockets.
+    #[serde(default = "default_true", rename = "CustomerIPv6")]
+    pub customer_ipv6: bool,
     #[serde(default = "default_true")]
     pub manage_services: bool,
     #[serde(default = "default_false")]
@@ -732,6 +736,22 @@ pub(crate) mod tests {
         assert_eq!(p.plans["starter"].io_write_mib_per_sec, 50);
         assert_eq!(p.plans["pro"].entry_processes(), 40);
         assert_eq!(p.web_log_dir, "/var/log/adios-web");
+        assert!(p.customer_ipv6);
+        // The installer writes this name; older policies without it keep IPv6 on.
+        let mut v: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../deploy/agent.json.example")).unwrap();
+        v["CustomerIPv6"] = serde_json::json!(false);
+        assert!(
+            !AgentPolicy::from_json_bytes(&serde_json::to_vec(&v).unwrap())
+                .unwrap()
+                .customer_ipv6
+        );
+        v.as_object_mut().unwrap().remove("CustomerIPv6");
+        assert!(
+            AgentPolicy::from_json_bytes(&serde_json::to_vec(&v).unwrap())
+                .unwrap()
+                .customer_ipv6
+        );
     }
 
     #[test]

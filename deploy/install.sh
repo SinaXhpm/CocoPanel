@@ -213,12 +213,14 @@ fi
 
 if [[ ! -f /etc/adios/agent.json ]]; then
   python3 - "$panel_uid" "$vol_uuid" "$ADIOS_HOME_BASE" <<'PY'
-import json, sys
+import json, os, sys
 with open("deploy/agent.json.example", "r", encoding="utf-8") as f:
     pol = json.load(f)
 pol["PanelUID"] = int(sys.argv[1])
 pol["VolumeUUID"] = sys.argv[2]
 pol["HomeBase"] = sys.argv[3]
+# Sites listen on IPv6 too, unless the kernel has no IPv6 at all.
+pol["CustomerIPv6"] = os.path.exists("/proc/net/if_inet6")
 with open("/etc/adios/agent.json", "w", encoding="utf-8") as f:
     json.dump(pol, f, indent=2)
 PY
@@ -282,6 +284,7 @@ install -m 0644 deploy/nginx/adios-guard.conf /etc/nginx/conf.d/adios-guard.conf
 # Our default server replaces Debian's welcome site.
 rm -f /etc/nginx/sites-enabled/default
 install -m 0644 deploy/nginx/adios-default.conf /etc/nginx/conf.d/adios-default.conf
+[[ -e /proc/net/if_inet6 ]] || sed -i '/listen \[::\]/d' /etc/nginx/conf.d/adios-default.conf
 nginx -t -c /etc/nginx/nginx.conf
 systemctl reload-or-restart nginx.service
 systemctl daemon-reload

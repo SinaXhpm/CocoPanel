@@ -78,7 +78,7 @@
 - [x] **Server certificate (hostname and panel addresses)** — One certificate for the hostname (`hostname -f`) and the admin's extra names, such as `panel.example.com`; names that do not point here are left out and listed. It comes by itself once automatic certificates are on and the hostname points here, and renews like a domain's. The agent installs it for the panel (2083/2087), Postfix and Dovecot (mail names without a certificate of their own); `nginx -t` refuses a key that does not match, and the old files come back. The front nginx gets a default server that answers only ACME checks on port 80 and refuses HTTPS for unknown names at the handshake, so no site's certificate is shown to scanners. Its expiry raises an alert like a domain's. Checked against Pebble and with nginx 1.26.
 - [x] **Mail certificates after renewal** — Postfix keeps certificates inside its SNI table (`postmap -F`), and Dovecot keeps them in memory; both were only rebuilt when the list of names changed, so a renewed certificate never reached mail. The agent now rebuilds the table and reloads Dovecot when a certificate file is newer.
 - [x] **Expiry warnings by email** — Through the alerts (section 6): two weeks ahead, critical in the last three days, for domains and the server certificate.
-- [ ] **Certificates, still open** — DNS-01 through external DNS provider APIs (for zones hosted elsewhere). TLS-ALPN-01 is not planned: HTTP-01 and DNS-01 cover every case, and nginx ends TLS on 443 for all sites. Sites listen on IPv4 only (`listen 80;`), so AAAA records for hosted domains do not work yet.
+- [ ] **Certificates, still open** — DNS-01 through external DNS provider APIs (for zones hosted elsewhere). TLS-ALPN-01 is not planned: HTTP-01 and DNS-01 cover every case, and nginx ends TLS on 443 for all sites.
 - [ ] **Mail stack, still open** — `Cargo.lock` was checked offline (workspace entries match Cargo's own, every dependency resolves); run `cargo build --locked` once with crates.io access.
 
 ## 4. Security Suite (Rust engine, section 9.2)
@@ -134,4 +134,4 @@ Found by comparing with cPanel and WHM in December 2026. Already on par or ahead
 - [ ] **DNS** — No DNSSEC signing (DS record and key rollover), zone templates, nameserver settings, or secondaries (NOTIFY/AXFR).
 - [ ] **Statistics and logs** — No visitor statistics, access or error logs for users, or resource history graphs.
 - [ ] **Admin tools** — No service manager (restart and logs), process list or skeleton folder for new accounts.
-- [ ] **Web over IPv6** — Sites listen on IPv4 only.
+- [x] **Web over IPv6** — Sites and the default server listen on `[::]` too (policy `CustomerIPv6`, which the installer turns off only when the kernel has no IPv6). Before, a domain with an AAAA record reached no site over IPv6. Checked with nginx 1.26 over `[::1]`: sites, ACME checks and the handshake refusal for unknown names.
