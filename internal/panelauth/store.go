@@ -185,6 +185,11 @@ func Open(dir string) (*Store, error) {
 	  email TEXT PRIMARY KEY, account TEXT NOT NULL, filters_json TEXT NOT NULL,
 	  updated_at INTEGER NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS backup_uploads (
+	  id TEXT PRIMARY KEY, account TEXT NOT NULL, username TEXT NOT NULL,
+	  name TEXT NOT NULL, size INTEGER NOT NULL,
+	  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+	);
 	CREATE TABLE IF NOT EXISTS tls_certs (
 	  domain TEXT PRIMARY KEY, account TEXT NOT NULL, source TEXT NOT NULL,
 	  ca TEXT NOT NULL DEFAULT '', names_json TEXT NOT NULL DEFAULT '[]',

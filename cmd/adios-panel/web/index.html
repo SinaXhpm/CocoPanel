@@ -590,6 +590,13 @@
           <button type="submit">Back up now</button>
           <button type="button" id="backupListBtn" class="secondary">Show backups</button>
         </form>
+        <div class="row hidden" id="uploadRow">
+          <input type="file" id="uploadFile" accept=".gz,.tgz,.zst,.bz2,.tar" aria-label="Backup file">
+          <button type="button" id="uploadBtn" class="secondary">Upload a backup</button>
+          <progress id="uploadProgress" max="100" value="0" class="hidden"></progress>
+          <span id="uploadMsg" class="msg"></span>
+        </div>
+        <div id="uploadList"></div>
         <div id="backupList" class="mono"></div>
         <div id="backupPlan" class="mono"></div>
 
@@ -600,6 +607,17 @@
           <span id="offsiteLast" class="msg"></span>
         </div>
         <div id="offsiteList"></div>
+
+        <form id="uploadSettingsForm" class="card grid admin-only hidden">
+          <h3>Backup uploads</h3>
+          <p class="msg">Upload an AdiosPanel, cPanel, DirectAdmin, Hestia or CyberPanel backup above, then check and restore it. Admins and resellers can always upload backups of the accounts they manage.</p>
+          <label class="row"><input type="checkbox" name="users_may_upload"> Account owners may upload their own backups</label>
+          <div class="row">
+            <label>Largest file for owners, GiB <input name="user_max_gib" type="number" min="1" max="1000"></label>
+            <label>for admins and resellers, GiB <input name="max_gib" type="number" min="1" max="10000"></label>
+          </div>
+          <button type="submit">Save upload settings</button>
+        </form>
 
         <form id="offsiteForm" class="card grid admin-only hidden">
           <h3>Nightly off-server backups</h3>

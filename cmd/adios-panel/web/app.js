@@ -91,6 +91,7 @@
     if (name === "domains") {
       loadAcmeSettings();
     } else if (name === "backups") {
+      loadUploadSettings();
       loadOffsite();
     } else if (name === "email") {
       refreshEmailHub();
@@ -648,6 +649,7 @@
       });
       box.textContent = "";
       box.appendChild(rows.length ? table(["Backup", "File", "Size", "Backup job", "Check", "Restore", ""], rows) : el("span", "msg", "No backups yet."));
+      refreshUploads(account);
       clearTimeout(backupPoll);
       if (busy) backupPoll = setTimeout(() => refreshBackups(account), 5000);
     } catch (e) {
@@ -665,6 +667,122 @@
   $("backupListBtn").addEventListener("click", () => {
     refreshBackups(new FormData($("backupForm")).get("account").trim());
   });
+
+  // --- Backup uploads, in chunks that survive a dropped connection ---
+
+  async function loadUploadSettings() {
+    try {
+      const res = await api("GET", "/api/v1/backups/upload-settings");
+      $("uploadRow").classList.toggle("hidden", !res.may_upload);
+      if (sessionRole === "admin") {
+        const f = $("uploadSettingsForm").elements;
+        f.users_may_upload.checked = res.settings.users_may_upload;
+        f.user_max_gib.value = res.settings.user_max_gib;
+        f.max_gib.value = res.settings.max_gib;
+      }
+    } catch (e) {
+      setStatus("Uploads: " + e.message);
+    }
+  }
+
+  $("uploadSettingsForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const f = ev.target.elements;
+    try {
+      await api("POST", "/api/v1/backups/upload-settings", {
+        users_may_upload: f.users_may_upload.checked,
+        user_max_gib: Number(f.user_max_gib.value) || 0,
+        max_gib: Number(f.max_gib.value) || 0,
+      });
+      setStatus("Upload settings saved.");
+    } catch (e) {
+      setStatus("Uploads: " + e.message);
+    }
+  });
+
+  async function refreshUploads(account) {
+    const box = $("uploadList");
+    try {
+      const res = await api("GET", "/api/v1/backups/uploads?account=" + encodeURIComponent(account));
+      const rows = (res.uploads || []).map((u) => [
+        u.name,
+        `${fmtBytes(u.received) || "0 KiB"} of ${fmtBytes(u.size)}`,
+        "choose the same file and press Upload to continue",
+        button("Cancel", async () => {
+          try {
+            await api("DELETE", "/api/v1/backups/uploads/" + u.id);
+            refreshUploads(account);
+          } catch (e) {
+            setStatus("Uploads: " + e.message);
+          }
+        }),
+      ]);
+      box.replaceChildren(...(rows.length ? [el("h4", "", "Unfinished uploads"), table(["File", "Received", "", ""], rows)] : []));
+    } catch (e) {
+      box.textContent = "";
+    }
+  }
+
+  async function uploadBackup() {
+    const account = backupAccount();
+    const file = $("uploadFile").files[0];
+    if (!account || !file) return setStatus("Enter the account and choose a backup file first.");
+    const bar = $("uploadProgress");
+    const msg = $("uploadMsg");
+    const show = (done) => {
+      bar.classList.remove("hidden");
+      bar.value = Math.floor((done / file.size) * 100);
+      msg.textContent = `${fmtBytes(done) || "0 KiB"} of ${fmtBytes(file.size)}`;
+    };
+    $("uploadBtn").disabled = true;
+    try {
+      const up = await api("POST", "/api/v1/backups/uploads", { account, name: file.name, size: file.size });
+      let offset = up.received;
+      let failures = 0;
+      show(offset);
+      while (offset < file.size) {
+        const end = Math.min(offset + up.chunk_size, file.size);
+        let res = null;
+        let data = {};
+        try {
+          res = await fetch(`/api/v1/backups/uploads/${up.id}?offset=${offset}`, {
+            method: "PUT",
+            credentials: "same-origin",
+            headers: { "X-CSRF-Token": csrfToken, "Content-Type": "application/octet-stream" },
+            body: file.slice(offset, end),
+          });
+          data = await res.json().catch(() => ({}));
+        } catch (e) {
+          res = null;
+        }
+        if (res && res.ok) {
+          offset = data.received;
+          failures = 0;
+          show(offset);
+          continue;
+        }
+        if (res && [403, 404, 413].includes(res.status)) throw new Error(data.error || "HTTP " + res.status);
+        // The server says how much it has; continue from there.
+        if (typeof data.received === "number") offset = data.received;
+        if (++failures > 5) throw new Error("the connection keeps failing. Choose the same file later to continue where it stopped");
+        msg.textContent = "Connection problem, trying again…";
+        await new Promise((r) => setTimeout(r, 2000 * failures));
+      }
+      msg.textContent = "Handing the backup to the server…";
+      await api("POST", `/api/v1/backups/uploads/${up.id}/finish`, {});
+      setStatus("Backup uploaded. Check it, then restore it.");
+      msg.textContent = "";
+      bar.classList.add("hidden");
+      $("uploadFile").value = "";
+      refreshBackups(account);
+    } catch (e) {
+      setStatus("Upload: " + e.message);
+      refreshUploads(account);
+    } finally {
+      $("uploadBtn").disabled = false;
+    }
+  }
+  $("uploadBtn").addEventListener("click", uploadBackup);
 
   // --- Off-server copies (nightly, restic) ---
 

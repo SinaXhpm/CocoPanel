@@ -96,7 +96,7 @@ func run(args []string, out io.Writer) error {
 	stateDir := f.String("state", "/var/lib/adios-panel", "private panel state directory")
 
 	var username, role, owner, allowCIDR, dest string
-	var listen, cert, key, agentSocket, identityDir, guardSocket, publicIPs, acmeWebroot string
+	var listen, cert, key, agentSocket, identityDir, guardSocket, publicIPs, acmeWebroot, incomingDir string
 	var socketMode bool
 	var account, recipient string
 	var product, archivePath string
@@ -127,6 +127,7 @@ func run(args []string, out io.Writer) error {
 		f.StringVar(&guardSocket, "guard-socket", "/run/adios-guard/control.sock", "adios-guard control socket (empty to turn off)")
 		f.StringVar(&publicIPs, "public-ip", "", "this server's public IP addresses, comma-separated (needed behind NAT)")
 		f.StringVar(&acmeWebroot, "acme-webroot", "", "web root the front web server serves ACME challenges from (empty turns automatic certificates off)")
+		f.StringVar(&incomingDir, "incoming", "", "the agent's incoming backup folder, for uploads (empty turns uploads off)")
 	default:
 		return errors.New("unknown subcommand")
 	}
@@ -247,6 +248,7 @@ func run(args []string, out io.Writer) error {
 			GuardSocket:      guardSocket,
 			LocalIPs:         panelapi.LocalIPsWith(extraIPs),
 			ACMEChallengeDir: challengeDir,
+			IncomingDir:      incomingDir,
 			ACMEHTTPClient:   &http.Client{Timeout: 60 * time.Second},
 		})
 		if err != nil {

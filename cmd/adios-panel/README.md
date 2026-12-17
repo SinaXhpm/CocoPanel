@@ -95,6 +95,20 @@ Every login result goes to stderr as `auth-failure ip=… user=…` or `auth-suc
 
 Backups run in the background on the server; see [adios-backup](../adios-backup/README.md).
 
+### Uploading a backup
+
+| Endpoint | Who | What |
+|---|---|---|
+| `POST /api/v1/backups/uploads` | account in scope | `{account, name, size}` starts an upload, or continues the caller's unfinished upload of the same file; replies with `id`, `received` and `chunk_size` |
+| `PUT /api/v1/backups/uploads/{id}?offset=N` | the uploader or an admin | The next chunk (at most 16 MiB) as raw bytes; `offset` must equal `received`, otherwise 409 says where to continue |
+| `POST /api/v1/backups/uploads/{id}/finish` | the uploader or an admin | Hands the complete file to the agent, which makes it a new backup of the account |
+| `DELETE /api/v1/backups/uploads/{id}` | the uploader or an admin | Cancels and removes the file |
+| `GET /api/v1/backups/uploads?account=` | account in scope | Unfinished uploads |
+| `GET /api/v1/backups/upload-settings` | signed in | `{settings, may_upload, max_bytes, chunk_size}` |
+| `POST /api/v1/backups/upload-settings` | admin | `{users_may_upload, user_max_gib, max_gib}` |
+
+`serve -incoming /var/backups/adios-incoming` turns uploads on; the folder belongs to the panel's user and is on the same filesystem as the agent's backup folder. Behind the management nginx, chunks use their own location with a 17 MiB body limit.
+
 ### Nightly off-server backups
 
 | Endpoint | Who | What |

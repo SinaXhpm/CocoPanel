@@ -7,7 +7,7 @@ After=adios-panel.socket adios-system.slice
 User=adios-panel
 Group=adios-panel
 EnvironmentFile=-/etc/adios/panel.env
-ExecStart=/usr/local/bin/adios-panel serve -systemd-socket -state /var/lib/adios-panel -agent-socket /run/adios-agent.sock -identity-dir /var/lib/adios-account-id -public-ip=${ADIOS_PUBLIC_IPS} -acme-webroot /var/lib/adios-acme
+ExecStart=/usr/local/bin/adios-panel serve -systemd-socket -state /var/lib/adios-panel -agent-socket /run/adios-agent.sock -identity-dir /var/lib/adios-account-id -public-ip=${ADIOS_PUBLIC_IPS} -acme-webroot /var/lib/adios-acme -incoming /var/backups/adios-incoming
 Restart=on-failure
 RestartSec=2s
 Slice=adios-system.slice
@@ -16,7 +16,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/adios-panel /var/lib/adios-account-id /var/lib/adios-acme
+ReadWritePaths=/var/lib/adios-panel /var/lib/adios-account-id /var/lib/adios-acme /var/backups/adios-incoming
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LockPersonality=yes

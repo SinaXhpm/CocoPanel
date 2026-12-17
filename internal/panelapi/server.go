@@ -46,12 +46,18 @@ type Config struct {
 	ACMEHTTPClient *http.Client
 	// ACMECatalog replaces the list of CAs (tests); nil uses acmeissue.Catalog.
 	ACMECatalog []acmeissue.CA
+	// IncomingDir is the agent's incoming backup folder, owned by the panel's
+	// user; uploads grow there. Empty turns uploads off.
+	IncomingDir string
+	// FreeBytes replaces the free disk space check (tests).
+	FreeBytes func(dir string) int64
 }
 
 type Server struct {
-	cfg   Config
-	mux   *http.ServeMux
-	certs certJobs
+	cfg     Config
+	mux     *http.ServeMux
+	certs   certJobs
+	uploads uploadLocks
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -149,6 +155,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/backups/restore", s.withSession(true, s.handleStartRestore))
 	s.mux.HandleFunc("GET /api/v1/backups/plan", s.withSession(false, s.handleBackupPlan))
 	s.mux.HandleFunc("POST /api/v1/backups/delete", s.withSession(true, s.handleDeleteBackup))
+	s.mux.HandleFunc("GET /api/v1/backups/uploads", s.withSession(false, s.handleListUploads))
+	s.mux.HandleFunc("POST /api/v1/backups/uploads", s.withSession(true, s.handleStartUpload))
+	s.mux.HandleFunc("PUT /api/v1/backups/uploads/{id}", s.withSession(true, s.handleUploadChunk))
+	s.mux.HandleFunc("POST /api/v1/backups/uploads/{id}/finish", s.withSession(true, s.handleFinishUpload))
+	s.mux.HandleFunc("DELETE /api/v1/backups/uploads/{id}", s.withSession(true, s.handleCancelUpload))
+	s.mux.HandleFunc("GET /api/v1/backups/upload-settings", s.withSession(false, s.handleGetUploadSettings))
+	s.mux.HandleFunc("POST /api/v1/backups/upload-settings", s.withSession(true, s.handleSetUploadSettings))
 	s.mux.HandleFunc("GET /api/v1/backups/offsite", s.withSession(false, s.handleGetOffsite))
 	s.mux.HandleFunc("POST /api/v1/backups/offsite", s.withSession(true, s.handleSetOffsite))
 	s.mux.HandleFunc("POST /api/v1/backups/offsite/run", s.withSession(true, s.handleRunOffsite))

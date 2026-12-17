@@ -163,6 +163,11 @@ button.secondary { background: var(--card); color: var(--fg); border-color: var(
 .doctor-fix { margin-top: 0.3rem; font-size: 0.9rem; }
 .doctor-act { margin-top: 0.45rem; }
 
+/* Backup uploads */
+#uploadProgress { width: 14rem; }
+#uploadSettingsForm .row label { display: flex; gap: 0.35rem; align-items: center; }
+#uploadSettingsForm .row input[type=number] { width: 6rem; }
+
 /* Nightly off-server backups */
 .offsite-kind { display: grid; gap: 0.5rem; }
 .offsite-kind.hidden { display: none; }

@@ -45,6 +45,8 @@ The panel asks the root agent to start a job. Backups can take a long time, so t
 - **Check (inspect):** `adios-backup inspect` reads the backup as a throwaway user (`DynamicUser`) and changes nothing. The panel turns the result into the restore planner's dry-run report: what will be restored, what changes and what cannot move.
 - **Restore (unpack):** `adios-backup unpack` runs as the account's user and writes files and mail into the home. Root then imports each dump, but only into databases the account already owns, and only through a temporary database user limited to that one database. `DEFINER` clauses are removed during import.
 
+- **Upload:** the panel receives a backup file in chunks into the agent's incoming folder, and the agent moves it, as root, into `<backup_dir>/<account>/<id>/` (only a plain file of the panel's user with one link). It is then checked and restored like any other backup.
+
 Backups from other panels go through the same restore planner as migrations. Hostile archives are refused or contained:
 - Paths are confined with `os.Root`.
 - Entry counts, sizes and nesting are bounded.
@@ -75,4 +77,3 @@ adios-backup convert --to adios|cpanel|directadmin [--from F] < archive > archiv
 - **Not yet tested:** backups made by real cPanel, DirectAdmin, Hestia or CyberPanel servers (see `TASKS.md`, licensed round trips), and the agent's job path end to end with MariaDB.
 - **Formats:** no Plesk, aaPanel or CWP readers. No Hestia or CyberPanel writers.
 - **PostgreSQL:** dumps are backed up but not imported automatically.
-- **Not built:** uploading a backup through the panel. For now, copy a file into `<backup_dir>/<account>/<id>/`.
