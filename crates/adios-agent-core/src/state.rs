@@ -401,6 +401,8 @@ pub enum MutationKind {
     FetchOffsite {
         snapshot_id: String,
     },
+    /// The certificate and key come from the request, like `InstallTls`.
+    InstallHostTls,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -852,6 +854,36 @@ pub fn plan_mutation(
             configs: None,
             web_enabled: false,
         });
+    }
+
+    if let AgentRequest::InstallHostCertificate {
+        owner,
+        cert_pem,
+        key_pem,
+        ..
+    } = req
+    {
+        validate_pem_cert_chain(cert_pem)?;
+        validate_pem_private_key(key_pem)?;
+        // The certificate is public; the key stays out of the journal.
+        let fp = build_fingerprint(&[owner, cert_pem]);
+        let completed = check_generation(store, "__host_tls__", generation, op_name, &fp)?;
+        return Ok(PlannedMutation {
+            kind: MutationKind::InstallHostTls,
+            op_name,
+            fingerprint: fp,
+            is_idempotent_noop: completed,
+            next_record: dummy_host_record("__host_tls__", owner, generation),
+            disk_mib: 0,
+            inodes: 0,
+            configs: None,
+            web_enabled: false,
+        });
+    }
+
+    if let AgentRequest::SetAcmeChallenge { .. } = req {
+        // A temporary DNS record that changes nothing else.
+        return Err("set-acme-challenge is answered without planning".into());
     }
 
     if let AgentRequest::HostHealth { .. } | AgentRequest::SendAlertMail { .. } = req {
@@ -1901,6 +1933,8 @@ pub fn plan_mutation(
         | AgentRequest::ListOffsiteSnapshots { .. }
         | AgentRequest::HostHealth { .. }
         | AgentRequest::SendAlertMail { .. }
+        | AgentRequest::SetAcmeChallenge { .. }
+        | AgentRequest::InstallHostCertificate { .. }
         | AgentRequest::TraceMail { .. }
         | AgentRequest::CreateSnapshot { .. } => unreachable!(),
         AgentRequest::ConfigureFtp {
@@ -2744,6 +2778,35 @@ mod tests {
         let vhost = &renew_plan.configs.as_ref().unwrap().customer_vhost;
         assert!(vhost.contains("location / { return 301 https://$host$request_uri; }"));
         assert_ne!(renew_plan.fingerprint, tls_plan.fingerprint);
+
+        // The server's own certificate is host-level; its key never reaches
+        // the journal, and a broken key is refused before anything runs.
+        let host_tls = |key: &str| {
+            let body = serde_json::json!({
+                "Action": "install-host-certificate",
+                "Owner": "root",
+                "CertPem": "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n",
+                "KeyPem": key,
+                "Generation": 1
+            });
+            AgentRequest::parse(body.to_string().as_bytes()).unwrap()
+        };
+        let host_plan = plan_mutation(
+            &policy,
+            &store,
+            &host_tls("-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49\n-----END PRIVATE KEY-----\n"),
+        )
+        .unwrap();
+        assert!(matches!(host_plan.kind, MutationKind::InstallHostTls));
+        assert_eq!(host_plan.next_record.account, "__host_tls__");
+        assert!(!host_plan.fingerprint.contains("PRIVATE KEY"));
+        assert!(plan_mutation(&policy, &store, &host_tls("not a key")).is_err());
+        // DNS-01 records are answered without planning.
+        let acme = AgentRequest::parse(
+            br#"{"Action":"set-acme-challenge","Account":"alice","Owner":"seller","Domain":"shop.example.test","Generation":4}"#,
+        )
+        .unwrap();
+        assert!(plan_mutation(&policy, &store, &acme).is_err());
 
         // Subdomain takeover of alice's addon domain by bob must fail.
         let takeover = AgentRequest::parse(

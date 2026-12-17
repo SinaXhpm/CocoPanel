@@ -473,8 +473,9 @@ fn backup_account(
     result
 }
 
-/// Runs a program with a time limit; a failure carries its last error line.
-fn run_with_error(program: &str, args: &[&str], limit: Duration) -> Result<()> {
+/// Runs a program with a time limit; a failure carries its error line:
+/// nginx's `[emerg]` line when there is one, else the last line.
+pub(crate) fn run_with_error(program: &str, args: &[&str], limit: Duration) -> Result<()> {
     let out = Command::new("/usr/bin/timeout")
         .arg("--signal=KILL")
         .arg(limit.as_secs().to_string())
@@ -493,8 +494,8 @@ fn run_with_error(program: &str, args: &[&str], limit: Duration) -> Result<()> {
     let err = String::from_utf8_lossy(&out.stderr);
     let line = err
         .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
+        .find(|l| l.contains("[emerg]"))
+        .or_else(|| err.lines().rev().find(|l| !l.trim().is_empty()))
         .unwrap_or("")
         .trim();
     Err(format!("{program} failed ({}): {line}", out.status).into())

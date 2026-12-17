@@ -475,6 +475,29 @@ pub enum AgentRequest {
         body: String,
         generation: i64,
     },
+    /// Publishes the DNS-01 answers of a domain whose DNS zone this server
+    /// hosts, as `_acme-challenge` TXT; no values remove them. The record
+    /// goes only into PowerDNS, never into the zone file, and nothing else
+    /// changes, so this bypasses generations.
+    #[serde(rename_all = "PascalCase")]
+    SetAcmeChallenge {
+        account: String,
+        owner: String,
+        domain: String,
+        #[serde(default)]
+        values: Vec<String>,
+        generation: i64,
+    },
+    /// Installs the server's own certificate (hostname and panel addresses)
+    /// for the management web server, and for Postfix and Dovecot on mail
+    /// hostnames without a certificate of their own.
+    #[serde(rename_all = "PascalCase")]
+    InstallHostCertificate {
+        owner: String,
+        cert_pem: String,
+        key_pem: String,
+        generation: i64,
+    },
     /// Copies an off-server backup back to this server as a local backup of
     /// the account, ready to check and restore.
     #[serde(rename_all = "PascalCase")]
@@ -539,6 +562,7 @@ impl AgentRequest {
             | AgentRequest::ImportBackupFile { account, .. }
             | AgentRequest::ListOffsiteSnapshots { account, .. }
             | AgentRequest::FetchOffsiteSnapshot { account, .. }
+            | AgentRequest::SetAcmeChallenge { account, .. }
             | AgentRequest::TraceMail { account, .. }
             | AgentRequest::ConfigureMailFilters { account, .. } => account,
             AgentRequest::ApplyFirewall { .. } => "__host_firewall__",
@@ -551,6 +575,7 @@ impl AgentRequest {
                 "__host_health__"
             }
             AgentRequest::ApplyHostTuning { .. } => "__host_tuning__",
+            AgentRequest::InstallHostCertificate { .. } => "__host_tls__",
             AgentRequest::CreateSnapshot { account, .. } => {
                 account.as_deref().unwrap_or("__system_snapshot__")
             }
@@ -602,6 +627,8 @@ impl AgentRequest {
             | AgentRequest::SendAlertMail { owner, .. }
             | AgentRequest::ListOffsiteSnapshots { owner, .. }
             | AgentRequest::FetchOffsiteSnapshot { owner, .. }
+            | AgentRequest::SetAcmeChallenge { owner, .. }
+            | AgentRequest::InstallHostCertificate { owner, .. }
             | AgentRequest::TraceMail { owner, .. }
             | AgentRequest::ConfigureMailFilters { owner, .. } => owner,
         }
@@ -652,6 +679,8 @@ impl AgentRequest {
             | AgentRequest::SendAlertMail { generation, .. }
             | AgentRequest::ListOffsiteSnapshots { generation, .. }
             | AgentRequest::FetchOffsiteSnapshot { generation, .. }
+            | AgentRequest::SetAcmeChallenge { generation, .. }
+            | AgentRequest::InstallHostCertificate { generation, .. }
             | AgentRequest::TraceMail { generation, .. }
             | AgentRequest::ConfigureMailFilters { generation, .. } => *generation,
         }
@@ -702,6 +731,8 @@ impl AgentRequest {
             AgentRequest::SendAlertMail { .. } => "send-alert-mail",
             AgentRequest::ListOffsiteSnapshots { .. } => "list-offsite-snapshots",
             AgentRequest::FetchOffsiteSnapshot { .. } => "fetch-offsite-snapshot",
+            AgentRequest::SetAcmeChallenge { .. } => "set-acme-challenge",
+            AgentRequest::InstallHostCertificate { .. } => "install-host-certificate",
             AgentRequest::TraceMail { .. } => "trace-mail",
             AgentRequest::ConfigureMailFilters { .. } => "configure-mail-filters",
         }
@@ -958,6 +989,16 @@ mod tests {
                 r#"{"Action":"list-offsite-snapshots","Account":"alice","Owner":"seller1","Generation":9}"#,
                 "list-offsite-snapshots",
                 "alice",
+            ),
+            (
+                r#"{"Action":"set-acme-challenge","Account":"alice","Owner":"seller1","Domain":"alice.example","Values":["LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0"],"Generation":9}"#,
+                "set-acme-challenge",
+                "alice",
+            ),
+            (
+                r#"{"Action":"install-host-certificate","Owner":"root","CertPem":"x","KeyPem":"y","Generation":2}"#,
+                "install-host-certificate",
+                "__host_tls__",
             ),
             (
                 r#"{"Action":"fetch-offsite-snapshot","Account":"alice","Owner":"seller1","SnapshotId":"0123abcd","Generation":9}"#,

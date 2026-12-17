@@ -17,6 +17,9 @@ done
 chmod 0600 "$d/_all.sni"
 postmap -F "hash:$d/_all.sni"
 chmod 0600 "$d/_all.sni.db"
+# Mail hostnames without their own certificate get the server's certificate
+# (hostname and panel addresses), which the agent installs and renews.
+postconf -e "smtpd_tls_chain_files = /etc/adios/management-key.pem, /etc/adios/management-chain.pem"
 # Outgoing mail held by the spam guard ("<address> HOLD ...").
 [[ -f /etc/postfix/adios_sender_access ]] || : > /etc/postfix/adios_sender_access
 postmap hash:/etc/postfix/adios_sender_access

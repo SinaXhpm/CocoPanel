@@ -196,6 +196,9 @@ if [[ ! -f /var/lib/adios-account-id/identities.sqlite3 ]]; then
   runuser -u adios-panel -- /usr/local/bin/adios-account-id init -state /var/lib/adios-account-id -uid-range 40000-49999 -project-range 100000-109999
 fi
 
+# The server's own certificate, for the panel, Postfix and Dovecot. Self-signed
+# until the panel gets one from a CA (hostname and panel addresses), which
+# happens by itself once the hostname points to this server.
 if [[ ! -f /etc/adios/management-chain.pem ]]; then
   openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
     -subj "/CN=${fqdn}" \
@@ -276,6 +279,9 @@ done
 install -m 0644 deploy/nginx/adios-management.conf /etc/adios/management-nginx.conf
 install -m 0644 deploy/nginx/adios-customer-routes.conf /etc/nginx/conf.d/adios-customer-routes.conf
 install -m 0644 deploy/nginx/adios-guard.conf /etc/nginx/conf.d/adios-guard.conf
+# Our default server replaces Debian's welcome site.
+rm -f /etc/nginx/sites-enabled/default
+install -m 0644 deploy/nginx/adios-default.conf /etc/nginx/conf.d/adios-default.conf
 nginx -t -c /etc/nginx/nginx.conf
 systemctl reload-or-restart nginx.service
 systemctl daemon-reload

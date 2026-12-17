@@ -1,6 +1,7 @@
 // Package acmeissue gets free TLS certificates from ACME certificate
-// authorities (RFC 8555) with HTTP-01 challenges. It tries the authorities in
-// the admin's order and falls back to the next one when one fails.
+// authorities (RFC 8555) with HTTP-01 challenges, or DNS-01 for wildcard
+// names. It tries the authorities in the admin's order and falls back to the
+// next one when one fails.
 //
 // The ACME protocol and its signatures come from golang.org/x/crypto/acme;
 // this package only drives it and reads the CA's renewal hints (RFC 9773).

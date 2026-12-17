@@ -366,6 +366,18 @@ fn default_restic_cache_dir() -> String {
 fn default_panel_bin() -> String {
     "/usr/local/bin/adios-panel".into()
 }
+fn default_host_cert_file() -> String {
+    "/etc/adios/management-chain.pem".to_string()
+}
+fn default_host_key_file() -> String {
+    "/etc/adios/management-key.pem".to_string()
+}
+fn default_management_nginx_conf() -> String {
+    "/etc/adios/management-nginx.conf".to_string()
+}
+fn default_management_nginx_unit() -> String {
+    "adios-management-nginx.service".to_string()
+}
 fn default_panel_state_dir() -> String {
     "/var/lib/adios-panel".into()
 }
@@ -514,6 +526,17 @@ pub struct AgentPolicy {
     pub panel_bin: String,
     #[serde(default = "default_panel_state_dir")]
     pub panel_state_dir: String,
+    /// The server's own certificate (hostname and panel addresses): used by
+    /// the management web server, and by Postfix and Dovecot for mail
+    /// hostnames without a certificate of their own.
+    #[serde(default = "default_host_cert_file")]
+    pub host_cert_file: String,
+    #[serde(default = "default_host_key_file")]
+    pub host_key_file: String,
+    #[serde(default = "default_management_nginx_conf")]
+    pub management_nginx_conf: String,
+    #[serde(default = "default_management_nginx_unit")]
+    pub management_nginx_unit: String,
     /// Sender and IP maps read by the AdiosPanel Rspamd rule
     /// (`lua.local.d/adios_senders.lua` expects `$LOCAL_CONFDIR/adios`).
     #[serde(default = "default_rspamd_maps_dir")]
@@ -593,6 +616,12 @@ impl AgentPolicy {
             (&policy.restic_cache_dir, "restic cache directory"),
             (&policy.panel_bin, "panel binary"),
             (&policy.panel_state_dir, "panel state directory"),
+            (&policy.host_cert_file, "server certificate"),
+            (&policy.host_key_file, "server certificate key"),
+            (
+                &policy.management_nginx_conf,
+                "management web server configuration",
+            ),
             (&policy.rspamd_maps_dir, "Rspamd maps directory"),
             (&policy.web_log_dir, "web traffic log directory"),
             (&policy.io_scheduler_rule_path, "I/O scheduler udev rule"),
@@ -615,6 +644,7 @@ impl AgentPolicy {
             return Err("invalid customer HTTP/HTTPS ports".into());
         }
         validate_unit_name(&policy.customer_nginx_unit)?;
+        validate_unit_name(&policy.management_nginx_unit)?;
         validate_abs_clean_path(&policy.customer_nginx_conf)?;
         if !is_valid_name(&policy.customer_nginx_group) {
             return Err("invalid customer nginx group".into());

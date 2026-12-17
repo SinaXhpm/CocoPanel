@@ -24,6 +24,8 @@ import (
 // unprivileged user, writes HTTP-01 answers into a folder the front web
 // server serves for every domain, and hands the new certificate to the agent
 // with the same install-tls-certificate action a manual upload uses.
+// Wildcard certificates are checked over DNS instead (DNS-01): the agent
+// puts the answer into the domain's zone on this server's PowerDNS.
 
 const (
 	certRetryAfter  = 12 * time.Hour
@@ -44,7 +46,8 @@ var (
 )
 
 // requestIssue starts a job on a user's behalf, within the limits above.
-func (s *Server) requestIssue(ctx context.Context, sess panelauth.Session, ip, account, domain string) error {
+// wildcard asks for *.<domain> too; renewals keep that choice.
+func (s *Server) requestIssue(ctx context.Context, sess panelauth.Session, ip, account, domain string, wildcard bool) error {
 	domain = strings.ToLower(domain)
 	n, err := s.cfg.Auth.CountRecentAudit(ctx, sess.Username, "ssl-request", time.Now().Add(-time.Hour))
 	if err != nil {
@@ -53,9 +56,22 @@ func (s *Server) requestIssue(ctx context.Context, sess panelauth.Session, ip, a
 	if n >= certRequestsPerHour {
 		return errCertTooMany
 	}
-	if c, ok, _ := s.cfg.Auth.GetTLSCert(ctx, domain); ok && c.Source == "acme" && c.State == "ok" &&
+	c, ok, _ := s.cfg.Auth.GetTLSCert(ctx, domain)
+	if ok && c.Source == "acme" && c.State == "ok" && c.Wildcard == wildcard &&
 		time.Since(time.Unix(c.NotBefore, 0)) < certMinAge {
 		return errCertFresh
+	}
+	if s.jobBusy(domain) {
+		return errCertBusy
+	}
+	if !ok {
+		c = panelauth.TLSCert{Domain: domain, Account: account, Source: "acme", State: "none"}
+	}
+	if c.Wildcard != wildcard {
+		c.Wildcard = wildcard
+		if err := s.cfg.Auth.SaveTLSCert(ctx, c); err != nil {
+			return err
+		}
 	}
 	if !s.startIssue(account, domain, sess.Username) {
 		return errCertBusy
@@ -88,38 +104,100 @@ func (s *Server) acmeOn(ctx context.Context) bool {
 	return err == nil && st.Enabled
 }
 
-// certNames returns the domain, www and mail names that point to this
-// server. The CA checks each name over HTTP, so a name pointing elsewhere
-// would fail the whole order.
-func (s *Server) certNames(ctx context.Context, domain string) ([]string, error) {
+// pointsHere tells, with a plain reason, whether every address of name in
+// DNS belongs to this server. The CA checks names over HTTP, so a name that
+// points elsewhere would fail the whole order.
+func (s *Server) pointsHere(ctx context.Context, name string) error {
 	local := s.cfg.LocalIPs()
-	var out []string
-	for i, name := range []string{domain, "www." + domain, "mail." + domain} {
-		addrs, err := s.cfg.DoctorDNS.LookupHost(ctx, name)
-		here, elsewhere := 0, ""
-		for _, a := range addrs {
-			ip, perr := netip.ParseAddr(a)
-			if perr == nil && (len(local) == 0 || slices.Contains(local, ip.Unmap())) {
-				here++
-			} else if elsewhere == "" {
-				elsewhere = a
-			}
-		}
-		if err == nil && here > 0 && elsewhere == "" {
-			out = append(out, name)
-			continue
-		}
-		if i > 0 {
-			continue // www and mail are optional
-		}
-		switch {
-		case err != nil || len(addrs) == 0:
-			return nil, fmt.Errorf("%s has no address in DNS yet; point it to this server and try again", domain)
-		default:
-			return nil, fmt.Errorf("%s points to %s, not to this server; update its DNS and try again", domain, elsewhere)
+	addrs, err := s.cfg.DoctorDNS.LookupHost(ctx, name)
+	here, elsewhere := 0, ""
+	for _, a := range addrs {
+		ip, perr := netip.ParseAddr(a)
+		if perr == nil && (len(local) == 0 || slices.Contains(local, ip.Unmap())) {
+			here++
+		} else if elsewhere == "" {
+			elsewhere = a
 		}
 	}
+	switch {
+	case err == nil && here > 0 && elsewhere == "":
+		return nil
+	case err != nil || len(addrs) == 0:
+		return fmt.Errorf("%s has no address in DNS yet; point it to this server and try again", name)
+	default:
+		return fmt.Errorf("%s points to %s, not to this server; update its DNS and try again", name, elsewhere)
+	}
+}
+
+// certNames returns the domain, www and mail names that point to this
+// server; www and mail are optional.
+func (s *Server) certNames(ctx context.Context, domain string) ([]string, error) {
+	var out []string
+	for i, name := range []string{domain, "www." + domain, "mail." + domain} {
+		if err := s.pointsHere(ctx, name); err != nil {
+			if i == 0 {
+				return nil, err
+			}
+			continue
+		}
+		out = append(out, name)
+	}
 	return out, nil
+}
+
+// agentDNS publishes DNS-01 answers in the account's DNS zone on this
+// server, through the agent.
+type agentDNS struct {
+	s       *Server
+	account string
+}
+
+func (a agentDNS) Present(ctx context.Context, domain string, values []string) error {
+	return a.s.setChallenge(ctx, a.account, domain, values)
+}
+
+func (a agentDNS) CleanUp(ctx context.Context, domain string) error {
+	return a.s.setChallenge(ctx, a.account, domain, []string{})
+}
+
+func (s *Server) setChallenge(ctx context.Context, account, domain string, values []string) error {
+	acct, err := s.cfg.Auth.GetManagedAccount(ctx, account)
+	if err != nil {
+		return err
+	}
+	// A temporary record: the agent does not journal it, so the generation
+	// is only informative.
+	_, err = s.cfg.ApplyAgent(ctx, s.cfg.AgentSocket, agentclient.SetAcmeChallengeRequest{
+		Action: "set-acme-challenge", Account: acct.Account, Owner: acct.Owner,
+		Domain: domain, Values: values, Generation: acct.Gen,
+	})
+	return err
+}
+
+// waitTXT returns once public DNS shows every value at
+// _acme-challenge.<domain>. CAs limit failed checks, so a record nobody can
+// see is reported here instead of at the CA.
+func (s *Server) waitTXT(ctx context.Context, domain string, values []string) error {
+	wait := s.cfg.ACMEDNSWait
+	if wait <= 0 {
+		wait = 2 * time.Minute
+	}
+	poll := min(5*time.Second, wait/10)
+	deadline := time.Now().Add(wait)
+	for {
+		got, _ := s.cfg.DoctorDNS.LookupTXT(ctx, "_acme-challenge."+domain)
+		if !slices.ContainsFunc(values, func(v string) bool { return !slices.Contains(got, v) }) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errors.New("public DNS does not show the check record yet; the domain's name servers must be this server's")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(poll):
+		}
+	}
 }
 
 // acmeAccounts returns this server's account at each CA, in the admin's
@@ -184,8 +262,8 @@ func (s *Server) installCert(ctx context.Context, account, domain, certPEM, keyP
 
 // issueCert gets a certificate for one domain and installs it. The old
 // certificate stays in place until the new one is installed.
-func (s *Server) issueCert(ctx context.Context, account, domain string) (panelauth.TLSCert, error) {
-	rec := panelauth.TLSCert{Domain: domain, Account: account, Source: "acme"}
+func (s *Server) issueCert(ctx context.Context, account, domain string, wildcard bool) (panelauth.TLSCert, error) {
+	rec := panelauth.TLSCert{Domain: domain, Account: account, Source: "acme", Wildcard: wildcard}
 	acct, err := s.cfg.Auth.GetManagedAccount(ctx, account)
 	if err != nil || !domainBelongsToAccount(acct, domain) {
 		return rec, errors.New("the domain does not belong to this account")
@@ -194,15 +272,20 @@ func (s *Server) issueCert(ctx context.Context, account, domain string) (panelau
 	if err != nil {
 		return rec, err
 	}
-	names, err := s.certNames(ctx, domain)
-	if err != nil {
+	is := &acmeissue.Issuer{ChallengeDir: s.cfg.ACMEChallengeDir, HTTPClient: s.cfg.ACMEHTTPClient}
+	var names []string
+	if wildcard {
+		// Checked over DNS, so the names need no address yet: a site can
+		// get its certificate before it moves here.
+		names = []string{domain, "*." + domain}
+		is.DNS, is.DNSWait = agentDNS{s: s, account: account}, s.waitTXT
+	} else if names, err = s.certNames(ctx, domain); err != nil {
 		return rec, err
 	}
 	accts, err := s.acmeAccounts(ctx, st)
 	if err != nil {
 		return rec, err
 	}
-	is := &acmeissue.Issuer{ChallengeDir: s.cfg.ACMEChallengeDir, HTTPClient: s.cfg.ACMEHTTPClient}
 	cert, _, err := is.IssueFirst(ctx, accts, names)
 	if err != nil {
 		return rec, err
@@ -210,7 +293,14 @@ func (s *Server) issueCert(ctx context.Context, account, domain string) (panelau
 	if err := s.installCert(ctx, account, domain, cert.CertPEM, cert.KeyPEM); err != nil {
 		return rec, fmt.Errorf("the certificate was issued but not installed: %w", err)
 	}
-	rec.CA, rec.Names = cert.CA, cert.Names
+	s.fillCertTimes(ctx, &rec, cert)
+	rec.CA, rec.Names, rec.State = cert.CA, cert.Names, "ok"
+	return rec, nil
+}
+
+// fillCertTimes records a new certificate's dates, its ID for renewal hints,
+// and when to renew it.
+func (s *Server) fillCertTimes(ctx context.Context, rec *panelauth.TLSCert, cert *acmeissue.Certificate) {
 	rec.NotBefore, rec.NotAfter = cert.NotBefore.Unix(), cert.NotAfter.Unix()
 	rec.CertID, _ = acmeissue.CertID(cert.Leaf)
 	var window *acmeissue.Window
@@ -220,8 +310,6 @@ func (s *Server) issueCert(ctx context.Context, account, domain string) (panelau
 		}
 	}
 	rec.RenewAt = acmeissue.RenewAt(cert.NotBefore, cert.NotAfter, window).Unix()
-	rec.State = "ok"
-	return rec, nil
 }
 
 // runIssue runs one certificate job and records the result. It returns
@@ -254,7 +342,7 @@ func (s *Server) runIssue(account, domain, actor string) bool {
 	}
 	_ = s.cfg.Auth.SaveTLSCert(ctx, mark)
 
-	rec, err := s.issueCert(ctx, account, domain)
+	rec, err := s.issueCert(ctx, account, domain, prev.Wildcard)
 	if err != nil {
 		// Keep what is installed; try again later.
 		failed := prev
@@ -346,10 +434,13 @@ func (s *Server) renewDue(ctx context.Context, now time.Time) {
 				}
 			}
 		}
-		if c.State != "issuing" && now.Unix() >= c.RenewAt {
+		// A job still running is skipped by runIssue; "issuing" left
+		// behind by a restart must not block renewal for good.
+		if now.Unix() >= c.RenewAt {
 			s.runIssue(c.Account, c.Domain, "system")
 		}
 	}
+	s.renewHost(ctx, now)
 }
 
 // recordCustomCert remembers an uploaded certificate, so it is not renewed
@@ -399,11 +490,12 @@ func (s *Server) handleListCerts(w http.ResponseWriter, r *http.Request, sess pa
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "auto": s.acmeOn(r.Context()), "certificates": out})
 }
 
-// POST /api/v1/ssl/issue {account, domain}
+// POST /api/v1/ssl/issue {account, domain, wildcard}
 func (s *Server) handleIssueCert(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
 	var body struct {
-		Account string `json:"account"`
-		Domain  string `json:"domain"`
+		Account  string `json:"account"`
+		Domain   string `json:"domain"`
+		Wildcard bool   `json:"wildcard"`
 	}
 	if err := decodeJSON(r, 4<<10, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request")
@@ -430,7 +522,7 @@ func (s *Server) handleIssueCert(w http.ResponseWriter, r *http.Request, sess pa
 		writeErr(w, http.StatusConflict, "the account is suspended")
 		return
 	}
-	if err := s.requestIssue(r.Context(), sess, peerIP(r).String(), acct.Account, domain); err != nil {
+	if err := s.requestIssue(r.Context(), sess, peerIP(r).String(), acct.Account, domain, body.Wildcard); err != nil {
 		code := http.StatusConflict
 		if errors.Is(err, errCertTooMany) {
 			code = http.StatusTooManyRequests

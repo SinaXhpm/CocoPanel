@@ -125,17 +125,30 @@ func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, 
 				why += " Last error: " + c.LastError
 			}
 		}
-		days := int(left.Hours() / 24)
-		switch {
-		case left <= 0:
-			add("cert:"+c.Domain, "critical", "The certificate for "+c.Domain+" has expired", why)
-		case left < 72*time.Hour:
-			add("cert:"+c.Domain, "critical", fmt.Sprintf("The certificate for %s expires in %d days", c.Domain, days), why)
-		case left < 14*24*time.Hour:
-			add("cert:"+c.Domain, "warning", fmt.Sprintf("The certificate for %s expires in %d days", c.Domain, days), why)
+		certAlert(add, "cert:"+c.Domain, "The certificate for "+c.Domain, left, why)
+	}
+	if h, err := s.cfg.Auth.GetHostCert(ctx); err == nil && h.NotAfter > 0 {
+		why := "Automatic renewal has not worked yet."
+		if h.LastError != "" {
+			why += " Last error: " + h.LastError
 		}
+		certAlert(add, "cert:server", "The server's certificate (panel and mail)", time.Unix(h.NotAfter, 0).Sub(now), why)
 	}
 	return out, unknown
+}
+
+// certAlert raises a certificate's expiry: a warning two weeks ahead,
+// critical in the last three days.
+func certAlert(add func(key, sev, title, detail string), key, what string, left time.Duration, why string) {
+	days := int(left.Hours() / 24)
+	switch {
+	case left <= 0:
+		add(key, "critical", what+" has expired", why)
+	case left < 72*time.Hour:
+		add(key, "critical", fmt.Sprintf("%s expires in %d days", what, days), why)
+	case left < 14*24*time.Hour:
+		add(key, "warning", fmt.Sprintf("%s expires in %d days", what, days), why)
+	}
 }
 
 func (s *Server) healthAlerts(raw json.RawMessage, st panelauth.AlertSettings, add func(key, sev, title, detail string)) {

@@ -156,7 +156,10 @@ A rule is `{Field: from, to, subject or body, Op: contains or is, Value, Action:
 | Endpoint | Who | What |
 |---|---|---|
 | `GET /api/v1/ssl?account=` | account in scope | Each domain's certificate: `state` (`none`, `issuing`, `ok`, `failed`), CA, names, expiry, next renewal, last error |
-| `POST /api/v1/ssl/issue` | account in scope | `{account, domain}` gets a certificate in the background (202); at most 10 requests an hour per user, not again within a day of a successful one |
+| `POST /api/v1/ssl/issue` | account in scope | `{account, domain, wildcard}` gets a certificate in the background (202); at most 10 requests an hour per user, not again within a day of a successful one. `wildcard` adds `*.<domain>`, checked over DNS: the domain's zone must be hosted here and its name servers must be this server's. Renewals keep the choice |
+| `GET /api/v1/ssl/host` | admin | The server certificate: `{hostname, auto, certificate: {extra_names, names, skipped, state, ca, not_after, renew_at, last_error}}` |
+| `POST /api/v1/ssl/host` | admin | `{extra_names: [...]}`: up to 10 more names, such as the panel's address |
+| `POST /api/v1/ssl/host/issue` | admin | Gets the server certificate now (202); it also comes by itself and renews |
 | `GET /api/v1/ssl/settings` | admin | `{enabled, order, cas: [{id, name, needs_eab, www_only, steps, eab_set}], available}` |
 | `POST /api/v1/ssl/settings` | admin | `{enabled, order: [ca ids], eab: {ca: {kid, hmac_key}}, clear_eab: [ca ids]}`; EAB keys are never returned |
 

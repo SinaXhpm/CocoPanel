@@ -14,13 +14,29 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Dovecot `local_name` blocks, included from conf.d/99-adios.conf.
 const DOVECOT_SNI: &str = "/etc/dovecot/adios-sni.conf";
 
 fn unchanged(path: &Path, text: &str) -> bool {
     fs::read_to_string(path).ok().as_deref() == Some(text)
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// A file built from certificates is stale when it is missing or older than
+/// one of them. Renewals keep the file names, so the text alone does not
+/// change: Postfix keeps the old certificate inside its table (`postmap -F`)
+/// and Dovecot keeps it in memory until it reloads.
+fn stale(built: Option<SystemTime>, newest_cert: Option<SystemTime>) -> bool {
+    match (built, newest_cert) {
+        (None, _) => true,
+        (Some(b), Some(c)) => c > b,
+        (Some(_), None) => false,
+    }
 }
 
 pub fn refresh(
@@ -60,6 +76,12 @@ pub fn refresh(
         }
     }
     let rendered = render_mail_hosts(&hosts)?;
+    let newest_cert = hosts
+        .iter()
+        .flat_map(|h| [&h.cert_file, &h.key_file])
+        .flatten()
+        .filter_map(|p| modified(Path::new(p)))
+        .max();
     let deadline = Instant::now() + Duration::from_secs(20);
 
     // Rspamd notices a changed map by itself.
@@ -76,7 +98,7 @@ pub fn refresh(
     // the table is root-only; Postfix opens it before dropping privileges.
     let sni = Path::new(&policy.postfix_virtual_dir).join("_all.sni");
     let sni_db = Path::new(&policy.postfix_virtual_dir).join("_all.sni.db");
-    if !unchanged(&sni, &rendered.postfix_sni) || !sni_db.exists() {
+    if !unchanged(&sni, &rendered.postfix_sni) || stale(modified(&sni_db), newest_cert) {
         let mut tx = ConfigTransaction::default();
         tx.write_atomic(&sni, rendered.postfix_sni.as_bytes(), 0o600)?;
         let table = format!("hash:{}", sni.to_str().ok_or("non-UTF8 path")?);
@@ -89,7 +111,7 @@ pub fn refresh(
 
     // Dovecot: check the configuration before reloading; restore on error.
     let dovecot = Path::new(DOVECOT_SNI);
-    if !unchanged(dovecot, &rendered.dovecot_sni) {
+    if !unchanged(dovecot, &rendered.dovecot_sni) || stale(modified(dovecot), newest_cert) {
         let mut tx = ConfigTransaction::default();
         tx.write_atomic(dovecot, rendered.dovecot_sni.as_bytes(), 0o644)?;
         if policy.manage_services {
@@ -109,4 +131,24 @@ pub fn refresh(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stale;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn renewed_certificates_rebuild_mail_tables() {
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let later = t + Duration::from_secs(60);
+        assert!(stale(None, None), "a missing table is built");
+        assert!(
+            stale(Some(t), Some(later)),
+            "a renewed certificate is newer"
+        );
+        assert!(!stale(Some(later), Some(t)));
+        assert!(!stale(Some(t), Some(t)));
+        assert!(!stale(Some(t), None), "no certificates, nothing to rebuild");
+    }
 }

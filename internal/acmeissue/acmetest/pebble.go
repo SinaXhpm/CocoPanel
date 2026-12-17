@@ -2,9 +2,12 @@
 package acmetest
 
 import (
+	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -99,4 +102,47 @@ func Start(t testing.TB, challengeDir string) *Pebble {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+}
+
+// TXT publishes DNS-01 answers in Pebble's test DNS server, which Pebble
+// asks when it checks them.
+type TXT struct{}
+
+// challtestsrv's management API (see Start).
+const txtAPI = "http://127.0.0.1:8055"
+
+func txtCall(ctx context.Context, path string, body map[string]string) error {
+	raw, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, txtAPI+path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: %s", path, resp.Status)
+	}
+	return nil
+}
+
+// Present replaces the TXT values of _acme-challenge.<domain>.
+func (TXT) Present(ctx context.Context, domain string, values []string) error {
+	host := "_acme-challenge." + domain + "."
+	if err := txtCall(ctx, "/clear-txt", map[string]string{"host": host}); err != nil {
+		return err
+	}
+	for _, v := range values {
+		if err := txtCall(ctx, "/set-txt", map[string]string{"host": host, "value": v}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CleanUp removes them.
+func (TXT) CleanUp(ctx context.Context, domain string) error {
+	return txtCall(ctx, "/clear-txt", map[string]string{"host": "_acme-challenge." + domain + "."})
 }

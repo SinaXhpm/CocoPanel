@@ -13,6 +13,8 @@ mod fs_ops;
 #[cfg(unix)]
 mod health;
 #[cfg(unix)]
+mod hosttls;
+#[cfg(unix)]
 mod mailhost;
 #[cfg(unix)]
 mod mailtrace;

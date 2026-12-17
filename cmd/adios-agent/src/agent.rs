@@ -2192,6 +2192,16 @@ fn execute_mutation(
             return Ok(Some(crate::offsite::run_now(policy)?));
         }
 
+        MutationKind::InstallHostTls => {
+            let AgentRequest::InstallHostCertificate {
+                cert_pem, key_pem, ..
+            } = raw_req
+            else {
+                return Err("mismatched server certificate request".into());
+            };
+            return Ok(Some(crate::hosttls::install(policy, cert_pem, key_pem)?));
+        }
+
         MutationKind::FetchOffsite { snapshot_id } => {
             let d = crate::backupjob::start(
                 policy,
@@ -2923,6 +2933,28 @@ pub fn run() -> Result<RunOutput> {
                 .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
                 .ok_or("unknown account")?;
             let details = crate::offsite::list(&policy, rec)?;
+            let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
+        // DNS-01 answers are temporary records in PowerDNS that change
+        // nothing else, so they bypass generations too.
+        if let AgentRequest::SetAcmeChallenge {
+            account,
+            owner,
+            domain,
+            values,
+            ..
+        } = &req
+        {
+            let rec = snapshot
+                .accounts
+                .get(account)
+                .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
+                .ok_or("unknown account")?;
+            let details = crate::hosttls::set_challenge(&policy, rec, domain, values)?;
             let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
             return Ok(RunOutput {
                 exit_code: 0,

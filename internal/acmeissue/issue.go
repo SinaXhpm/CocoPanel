@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,14 +47,34 @@ type Certificate struct {
 	Leaf      *x509.Certificate
 }
 
-// Issuer gets certificates with HTTP-01 challenges.
+// DNSSolver publishes DNS-01 answers (RFC 8555 section 8.4) as TXT records
+// at _acme-challenge.<domain>.
+type DNSSolver interface {
+	// Present replaces the TXT values of _acme-challenge.<domain>.
+	Present(ctx context.Context, domain string, values []string) error
+	// CleanUp removes them.
+	CleanUp(ctx context.Context, domain string) error
+}
+
+// Issuer gets certificates with HTTP-01 challenges, or DNS-01 when DNS is
+// set.
 type Issuer struct {
 	// ChallengeDir is served by the web server as /.well-known/acme-challenge/
 	// for every domain.
 	ChallengeDir string
+	// DNS answers every name with DNS-01 instead of HTTP-01. Wildcard names
+	// need it.
+	DNS DNSSolver
+	// DNSWait, when set, returns once published answers can be seen in
+	// public DNS, so a record that never shows up does not cost a failed
+	// check at the CA (CAs limit those).
+	DNSWait func(ctx context.Context, domain string, values []string) error
 	// HTTPClient talks to the CA; nil uses http.DefaultClient.
 	HTTPClient *http.Client
 }
+
+// IsWildcard tells whether a certificate name is a wildcard ("*.example.com").
+func IsWildcard(name string) bool { return strings.HasPrefix(name, "*.") }
 
 // Attempt is one CA's result during fallback.
 type Attempt struct {
@@ -102,6 +123,10 @@ func (is *Issuer) IssueFirst(ctx context.Context, accounts []Account, names []st
 		if err := ctx.Err(); err != nil {
 			return nil, tries, err
 		}
+		if acct.CA.WWWOnly && slices.ContainsFunc(names, IsWildcard) {
+			tries = append(tries, Attempt{CA: acct.CA.ID, Err: acct.CA.Name + "'s free certificates do not cover wildcard names"})
+			continue
+		}
 		cert, err := is.Issue(ctx, acct, NamesFor(acct.CA, names))
 		if err == nil {
 			return cert, append(tries, Attempt{CA: acct.CA.ID}), nil
@@ -118,6 +143,9 @@ func (is *Issuer) IssueFirst(ctx context.Context, accounts []Account, names []st
 func (is *Issuer) Issue(ctx context.Context, acct Account, names []string) (*Certificate, error) {
 	if len(names) == 0 {
 		return nil, errors.New("no names to certify")
+	}
+	if is.DNS == nil && slices.ContainsFunc(names, IsWildcard) {
+		return nil, errors.New("wildcard names can only be checked over DNS")
 	}
 	if acct.CA.NeedsEAB && acct.EAB == nil {
 		return nil, fmt.Errorf("%s needs an EAB key; add it in the SSL settings", acct.CA.Name)
@@ -145,9 +173,15 @@ func (is *Issuer) Issue(ctx context.Context, acct Account, names []string) (*Cer
 	if err != nil {
 		return nil, fmt.Errorf("order: %w", err)
 	}
-	for _, zurl := range order.AuthzURLs {
-		if err := is.solve(ctx, client, zurl); err != nil {
+	if is.DNS != nil {
+		if err := is.solveDNS(ctx, client, order.AuthzURLs); err != nil {
 			return nil, err
+		}
+	} else {
+		for _, zurl := range order.AuthzURLs {
+			if err := is.solve(ctx, client, zurl); err != nil {
+				return nil, err
+			}
 		}
 	}
 	order, err = client.WaitOrder(ctx, order.URI)
@@ -211,6 +245,86 @@ func (is *Issuer) solve(ctx context.Context, client *acme.Client, zurl string) e
 	}
 	if _, err := client.WaitAuthorization(ctx, z.URI); err != nil {
 		return fmt.Errorf("%s: %s", name, plainError(err))
+	}
+	return nil
+}
+
+// solveDNS answers every authorization with DNS-01. A domain and its
+// wildcard share one record name, so all answers are published first, and
+// only then is the CA asked to check them.
+func (is *Issuer) solveDNS(ctx context.Context, client *acme.Client, zurls []string) error {
+	type pending struct {
+		name, uri string
+		chal      *acme.Challenge
+	}
+	var todo []pending
+	values := map[string][]string{}
+	var names []string
+	for _, zurl := range zurls {
+		z, err := client.GetAuthorization(ctx, zurl)
+		if err != nil {
+			return fmt.Errorf("authorization: %w", err)
+		}
+		if z.Status == acme.StatusValid {
+			continue
+		}
+		// A wildcard's identifier is its base name (RFC 8555 section 7.1.4).
+		name := strings.TrimPrefix(strings.ToLower(z.Identifier.Value), "*.")
+		var chal *acme.Challenge
+		for _, c := range z.Challenges {
+			if c.Type == "dns-01" {
+				chal = c
+				break
+			}
+		}
+		if chal == nil {
+			return fmt.Errorf("%s: the CA offers no DNS check", name)
+		}
+		if !tokenRe.MatchString(chal.Token) {
+			return fmt.Errorf("%s: the CA sent an unusable token", name)
+		}
+		rec, err := client.DNS01ChallengeRecord(chal.Token)
+		if err != nil {
+			return err
+		}
+		if _, seen := values[name]; !seen {
+			names = append(names, name)
+		}
+		values[name] = append(values[name], rec)
+		todo = append(todo, pending{name: name, uri: z.URI, chal: chal})
+	}
+	if len(todo) == 0 {
+		return nil
+	}
+	// The records go away even when ctx has ended.
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		for _, name := range names {
+			_ = is.DNS.CleanUp(cctx, name)
+		}
+	}()
+	for _, name := range names {
+		if err := is.DNS.Present(ctx, name, values[name]); err != nil {
+			return fmt.Errorf("%s: DNS record: %w", name, err)
+		}
+	}
+	if is.DNSWait != nil {
+		for _, name := range names {
+			if err := is.DNSWait(ctx, name, values[name]); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+	}
+	for _, p := range todo {
+		if _, err := client.Accept(ctx, p.chal); err != nil {
+			return fmt.Errorf("%s: %w", p.name, err)
+		}
+	}
+	for _, p := range todo {
+		if _, err := client.WaitAuthorization(ctx, p.uri); err != nil {
+			return fmt.Errorf("%s: %s", p.name, plainError(err))
+		}
 	}
 	return nil
 }

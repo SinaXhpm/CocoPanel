@@ -46,6 +46,9 @@ type Config struct {
 	ACMEHTTPClient *http.Client
 	// ACMECatalog replaces the list of CAs (tests); nil uses acmeissue.Catalog.
 	ACMECatalog []acmeissue.CA
+	// ACMEDNSWait is how long a DNS-01 record may take to show in public
+	// DNS; 0 means two minutes.
+	ACMEDNSWait time.Duration
 	// IncomingDir is the agent's incoming backup folder, owned by the panel's
 	// user; uploads grow there. Empty turns uploads off.
 	IncomingDir string
@@ -132,6 +135,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/ssl/issue", s.withSession(true, s.handleIssueCert))
 	s.mux.HandleFunc("GET /api/v1/ssl/settings", s.withSession(false, s.handleGetACMESettings))
 	s.mux.HandleFunc("POST /api/v1/ssl/settings", s.withSession(true, s.handleSetACMESettings))
+	s.mux.HandleFunc("GET /api/v1/ssl/host", s.withSession(false, s.handleGetHostCert))
+	s.mux.HandleFunc("POST /api/v1/ssl/host", s.withSession(true, s.handleSetHostCert))
+	s.mux.HandleFunc("POST /api/v1/ssl/host/issue", s.withSession(true, s.handleIssueHostCert))
 	s.mux.HandleFunc("GET /api/v1/email/filters", s.withSession(false, s.handleGetFilters))
 	s.mux.HandleFunc("POST /api/v1/email/filters", s.withSession(true, s.handleSetFilters))
 	s.mux.HandleFunc("GET /api/v1/email/senders", s.withSession(false, s.handleGetSenders))

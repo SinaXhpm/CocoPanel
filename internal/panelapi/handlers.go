@@ -203,7 +203,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, ses
 	})
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "create-account", body.Account, ip, "ok")
 	if s.acmeOn(r.Context()) {
-		_ = s.requestIssue(r.Context(), sess, ip, body.Account, body.Domain)
+		_ = s.requestIssue(r.Context(), sess, ip, body.Account, body.Domain, false)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "account": resp.Account})
 }
@@ -390,7 +390,7 @@ func (s *Server) handleDomainAction(w http.ResponseWriter, r *http.Request, sess
 	switch body.Action {
 	case "add":
 		if s.acmeOn(r.Context()) {
-			_ = s.requestIssue(r.Context(), sess, ip, acct.Account, body.Domain)
+			_ = s.requestIssue(r.Context(), sess, ip, acct.Account, body.Domain, false)
 		}
 	case "remove":
 		_ = s.cfg.Auth.DeleteTLSCert(r.Context(), body.Domain)

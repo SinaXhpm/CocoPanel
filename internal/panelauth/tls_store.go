@@ -129,23 +129,26 @@ type TLSCert struct {
 	RenewAt   int64    `json:"renew_at,omitempty"`
 	State     string   `json:"state"` // ok, issuing, failed
 	LastError string   `json:"last_error,omitempty"`
-	Warned    bool     `json:"-"`
+	// Wildcard certificates also cover *.<domain>; they are checked over
+	// DNS (DNS-01), so the domain's DNS zone must be hosted here.
+	Wildcard bool `json:"wildcard"`
+	Warned   bool `json:"-"`
 	// CertID identifies the certificate for the CA's renewal hints (RFC 9773).
 	CertID    string `json:"-"`
 	UpdatedAt int64  `json:"updated_at"`
 }
 
-const tlsCertColumns = "domain, account, source, ca, names_json, not_before, not_after, renew_at, state, last_error, warned, cert_id, updated_at"
+const tlsCertColumns = "domain, account, source, ca, names_json, not_before, not_after, renew_at, state, last_error, warned, cert_id, updated_at, wildcard"
 
 func scanTLSCert(row interface{ Scan(...any) error }) (TLSCert, error) {
 	var c TLSCert
 	var names string
-	var warned int
+	var warned, wildcard int
 	if err := row.Scan(&c.Domain, &c.Account, &c.Source, &c.CA, &names, &c.NotBefore, &c.NotAfter,
-		&c.RenewAt, &c.State, &c.LastError, &warned, &c.CertID, &c.UpdatedAt); err != nil {
+		&c.RenewAt, &c.State, &c.LastError, &warned, &c.CertID, &c.UpdatedAt, &wildcard); err != nil {
 		return c, err
 	}
-	c.Warned = warned != 0
+	c.Warned, c.Wildcard = warned != 0, wildcard != 0
 	if err := json.Unmarshal([]byte(names), &c.Names); err != nil || c.Names == nil {
 		c.Names = []string{}
 	}
@@ -192,17 +195,21 @@ func (s *Store) SaveTLSCert(ctx context.Context, c TLSCert) error {
 	if err != nil {
 		return err
 	}
-	warned := 0
+	warned, wildcard := 0, 0
 	if c.Warned {
 		warned = 1
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO tls_certs(`+tlsCertColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+	if c.Wildcard {
+		wildcard = 1
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO tls_certs(`+tlsCertColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(domain) DO UPDATE SET account=excluded.account, source=excluded.source, ca=excluded.ca,
 		  names_json=excluded.names_json, not_before=excluded.not_before, not_after=excluded.not_after,
 		  renew_at=excluded.renew_at, state=excluded.state, last_error=excluded.last_error,
-		  warned=excluded.warned, cert_id=excluded.cert_id, updated_at=excluded.updated_at`,
+		  warned=excluded.warned, cert_id=excluded.cert_id, updated_at=excluded.updated_at,
+		  wildcard=excluded.wildcard`,
 		strings.ToLower(c.Domain), c.Account, c.Source, c.CA, string(names), c.NotBefore, c.NotAfter,
-		c.RenewAt, c.State, c.LastError, warned, c.CertID, time.Now().Unix())
+		c.RenewAt, c.State, c.LastError, warned, c.CertID, time.Now().Unix(), wildcard)
 	return err
 }
 
@@ -210,4 +217,64 @@ func (s *Store) SaveTLSCert(ctx context.Context, c TLSCert) error {
 func (s *Store) DeleteTLSCert(ctx context.Context, domain string) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM tls_certs WHERE domain=?", strings.ToLower(domain))
 	return err
+}
+
+// HostCert is the server's own certificate: its hostname and the panel
+// addresses. The key lives with the agent only.
+type HostCert struct {
+	// Extra names the admin added, such as the panel's address. The
+	// server's hostname comes first and is not stored.
+	Extra []string `json:"extra_names"`
+	// Names the current certificate covers, and names left out because
+	// they do not point to this server.
+	Names     []string `json:"names"`
+	Skipped   []string `json:"skipped,omitempty"`
+	CA        string   `json:"ca,omitempty"`
+	NotBefore int64    `json:"not_before,omitempty"`
+	NotAfter  int64    `json:"not_after,omitempty"`
+	RenewAt   int64    `json:"renew_at,omitempty"`
+	State     string   `json:"state"` // none, issuing, ok, failed
+	LastError string   `json:"last_error,omitempty"`
+	CertID    string   `json:"-"`
+	// Gen is the agent generation of the last install request. A failed
+	// request still uses its generation up (the agent journals it first).
+	Gen       int64 `json:"-"`
+	UpdatedAt int64 `json:"updated_at,omitempty"`
+}
+
+type storedHostCert struct {
+	HostCert
+	CertID string `json:"cert_id,omitempty"`
+	Gen    int64  `json:"gen"`
+}
+
+// GetHostCert returns the server certificate's record.
+func (s *Store) GetHostCert(ctx context.Context) (HostCert, error) {
+	raw, err := s.GetMeta(ctx, "host_cert")
+	if err != nil || raw == "" {
+		return HostCert{Extra: []string{}, Names: []string{}, State: "none"}, err
+	}
+	var st storedHostCert
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		return HostCert{}, err
+	}
+	h := st.HostCert
+	h.CertID, h.Gen = st.CertID, st.Gen
+	if h.Extra == nil {
+		h.Extra = []string{}
+	}
+	if h.Names == nil {
+		h.Names = []string{}
+	}
+	return h, nil
+}
+
+// SaveHostCert stores the server certificate's record.
+func (s *Store) SaveHostCert(ctx context.Context, h HostCert) error {
+	h.UpdatedAt = time.Now().Unix()
+	raw, err := json.Marshal(storedHostCert{HostCert: h, CertID: h.CertID, Gen: h.Gen})
+	if err != nil {
+		return err
+	}
+	return s.SetMeta(ctx, "host_cert", string(raw))
 }

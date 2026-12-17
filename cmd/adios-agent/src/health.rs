@@ -26,6 +26,23 @@ fn hostname() -> String {
     }
 }
 
+/// The server's full name: the kernel's name when it has dots, else what
+/// `hostname -f` finds (often from /etc/hosts).
+fn fqdn(short: &str) -> String {
+    if short.contains('.') {
+        return short.to_ascii_lowercase();
+    }
+    tool("/usr/bin/hostname", &["-f"], 5, 512)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| {
+            s.contains('.')
+                && s.len() <= 253
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        })
+        .unwrap_or_else(|| short.to_string())
+}
+
 /// Runs a tool with a time limit and returns its output, or None.
 fn tool(program: &str, args: &[&str], secs: u32, max: u64) -> Option<String> {
     if !Path::new(program).exists() {
@@ -129,8 +146,10 @@ pub fn host_health(policy: &AgentPolicy) -> Result<Value> {
         1 << 20,
     )
     .map(|o| parse_failed_units(&o));
+    let host = hostname();
     Ok(json!({
-        "hostname": hostname(),
+        "fqdn": fqdn(&host),
+        "hostname": host,
         "disks": disks(policy),
         "failed_units": failed,
         "mail_queue": mail_queue(),

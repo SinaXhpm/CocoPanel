@@ -105,3 +105,27 @@ func TestChallengeFileIsCreatedFresh(t *testing.T) {
 		t.Fatal("the link was not replaced")
 	}
 }
+
+// Wildcard names are checked over DNS only, and CAs whose free certificates
+// cover just the domain and www are skipped for them, not asked.
+func TestWildcardsNeedDNS(t *testing.T) {
+	key, _, err := NewAccountKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"shop.example", "*.shop.example"}
+	ctx := context.Background()
+	is := &Issuer{ChallengeDir: t.TempDir()}
+	le, _ := Lookup(Catalog, "letsencrypt")
+	if _, err := is.Issue(ctx, Account{CA: le, Key: key}, names); err == nil || err.Error() != "wildcard names can only be checked over DNS" {
+		t.Fatalf("HTTP-only wildcard: %v", err)
+	}
+	actalis, _ := Lookup(Catalog, "actalis")
+	_, tries, err := is.IssueFirst(ctx, []Account{{CA: actalis, Key: key}}, names)
+	if err == nil || len(tries) != 1 || tries[0].Err != "Actalis's free certificates do not cover wildcard names" {
+		t.Fatalf("limited CA: %v %+v", err, tries)
+	}
+	if !IsWildcard("*.shop.example") || IsWildcard("shop.example") || IsWildcard("a*.shop.example") {
+		t.Fatal("IsWildcard")
+	}
+}

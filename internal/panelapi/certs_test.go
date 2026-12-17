@@ -32,6 +32,8 @@ type certEnv struct {
 	rootSecret string
 	mu         sync.Mutex
 	sent       []string
+	// hook answers agent requests that need details; nil answers OK.
+	hook func(req map[string]any) (agentclient.Response, error)
 }
 
 func (e *certEnv) agentLog() []string {
@@ -73,7 +75,13 @@ func newCertEnv(t *testing.T, cfg Config) *certEnv {
 		b, _ := json.Marshal(req)
 		e.mu.Lock()
 		e.sent = append(e.sent, string(b))
+		hook := e.hook
 		e.mu.Unlock()
+		if hook != nil {
+			var m map[string]any
+			_ = json.Unmarshal(b, &m)
+			return hook(m)
+		}
 		return agentclient.Response{OK: true}, nil
 	}
 	if cfg.DoctorDNS == nil {
@@ -229,7 +237,7 @@ func TestCertRecordsFollowDomains(t *testing.T) {
 	if n := len(e.audits(t, "ssl-expiring")); n != 1 {
 		t.Fatalf("expiry warnings: %d", n)
 	}
-	if n := len(e.agentLog()); n != 1 {
+	if n := len(e.actions("install-tls-certificate")); n != 1 {
 		t.Fatalf("a custom certificate was replaced: %v", e.agentLog())
 	}
 
@@ -312,8 +320,8 @@ func TestCertIssueWithPebble(t *testing.T) {
 	// Renewal: when due, a new certificate replaces the old one.
 	e.srv.renewDue(ctx, time.Unix(rec.RenewAt+1, 0))
 	renewed, _, _ := e.auth.GetTLSCert(ctx, "alice.example.test")
-	if sent = e.agentLog(); len(sent) != 2 || !strings.Contains(sent[1], `"Generation":6`) || renewed.CertID == rec.CertID {
-		t.Fatalf("renewal: %d calls, %+v", len(sent), renewed)
+	if installs := e.actions("install-tls-certificate"); len(installs) != 2 || installs[1]["Generation"] != float64(6) || renewed.CertID == rec.CertID {
+		t.Fatalf("renewal: %d calls, %+v", len(installs), renewed)
 	}
 	// A fresh certificate is not replaced again on request.
 	if code, out := e.alice.do("POST", "/api/v1/ssl/issue", map[string]any{"account": "alice", "domain": "alice.example.test"}); code != 409 || !strings.Contains(out["error"].(string), "less than a day") {

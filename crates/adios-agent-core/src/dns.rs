@@ -638,9 +638,129 @@ pub fn render_bind_zone(zone: &DnsZone) -> String {
     out
 }
 
+/// TTL of DNS-01 answers: short, so a retry is seen quickly.
+pub const ACME_CHALLENGE_TTL: u32 = 60;
+
+/// Finds the zone among `zones` that holds `domain`: the zone itself or the
+/// closest parent. `domain` and `zones` must already be normalized.
+pub fn zone_for<'a>(domain: &str, zones: &'a [String]) -> Option<&'a str> {
+    zones
+        .iter()
+        .filter(|z| domain == z.as_str() || domain.ends_with(&format!(".{z}")))
+        .max_by_key(|z| z.len())
+        .map(String::as_str)
+}
+
+/// `pdnsutil` arguments that publish the DNS-01 answers of `domain` in
+/// `zone` as `_acme-challenge.<domain>` TXT, or remove them when `values` is
+/// empty. Each value is the base64url SHA-256 digest of RFC 8555 section
+/// 8.4. The record goes straight into PowerDNS and never into the zone file,
+/// so the next zone load drops it.
+pub fn acme_challenge_args(zone: &str, domain: &str, values: &[String]) -> Result<Vec<String>> {
+    let zone = normalize_domain(zone)?;
+    let domain = normalize_domain(domain)?;
+    // pdnsutil takes the record name relative to the zone.
+    let rel = if domain == zone {
+        "_acme-challenge".to_string()
+    } else {
+        let sub = domain
+            .strip_suffix(&format!(".{zone}"))
+            .ok_or("the domain is not inside this DNS zone")?;
+        format!("_acme-challenge.{sub}")
+    };
+    if values.len() > 8 {
+        return Err("too many DNS-01 answers".into());
+    }
+    let mut uniq: Vec<&str> = Vec::new();
+    for v in values {
+        let ok = v.len() == 43
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !ok {
+            return Err("a DNS-01 answer must be a 43-character base64url digest".into());
+        }
+        if !uniq.contains(&v.as_str()) {
+            uniq.push(v);
+        }
+    }
+    let mut args = vec![String::new(), zone, rel, "TXT".to_string()];
+    if uniq.is_empty() {
+        args[0] = "delete-rrset".into();
+    } else {
+        args[0] = "replace-rrset".into();
+        args.push(ACME_CHALLENGE_TTL.to_string());
+        args.extend(uniq.iter().map(|v| format!("\"{v}\"")));
+    }
+    Ok(args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acme_challenge_records() {
+        let zones = vec!["example.test".to_string(), "shop.example.test".to_string()];
+        assert_eq!(zone_for("example.test", &zones), Some("example.test"));
+        assert_eq!(zone_for("blog.example.test", &zones), Some("example.test"));
+        assert_eq!(
+            zone_for("a.shop.example.test", &zones),
+            Some("shop.example.test")
+        );
+        assert_eq!(zone_for("badexample.test", &zones), None);
+        assert_eq!(zone_for("other.test", &zones), None);
+
+        let v1 = "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0".to_string();
+        let v2 = "x9bF_-0123456789abcdefghijABCDEFGHIJ_-0123a".to_string();
+        assert_eq!(
+            acme_challenge_args(
+                "Example.test",
+                "example.test",
+                &[v1.clone(), v2.clone(), v1.clone()]
+            )
+            .unwrap(),
+            vec![
+                "replace-rrset",
+                "example.test",
+                "_acme-challenge",
+                "TXT",
+                "60",
+                &format!("\"{v1}\""),
+                &format!("\"{v2}\"")
+            ]
+        );
+        assert_eq!(
+            acme_challenge_args("example.test", "blog.example.test", &[]).unwrap(),
+            vec![
+                "delete-rrset",
+                "example.test",
+                "_acme-challenge.blog",
+                "TXT"
+            ]
+        );
+        for (zone, domain, vals) in [
+            ("example.test", "other.test", vec![v1.clone()]),
+            ("example.test", "badexample.test", vec![v1.clone()]),
+            ("example.test", "example.test", vec!["short".to_string()]),
+            (
+                "example.test",
+                "example.test",
+                vec![format!("{}\"", &v1[..42])],
+            ),
+            (
+                "example.test",
+                "example.test",
+                vec![format!("{} ", &v1[..42])],
+            ),
+            ("example.test", "example.test", vec![v1.clone(); 9]),
+            ("example.test", "*.example.test", vec![v1.clone()]),
+        ] {
+            assert!(
+                acme_challenge_args(zone, domain, &vals).is_err(),
+                "{domain} {vals:?}"
+            );
+        }
+    }
 
     #[test]
     fn distinguishes_ns_owner_from_inherited_record_type() {

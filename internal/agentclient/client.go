@@ -493,3 +493,24 @@ func applyDial(ctx context.Context, dial func(context.Context) (net.Conn, error)
 	}
 	return reply, nil
 }
+
+// SetAcmeChallengeRequest publishes the DNS-01 answers of a domain whose DNS
+// zone the server hosts; no values remove them.
+type SetAcmeChallengeRequest struct {
+	Action     string   `json:"Action"` // set-acme-challenge
+	Account    string   `json:"Account"`
+	Owner      string   `json:"Owner"`
+	Domain     string   `json:"Domain"`
+	Values     []string `json:"Values"`
+	Generation int64    `json:"Generation"`
+}
+
+// InstallHostCertificateRequest installs the server's own certificate for
+// the management web server, Postfix and Dovecot.
+type InstallHostCertificateRequest struct {
+	Action     string `json:"Action"` // install-host-certificate
+	Owner      string `json:"Owner"`
+	CertPEM    string `json:"CertPem"`
+	KeyPEM     string `json:"KeyPem"`
+	Generation int64  `json:"Generation"`
+}
