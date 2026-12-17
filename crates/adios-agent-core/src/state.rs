@@ -134,6 +134,11 @@ pub struct AccountRecord {
     pub dns_zones: Vec<String>,
     #[serde(default)]
     pub container_names: Vec<String>,
+    /// Domains whose mail is handled by another server (their MX points
+    /// elsewhere): they are not local mail domains here, so mail sent from
+    /// this server follows their MX.
+    #[serde(default)]
+    pub remote_mail_domains: Vec<String>,
     #[serde(default)]
     pub db_read_only: bool,
     #[serde(default)]
@@ -403,6 +408,8 @@ pub enum MutationKind {
     },
     /// The certificate and key come from the request, like `InstallTls`.
     InstallHostTls,
+    /// Only the record changes; the mail maps follow after the mutation.
+    ConfigureMailRouting,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -593,6 +600,7 @@ fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
         mailbox_addresses: Vec::new(),
         dns_zones: Vec::new(),
         container_names: Vec::new(),
+        remote_mail_domains: Vec::new(),
         db_read_only: false,
         mail_policy: MailSecurityPolicy::default(),
         php_guard: None,
@@ -1062,6 +1070,7 @@ pub fn plan_mutation(
                 mailbox_addresses: Vec::new(),
                 dns_zones: Vec::new(),
                 container_names: Vec::new(),
+                remote_mail_domains: Vec::new(),
                 db_read_only: false,
                 mail_policy: MailSecurityPolicy::default(),
                 php_guard: None,
@@ -1441,6 +1450,49 @@ pub fn plan_mutation(
                 web_enabled: existing.status == AccountStatus::Active,
                 next_record,
                 configs: Some(configs),
+            })
+        }
+
+        AgentRequest::ConfigureMailRouting {
+            account,
+            owner,
+            domain,
+            remote,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let normalized = normalize_domain(domain)?;
+            if !existing
+                .all_domains()
+                .iter()
+                .any(|d| d.domain == normalized)
+            {
+                return Err("domain does not belong to account".into());
+            }
+            let fp =
+                build_fingerprint(&[owner, &normalized, if *remote { "remote" } else { "local" }]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.remote_mail_domains.retain(|d| d != &normalized);
+            if *remote {
+                next_record.remote_mail_domains.push(normalized);
+                next_record.remote_mail_domains.sort();
+            }
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureMailRouting,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
             })
         }
 

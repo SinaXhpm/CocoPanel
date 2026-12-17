@@ -392,6 +392,7 @@ func (s *Server) RunCertRenewals(ctx context.Context) {
 		case <-t.C:
 		}
 		s.renewDue(ctx, time.Now())
+		s.refreshMailRoutes(ctx, time.Now())
 		t.Reset(certCheckPeriod)
 	}
 }

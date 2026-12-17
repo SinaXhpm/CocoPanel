@@ -168,6 +168,12 @@ Recent mail comes from the agent's read-only `trace-mail` action. Without the ag
 
 A sender is an address, `@domain` or `domain`; a domain also covers its subdomains. `POST /api/v1/email/policy` keeps the lists when they are left out.
 
+## Email routing
+
+`GET /api/v1/email/routing?account=` lists each domain's route; `POST /api/v1/email/routing {account, domain, mode}` sets it. `mode` is `auto` (the default: follow the domain's MX, checked every 6 hours), `local` or `remote`. A remote domain (for example on Google Workspace) is not a local mail domain, so mail sent from this server follows its MX instead of landing in an unused local mailbox. `auto` picks local when the domain's best MX points to this server or it has no MX, remote when it points elsewhere or is a null MX, and changes nothing while DNS cannot answer.
+
+Forwarded mail keeps passing SPF: postsrsd rewrites foreign envelope senders to this host (SRS) and maps bounces back; hosted domains keep their senders.
+
 ## Mail filters and autoreply
 
 | Endpoint | Who | What |

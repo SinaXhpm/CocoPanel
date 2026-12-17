@@ -20,6 +20,31 @@ chmod 0600 "$d/_all.sni.db"
 # Mail hostnames without their own certificate get the server's certificate
 # (hostname and panel addresses), which the agent installs and renews.
 postconf -e "smtpd_tls_chain_files = /etc/adios/management-key.pem, /etc/adios/management-chain.pem"
+# SRS: forwarded mail keeps passing SPF at the next server, because postsrsd
+# rewrites foreign envelope senders to this host (and back for bounces).
+# Hosted domains keep their senders: adios-agent keeps them in
+# $d/srs-exclude and restarts postsrsd when the list changes.
+[[ -f "$d/srs-exclude" ]] || printf '\n' > "$d/srs-exclude"
+cat > /etc/default/postsrsd <<'SRS'
+# AdiosPanel: managed by deploy/mail/postfix.sh
+SRS_DOMAIN="$(hostname -f)"
+SRS_SECRET=/etc/postsrsd.secret
+SRS_SEPARATOR==
+SRS_HASHLENGTH=4
+SRS_HASHMIN=4
+SRS_FORWARD_PORT=10001
+SRS_REVERSE_PORT=10002
+RUN_AS=postsrsd
+SRS_LISTEN_ADDR=127.0.0.1
+CHROOT=/var/lib/postsrsd
+SRS_EXCLUDE_DOMAINS="$(cat /etc/postfix/adios/srs-exclude 2>/dev/null)"
+SRS
+systemctl restart postsrsd.service
+postconf -e \
+  "sender_canonical_maps = tcp:127.0.0.1:10001" \
+  "sender_canonical_classes = envelope_sender" \
+  "recipient_canonical_maps = tcp:127.0.0.1:10002" \
+  "recipient_canonical_classes = envelope_recipient, header_recipient"
 # Outgoing mail held by the spam guard ("<address> HOLD ...").
 [[ -f /etc/postfix/adios_sender_access ]] || : > /etc/postfix/adios_sender_access
 postmap hash:/etc/postfix/adios_sender_access

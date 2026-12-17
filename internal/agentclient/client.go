@@ -514,3 +514,14 @@ type InstallHostCertificateRequest struct {
 	KeyPEM     string `json:"KeyPem"`
 	Generation int64  `json:"Generation"`
 }
+
+// ConfigureMailRoutingRequest sets whether a domain's mail is handled here
+// (local) or by another server (remote).
+type ConfigureMailRoutingRequest struct {
+	Action     string `json:"Action"` // configure-mail-routing
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Domain     string `json:"Domain"`
+	Remote     bool   `json:"Remote"`
+	Generation int64  `json:"Generation"`
+}

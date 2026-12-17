@@ -128,6 +128,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/totp/enable", s.withSession(true, s.handleEnableTOTP))
 	s.mux.HandleFunc("GET /api/v1/auth/link", s.handleUseLoginLink)
 
+	s.mux.HandleFunc("GET /api/v1/email/routing", s.withSession(false, s.handleGetMailRouting))
+	s.mux.HandleFunc("POST /api/v1/email/routing", s.withSession(true, s.handleSetMailRouting))
 	s.mux.HandleFunc("GET /api/v1/users", s.withSession(false, s.handleListUsers))
 	s.mux.HandleFunc("POST /api/v1/users", s.withSession(true, s.handleCreateUser))
 	s.mux.HandleFunc("POST /api/v1/users/password", s.withSession(true, s.handleSetUserPassword))

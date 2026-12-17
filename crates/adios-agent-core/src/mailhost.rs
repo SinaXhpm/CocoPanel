@@ -24,6 +24,9 @@ pub struct RenderedMailHosts {
     pub dovecot_sni: String,
     /// Rspamd `selector_map`: domain and selector, for non-default selectors.
     pub dkim_selectors: String,
+    /// Every hosted domain, comma-separated: postsrsd leaves their senders
+    /// alone (`SRS_EXCLUDE_DOMAINS`) and rewrites only foreign ones.
+    pub srs_exclude: String,
 }
 
 const HEADER: &str = "# AdiosPanel: managed by adios-agent\n";
@@ -44,6 +47,7 @@ pub fn render_mail_hosts(hosts: &[MailHost]) -> Result<RenderedMailHosts> {
         postfix_sni: HEADER.into(),
         dovecot_sni: HEADER.into(),
         dkim_selectors: HEADER.into(),
+        srs_exclude: by_domain.keys().cloned().collect::<Vec<_>>().join(",") + "\n",
     };
     for (d, h) in &by_domain {
         if let (Some(cert), Some(key)) = (&h.cert_file, &h.key_file) {
@@ -96,6 +100,7 @@ mod tests {
             "local_name mail.shop.example {\n  ssl_server_cert_file = /etc/adios/tls/Shop.Example/fullchain.pem\n"
         ));
         assert!(!r.postfix_sni.contains("plain.example"));
+        assert_eq!(r.srs_exclude, "plain.example,shop.example\n");
         assert_eq!(
             r.dkim_selectors,
             "# AdiosPanel: managed by adios-agent\nshop.example s2026\n"

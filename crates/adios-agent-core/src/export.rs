@@ -414,6 +414,7 @@ mod tests {
             mailbox_addresses: vec![],
             dns_zones: vec!["alice.example.test".to_string()],
             container_names: vec![],
+            remote_mail_domains: vec![],
             db_read_only: false,
             mail_policy: Default::default(),
             php_guard: None,

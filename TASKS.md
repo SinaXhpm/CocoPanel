@@ -127,7 +127,9 @@ Found by comparing with cPanel and WHM in December 2026. Already on par or ahead
 - [ ] **Bandwidth** — Monthly traffic is measured, but there is no limit, no 80%/100% warning and no "limit exceeded" page, and the panel does not read the usage report (`ReadUsage` is not wired).
 - [ ] **Files** — No file manager API (running as the account's user), no WebDAV, no password-protected folders, no hotlink protection, no custom error pages.
 - [ ] **Shell and developer tools** — No web terminal, Git deployment, Node.js/Python app manager, WordPress manager or app installer (containers exist).
-- [ ] **Mail** — Roundcube webmail is not installed; no email routing (local or remote MX, so a domain using an outside mail service still gets local delivery); no SRS, so forwarded mail fails SPF at Gmail and others; no IMAP import; no CalDAV/CardDAV.
+- [x] **Email routing** — Each domain is `auto` (follow its MX, checked every 6 hours; nothing moves while DNS cannot answer), `local` or `remote`. A remote domain leaves Postfix's local domains, mailboxes and aliases, so mail sent from this server follows its MX; its senders keep their rights. Agent action `configure-mail-routing`; API `/api/v1/email/routing`.
+- [x] **SRS for forwarders** — postsrsd (Debian 13 ships 1.10) rewrites foreign envelope senders to this host and maps bounces back; every hosted domain is excluded, and the agent restarts postsrsd when that list changes. Checked live with Debian's postsrsd: foreign senders rewritten, hosted domains left alone, bounces mapped back, forged bounces refused.
+- [ ] **Mail** — Roundcube webmail is not installed; no IMAP import; no CalDAV/CardDAV.
 - [ ] **Databases** — No phpMyAdmin or PostgreSQL tool with single sign-on.
 - [ ] **DNS** — No DNSSEC signing (DS record and key rollover), zone templates, nameserver settings, or secondaries (NOTIFY/AXFR).
 - [ ] **Statistics and logs** — No visitor statistics, access or error logs for users, or resource history graphs.

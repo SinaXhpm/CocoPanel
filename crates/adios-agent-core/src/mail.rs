@@ -6,7 +6,7 @@ use crate::policy::PlanPolicy;
 use crate::validate::{normalize_domain, validate_account_name, validate_password_hash};
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -228,7 +228,18 @@ fn map_keys(text: &str) -> impl Iterator<Item = (&str, &str)> {
 /// Joins every account's maps into the server-wide ones. A key claimed by
 /// two accounts (which the agent never writes) keeps the first account's
 /// value, in account name order.
-pub fn render_combined_postfix_maps(accounts: &[AccountMailMaps]) -> CombinedPostfixMaps {
+/// The domain of a map key: `user@domain`, `@domain` or the domain itself.
+fn key_domain(k: &str) -> &str {
+    k.rsplit_once('@').map_or(k, |(_, d)| d)
+}
+
+/// Domains in `remote` (mail handled by another server) are left out of the
+/// local domains, mailboxes and aliases, so mail sent from this server
+/// follows their MX; their senders keep their rights.
+pub fn render_combined_postfix_maps(
+    accounts: &[AccountMailMaps],
+    remote: &BTreeSet<String>,
+) -> CombinedPostfixMaps {
     let mut sorted: Vec<&AccountMailMaps> = accounts.iter().collect();
     sorted.sort_by(|a, b| a.account.cmp(&b.account));
     let mut seen = [
@@ -245,6 +256,9 @@ pub fn render_combined_postfix_maps(accounts: &[AccountMailMaps]) -> CombinedPos
         let logins: Vec<&str> = map_keys(&a.vmailbox).map(|(k, _)| k).collect();
         for (i, text) in [&a.domains, &a.vmailbox, &a.valias].into_iter().enumerate() {
             for (k, v) in map_keys(text) {
+                if remote.contains(&key_domain(k).to_ascii_lowercase()) {
+                    continue;
+                }
                 if seen[i].insert(k.to_string()) {
                     out[i].push_str(&format!("{k} {v}\n"));
                 }
@@ -1810,7 +1824,7 @@ mod tests {
                 valias: "x@carol.test someone@else.test\n".into(),
             },
         ];
-        let m = render_combined_postfix_maps(&accts);
+        let m = render_combined_postfix_maps(&accts, &BTreeSet::new());
         assert_eq!(
             m.domains,
             "# AdiosPanel: managed by adios-agent\nalice.test OK\nshop.test OK\nbob.test OK\ncarol.test OK\n"
@@ -1832,6 +1846,15 @@ mod tests {
         }
         // An account without mailboxes gives nobody the right to send as it.
         assert!(!m.senders.contains("carol.test"));
+
+        // A domain whose mail is handled elsewhere is not local any more:
+        // its mailboxes and aliases go, but its senders keep their rights.
+        let remote = BTreeSet::from(["shop.test".to_string()]);
+        let r = render_combined_postfix_maps(&accts, &remote);
+        assert!(!r.domains.contains("shop.test") && r.domains.contains("alice.test OK"));
+        assert!(!r.vmailbox.contains("sales@shop.test"));
+        assert!(!r.valias.contains("@shop.test") && r.valias.contains("hello@alice.test"));
+        assert_eq!(r.senders, m.senders);
     }
 
     #[test]

@@ -44,7 +44,7 @@ use adios_agent_core::Result;
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use nix::unistd::{chown, Gid, Uid};
 use rusqlite::Connection;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::DirBuilder;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -987,7 +987,27 @@ fn apply_postfix_sender_hold_tx(
 /// Rebuilds the server-wide Postfix maps (`_all.domains`, `_all.vmailbox`,
 /// `_all.valias`, `_all.senders`) from every account's map files, when they
 /// changed. Postfix notices rebuilt tables on its own.
-fn refresh_postfix_maps(policy: &AgentPolicy) -> Result<()> {
+/// Domains whose mail another server handles, from every account (with
+/// `changed` in place of its stored record).
+fn remote_mail_domains(
+    snapshot: &StoreSnapshot,
+    changed: Option<&AccountRecord>,
+) -> BTreeSet<String> {
+    let mut recs: BTreeMap<&str, &AccountRecord> = snapshot
+        .accounts
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    if let Some(r) = changed {
+        recs.insert(r.account.as_str(), r);
+    }
+    recs.values()
+        .filter(|r| r.status != AccountStatus::Terminated)
+        .flat_map(|r| r.remote_mail_domains.iter().cloned())
+        .collect()
+}
+
+fn refresh_postfix_maps(policy: &AgentPolicy, remote: &BTreeSet<String>) -> Result<()> {
     if !policy.manage_mail {
         return Ok(());
     }
@@ -1022,7 +1042,7 @@ fn refresh_postfix_maps(policy: &AgentPolicy) -> Result<()> {
         }
     }
     let all: Vec<AccountMailMaps> = accounts.into_values().collect();
-    let m = render_combined_postfix_maps(&all);
+    let m = render_combined_postfix_maps(&all, remote);
     let deadline = Instant::now() + Duration::from_secs(20);
     for (name, text) in [
         ("_all.domains", m.domains),
@@ -2192,6 +2212,9 @@ fn execute_mutation(
             return Ok(Some(crate::offsite::run_now(policy)?));
         }
 
+        // The mail maps are rebuilt from the records after every mutation.
+        MutationKind::ConfigureMailRouting => {}
+
         MutationKind::InstallHostTls => {
             let AgentRequest::InstallHostCertificate {
                 cert_pem, key_pem, ..
@@ -3031,7 +3054,8 @@ pub fn run() -> Result<RunOutput> {
                 {
                     eprintln!("sender maps: {e}");
                 }
-                if let Err(e) = refresh_postfix_maps(&policy) {
+                let remote = remote_mail_domains(&snapshot, Some(&planned.next_record));
+                if let Err(e) = refresh_postfix_maps(&policy, &remote) {
                     eprintln!("postfix maps: {e}");
                 }
                 if let Err(e) =
@@ -3069,7 +3093,7 @@ pub fn run() -> Result<RunOutput> {
         eprintln!("sender maps: {e}");
         failed = true;
     }
-    if let Err(e) = refresh_postfix_maps(&policy) {
+    if let Err(e) = refresh_postfix_maps(&policy, &remote_mail_domains(&snapshot, None)) {
         eprintln!("postfix maps: {e}");
         failed = true;
     }

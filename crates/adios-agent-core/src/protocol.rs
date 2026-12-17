@@ -488,6 +488,17 @@ pub enum AgentRequest {
         values: Vec<String>,
         generation: i64,
     },
+    /// Whether a domain's mail is handled here (local) or by another server
+    /// (remote: not a local mail domain, so mail sent from here follows its
+    /// MX). cPanel's "Email Routing".
+    #[serde(rename_all = "PascalCase")]
+    ConfigureMailRouting {
+        account: String,
+        owner: String,
+        domain: String,
+        remote: bool,
+        generation: i64,
+    },
     /// The hosting plans and their limits, for billing systems. Read-only.
     #[serde(rename_all = "PascalCase")]
     ListPlans { owner: String, generation: i64 },
@@ -566,6 +577,7 @@ impl AgentRequest {
             | AgentRequest::ListOffsiteSnapshots { account, .. }
             | AgentRequest::FetchOffsiteSnapshot { account, .. }
             | AgentRequest::SetAcmeChallenge { account, .. }
+            | AgentRequest::ConfigureMailRouting { account, .. }
             | AgentRequest::TraceMail { account, .. }
             | AgentRequest::ConfigureMailFilters { account, .. } => account,
             AgentRequest::ApplyFirewall { .. } => "__host_firewall__",
@@ -634,6 +646,7 @@ impl AgentRequest {
             | AgentRequest::SetAcmeChallenge { owner, .. }
             | AgentRequest::InstallHostCertificate { owner, .. }
             | AgentRequest::ListPlans { owner, .. }
+            | AgentRequest::ConfigureMailRouting { owner, .. }
             | AgentRequest::TraceMail { owner, .. }
             | AgentRequest::ConfigureMailFilters { owner, .. } => owner,
         }
@@ -687,6 +700,7 @@ impl AgentRequest {
             | AgentRequest::SetAcmeChallenge { generation, .. }
             | AgentRequest::InstallHostCertificate { generation, .. }
             | AgentRequest::ListPlans { generation, .. }
+            | AgentRequest::ConfigureMailRouting { generation, .. }
             | AgentRequest::TraceMail { generation, .. }
             | AgentRequest::ConfigureMailFilters { generation, .. } => *generation,
         }
@@ -740,6 +754,7 @@ impl AgentRequest {
             AgentRequest::SetAcmeChallenge { .. } => "set-acme-challenge",
             AgentRequest::InstallHostCertificate { .. } => "install-host-certificate",
             AgentRequest::ListPlans { .. } => "list-plans",
+            AgentRequest::ConfigureMailRouting { .. } => "configure-mail-routing",
             AgentRequest::TraceMail { .. } => "trace-mail",
             AgentRequest::ConfigureMailFilters { .. } => "configure-mail-filters",
         }
@@ -1000,6 +1015,11 @@ mod tests {
             (
                 r#"{"Action":"set-acme-challenge","Account":"alice","Owner":"seller1","Domain":"alice.example","Values":["LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0"],"Generation":9}"#,
                 "set-acme-challenge",
+                "alice",
+            ),
+            (
+                r#"{"Action":"configure-mail-routing","Account":"alice","Owner":"seller1","Domain":"alice.example","Remote":true,"Generation":9}"#,
+                "configure-mail-routing",
                 "alice",
             ),
             (

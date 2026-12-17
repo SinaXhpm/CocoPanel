@@ -84,6 +84,20 @@ pub fn refresh(
         .max();
     let deadline = Instant::now() + Duration::from_secs(20);
 
+    // postsrsd reads its exclude list only when it starts.
+    let srs = Path::new(&policy.postfix_virtual_dir).join("srs-exclude");
+    if !unchanged(&srs, &rendered.srs_exclude) {
+        ConfigTransaction::default().write_atomic(&srs, rendered.srs_exclude.as_bytes(), 0o644)?;
+        if policy.manage_services {
+            run_timeout(
+                deadline,
+                "/usr/bin/systemctl",
+                &["try-restart", "postsrsd.service"],
+                None,
+            )?;
+        }
+    }
+
     // Rspamd notices a changed map by itself.
     let selectors = Path::new(&policy.rspamd_maps_dir).join("dkim-selectors.map");
     if !unchanged(&selectors, &rendered.dkim_selectors) {
