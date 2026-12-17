@@ -44,6 +44,8 @@
   "Plans": {
     "starter": {
       "DiskMiB": 2048,
+      "MonthlyTrafficMiB": 102400,
+      "TrafficOver": "notify",
       "Inodes": 100000,
       "MemoryMaxMiB": 512,
       "MemoryHighMiB": 384,
@@ -72,6 +74,8 @@
     },
     "pro": {
       "DiskMiB": 10240,
+      "MonthlyTrafficMiB": 512000,
+      "TrafficOver": "throttle",
       "Inodes": 250000,
       "MemoryMaxMiB": 1024,
       "MemoryHighMiB": 768,

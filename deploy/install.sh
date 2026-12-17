@@ -175,7 +175,7 @@ install -m 0755 deploy/jail/adios-jail /usr/local/lib/adios/adios-jail
 install -m 0755 deploy/jail/adios-sftp-shell /usr/local/bin/adios-sftp-shell
 install -m 0755 deploy/jail/adios-jail-shell /usr/local/bin/adios-jail-shell
 
-install -d -m 0755 /etc/adios /etc/adios/tls /etc/adios/nginx-accounts /etc/adios/php-fpm /etc/nginx/adios-sites.d /etc/postfix/adios /etc/powerdns/adios-zones /etc/rspamd/local.d
+install -d -m 0755 /etc/adios /etc/adios/tls /etc/adios/traffic /etc/adios/nginx-accounts /etc/adios/php-fpm /etc/nginx/adios-sites.d /etc/postfix/adios /etc/powerdns/adios-zones /etc/rspamd/local.d
 install -d -m 0700 -o root -g root /var/lib/adios-agent /var/lib/adios-quota-agent
 install -d -m 0700 -o adios-panel -g adios-panel /var/lib/adios-panel /var/lib/adios-account-id
 install -d -m 0711 -o adios-panel -g adios-panel /var/lib/adios-web-access

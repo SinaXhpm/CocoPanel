@@ -42,6 +42,14 @@ pub struct AccountUsageReport {
     pub warning_95: bool,
     pub exceeded_100: bool,
     pub monthly_bandwidth_bytes: u64,
+    /// The plan's monthly traffic in MiB (0: unlimited), how much of it is
+    /// used, and whether it is all used.
+    #[serde(default)]
+    pub traffic_limit_mib: u64,
+    #[serde(default)]
+    pub traffic_percent: u8,
+    #[serde(default)]
+    pub traffic_exceeded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup: Option<CgroupSliceUsage>,
     #[serde(default)]
@@ -342,6 +350,7 @@ pub struct AccountUsageInput<'a> {
     pub db_used_bytes: u64,
     pub db_limit_mib: u32,
     pub monthly_bandwidth_bytes: u64,
+    pub traffic_limit_mib: u32,
     pub cgroup: Option<CgroupSliceUsage>,
     pub container_count: u32,
     pub container_storage_bytes: u64,
@@ -389,6 +398,14 @@ pub fn build_account_usage(input: AccountUsageInput<'_>) -> AccountUsageReport {
         warning_95: quota_percent >= 95,
         exceeded_100,
         monthly_bandwidth_bytes: input.monthly_bandwidth_bytes,
+        traffic_limit_mib: u64::from(input.traffic_limit_mib),
+        traffic_percent: pct(
+            input.monthly_bandwidth_bytes,
+            u64::from(input.traffic_limit_mib).saturating_mul(1024 * 1024),
+        ),
+        traffic_exceeded: input.traffic_limit_mib > 0
+            && input.monthly_bandwidth_bytes
+                >= u64::from(input.traffic_limit_mib).saturating_mul(1024 * 1024),
         cgroup: input.cgroup,
         container_count: input.container_count,
         container_storage_bytes: input.container_storage_bytes,
@@ -398,6 +415,42 @@ pub fn build_account_usage(input: AccountUsageInput<'_>) -> AccountUsageReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_traffic_against_the_plan() {
+        let input = AccountUsageInput {
+            user: "alice",
+            owner: "seller",
+            domain: "alice.test",
+            plan: "starter",
+            project: 1,
+            quota: ProjectQuotaUsage::default(),
+            disk_limit_mib: 0,
+            inodes_limit: 0,
+            db_used_bytes: 0,
+            db_limit_mib: 0,
+            monthly_bandwidth_bytes: 900 << 20,
+            traffic_limit_mib: 1000,
+            cgroup: None,
+            container_count: 0,
+            container_storage_bytes: 0,
+        };
+        let r = build_account_usage(input);
+        assert_eq!(
+            (r.traffic_limit_mib, r.traffic_percent, r.traffic_exceeded),
+            (1000, 90, false)
+        );
+        let r = build_account_usage(AccountUsageInput {
+            monthly_bandwidth_bytes: 1000 << 20,
+            ..input
+        });
+        assert_eq!((r.traffic_percent, r.traffic_exceeded), (100, true));
+        let r = build_account_usage(AccountUsageInput {
+            traffic_limit_mib: 0,
+            ..input
+        });
+        assert_eq!((r.traffic_percent, r.traffic_exceeded), (0, false));
+    }
 
     #[test]
     fn parses_repquota_csv_and_computes_thresholds() {
@@ -421,6 +474,7 @@ mod tests {
             db_used_bytes: 0,
             db_limit_mib: 0,
             monthly_bandwidth_bytes: 2048,
+            traffic_limit_mib: 0,
             cgroup: None,
             container_count: 0,
             container_storage_bytes: 0,
@@ -466,6 +520,7 @@ mod tests {
             db_used_bytes: 2 * 1024 * 1024,
             db_limit_mib: 2,
             monthly_bandwidth_bytes: 0,
+            traffic_limit_mib: 0,
             cgroup: Some(CgroupSliceUsage {
                 cpu_usage_usec: usec,
                 cpu_nr_throttled: throttled,

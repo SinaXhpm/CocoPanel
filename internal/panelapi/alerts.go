@@ -112,6 +112,11 @@ func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, 
 	} else {
 		unknown = append(unknown, "agent", "disk:", "inodes:", "service:", "mail-queue", "backup:")
 	}
+	if raw, err := s.cfg.ReadUsage(ctx); err == nil {
+		s.usageAlerts(raw, add)
+	} else {
+		unknown = append(unknown, "traffic:", "quota:")
+	}
 	certs, _ := s.cfg.Auth.ListTLSCerts(ctx, "")
 	for _, c := range certs {
 		if c.NotAfter == 0 {
@@ -148,6 +153,35 @@ func certAlert(add func(key, sev, title, detail string), key, what string, left 
 		add(key, "critical", fmt.Sprintf("%s expires in %d days", what, days), why)
 	case left < 14*24*time.Hour:
 		add(key, "warning", fmt.Sprintf("%s expires in %d days", what, days), why)
+	}
+}
+
+// usageAlerts warns about accounts near or over their monthly traffic and
+// disk space.
+func (s *Server) usageAlerts(raw []byte, add func(key, sev, title, detail string)) {
+	var rows []usageRow
+	if json.Unmarshal(raw, &rows) != nil {
+		return
+	}
+	for _, u := range rows {
+		if u.TrafficLimitMiB > 0 {
+			used := humanBytes(int64(u.MonthlyBandwidthBytes)) + " of " + humanBytes(int64(u.TrafficLimitMiB)<<20)
+			switch {
+			case u.TrafficExceeded:
+				add("traffic:"+u.User, "high", "Account "+u.User+" has used all of its monthly traffic",
+					used+". Its plan decides what happens: a warning only, a slower site, or a \"bandwidth limit exceeded\" page until next month. A bigger plan lifts it at once.")
+			case u.TrafficPercent >= 80:
+				add("traffic:"+u.User, "warning", fmt.Sprintf("Account %s has used %d%% of its monthly traffic", u.User, u.TrafficPercent), used+" this month.")
+			}
+		}
+		switch {
+		case u.Exceeded:
+			add("quota:"+u.User, "high", "Account "+u.User+" is out of disk space",
+				"New files, mail and database writes fail until it deletes something or gets a bigger plan.")
+		case u.QuotaPercent >= 90:
+			add("quota:"+u.User, "warning", fmt.Sprintf("Account %s has used %d%% of its disk space", u.User, u.QuotaPercent),
+				"Old backups, mail and logs are the usual space users.")
+		}
 	}
 }
 

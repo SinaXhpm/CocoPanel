@@ -27,6 +27,19 @@ pub enum ShellMode {
     Jailed,
 }
 
+/// What happens when an account has used its monthly traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrafficOver {
+    /// Only warn.
+    #[default]
+    Notify,
+    /// Slow every response down until the month ends.
+    Throttle,
+    /// Answer "509 Bandwidth Limit Exceeded", as cPanel does.
+    Block,
+}
+
 /// Login shell of SFTP-only accounts: `sftp-server` inside the account jail.
 pub const SFTP_SHELL: &str = "/usr/local/bin/adios-sftp-shell";
 /// Login shell of jailed-shell accounts: `bash` inside the account jail.
@@ -135,6 +148,11 @@ pub struct PlanPolicy {
     pub php_concurrency_cap: u32,
     #[serde(default)]
     pub max_shell: ShellMode,
+    /// Monthly web traffic in MiB; 0 means unlimited.
+    #[serde(default, rename = "MonthlyTrafficMiB")]
+    pub monthly_traffic_mib: u32,
+    #[serde(default)]
+    pub traffic_over: TrafficOver,
     #[serde(default = "default_max_domains")]
     pub max_domains: u32,
     #[serde(default = "default_max_databases")]
@@ -309,6 +327,9 @@ fn default_sysctl_tuning_path() -> String {
 fn default_host_slice_dropin_path() -> String {
     "/etc/systemd/system/adios-system.slice.d/50-adios.conf".to_string()
 }
+fn default_traffic_dir() -> String {
+    "/etc/adios/traffic".to_string()
+}
 fn default_web_log_dir() -> String {
     "/var/log/adios-web".to_string()
 }
@@ -441,6 +462,10 @@ pub struct AgentPolicy {
     /// outside every home, so an account cannot edit its own traffic record.
     #[serde(default = "default_web_log_dir")]
     pub web_log_dir: String,
+    /// Per-account nginx snippets that slow down or stop a site over its
+    /// monthly traffic; empty while it is within the plan.
+    #[serde(default = "default_traffic_dir")]
+    pub traffic_dir: String,
     /// udev rule that puts BFQ on rotational disks, where `IOWeight` applies.
     #[serde(default = "default_io_scheduler_rule_path")]
     pub io_scheduler_rule_path: String,
@@ -628,6 +653,7 @@ impl AgentPolicy {
             ),
             (&policy.rspamd_maps_dir, "Rspamd maps directory"),
             (&policy.web_log_dir, "web traffic log directory"),
+            (&policy.traffic_dir, "traffic limit directory"),
             (&policy.io_scheduler_rule_path, "I/O scheduler udev rule"),
         ] {
             validate_abs_clean_path(p).map_err(|e| format!("{what}: {e}"))?;

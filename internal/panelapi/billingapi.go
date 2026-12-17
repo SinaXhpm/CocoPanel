@@ -224,12 +224,46 @@ func (s *Server) listPlans(ctx context.Context) (map[string]planLimits, error) {
 	return d.Plans, nil
 }
 
+type usageCache struct {
+	mu  sync.Mutex
+	at  time.Time
+	raw []byte
+}
+
+// agentUsage asks the agent for every account's usage, cached for a few
+// minutes: counting reads quotas and database sizes.
+func (s *Server) agentUsage(ctx context.Context) ([]byte, error) {
+	s.usage.mu.Lock()
+	defer s.usage.mu.Unlock()
+	if s.usage.raw != nil && time.Since(s.usage.at) < 4*time.Minute {
+		return s.usage.raw, nil
+	}
+	if err := s.agentReady(); err != nil {
+		return nil, err
+	}
+	resp, err := s.cfg.ApplyAgent(ctx, s.cfg.AgentSocket, agentclient.HostRequest{Action: "account-usage", Owner: "root", Generation: 1})
+	if err != nil {
+		return nil, err
+	}
+	raw := []byte(resp.Details)
+	if len(raw) == 0 {
+		raw = []byte("[]")
+	}
+	s.usage.raw, s.usage.at = raw, time.Now()
+	return raw, nil
+}
+
 // usageRow is one account in the agent's usage report.
 type usageRow struct {
 	User                  string `json:"user"`
 	DiskUsedBytes         uint64 `json:"disk_used_bytes"`
 	DiskLimitMiB          uint64 `json:"disk_limit_mib"`
 	MonthlyBandwidthBytes uint64 `json:"monthly_bandwidth_bytes"`
+	TrafficLimitMiB       uint64 `json:"traffic_limit_mib"`
+	TrafficPercent        int    `json:"traffic_percent"`
+	TrafficExceeded       bool   `json:"traffic_exceeded"`
+	QuotaPercent          int    `json:"quota_percent"`
+	Exceeded              bool   `json:"exceeded_100"`
 }
 
 // usageByAccount reads the latest usage report, when there is one.

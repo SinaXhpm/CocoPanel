@@ -197,6 +197,10 @@ A rule is `{Field: from, to, subject or body, Op: contains or is, Value, Action:
 
 Adding a domain or an account starts a request by itself. Every 6 hours the panel renews what is due, warns in the audit log 14 days before a certificate expires, and forgets domains that are gone. Uploaded certificates (`POST /api/v1/domains` with `action: "tls"`) are not renewed. Pebble tests: set `ADIOS_PEBBLE_BIN` and `ADIOS_PEBBLE_SRC` (see `internal/acmeissue/acmetest`) and run `go test -p 1 ./internal/acmeissue/... ./internal/panelapi`.
 
+## Usage and bandwidth
+
+The panel reads each account's disk, database and traffic use from the agent (`account-usage`, cached 4 minutes) for monitoring, alerts and billing systems. A plan's `MonthlyTrafficMiB` and `TrafficOver` (`notify`, `throttle` or `block`) decide what happens when an account uses its month's traffic: the agent's usage timer slows the site down or shows "509 Bandwidth Limit Exceeded" until the counters reset next month.
+
 ## Alerts
 
 | Endpoint | Who | What |

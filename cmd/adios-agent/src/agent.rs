@@ -22,11 +22,11 @@ use adios_agent_core::mail::{
     diagnose_mail_deliverability, parse_postqueue_json_lines, render_combined_postfix_maps,
     render_sender_maps, AccountMailMaps, DeliverabilityInput, MailSecurityPolicy,
 };
-use adios_agent_core::policy::AgentPolicy;
+use adios_agent_core::policy::{AgentPolicy, TrafficOver};
 use adios_agent_core::protocol::{
     AgentRequest, AgentResponse, DomainKind, MailControlAction, MalwareFileOp, MAX_REQUEST_BYTES,
 };
-use adios_agent_core::render::{AccountPaths, CronUnitPaths};
+use adios_agent_core::render::{traffic_snippet, AccountPaths, CronUnitPaths};
 use adios_agent_core::snapshot::{
     plan_snapshot_paths, PreMigrationSnapshotManifest, SnapshotScope,
 };
@@ -2758,12 +2758,82 @@ fn collect_usage(
             db_used_bytes,
             db_limit_mib: plan_policy.max_database_mib,
             monthly_bandwidth_bytes: bw,
+            traffic_limit_mib: plan_policy.monthly_traffic_mib,
             cgroup,
             container_count: rec.container_names.len() as u32,
             container_storage_bytes,
         }));
     }
     Ok(reports)
+}
+
+/// Writes each account's traffic snippet and reloads the front web server
+/// when one changed: a site over its plan's monthly traffic is slowed down
+/// or answered with 509, as the plan says, until the counters reset next
+/// month. Snippets of accounts that are gone are removed.
+fn apply_traffic_limits(
+    policy: &AgentPolicy,
+    snapshot: &StoreSnapshot,
+    reports: &[AccountUsageReport],
+) -> Result<()> {
+    let dir = Path::new(&policy.traffic_dir);
+    DirBuilder::new().recursive(true).mode(0o755).create(dir)?;
+    let mut tx = ConfigTransaction::default();
+    let mut changed = false;
+    for r in reports {
+        let Some(rec) = snapshot.accounts.get(&r.user) else {
+            continue;
+        };
+        let over = policy
+            .plans
+            .get(&rec.plan)
+            .filter(|_| r.traffic_exceeded)
+            .map(|p| p.traffic_over)
+            .filter(|o| *o != TrafficOver::Notify);
+        let path = dir.join(format!("{}.conf", r.user));
+        let current = fs::read_to_string(&path).ok();
+        if current.is_none() && over.is_none() {
+            continue; // no snippet means no limit
+        }
+        let text = traffic_snippet(over);
+        if current.as_deref() == Some(text.as_str()) {
+            continue;
+        }
+        tx.write_atomic(&path, text.as_bytes(), 0o644)?;
+        changed = true;
+    }
+    if changed && policy.manage_services {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let checked = run_timeout(
+            deadline,
+            "/usr/sbin/nginx",
+            &["-t", "-q", "-c", &policy.customer_nginx_conf],
+            None,
+        )
+        .and_then(|_| {
+            run_timeout(
+                deadline,
+                "/usr/bin/systemctl",
+                &["reload-or-restart", &policy.customer_nginx_unit],
+                None,
+            )
+        });
+        if let Err(e) = checked {
+            let _ = tx.rollback();
+            return Err(e);
+        }
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(acct) = name.strip_suffix(".conf") {
+                if !snapshot.accounts.contains_key(acct) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct RunOutput {
@@ -2889,6 +2959,9 @@ pub fn run() -> Result<RunOutput> {
     if matches!(cfg.mode, CliMode::Usage) {
         let snapshot = load_snapshot(&db)?;
         let reports = collect_usage(&policy, &snapshot, &db)?;
+        if let Err(e) = apply_traffic_limits(&policy, &snapshot, &reports) {
+            eprintln!("traffic limits: {e}");
+        }
         return Ok(RunOutput {
             exit_code: 0,
             json: serde_json::to_string_pretty(&reports)?,
@@ -2957,6 +3030,15 @@ pub fn run() -> Result<RunOutput> {
                 .ok_or("unknown account")?;
             let details = crate::offsite::list(&policy, rec)?;
             let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
+        // Usage reads counters (and brings the traffic ledger up to date).
+        if let AgentRequest::AccountUsage { .. } = &req {
+            let reports = collect_usage(&policy, &snapshot, &db)?;
+            let resp = AgentResponse::ok_with_details(None, serde_json::to_value(&reports)?);
             return Ok(RunOutput {
                 exit_code: 0,
                 json: serde_json::to_string(&resp)?,

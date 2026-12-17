@@ -1979,6 +1979,8 @@ mod tests {
             php_worker_mib: 64,
             php_concurrency_cap: 4,
             max_shell: crate::policy::ShellMode::Sftp,
+            monthly_traffic_mib: 0,
+            traffic_over: crate::policy::TrafficOver::Notify,
             max_domains: 10,
             max_databases: 5,
             max_db_connections: 20,

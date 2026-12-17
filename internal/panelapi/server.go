@@ -69,6 +69,7 @@ type Server struct {
 	uploads uploadLocks
 	alerts  alertState
 	plans   planCache
+	usage   usageCache
 	// whm and da serve the billing APIs (WHM API 1 and DirectAdmin).
 	whm, da http.Handler
 }
@@ -96,6 +97,9 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.LocalIPs = publicIPs
 	}
 	s := &Server{cfg: cfg, mux: http.NewServeMux()}
+	if s.cfg.ReadUsage == nil {
+		s.cfg.ReadUsage = s.agentUsage
+	}
 	s.whm, s.da = billing.WHM(s.billingAuthorize), billing.DirectAdmin(s.billingAuthorize)
 	s.registerRoutes()
 	return s, nil

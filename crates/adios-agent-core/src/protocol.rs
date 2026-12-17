@@ -499,6 +499,10 @@ pub enum AgentRequest {
         remote: bool,
         generation: i64,
     },
+    /// Each account's disk, database and traffic use, for the panel and
+    /// billing systems. Brings the traffic counters up to date.
+    #[serde(rename_all = "PascalCase")]
+    AccountUsage { owner: String, generation: i64 },
     /// The hosting plans and their limits, for billing systems. Read-only.
     #[serde(rename_all = "PascalCase")]
     ListPlans { owner: String, generation: i64 },
@@ -592,6 +596,7 @@ impl AgentRequest {
             AgentRequest::ApplyHostTuning { .. } => "__host_tuning__",
             AgentRequest::InstallHostCertificate { .. } => "__host_tls__",
             AgentRequest::ListPlans { .. } => "__host_plans__",
+            AgentRequest::AccountUsage { .. } => "__host_usage__",
             AgentRequest::CreateSnapshot { account, .. } => {
                 account.as_deref().unwrap_or("__system_snapshot__")
             }
@@ -647,6 +652,7 @@ impl AgentRequest {
             | AgentRequest::InstallHostCertificate { owner, .. }
             | AgentRequest::ListPlans { owner, .. }
             | AgentRequest::ConfigureMailRouting { owner, .. }
+            | AgentRequest::AccountUsage { owner, .. }
             | AgentRequest::TraceMail { owner, .. }
             | AgentRequest::ConfigureMailFilters { owner, .. } => owner,
         }
@@ -701,6 +707,7 @@ impl AgentRequest {
             | AgentRequest::InstallHostCertificate { generation, .. }
             | AgentRequest::ListPlans { generation, .. }
             | AgentRequest::ConfigureMailRouting { generation, .. }
+            | AgentRequest::AccountUsage { generation, .. }
             | AgentRequest::TraceMail { generation, .. }
             | AgentRequest::ConfigureMailFilters { generation, .. } => *generation,
         }
@@ -755,6 +762,7 @@ impl AgentRequest {
             AgentRequest::InstallHostCertificate { .. } => "install-host-certificate",
             AgentRequest::ListPlans { .. } => "list-plans",
             AgentRequest::ConfigureMailRouting { .. } => "configure-mail-routing",
+            AgentRequest::AccountUsage { .. } => "account-usage",
             AgentRequest::TraceMail { .. } => "trace-mail",
             AgentRequest::ConfigureMailFilters { .. } => "configure-mail-filters",
         }
@@ -1021,6 +1029,11 @@ mod tests {
                 r#"{"Action":"configure-mail-routing","Account":"alice","Owner":"seller1","Domain":"alice.example","Remote":true,"Generation":9}"#,
                 "configure-mail-routing",
                 "alice",
+            ),
+            (
+                r#"{"Action":"account-usage","Owner":"root","Generation":1}"#,
+                "account-usage",
+                "__host_usage__",
             ),
             (
                 r#"{"Action":"list-plans","Owner":"root","Generation":1}"#,

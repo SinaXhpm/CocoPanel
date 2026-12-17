@@ -889,8 +889,8 @@ pub fn plan_mutation(
         });
     }
 
-    if let AgentRequest::ListPlans { .. } = req {
-        return Err("list-plans is answered without planning".into());
+    if let AgentRequest::ListPlans { .. } | AgentRequest::AccountUsage { .. } = req {
+        return Err("plans and usage are answered without planning".into());
     }
 
     if let AgentRequest::SetAcmeChallenge { .. } = req {
@@ -1992,6 +1992,7 @@ pub fn plan_mutation(
         | AgentRequest::SetAcmeChallenge { .. }
         | AgentRequest::InstallHostCertificate { .. }
         | AgentRequest::ListPlans { .. }
+        | AgentRequest::AccountUsage { .. }
         | AgentRequest::TraceMail { .. }
         | AgentRequest::CreateSnapshot { .. } => unreachable!(),
         AgentRequest::ConfigureFtp {

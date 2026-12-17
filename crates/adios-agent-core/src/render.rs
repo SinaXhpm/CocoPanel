@@ -58,6 +58,8 @@ pub struct AccountPaths {
     pub customer_http_port: u16,
     pub customer_https_port: u16,
     pub customer_ipv6: bool,
+    /// The account's traffic-limit snippet (see [`traffic_snippet`]).
+    pub traffic_snippet_path: String,
     /// Snuffleupagus rules for this account.
     pub php_guard_rules_path: String,
     /// Brute-force gate socket, when the guard is enabled in policy.
@@ -157,6 +159,7 @@ impl AccountPaths {
             customer_nginx_group: policy.customer_nginx_group.clone(),
             customer_https_port: policy.customer_https_port,
             customer_ipv6: policy.customer_ipv6,
+            traffic_snippet_path: format!("{}/{a}.conf", policy.traffic_dir),
             php_guard_rules_path: format!("{}/{a}.rules", policy.php_guard_dir),
             guard_gate_socket: policy.guard_gate_socket.clone(),
             io_limit_path: policy.home_base.clone(),
@@ -593,7 +596,29 @@ fn render_proxy_location(paths: &AccountPaths) -> String {
         .as_deref()
         .and_then(|sock| adios_guard_core::gate::render_nginx_locations(sock, &directives).ok())
         .unwrap_or_default();
-    format!("{gate}    location / {{\n{directives}    }}\n")
+    // The traffic snippet may be missing (no limit reached yet): an include
+    // pattern with a wildcard matches nothing without an error.
+    format!(
+        "{gate}    location / {{\n        include {snippet}*;\n{directives}    }}\n",
+        snippet = paths.traffic_snippet_path
+    )
+}
+
+/// What a site gets once its account has used its monthly traffic.
+pub fn traffic_snippet(over: Option<crate::policy::TrafficOver>) -> String {
+    use crate::policy::TrafficOver;
+    match over {
+        Some(TrafficOver::Block) => "# AdiosPanel: monthly traffic used up\n\
+default_type text/html;\n\
+return 509 '<!doctype html><meta charset=utf-8><title>Bandwidth limit exceeded</title>\
+<h1>Bandwidth limit exceeded</h1><p>This site has used its monthly traffic. It is back \
+next month, or sooner when its owner upgrades the plan.</p>';\n"
+            .to_string(),
+        Some(TrafficOver::Throttle) => {
+            "# AdiosPanel: monthly traffic used up, slowed down\nlimit_rate 64k;\n".to_string()
+        }
+        _ => "# AdiosPanel: traffic within the plan\n".to_string(),
+    }
 }
 
 /// Connections one account may hold on the shared front web server. Higher
@@ -842,6 +867,26 @@ mod tests {
             vhost.matches("listen 80;").count()
         );
         assert!(vhost.contains("listen 443 ssl;\nlisten [::]:443 ssl;\nhttp2 on;"));
+        // Every proxied location takes the account's traffic snippet.
+        assert_eq!(
+            vhost
+                .matches("include /etc/adios/traffic/alice.conf*;")
+                .count(),
+            vhost.matches("location / {\n        include").count()
+        );
+        assert!(vhost.contains("include /etc/adios/traffic/alice.conf*;"));
+        use crate::policy::TrafficOver;
+        assert!(traffic_snippet(Some(TrafficOver::Block)).contains("return 509 '"));
+        // nginx quotes the page with single quotes: only the two delimiters.
+        assert_eq!(
+            traffic_snippet(Some(TrafficOver::Block))
+                .matches('\'')
+                .count(),
+            2
+        );
+        assert!(traffic_snippet(Some(TrafficOver::Throttle)).contains("limit_rate 64k;"));
+        assert!(!traffic_snippet(None).contains("return"));
+        assert!(!traffic_snippet(Some(TrafficOver::Notify)).contains("return"));
         let mut v4 = paths.clone();
         v4.customer_ipv6 = false;
         assert!(!render_customer_vhost(&v4, &rec, 8).contains("[::]"));
