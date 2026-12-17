@@ -60,6 +60,8 @@ The panel's admin sets a target (S3-compatible storage, an SFTP server or a loca
 
 A snapshot holds one file, `<account>-backup.tar`: the AdiosPanel backup described above. `restic dump <snapshot> /<account>-backup.tar | tar -x` gives the plain folder. In the panel, "Bring back to this server" copies a snapshot into `<backup_dir>/<account>/<id>/`, where it can be checked and restored like any backup.
 
+After the accounts, one more snapshot (tag `adios-server`) holds the server's own settings: the agent's database, the panel's database and secret key (made and read without root opening the panel's files in place), and `/etc/adios` without the backup target's own folder. Restoring a whole server from it is not yet a tested procedure; see `TASKS.md`.
+
 Snapshots carry the tag `adios-account:<account>` and the server's name as the restic host. Retention (`restic forget --prune`) keeps the admin's daily, weekly and monthly counts per account, for this server's snapshots only; `restic check` runs on Sundays. Results are in `<backup_dir>/offsite-run.json` and `<backup_dir>/<account>/offsite.json`.
 
 ## Commands

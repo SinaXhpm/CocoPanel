@@ -2803,7 +2803,15 @@ pub fn run() -> Result<RunOutput> {
         drop(snapshot);
         drop(db);
         drop(_lock);
-        let summary = crate::offsite::nightly(&policy, &accounts)?;
+        let config_dir = cfg
+            .policy_path
+            .parent()
+            .ok_or("the policy file has no folder")?;
+        let server = crate::offsite::ServerFiles {
+            state_dir: &cfg.state_dir,
+            config_dir,
+        };
+        let summary = crate::offsite::nightly(&policy, &accounts, Some(&server))?;
         return Ok(RunOutput {
             exit_code: 0,
             json: serde_json::to_string(&summary)?,

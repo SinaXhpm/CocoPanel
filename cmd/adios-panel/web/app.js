@@ -827,7 +827,8 @@
   function describeRun(run) {
     if (!run || !run.started) return "No nightly backup has run yet.";
     const failed = (run.results || []).filter((r) => r.state !== "done");
-    let text = `Last run ${when(run.started)}: ${run.accounts - run.failed} of ${run.accounts} accounts backed up; old backups: ${run.retention}; check: ${run.check}.`;
+    const server = run.server ? (run.server.state === "done" ? "backed up" : run.server.state + (run.server.error ? " (" + run.server.error + ")" : "")) : "not included";
+    let text = `Last run ${when(run.started)}: ${run.accounts - run.failed} of ${run.accounts} accounts backed up; server settings: ${server}; old backups: ${run.retention}; check: ${run.check}.`;
     if (failed.length) text += " Failed: " + failed.map((r) => `${r.account} (${r.error})`).join("; ");
     return text;
   }

@@ -363,6 +363,12 @@ fn default_restic_bin() -> String {
 fn default_restic_cache_dir() -> String {
     "/var/cache/adios-restic".into()
 }
+fn default_panel_bin() -> String {
+    "/usr/local/bin/adios-panel".into()
+}
+fn default_panel_state_dir() -> String {
+    "/var/lib/adios-panel".into()
+}
 fn default_guard_bin() -> String {
     "/usr/local/sbin/adios-guard".into()
 }
@@ -502,6 +508,12 @@ pub struct AgentPolicy {
     /// restic's local cache of repository metadata; root-only.
     #[serde(default = "default_restic_cache_dir")]
     pub restic_cache_dir: String,
+    /// The panel's binary and state folder, for the nightly copy of its
+    /// database (made by the panel itself, as its own user).
+    #[serde(default = "default_panel_bin")]
+    pub panel_bin: String,
+    #[serde(default = "default_panel_state_dir")]
+    pub panel_state_dir: String,
     /// Sender and IP maps read by the AdiosPanel Rspamd rule
     /// (`lua.local.d/adios_senders.lua` expects `$LOCAL_CONFDIR/adios`).
     #[serde(default = "default_rspamd_maps_dir")]
@@ -579,6 +591,8 @@ impl AgentPolicy {
             (&policy.offsite_dir, "off-server backup directory"),
             (&policy.restic_bin, "restic binary"),
             (&policy.restic_cache_dir, "restic cache directory"),
+            (&policy.panel_bin, "panel binary"),
+            (&policy.panel_state_dir, "panel state directory"),
             (&policy.rspamd_maps_dir, "Rspamd maps directory"),
             (&policy.web_log_dir, "web traffic log directory"),
             (&policy.io_scheduler_rule_path, "I/O scheduler udev rule"),

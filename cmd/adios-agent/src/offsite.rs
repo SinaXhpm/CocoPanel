@@ -12,7 +12,7 @@
 //! stream that `adios-backup pack` writes as the account's own user.
 
 use crate::backupjob::{
-    account_dir, now, pack_args, pack_warnings, prepare_staging, root_dir, tenant_cmd,
+    account_dir, now, pack_args, pack_warnings, prepare_staging, root_dir, tenant_cmd, traverse_dir,
 };
 use crate::exec::run_timeout;
 use crate::fs_ops::read_optional_regular_bounded;
@@ -473,15 +473,178 @@ fn backup_account(
     result
 }
 
+/// Runs a program with a time limit; a failure carries its last error line.
+fn run_with_error(program: &str, args: &[&str], limit: Duration) -> Result<()> {
+    let out = Command::new("/usr/bin/timeout")
+        .arg("--signal=KILL")
+        .arg(limit.as_secs().to_string())
+        .arg(program)
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let line = err
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    Err(format!("{program} failed ({}): {line}", out.status).into())
+}
+
+/// Where the server's own settings are: the agent's state folder and the
+/// configuration folder (`/etc/adios`).
+pub struct ServerFiles<'a> {
+    pub state_dir: &'a Path,
+    pub config_dir: &'a Path,
+}
+
+/// Copies a file of the panel's user without following a link, and only a
+/// plain file with one name: the panel's folder is not root's.
+fn copy_panel_file(policy: &AgentPolicy, src: &Path, dest: &Path) -> Result<bool> {
+    let f = match OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(src)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let m = f.metadata()?;
+    if !m.is_file() || m.uid() != policy.panel_uid || m.nlink() != 1 {
+        return Err(format!("{} is not a plain file of the panel's user", src.display()).into());
+    }
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(dest)?;
+    std::io::copy(&mut std::io::BufReader::new(f), &mut out)?;
+    out.sync_all()?;
+    Ok(true)
+}
+
+/// The server's own settings as one snapshot: the agent's database, the
+/// panel's database and secret key (without it the panel's sealed secrets
+/// cannot be read after a restore), and the configuration folder without
+/// the backup target's own secrets.
+fn backup_server(
+    policy: &AgentPolicy,
+    cfg: &OffsiteConfig,
+    pass: &Path,
+    files: &ServerFiles,
+) -> Result<Value> {
+    traverse_dir(Path::new(&policy.backup_staging_dir))?;
+    let staging = Path::new(&policy.backup_staging_dir).join("server-offsite");
+    let _ = fs::remove_dir_all(&staging);
+    root_dir(&staging)?;
+    let result = (|| -> Result<Value> {
+        let mut warnings: Vec<String> = Vec::new();
+        // The agent's database, copied in one transaction.
+        let db = rusqlite::Connection::open(files.state_dir.join("agent.sqlite3"))?;
+        db.busy_timeout(Duration::from_secs(30))?;
+        crate::store::backup_agent_db_to(&db, &staging.join("agent.sqlite3"))?;
+        drop(db);
+        // The panel copies its own database, as its own user.
+        let panel_dir = Path::new(&policy.panel_state_dir);
+        let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(policy.panel_uid))?;
+        match (
+            Path::new(&policy.panel_bin).is_file(),
+            panel_dir.is_dir(),
+            user,
+        ) {
+            (true, true, Some(user)) => {
+                let copy = panel_dir.join("nightly-backup.sqlite3");
+                let _ = fs::remove_file(&copy);
+                let made = run_with_error(
+                    "/usr/sbin/runuser",
+                    &[
+                        "-u",
+                        &user.name,
+                        "--",
+                        &policy.panel_bin,
+                        "backup-db",
+                        "-state",
+                        &policy.panel_state_dir,
+                        "-dest",
+                        &copy.display().to_string(),
+                    ],
+                    Duration::from_secs(600),
+                );
+                match made {
+                    Ok(_) => {
+                        copy_panel_file(policy, &copy, &staging.join("panel.sqlite3"))?;
+                        let _ = fs::remove_file(&copy);
+                        if !copy_panel_file(
+                            policy,
+                            &panel_dir.join("secrets.key"),
+                            &staging.join("panel-secrets.key"),
+                        )? {
+                            warnings.push("the panel's secret key file was not found; it may come from a systemd credential".into());
+                        }
+                    }
+                    Err(e) => warnings.push(format!("the panel's database was not copied: {e}")),
+                }
+            }
+            _ => {
+                warnings.push("the panel is not installed here; its database was not copied".into())
+            }
+        }
+        let mut args: Vec<String> = vec![
+            "backup".into(),
+            "--tag".into(),
+            SERVER_TAG.into(),
+            "--host".into(),
+            cfg.server_name.clone(),
+            "--json".into(),
+            "--quiet".into(),
+            "--retry-lock".into(),
+            "30m".into(),
+            "--exclude".into(),
+            policy.offsite_dir.clone(),
+            staging.display().to_string(),
+        ];
+        if files.config_dir.is_dir() {
+            args.push(files.config_dir.display().to_string());
+        }
+        let out = check(restic(policy, cfg, pass, &args, ACCOUNT_LIMIT, None)?)?;
+        let summary = parse_backup_summary(&String::from_utf8_lossy(&out.stdout))
+            .ok_or("restic did not report a snapshot")?;
+        Ok(
+            json!({"state": "done", "snapshot": summary["snapshot"], "added": summary["added"], "warnings": warnings}),
+        )
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+/// Tag of the snapshots of the server's own settings.
+pub const SERVER_TAG: &str = "adios-server";
+
 fn is_sunday(unix: i64) -> bool {
     // 1970-01-01 was a Thursday.
     (unix.div_euclid(86_400) + 4).rem_euclid(7) == 0
 }
 
-/// The nightly run: every account, then retention and pruning, and a check
-/// of the repository on Sundays. Each account's result goes into its own
-/// folder; the run's summary into `offsite-run.json`.
-pub fn nightly(policy: &AgentPolicy, accounts: &[AccountRecord]) -> Result<Value> {
+/// The nightly run: every account, the server's own settings, then
+/// retention and pruning, and a check of the repository on Sundays. Each
+/// account's result goes into its own folder; the run's summary into
+/// `offsite-run.json`.
+pub fn nightly(
+    policy: &AgentPolicy,
+    accounts: &[AccountRecord],
+    server: Option<&ServerFiles>,
+) -> Result<Value> {
     let (cfg, pass) = ready(policy)?;
     if !cfg.enabled {
         return Ok(json!({"skipped": "off-server backups are turned off"}));
@@ -515,6 +678,11 @@ pub fn nightly(policy: &AgentPolicy, accounts: &[AccountRecord]) -> Result<Value
         }
         results.push(item);
     }
+    let server_result = match server {
+        Some(files) => backup_server(policy, &cfg, &pass, files)
+            .unwrap_or_else(|e| json!({"state": "failed", "error": e.to_string()})),
+        None => json!({"state": "skipped"}),
+    };
     let step = |args: Vec<String>| -> Value {
         match restic(policy, &cfg, &pass, &args, MAINTENANCE_LIMIT, None).and_then(check) {
             Ok(_) => json!("done"),
@@ -529,16 +697,17 @@ pub fn nightly(policy: &AgentPolicy, accounts: &[AccountRecord]) -> Result<Value
     };
     let summary = json!({
         "started": started, "finished": now(), "accounts": results.len(), "failed": failed,
-        "results": results, "retention": forget, "check": checked,
+        "results": results, "server": server_result, "retention": forget, "check": checked,
     });
     write_private(
         &Path::new(&policy.backup_dir).join("offsite-run.json"),
         &serde_json::to_vec_pretty(&summary)?,
     )?;
-    if failed > 0 || forget != json!("done") {
+    if failed > 0 || forget != json!("done") || server_result["state"] == "failed" {
         return Err(format!(
-            "off-server backup: {failed} of {} accounts failed, retention {forget}",
-            results.len()
+            "off-server backup: {failed} of {} accounts failed, server settings {}, retention {forget}",
+            results.len(),
+            server_result["state"]
         )
         .into());
     }
@@ -583,11 +752,14 @@ mod tests {
         policy.backup_dir = sub("backups");
         policy.backup_staging_dir = sub("staging");
         policy.backup_incoming_dir = sub("incoming");
-        policy.offsite_dir = sub("etc");
+        // As on a server: the backup target's secrets inside the config folder.
+        policy.offsite_dir = sub("config/backup");
         policy.restic_cache_dir = sub("cache");
         policy.restic_bin = restic_bin;
         policy.backup_bin = backup_bin;
         policy.manage_services = false;
+        policy.panel_state_dir = sub("panel");
+        policy.panel_bin = std::env::var("ADIOS_PANEL_BIN").unwrap_or_else(|_| sub("no-panel"));
         // "nobody" stands in for the account's user.
         let account = |name: &str| -> AccountRecord {
             serde_json::from_value(json!({
@@ -649,8 +821,71 @@ mod tests {
             spec.password.as_bytes()
         );
 
-        let first = nightly(&policy, &[alice.clone()]).unwrap();
+        // The server's own files: the agent's database, a config folder and
+        // the panel's state folder (of "nobody", like the panel's user).
+        let state = base.join("agent-state");
+        fs::create_dir_all(&state).unwrap();
+        let db = rusqlite::Connection::open(state.join("agent.sqlite3")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE t(x TEXT); INSERT INTO t VALUES('agent row');",
+        )
+        .unwrap();
+        let config = base.join("config");
+        fs::write(config.join("agent.json"), b"{}").unwrap();
+        let panel = base.join("panel");
+        fs::create_dir_all(&panel).unwrap();
+        fs::set_permissions(&panel, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        chown(&panel, Some(65534), Some(65534)).unwrap();
+        let server = ServerFiles {
+            state_dir: &state,
+            config_dir: &config,
+        };
+
+        let first = nightly(&policy, &[alice.clone()], Some(&server)).unwrap();
         assert_eq!(first["failed"], 0, "{first}");
+        assert_eq!(first["server"]["state"], "done", "{first}");
+        // What the server snapshot holds: the agent's database, the config,
+        // the panel's database and key when the panel is there, and never
+        // the backup target's secrets.
+        let snap = first["server"]["snapshot"].as_str().unwrap().to_string();
+        let listed = check(
+            restic(
+                &policy,
+                &load(&policy).unwrap(),
+                &files(&policy).pass,
+                &["ls".into(), "--json".into(), snap],
+                QUICK,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let names: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter_map(|v| v["path"].as_str().map(String::from))
+            .collect();
+        let has = |suffix: &str| names.iter().any(|n| n.ends_with(suffix));
+        assert!(
+            has("/server-offsite/agent.sqlite3") && has("/config/agent.json"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("/config/backup")),
+            "the target's secrets were backed up: {names:?}"
+        );
+        if std::env::var("ADIOS_PANEL_BIN").is_ok() {
+            assert!(
+                has("/server-offsite/panel.sqlite3") && has("/server-offsite/panel-secrets.key"),
+                "{names:?} {}",
+                first["server"]["warnings"]
+            );
+        }
+        eprintln!(
+            "server snapshot: {} entries, warnings {}",
+            names.len(),
+            first["server"]["warnings"]
+        );
         let added_first = first["results"][0]["added"].as_u64().unwrap();
         assert!(
             added_first > 20 << 20,
@@ -668,7 +903,7 @@ mod tests {
             Some(65534),
         )
         .unwrap();
-        let second = nightly(&policy, &[alice.clone()]).unwrap();
+        let second = nightly(&policy, &[alice.clone()], None).unwrap();
         let added_second = second["results"][0]["added"].as_u64().unwrap();
         assert!(
             added_second < added_first / 2,
@@ -717,7 +952,7 @@ mod tests {
         // Retention: one daily backup kept.
         spec.keep_daily = 1;
         configure(&policy, &spec).unwrap();
-        let third = nightly(&policy, &[alice.clone()]).unwrap();
+        let third = nightly(&policy, &[alice.clone()], None).unwrap();
         assert_eq!(third["retention"], "done", "{third}");
         assert_eq!(
             list(&policy, &alice).unwrap()["snapshots"]
