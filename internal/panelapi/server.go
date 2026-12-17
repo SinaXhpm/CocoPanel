@@ -117,6 +117,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.withSession(false, s.handleMe))
 	s.mux.HandleFunc("POST /api/v1/auth/totp/setup", s.withSession(true, s.handleSetupTOTP))
 	s.mux.HandleFunc("POST /api/v1/auth/totp/enable", s.withSession(true, s.handleEnableTOTP))
+	s.mux.HandleFunc("GET /api/v1/auth/link", s.handleUseLoginLink)
+
+	s.mux.HandleFunc("GET /api/v1/users", s.withSession(false, s.handleListUsers))
+	s.mux.HandleFunc("POST /api/v1/users", s.withSession(true, s.handleCreateUser))
+	s.mux.HandleFunc("POST /api/v1/users/password", s.withSession(true, s.handleSetUserPassword))
+	s.mux.HandleFunc("POST /api/v1/users/action", s.withSession(true, s.handleUserAction))
+	s.mux.HandleFunc("POST /api/v1/users/login-link", s.withSession(true, s.handleLoginLink))
+	s.mux.HandleFunc("GET /api/v1/tokens", s.withSession(false, s.handleListTokens))
+	s.mux.HandleFunc("POST /api/v1/tokens", s.withSession(true, s.handleCreateToken))
+	s.mux.HandleFunc("POST /api/v1/tokens/revoke", s.withSession(true, s.handleRevokeToken))
 
 	s.mux.HandleFunc("GET /api/v1/accounts", s.withSession(false, s.handleListAccounts))
 	s.mux.HandleFunc("POST /api/v1/accounts", s.withSession(true, s.handleCreateAccount))
@@ -265,6 +275,31 @@ func (s *Server) logAuthEvent(success bool, ip netip.Addr, username string) {
 
 func (s *Server) withSession(requireCSRF bool, next authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// API tokens come in the Authorization header. Browsers never add
+		// it by themselves, so token requests need no CSRF check.
+		if raw, ok := bearerToken(r); ok {
+			ip := peerIP(r)
+			sess, err := s.cfg.Auth.ValidateAPIToken(r.Context(), raw, ip, time.Now())
+			if err != nil {
+				s.logAuthEvent(false, ip, "api-token")
+				if errors.Is(err, panelauth.ErrAccountSuspended) {
+					writeErr(w, http.StatusForbidden, err.Error())
+				} else {
+					writeErr(w, http.StatusUnauthorized, "invalid or expired API token")
+				}
+				return
+			}
+			if tokenBlocked(r.URL.Path) {
+				writeErr(w, http.StatusForbidden, "API tokens cannot do this; sign in to the panel")
+				return
+			}
+			if sess.ReadOnly && r.Method != http.MethodGet && r.Method != http.MethodHead {
+				writeErr(w, http.StatusForbidden, panelauth.ErrTokenReadOnly.Error())
+				return
+			}
+			next(w, r, sess, "")
+			return
+		}
 		cookie, err := r.Cookie("adios_session")
 		if err != nil || cookie.Value == "" {
 			writeErr(w, http.StatusUnauthorized, "authentication required")

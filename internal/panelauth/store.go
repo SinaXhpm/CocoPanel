@@ -44,6 +44,12 @@ type Session struct {
 	// MFASetupRequired is set for admins and resellers who have not turned on
 	// TOTP. Such a session may only set up 2FA, read its own identity and log out.
 	MFASetupRequired bool `json:"mfa_setup_required"`
+	// Via names who opened this session with a login link ("log in as").
+	Via string `json:"via,omitempty"`
+	// APIToken: the request carried an API token, not a session cookie.
+	// ReadOnly tokens may only read.
+	APIToken bool `json:"api_token,omitempty"`
+	ReadOnly bool `json:"read_only,omitempty"`
 }
 
 type AuditEntry struct {
@@ -147,6 +153,11 @@ func Open(dir string) (*Store, error) {
 	  role TEXT NOT NULL, owner TEXT NOT NULL, scopes TEXT NOT NULL,
 	  allow_cidr TEXT NOT NULL, expires_at INTEGER NOT NULL
 	);
+	CREATE UNIQUE INDEX IF NOT EXISTS api_tokens_name ON api_tokens(username, name);
+	CREATE TABLE IF NOT EXISTS login_links (
+	  digest BLOB PRIMARY KEY, username TEXT NOT NULL, created_by TEXT NOT NULL,
+	  expires_at INTEGER NOT NULL
+	);
 	CREATE TABLE IF NOT EXISTS managed_accounts (
 	  account TEXT PRIMARY KEY, owner TEXT NOT NULL, domain TEXT NOT NULL,
 	  plan TEXT NOT NULL, shell TEXT NOT NULL, suspended INTEGER NOT NULL DEFAULT 0,
@@ -222,6 +233,10 @@ func Open(dir string) (*Store, error) {
 	  UNIQUE(domain, report_kind, report_id)
 	);`)
 	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = addColumnIfMissing(db, "sessions", "via", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -492,6 +507,12 @@ func (s *Store) Login(ctx context.Context, username, password, totpCode string, 
 		return "", Session{}, ErrUnauthorized
 	}
 
+	if role == RoleUser && accountSuspended(ctx, tx, username) {
+		_ = tx.Rollback()
+		_ = s.AppendAudit(ctx, username, role, "login", username, peer.String(), "denied-suspended")
+		return "", Session{}, ErrAccountSuspended
+	}
+
 	// Admins and resellers must use 2FA. Until they turn it on, their
 	// session can only set it up.
 	totpOK := totpEnabled == 0 && role == RoleUser
@@ -519,39 +540,18 @@ func (s *Store) Login(ctx context.Context, username, password, totpCode string, 
 		}
 	}
 
-	rawToken, err := RandomToken(32)
-	if err != nil {
-		return "", Session{}, err
-	}
-	csrf, err := RandomToken(24)
-	if err != nil {
-		return "", Session{}, err
-	}
-	exp := now.Add(8 * time.Hour).Unix()
 	if _, err = tx.ExecContext(ctx, "UPDATE users SET failed_attempts=0, locked_until=0 WHERE username=?", username); err != nil {
 		return "", Session{}, err
 	}
-	if _, err = tx.ExecContext(ctx, `
-		INSERT INTO sessions(digest,username,role,owner,csrf_token,totp_verified,source_ip,expires_at)
-		VALUES(?,?,?,?,?,?,?,?)`,
-		DigestToken(rawToken), username, role, owner, csrf, boolToInt(totpOK), peer.Unmap().String(), exp,
-	); err != nil {
+	rawToken, sess, err := newSession(ctx, tx, username, role, owner, "", totpOK, peer, now)
+	if err != nil {
 		return "", Session{}, err
 	}
 	if err = tx.Commit(); err != nil {
 		return "", Session{}, err
 	}
 	_ = s.AppendAudit(ctx, username, role, "login", username, peer.String(), "ok")
-	return rawToken, Session{
-		Username:         username,
-		Role:             role,
-		Owner:            owner,
-		CSRFToken:        csrf,
-		TOTPVerified:     totpOK,
-		SourceIP:         peer.Unmap().String(),
-		ExpiresAt:        exp,
-		MFASetupRequired: !totpOK,
-	}, nil
+	return rawToken, sess, nil
 }
 
 // MarkSessionVerified upgrades a session after its user turns on 2FA.
@@ -564,9 +564,9 @@ func (s *Store) ValidateSession(ctx context.Context, rawToken string, now time.T
 	var sess Session
 	var totpInt int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT username,role,owner,csrf_token,totp_verified,source_ip,expires_at
+		SELECT username,role,owner,csrf_token,totp_verified,source_ip,expires_at,via
 		FROM sessions WHERE digest=? AND expires_at>?`, DigestToken(rawToken), now.Unix()).
-		Scan(&sess.Username, &sess.Role, &sess.Owner, &sess.CSRFToken, &totpInt, &sess.SourceIP, &sess.ExpiresAt)
+		Scan(&sess.Username, &sess.Role, &sess.Owner, &sess.CSRFToken, &totpInt, &sess.SourceIP, &sess.ExpiresAt, &sess.Via)
 	if err != nil {
 		return Session{}, ErrUnauthorized
 	}
@@ -659,6 +659,15 @@ func (s *Store) CountRecentAudit(ctx context.Context, actor, action string, sinc
 	var n int
 	err := s.db.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM audit_log WHERE actor=? AND action=? AND status='ok' AND ts>=?",
+		actor, action, since.Unix()).Scan(&n)
+	return n, err
+}
+
+// CountRecentDenied counts an actor's refused attempts at action since a time.
+func (s *Store) CountRecentDenied(ctx context.Context, actor, action string, since time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM audit_log WHERE actor=? AND action=? AND status='denied' AND ts>=?",
 		actor, action, since.Unix()).Scan(&n)
 	return n, err
 }

@@ -110,3 +110,25 @@
 ## 6. Monitoring and Alerts (section 14)
 - [x] **Alerts by email, Telegram and webhook** — Every 5 minutes the panel checks disk space and file slots (80, 90 and 95%), failed services, the mail queue, the nightly backup (a failed run, or none in 36 hours), expiring certificates and whether the agent answers. A problem is reported when it starts, when it gets worse, once a day while it lasts and when it is solved, never twice in a row; a check that could not run does not count as solved. Optional daily summary. Mail goes through this server (the agent hands it to Postfix, building every header itself) or an SMTP server (TLS, login only over TLS); Telegram and webhooks (HMAC-signed, no redirects) need no mail at all. Secrets are sealed and never shown again, and error texts never carry the bot token. Admins see open problems under Monitoring, with "Check now" and "Send a test". Checked in Go tests against fake SMTP, Telegram and webhook servers, and in a browser.
 - [ ] **Alerts, still open** — Alerts for resellers and account owners (their domains, quotas and certificates), login and security-incident alerts from the guard, blocklist status of the server's IPs, history graphs and the optional Prometheus endpoint.
+
+## 7. Logins and API (section 15)
+
+- [x] **Logins as on cPanel** — Every account gets a panel login with its name and password when it is created; the password is also its SSH, SFTP and FTP password, and changing one changes both. Suspension ends the login's sessions and refuses new ones ("this account is suspended"); termination deletes it. Admins make resellers and admins; resellers manage the logins of their own accounts only. Users change their own password only with the current one (5 wrong tries per 15 minutes), and the old `set-password` account action asks for it too. Admins and resellers can reset 2FA, unlock, end sessions, limit a login to a network, revoke its API tokens and delete it. A reseller cannot be named `root` (the admins' owner), and an account cannot take a reseller's name.
+- [x] **API tokens** — Per login, shown once, stored as SHA-256 digests; read-only or full, optional network limit (the login's own limit applies too), 1 to 365 days, at most 20. A token acts as its login without CSRF (browsers never send the header by themselves) and can never manage tokens, passwords or sign-in. A suspended account's tokens stop.
+- [x] **One-time login links ("log in as")** — Admins for resellers and users, resellers for their users; never for admins. A link works once, within a minute, from an address the login allows, and the session shows who opened it (`via`).
+- [ ] **Logins, still open** — Accounts created through the WHM/DirectAdmin billing API go straight to the agent, so the panel does not list them and they get no login; WHMCS single sign-on (`create_user_session`) is defined but not implemented. Both need the billing service to reach the panel (for example with a reseller API token). Accounts migrated from cPanel keep their old SSH password, but get a panel login only when a reseller or admin sets one. Password reset by email, passkeys and sub-users (mail-only or FTP-only logins) are not built.
+
+## 8. cPanel parity, still open (backend and services)
+
+Found by comparing with cPanel and WHM in December 2026. Already on par or ahead: isolation and limits, backups, migration, security suite, certificates, Mail Doctor, alerts.
+
+- [ ] **Plans and resellers** — Plans live only in the agent's `agent.json`; no API for packages and feature lists, no reseller limits (account count, disk pool), no reseller nameservers, no dedicated IP per account.
+- [ ] **Bandwidth** — Monthly traffic is measured, but there is no limit, no 80%/100% warning and no "limit exceeded" page, and the panel does not read the usage report (`ReadUsage` is not wired).
+- [ ] **Files** — No file manager API (running as the account's user), no WebDAV, no password-protected folders, no hotlink protection, no custom error pages.
+- [ ] **Shell and developer tools** — No web terminal, Git deployment, Node.js/Python app manager, WordPress manager or app installer (containers exist).
+- [ ] **Mail** — Roundcube webmail is not installed; no email routing (local or remote MX, so a domain using an outside mail service still gets local delivery); no SRS, so forwarded mail fails SPF at Gmail and others; no IMAP import; no CalDAV/CardDAV.
+- [ ] **Databases** — No phpMyAdmin or PostgreSQL tool with single sign-on.
+- [ ] **DNS** — No DNSSEC signing (DS record and key rollover), zone templates, nameserver settings, or secondaries (NOTIFY/AXFR).
+- [ ] **Statistics and logs** — No visitor statistics, access or error logs for users, or resource history graphs.
+- [ ] **Admin tools** — No service manager (restart and logs), process list or skeleton folder for new accounts.
+- [ ] **Web over IPv6** — Sites listen on IPv4 only.

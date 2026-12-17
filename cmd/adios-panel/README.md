@@ -65,6 +65,24 @@ or single-file ZIP attachments, with limits of 2 MiB per message and 1 MiB per
 expanded report. Permanent input errors exit with code 65 and storage failures
 exit with code 75 for deferred delivery.
 
+## Logins and API tokens
+
+Every account is a login with the account's name and password (also its SSH, SFTP and FTP password). API tokens go in `Authorization: Bearer adios_...` and need no CSRF token.
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/users` | any | Admins: every login (`?owner=` filters); resellers: their own and their accounts' logins; users: their own |
+| `POST /api/v1/users` | admin, reseller | `{username, role, password, allow_cidr}`. Admins make `admin`, `reseller` or `user` logins; resellers make `user` logins for their own accounts. A `user` login needs an account with its name and sets that account's password |
+| `POST /api/v1/users/password` | any | `{username, current_password, new_password}`. Your own needs the current password; admins and resellers set those they manage without it |
+| `POST /api/v1/users/action` | admin, reseller | `{username, action, allow_cidr}`: `delete`, `reset-2fa`, `unlock`, `logout`, `revoke-tokens`, `allow-cidr`. Anyone may `logout` their own other sessions |
+| `POST /api/v1/users/login-link` | admin, reseller | `{username}` returns a `path` that signs in as that login once, within a minute ("log in as"); never for admins |
+| `GET /api/v1/auth/link?t=` | public | Spends a login link, sets the session cookie and redirects to the panel |
+| `GET /api/v1/tokens` | session | Your API tokens (never the token itself) |
+| `POST /api/v1/tokens` | session | `{name, read_only, allow_cidr, expires_days}` (1 to 365, default 90); the token is shown once |
+| `POST /api/v1/tokens/revoke` | session | `{name}` |
+
+Tokens cannot call `/api/v1/auth/*`, `/api/v1/tokens*` or `/api/v1/users/password`. Read-only tokens may only use `GET`.
+
 ## Security endpoints
 
 Every login result goes to stderr as `auth-failure ip=… user=…` or `auth-success …`, and systemd sends it to the journal. [`adios-guard`](../adios-guard/README.md) counts these lines toward bans. Usernames are reduced to `[A-Za-z0-9._@+-]`, so they cannot add fields or lines.
