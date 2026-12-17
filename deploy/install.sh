@@ -113,7 +113,7 @@ fi
 echo "==> Installing base Debian packages..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=2 update
-base_pkgs=(nginx php8.4-fpm openssl acl quota e2fsprogs libsqlite3-0 nftables openssh-server openssh-sftp-server bubblewrap logrotate cron ca-certificates curl)
+base_pkgs=(nginx php8.4-fpm openssl acl quota e2fsprogs libsqlite3-0 nftables openssh-server openssh-sftp-server openssh-client bubblewrap logrotate cron ca-certificates curl restic)
 if [[ "$ADIOS_PROFILE" == "full" ]]; then
   base_pkgs+=(mariadb-server postgresql pdns-server pdns-backend-sqlite3 postfix postfix-pcre dovecot-imapd dovecot-pop3d pure-ftpd unbound dns-root-data podman)
 fi
@@ -185,6 +185,8 @@ install -d -m 0700 -o adios-billing -g adios-billing /var/lib/adios-billing
 # Account backups (root-only) and the panel's incoming folder for migrations.
 # Both must be on the same filesystem: the agent moves files, never copies.
 install -d -m 0700 -o root -g root /var/backups/adios
+# Off-server backups: settings, repository password and SSH key; restic's cache.
+install -d -m 0700 -o root -g root /etc/adios/backup /etc/adios/backup/ssh /var/cache/adios-restic
 install -d -m 0700 -o adios-panel -g adios-panel /var/backups/adios-incoming
 # Front web server traffic log: root-owned, outside every home.
 install -d -m 0750 -o root -g adm /var/log/adios-web

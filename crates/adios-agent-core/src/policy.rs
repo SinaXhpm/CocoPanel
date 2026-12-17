@@ -354,6 +354,15 @@ fn default_backup_incoming_dir() -> String {
 fn default_backup_bin() -> String {
     "/usr/local/bin/adios-backup".into()
 }
+fn default_offsite_dir() -> String {
+    "/etc/adios/backup".into()
+}
+fn default_restic_bin() -> String {
+    "/usr/bin/restic".into()
+}
+fn default_restic_cache_dir() -> String {
+    "/var/cache/adios-restic".into()
+}
 fn default_guard_bin() -> String {
     "/usr/local/sbin/adios-guard".into()
 }
@@ -485,6 +494,14 @@ pub struct AgentPolicy {
     /// files are moved, not copied.
     #[serde(default = "default_backup_incoming_dir")]
     pub backup_incoming_dir: String,
+    /// Off-server backup settings, repository password and SSH key; root-only.
+    #[serde(default = "default_offsite_dir")]
+    pub offsite_dir: String,
+    #[serde(default = "default_restic_bin")]
+    pub restic_bin: String,
+    /// restic's local cache of repository metadata; root-only.
+    #[serde(default = "default_restic_cache_dir")]
+    pub restic_cache_dir: String,
     /// Sender and IP maps read by the AdiosPanel Rspamd rule
     /// (`lua.local.d/adios_senders.lua` expects `$LOCAL_CONFDIR/adios`).
     #[serde(default = "default_rspamd_maps_dir")]
@@ -559,6 +576,9 @@ impl AgentPolicy {
             (&policy.backup_staging_dir, "backup staging directory"),
             (&policy.backup_bin, "backup binary"),
             (&policy.backup_incoming_dir, "backup incoming directory"),
+            (&policy.offsite_dir, "off-server backup directory"),
+            (&policy.restic_bin, "restic binary"),
+            (&policy.restic_cache_dir, "restic cache directory"),
             (&policy.rspamd_maps_dir, "Rspamd maps directory"),
             (&policy.web_log_dir, "web traffic log directory"),
             (&policy.io_scheduler_rule_path, "I/O scheduler udev rule"),

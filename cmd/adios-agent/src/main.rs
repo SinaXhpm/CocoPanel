@@ -15,6 +15,8 @@ mod mailhost;
 #[cfg(unix)]
 mod mailtrace;
 #[cfg(unix)]
+mod offsite;
+#[cfg(unix)]
 mod scanner;
 #[cfg(unix)]
 mod store;

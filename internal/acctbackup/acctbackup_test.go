@@ -384,6 +384,41 @@ func TestNativeLayoutIsOnePlainFolder(t *testing.T) {
 	}
 }
 
+// Nightly off-server backups stream a plain tar into restic, which
+// deduplicates it against the night before. That only works if unchanged
+// files and folders produce the same bytes each time.
+func TestPlainTarIsStableBetweenBackups(t *testing.T) {
+	b, home, dumps := sampleAccount(t)
+	pack := func(now time.Time) []byte {
+		var buf bytes.Buffer
+		if _, err := Write(&buf, WriteOptions{Product: ProductNative, Bundle: b, HomeDir: home, DumpDir: dumps, Now: now, Uncompressed: true}); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	first, second := pack(time.Unix(1765000000, 0)), pack(time.Unix(1765086400, 0))
+	if bytes.HasPrefix(first, magicZstd) || bytes.HasPrefix(first, magicGzip) {
+		t.Fatal("expected a plain tar")
+	}
+	// Everything from the first home entry on is identical: only the
+	// account.json and README.txt dates change.
+	start := func(arc []byte) int {
+		i := bytes.Index(arc, []byte("alice/home/"))
+		if i < 0 {
+			t.Fatal("no home in the backup")
+		}
+		return i
+	}
+	if !bytes.Equal(first[start(first):], second[start(second):]) {
+		t.Fatal("unchanged files and folders must produce the same bytes")
+	}
+	// And the plain tar restores like the compressed one.
+	res, _, _ := readInto(t, second, ProductNative)
+	if res.Bundle.Account != "alice" || res.Files == 0 {
+		t.Fatalf("plain tar did not read back: %+v", res)
+	}
+}
+
 // ---------- real-layout readers ----------
 
 func TestRealCPanelLayout(t *testing.T) {

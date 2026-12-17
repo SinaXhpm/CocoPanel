@@ -149,6 +149,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/backups/restore", s.withSession(true, s.handleStartRestore))
 	s.mux.HandleFunc("GET /api/v1/backups/plan", s.withSession(false, s.handleBackupPlan))
 	s.mux.HandleFunc("POST /api/v1/backups/delete", s.withSession(true, s.handleDeleteBackup))
+	s.mux.HandleFunc("GET /api/v1/backups/offsite", s.withSession(false, s.handleGetOffsite))
+	s.mux.HandleFunc("POST /api/v1/backups/offsite", s.withSession(true, s.handleSetOffsite))
+	s.mux.HandleFunc("POST /api/v1/backups/offsite/run", s.withSession(true, s.handleRunOffsite))
+	s.mux.HandleFunc("POST /api/v1/backups/offsite/recovery", s.withSession(true, s.handleOffsiteRecovery))
+	s.mux.HandleFunc("GET /api/v1/backups/offsite/snapshots", s.withSession(false, s.handleListOffsite))
+	s.mux.HandleFunc("POST /api/v1/backups/offsite/fetch", s.withSession(true, s.handleFetchOffsite))
 
 	if s.cfg.StaticFS != nil {
 		fsHandler := http.FileServer(s.cfg.StaticFS)

@@ -18,6 +18,9 @@ use crate::mail::{
     render_postfix_domains_and_vmailbox, render_postfix_sender_policy, render_postfix_valias_map,
     render_postfix_virtual_maps, render_rspamd_account_conf, MailSecurityPolicy, MailboxSpec,
 };
+use crate::offsite::{
+    render as render_offsite, validate_snapshot_id as validate_restic_id, OffsiteSpec,
+};
 use crate::policy::{AgentPolicy, PlanPolicy, ShellMode};
 use crate::protocol::{
     AccountSummary, AgentRequest, DomainKind, MailControlAction, MailEntryAction, MalwareFileOp,
@@ -389,6 +392,14 @@ pub enum MutationKind {
     ConfigureMailFilters {
         email: String,
         script: Option<String>,
+    },
+    /// Checked here; the agent renders it again with this server's name.
+    ConfigureOffsite {
+        spec: OffsiteSpec,
+    },
+    RunOffsite,
+    FetchOffsite {
+        snapshot_id: String,
     },
 }
 
@@ -793,6 +804,59 @@ pub fn plan_mutation(
             configs: None,
             web_enabled: false,
         });
+    }
+
+    if let AgentRequest::ConfigureOffsiteBackup { owner, spec, .. } = req {
+        // Settings are checked here; the password and keys stay out of the
+        // journal's fingerprint.
+        let forbidden = [
+            policy.home_base.as_str(),
+            policy.backup_dir.as_str(),
+            policy.backup_staging_dir.as_str(),
+            policy.backup_incoming_dir.as_str(),
+            policy.offsite_dir.as_str(),
+            policy.restic_cache_dir.as_str(),
+        ];
+        render_offsite(
+            spec,
+            &format!("{}/ssh", policy.offsite_dir),
+            "localhost",
+            &forbidden,
+        )?;
+        let fp = build_fingerprint(&[owner, &spec.public_fields()]);
+        let completed = check_generation(store, "__host_offsite__", generation, op_name, &fp)?;
+        return Ok(PlannedMutation {
+            kind: MutationKind::ConfigureOffsite { spec: spec.clone() },
+            op_name,
+            fingerprint: fp,
+            is_idempotent_noop: completed,
+            next_record: dummy_host_record("__host_offsite__", owner, generation),
+            disk_mib: 0,
+            inodes: 0,
+            configs: None,
+            web_enabled: false,
+        });
+    }
+
+    if let AgentRequest::RunOffsiteBackup { owner, .. } = req {
+        let fp = build_fingerprint(&[owner, op_name]);
+        let completed = check_generation(store, "__host_offsite__", generation, op_name, &fp)?;
+        return Ok(PlannedMutation {
+            kind: MutationKind::RunOffsite,
+            op_name,
+            fingerprint: fp,
+            is_idempotent_noop: completed,
+            next_record: dummy_host_record("__host_offsite__", owner, generation),
+            disk_mib: 0,
+            inodes: 0,
+            configs: None,
+            web_enabled: false,
+        });
+    }
+
+    if let AgentRequest::OffsiteStatus { .. } | AgentRequest::ListOffsiteSnapshots { .. } = req {
+        // Read-only: the agent answers them without a mutation.
+        return Err("off-server backup status and lists are answered without planning".into());
     }
 
     if let AgentRequest::CreateSnapshot {
@@ -1757,7 +1821,8 @@ pub fn plan_mutation(
         | AgentRequest::StartRestore { account, owner, .. }
         | AgentRequest::ListBackups { account, owner, .. }
         | AgentRequest::DeleteBackup { account, owner, .. }
-        | AgentRequest::ImportBackupFile { account, owner, .. } => {
+        | AgentRequest::ImportBackupFile { account, owner, .. }
+        | AgentRequest::FetchOffsiteSnapshot { account, owner, .. } => {
             let existing = active_account(store, account, owner)?;
             let plan_policy = policy
                 .plans
@@ -1796,6 +1861,12 @@ pub fn plan_mutation(
                         file_name: file_name.clone(),
                     }
                 }
+                AgentRequest::FetchOffsiteSnapshot { snapshot_id, .. } => {
+                    validate_restic_id(snapshot_id)?;
+                    MutationKind::FetchOffsite {
+                        snapshot_id: snapshot_id.clone(),
+                    }
+                }
                 _ => unreachable!(),
             };
             let fp = build_fingerprint(&[owner, op_name, &format!("{kind:?}")]);
@@ -1819,6 +1890,10 @@ pub fn plan_mutation(
         | AgentRequest::ApplyHostTuning { .. }
         | AgentRequest::ConfigureWaf { .. }
         | AgentRequest::ConfigureSpamFilter { .. }
+        | AgentRequest::ConfigureOffsiteBackup { .. }
+        | AgentRequest::RunOffsiteBackup { .. }
+        | AgentRequest::OffsiteStatus { .. }
+        | AgentRequest::ListOffsiteSnapshots { .. }
         | AgentRequest::TraceMail { .. }
         | AgentRequest::CreateSnapshot { .. } => unreachable!(),
         AgentRequest::ConfigureFtp {

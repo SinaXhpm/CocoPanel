@@ -18,6 +18,7 @@ pub mod mail;
 pub mod mailhost;
 pub mod mailtrace;
 pub mod migrate;
+pub mod offsite;
 pub mod policy;
 pub mod protocol;
 pub mod quota;

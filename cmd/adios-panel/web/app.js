@@ -90,6 +90,8 @@
     });
     if (name === "domains") {
       loadAcmeSettings();
+    } else if (name === "backups") {
+      loadOffsite();
     } else if (name === "email") {
       refreshEmailHub();
     } else if (name === "monitoring") {
@@ -662,6 +664,151 @@
 
   $("backupListBtn").addEventListener("click", () => {
     refreshBackups(new FormData($("backupForm")).get("account").trim());
+  });
+
+  // --- Off-server copies (nightly, restic) ---
+
+  const backupAccount = () => new FormData($("backupForm")).get("account").trim();
+  const when = (unix) => (unix ? new Date(unix * 1000).toLocaleString() : "");
+
+  async function refreshOffsite() {
+    const account = backupAccount();
+    if (!account) return setStatus("Enter the account first.");
+    const box = $("offsiteList");
+    box.textContent = "Asking the backup target…";
+    try {
+      const res = await api("GET", "/api/v1/backups/offsite/snapshots?account=" + encodeURIComponent(account));
+      const last = res.last;
+      $("offsiteLast").textContent = last
+        ? `Last night: ${last.state === "done" ? "backed up" : "failed"} at ${when(last.finished)}${last.error ? " (" + last.error + ")" : ""}`
+        : "";
+      if (!res.configured) {
+        box.replaceChildren(el("span", "msg", "Off-server backups are not set up on this server."));
+        return;
+      }
+      const rows = (res.snapshots || []).map((s) => [
+        new Date(s.time).toLocaleString(),
+        fmtBytes(s.bytes),
+        button("Bring back to this server", () =>
+          backupAction("/api/v1/backups/offsite/fetch", { account, snapshot_id: s.short_id || s.id },
+            "Copying the backup to this server. It appears in the list above.", account)),
+      ]);
+      box.replaceChildren(rows.length ? table(["Backup from", "Size", ""], rows) : el("span", "msg", "No off-server copies yet."));
+    } catch (e) {
+      box.textContent = e.message;
+    }
+  }
+  $("offsiteListBtn").addEventListener("click", refreshOffsite);
+
+  function showOffsiteKind() {
+    const kind = $("offsiteForm").elements.kind.value;
+    document.querySelectorAll(".offsite-kind").forEach((d) => d.classList.toggle("hidden", d.dataset.kind !== kind));
+  }
+  $("offsiteForm").elements.kind.addEventListener("change", showOffsiteKind);
+
+  function describeRun(run) {
+    if (!run || !run.started) return "No nightly backup has run yet.";
+    const failed = (run.results || []).filter((r) => r.state !== "done");
+    let text = `Last run ${when(run.started)}: ${run.accounts - run.failed} of ${run.accounts} accounts backed up; old backups: ${run.retention}; check: ${run.check}.`;
+    if (failed.length) text += " Failed: " + failed.map((r) => `${r.account} (${r.error})`).join("; ");
+    return text;
+  }
+
+  let offsiteServer = "";
+  async function loadOffsite() {
+    if (sessionRole !== "admin") return;
+    try {
+      const res = await api("GET", "/api/v1/backups/offsite");
+      const f = $("offsiteForm").elements;
+      const st = res.settings;
+      f.enabled.checked = st.enabled;
+      f.kind.value = st.kind || "";
+      f.endpoint.value = st.endpoint || "";
+      f.bucket.value = st.bucket || "";
+      f.region.value = st.region || "";
+      f.access_key.value = st.access_key || "";
+      f.secret_key.value = "";
+      f.secret_key.placeholder = st.secret_key_set ? "Secret access key: saved (type to replace)" : "Secret access key";
+      f.host.value = st.host || "";
+      f.port.value = st.port || "";
+      f.user.value = st.user || "";
+      f.s3path.value = st.kind === "s3" ? st.path : "";
+      f.sftppath.value = st.kind === "sftp" ? st.path : "";
+      f.localpath.value = st.kind === "local" ? st.path : "";
+      f.time.value = st.time || "02:30";
+      f.cpu_percent.value = st.cpu_percent || 50;
+      f.keep_daily.value = st.keep_daily || 7;
+      f.keep_weekly.value = st.keep_weekly;
+      f.keep_monthly.value = st.keep_monthly;
+      f.password.value = "";
+      f.password.placeholder = st.password_set ? "Repository password: saved (type to replace)" : "Repository password (leave empty to make one)";
+      f.server_name.value = st.server_name || "";
+      const status = res.status || {};
+      offsiteServer = (status.settings && status.settings.server_name) || st.server_name || status.server_name || "";
+      $("offsiteKey").textContent = status.ssh_public_key || "(made when you save an SFTP target)";
+      $("offsiteStatus").textContent = res.status_error ? "The agent did not answer: " + res.status_error : describeRun(status.last_run);
+      showOffsiteKind();
+    } catch (e) {
+      setStatus("Backups: " + e.message);
+    }
+  }
+
+  $("offsiteForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const f = ev.target.elements;
+    const kind = f.kind.value;
+    const body = {
+      enabled: f.enabled.checked, kind,
+      path: kind === "s3" ? f.s3path.value : kind === "sftp" ? f.sftppath.value : kind === "local" ? f.localpath.value : "",
+      endpoint: f.endpoint.value, bucket: f.bucket.value, region: f.region.value,
+      access_key: f.access_key.value, secret_key: f.secret_key.value,
+      host: f.host.value, port: Number(f.port.value) || 0, user: f.user.value,
+      time: f.time.value, cpu_percent: Number(f.cpu_percent.value) || 0,
+      keep_daily: Number(f.keep_daily.value) || 0, keep_weekly: Number(f.keep_weekly.value) || 0, keep_monthly: Number(f.keep_monthly.value) || 0,
+      password: f.password.value, server_name: f.server_name.value,
+    };
+    setStatus("Testing the backup target…");
+    try {
+      const res = await api("POST", "/api/v1/backups/offsite", body);
+      const r = res.result || {};
+      setStatus(r.initialized ? "Saved. A new backup repository was created at the target." : "Saved. The backup target works.");
+      if (r.ssh_public_key) $("offsiteKey").textContent = r.ssh_public_key;
+      loadOffsite();
+    } catch (e) {
+      setStatus("Backups: " + e.message);
+      if (kind === "sftp") loadOffsite();
+    }
+  });
+
+  $("offsiteRunBtn").addEventListener("click", async () => {
+    try {
+      await api("POST", "/api/v1/backups/offsite/run");
+      setStatus("The nightly backup started. It runs in the background.");
+    } catch (e) {
+      setStatus("Backups: " + e.message);
+    }
+  });
+
+  $("offsiteRecoveryBtn").addEventListener("click", async () => {
+    const box = $("offsiteRecovery");
+    if (!box.classList.contains("hidden")) {
+      box.classList.add("hidden");
+      box.textContent = "";
+      return;
+    }
+    try {
+      const r = await api("POST", "/api/v1/backups/offsite/recovery");
+      const where = r.kind === "s3" ? `s3:https://${r.endpoint}/${r.bucket}${r.path ? "/" + r.path : ""}` : r.kind === "sftp" ? `sftp:${r.user}@${r.host}:${r.path}` : r.path;
+      box.replaceChildren(
+        el("p", "", "Keep these somewhere safe, away from this server. Without the password nobody can restore these backups."),
+        el("p", "mono", "Repository: " + where),
+        el("p", "mono", "Password: " + r.password),
+        el("p", "msg", `To restore on a new server, enter the same target and password there, with ${offsiteServer || "this server's name"} as the server name.`)
+      );
+      box.classList.remove("hidden");
+    } catch (e) {
+      setStatus("Backups: " + e.message);
+    }
   });
 
   $("verifyAuditBtn").addEventListener("click", async () => {

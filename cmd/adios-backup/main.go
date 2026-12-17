@@ -60,6 +60,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	input := fs.String("input-in-home", "", "read the archive from this file inside --home instead of stdin")
 	bundlePath := fs.String("bundle", "", "account description (JSON) for pack")
 	to := fs.String("to", "", "target format for convert")
+	compress := fs.String("compress", "", "pack: \"none\" writes a plain tar (for restic); default compresses")
 	from := fs.String("from", "", "source format for convert (default: detect)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -120,7 +121,10 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		if err := json.Unmarshal(raw, &b); err != nil {
 			return fmt.Errorf("--bundle: %w", err)
 		}
-		stats, err := acctbackup.Write(stdout, acctbackup.WriteOptions{Product: prod, Bundle: &b, HomeDir: *home, DumpDir: *dumps})
+		if *compress != "" && *compress != "none" {
+			return errors.New("--compress takes only \"none\"")
+		}
+		stats, err := acctbackup.Write(stdout, acctbackup.WriteOptions{Product: prod, Bundle: &b, HomeDir: *home, DumpDir: *dumps, Uncompressed: *compress == "none"})
 		if err != nil {
 			return err
 		}

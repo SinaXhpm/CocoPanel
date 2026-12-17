@@ -52,12 +52,20 @@ Backups from other panels go through the same restore planner as migrations. Hos
 - setuid bits are dropped.
 - A symlink already in the home is replaced, never written through.
 
+## Nightly off-server backups
+
+The panel's admin sets a target (S3-compatible storage, an SFTP server or a local folder) and a time; the `adios-offsite-backup.timer` then runs every night. For each account, root dumps the databases and writes `account.json` as for a manual backup, and `adios-backup pack --compress none` runs as the account's user in the same sandbox. restic reads the plain tar from a pipe (`--stdin-from-command`) and stores it as one snapshot per account per night: encrypted, compressed and deduplicated. Unchanged files, folders and databases give the same bytes each night (`--skip-dump-date`, real folder times), so later nights store only what changed.
+
+A snapshot holds one file, `<account>-backup.tar`: the AdiosPanel backup described above. `restic dump <snapshot> /<account>-backup.tar | tar -x` gives the plain folder. In the panel, "Bring back to this server" copies a snapshot into `<backup_dir>/<account>/<id>/`, where it can be checked and restored like any backup.
+
+Snapshots carry the tag `adios-account:<account>` and the server's name as the restic host. Retention (`restic forget --prune`) keeps the admin's daily, weekly and monthly counts per account, for this server's snapshots only; `restic check` runs on Sundays. Results are in `<backup_dir>/offsite-run.json` and `<backup_dir>/<account>/offsite.json`.
+
 ## Commands
 
 ```sh
 adios-backup inspect [--format F] < archive                      # JSON report, nothing written
 adios-backup unpack  --home DIR --dumps DIR [--account NAME] < archive
-adios-backup pack    --format adios|cpanel|directadmin --bundle account.json --home DIR --dumps DIR > archive
+adios-backup pack    --format adios|cpanel|directadmin [--compress none] --bundle account.json --home DIR --dumps DIR > archive
 adios-backup convert --to adios|cpanel|directadmin [--from F] < archive > archive
 ```
 
@@ -67,4 +75,4 @@ adios-backup convert --to adios|cpanel|directadmin [--from F] < archive > archiv
 - **Not yet tested:** backups made by real cPanel, DirectAdmin, Hestia or CyberPanel servers (see `TASKS.md`, licensed round trips), and the agent's job path end to end with MariaDB.
 - **Formats:** no Plesk, aaPanel or CWP readers. No Hestia or CyberPanel writers.
 - **PostgreSQL:** dumps are backed up but not imported automatically.
-- **Not built:** scheduled and incremental backups (restic), off-server storage, and uploading a backup through the panel. For now, copy a file into `<backup_dir>/<account>/<id>/`.
+- **Not built:** uploading a backup through the panel. For now, copy a file into `<backup_dir>/<account>/<id>/`.

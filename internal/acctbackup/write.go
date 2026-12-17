@@ -27,6 +27,10 @@ type WriteOptions struct {
 	// Exclude lists home-relative paths left out (a directory excludes its tree).
 	Exclude []string
 	Now     time.Time
+	// Uncompressed writes a plain tar. Nightly off-server backups use it:
+	// restic deduplicates a plain tar from night to night, but not a
+	// compressed one, and compresses it itself.
+	Uncompressed bool
 }
 
 // WriteStats reports what Write stored.
@@ -75,7 +79,14 @@ func (o *tarOut) header(name string, typ byte, size int64, mode int64, mtime tim
 }
 
 func (o *tarOut) dir(name string) error {
-	return o.t.WriteHeader(o.header(strings.TrimSuffix(name, "/")+"/", tar.TypeDir, 0, 0o755, time.Time{}))
+	return o.dirAt(name, time.Time{})
+}
+
+// dirAt writes a folder with its own modification time. Headers of
+// unchanged folders then stay byte for byte the same from one backup to the
+// next, which is what lets restic deduplicate the stream.
+func (o *tarOut) dirAt(name string, mtime time.Time) error {
+	return o.t.WriteHeader(o.header(strings.TrimSuffix(name, "/")+"/", tar.TypeDir, 0, 0o755, mtime))
 }
 
 func (o *tarOut) data(name string, body string, mode int64) error {
@@ -149,14 +160,23 @@ func (o *tarOut) walkHome(root *os.Root, start string, mapPath func(rel string, 
 		}
 		switch {
 		case d.IsDir():
-			return o.dir(name)
+			// Lstat, not the listing's copy: NTFS updates that one lazily.
+			var mtime time.Time
+			if fi, err := root.Lstat(rel); err == nil {
+				mtime = fi.ModTime()
+			}
+			return o.dirAt(name, mtime)
 		case d.Type()&fs.ModeSymlink != 0:
 			target, err := root.Readlink(rel)
 			if err != nil {
 				o.stats.Skipped++
 				return nil
 			}
-			return o.t.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: target, Mode: 0o777, ModTime: o.now, Format: tar.FormatPAX})
+			mtime := o.now
+			if fi, err := root.Lstat(rel); err == nil {
+				mtime = fi.ModTime()
+			}
+			return o.t.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: target, Mode: 0o777, ModTime: mtime, Format: tar.FormatPAX})
 		case d.Type().IsRegular():
 			f, err := root.Open(rel)
 			if err != nil {
@@ -187,7 +207,14 @@ func excluded(rel string, list []string) bool {
 	return false
 }
 
-func compressor(w io.Writer, p Product) (io.WriteCloser, error) {
+type nopCloser struct{ io.Writer }
+
+func (nopCloser) Close() error { return nil }
+
+func compressor(w io.Writer, p Product, plain bool) (io.WriteCloser, error) {
+	if plain {
+		return nopCloser{w}, nil
+	}
 	if p == ProductNative {
 		return zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(runtime.GOMAXPROCS(0)))
 	}
@@ -225,7 +252,7 @@ func Write(w io.Writer, opt WriteOptions) (*WriteStats, error) {
 		defer r.Close()
 		dumps = r
 	}
-	cw, err := compressor(w, opt.Product)
+	cw, err := compressor(w, opt.Product, opt.Uncompressed)
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +385,11 @@ func writeNative(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
 	if home != nil {
 		excl := append(append([]string(nil), DefaultExcludes...), opt.Exclude...)
 		// home/ mirrors /home/<account> one to one, mail included.
-		if err := out.dir(top + "home"); err != nil {
+		var homeTime time.Time
+		if fi, err := home.Stat("."); err == nil {
+			homeTime = fi.ModTime()
+		}
+		if err := out.dirAt(top+"home", homeTime); err != nil {
 			return err
 		}
 		if err := out.walkHome(home, ".", func(rel string, _ bool) (string, bool) {

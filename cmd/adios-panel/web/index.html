@@ -592,6 +592,65 @@
         </form>
         <div id="backupList" class="mono"></div>
         <div id="backupPlan" class="mono"></div>
+
+        <h3>Off-server copies</h3>
+        <p class="msg">Each night every account is copied to the backup target the admin chose. Bring a copy back to this server, then check or restore it in the list above.</p>
+        <div class="row">
+          <button type="button" id="offsiteListBtn" class="secondary">Show off-server copies</button>
+          <span id="offsiteLast" class="msg"></span>
+        </div>
+        <div id="offsiteList"></div>
+
+        <form id="offsiteForm" class="card grid admin-only hidden">
+          <h3>Nightly off-server backups</h3>
+          <p class="msg">Every account is backed up each night with restic: encrypted, and only changes are stored after the first night. Each account is packed as its own user; restic never reads account files.</p>
+          <label class="row"><input type="checkbox" name="enabled"> Back up every night</label>
+          <label>Where backups go
+            <select name="kind">
+              <option value="">Nowhere yet</option>
+              <option value="s3">S3-compatible storage (AWS, Backblaze, Wasabi, MinIO…)</option>
+              <option value="sftp">SFTP server (Hetzner Storage Box, another server…)</option>
+              <option value="local">A folder on this server (a second disk)</option>
+            </select>
+          </label>
+          <div class="offsite-kind" data-kind="s3">
+            <input name="endpoint" placeholder="Endpoint, e.g. s3.eu-central-1.amazonaws.com" autocomplete="off">
+            <input name="bucket" placeholder="Bucket" autocomplete="off">
+            <input name="s3path" placeholder="Folder in the bucket (optional)" autocomplete="off">
+            <input name="region" placeholder="Region (optional)" autocomplete="off">
+            <input name="access_key" placeholder="Access key ID" autocomplete="off">
+            <input name="secret_key" type="password" placeholder="Secret access key" autocomplete="off">
+          </div>
+          <div class="offsite-kind" data-kind="sftp">
+            <input name="host" placeholder="Server, e.g. u123.your-storagebox.de" autocomplete="off">
+            <input name="port" type="number" min="1" max="65535" placeholder="Port (22)">
+            <input name="user" placeholder="User name" autocomplete="off">
+            <input name="sftppath" placeholder="Folder, e.g. backups/web1" autocomplete="off">
+            <p class="msg" id="offsiteKeyHelp">Add this server's key to the SFTP user's ~/.ssh/authorized_keys:</p>
+            <code class="mono" id="offsiteKey"></code>
+          </div>
+          <div class="offsite-kind" data-kind="local">
+            <input name="localpath" placeholder="Folder, e.g. /mnt/backup/restic" autocomplete="off">
+          </div>
+          <div class="row">
+            <label>Start at <input name="time" type="time" value="02:30"></label>
+            <label>CPU cap % <input name="cpu_percent" type="number" min="10" max="800" value="50"></label>
+          </div>
+          <div class="row">
+            <label>Keep daily <input name="keep_daily" type="number" min="1" max="366" value="7"></label>
+            <label>weekly <input name="keep_weekly" type="number" min="0" max="520" value="4"></label>
+            <label>monthly <input name="keep_monthly" type="number" min="0" max="240" value="6"></label>
+          </div>
+          <input name="password" type="password" autocomplete="new-password" placeholder="Repository password (leave empty to make one)">
+          <input name="server_name" autocomplete="off" placeholder="Server name in the backups (leave empty for this server's name)">
+          <div class="row">
+            <button type="submit">Save and test</button>
+            <button type="button" id="offsiteRunBtn" class="secondary">Back up now</button>
+            <button type="button" id="offsiteRecoveryBtn" class="secondary">Show recovery details</button>
+          </div>
+          <div id="offsiteRecovery" class="notice hidden"></div>
+          <div id="offsiteStatus" class="msg"></div>
+        </form>
       </section>
 
       <section id="tab-security" class="panel card hidden">

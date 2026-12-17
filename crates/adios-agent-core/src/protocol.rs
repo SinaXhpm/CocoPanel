@@ -6,6 +6,7 @@ use crate::dns::{DnsZone, IpRewritePlan};
 use crate::firewall::FirewallSpec;
 use crate::ftp::FtpAccountSpec;
 use crate::mail::{MailForwarderSpec, MailSecurityPolicy, MailboxSpec};
+use crate::offsite::OffsiteSpec;
 use crate::policy::ShellMode;
 use crate::quota::Billing;
 use crate::sieve::MailFilters;
@@ -440,6 +441,36 @@ pub enum AgentRequest {
         file_name: String,
         generation: i64,
     },
+    /// Scheduled off-server backups: where they go, when, and how long they
+    /// are kept. The agent checks the target before saving.
+    #[serde(rename_all = "PascalCase")]
+    ConfigureOffsiteBackup {
+        owner: String,
+        spec: OffsiteSpec,
+        generation: i64,
+    },
+    /// Starts the nightly off-server backup now.
+    #[serde(rename_all = "PascalCase")]
+    RunOffsiteBackup { owner: String, generation: i64 },
+    /// Off-server backup settings (without secrets) and the last run. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    OffsiteStatus { owner: String, generation: i64 },
+    /// One account's off-server backups. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    ListOffsiteSnapshots {
+        account: String,
+        owner: String,
+        generation: i64,
+    },
+    /// Copies an off-server backup back to this server as a local backup of
+    /// the account, ready to check and restore.
+    #[serde(rename_all = "PascalCase")]
+    FetchOffsiteSnapshot {
+        account: String,
+        owner: String,
+        snapshot_id: String,
+        generation: i64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -493,11 +524,16 @@ impl AgentRequest {
             | AgentRequest::ListBackups { account, .. }
             | AgentRequest::DeleteBackup { account, .. }
             | AgentRequest::ImportBackupFile { account, .. }
+            | AgentRequest::ListOffsiteSnapshots { account, .. }
+            | AgentRequest::FetchOffsiteSnapshot { account, .. }
             | AgentRequest::TraceMail { account, .. }
             | AgentRequest::ConfigureMailFilters { account, .. } => account,
             AgentRequest::ApplyFirewall { .. } => "__host_firewall__",
             AgentRequest::ConfigureWaf { .. } => "__host_waf__",
             AgentRequest::ConfigureSpamFilter { .. } => "__host_spam__",
+            AgentRequest::ConfigureOffsiteBackup { .. }
+            | AgentRequest::RunOffsiteBackup { .. }
+            | AgentRequest::OffsiteStatus { .. } => "__host_offsite__",
             AgentRequest::ApplyHostTuning { .. } => "__host_tuning__",
             AgentRequest::CreateSnapshot { account, .. } => {
                 account.as_deref().unwrap_or("__system_snapshot__")
@@ -543,6 +579,11 @@ impl AgentRequest {
             | AgentRequest::ListBackups { owner, .. }
             | AgentRequest::DeleteBackup { owner, .. }
             | AgentRequest::ImportBackupFile { owner, .. }
+            | AgentRequest::ConfigureOffsiteBackup { owner, .. }
+            | AgentRequest::RunOffsiteBackup { owner, .. }
+            | AgentRequest::OffsiteStatus { owner, .. }
+            | AgentRequest::ListOffsiteSnapshots { owner, .. }
+            | AgentRequest::FetchOffsiteSnapshot { owner, .. }
             | AgentRequest::TraceMail { owner, .. }
             | AgentRequest::ConfigureMailFilters { owner, .. } => owner,
         }
@@ -586,6 +627,11 @@ impl AgentRequest {
             | AgentRequest::ListBackups { generation, .. }
             | AgentRequest::DeleteBackup { generation, .. }
             | AgentRequest::ImportBackupFile { generation, .. }
+            | AgentRequest::ConfigureOffsiteBackup { generation, .. }
+            | AgentRequest::RunOffsiteBackup { generation, .. }
+            | AgentRequest::OffsiteStatus { generation, .. }
+            | AgentRequest::ListOffsiteSnapshots { generation, .. }
+            | AgentRequest::FetchOffsiteSnapshot { generation, .. }
             | AgentRequest::TraceMail { generation, .. }
             | AgentRequest::ConfigureMailFilters { generation, .. } => *generation,
         }
@@ -629,6 +675,11 @@ impl AgentRequest {
             AgentRequest::ListBackups { .. } => "list-backups",
             AgentRequest::DeleteBackup { .. } => "delete-backup",
             AgentRequest::ImportBackupFile { .. } => "import-backup-file",
+            AgentRequest::ConfigureOffsiteBackup { .. } => "configure-offsite-backup",
+            AgentRequest::RunOffsiteBackup { .. } => "run-offsite-backup",
+            AgentRequest::OffsiteStatus { .. } => "offsite-status",
+            AgentRequest::ListOffsiteSnapshots { .. } => "list-offsite-snapshots",
+            AgentRequest::FetchOffsiteSnapshot { .. } => "fetch-offsite-snapshot",
             AgentRequest::TraceMail { .. } => "trace-mail",
             AgentRequest::ConfigureMailFilters { .. } => "configure-mail-filters",
         }
@@ -839,6 +890,51 @@ mod tests {
                 assert!(crate::spamfilter::render_spam_filter(&spec).is_ok());
             }
             _ => panic!("wrong variant"),
+        }
+    }
+
+    /// The exact JSON the Go panel sends (internal/panelapi/offsite_test.go).
+    #[test]
+    fn parses_go_client_offsite_requests() {
+        let json = r#"{"Action":"configure-offsite-backup","Owner":"root","Spec":{"Enabled":true,"Kind":"s3","Path":"web1","Host":"","Port":0,"User":"","Endpoint":"s3.example.com","Bucket":"acme-backups","Region":"eu-1","AccessKey":"AKIAEXAMPLE","SecretKey":"secret-key-1","Password":"correct-horse-battery-staple","ServerName":"","Time":"02:30","KeepDaily":7,"KeepWeekly":4,"KeepMonthly":6,"CpuPercent":50},"Generation":2}"#;
+        let req = AgentRequest::parse(json.as_bytes()).unwrap();
+        assert_eq!(
+            (req.op_name(), req.account(), req.generation()),
+            ("configure-offsite-backup", "__host_offsite__", 2)
+        );
+        let AgentRequest::ConfigureOffsiteBackup { spec, .. } = req else {
+            panic!("wrong variant")
+        };
+        let cfg = crate::offsite::render(&spec, "/etc/adios/backup/ssh", "web1", &[]).unwrap();
+        assert_eq!(
+            cfg.repository,
+            "s3:https://s3.example.com/acme-backups/web1"
+        );
+
+        for (json, op, account) in [
+            (
+                r#"{"Action":"run-offsite-backup","Owner":"root","Generation":3}"#,
+                "run-offsite-backup",
+                "__host_offsite__",
+            ),
+            (
+                r#"{"Action":"offsite-status","Owner":"root","Generation":1}"#,
+                "offsite-status",
+                "__host_offsite__",
+            ),
+            (
+                r#"{"Action":"list-offsite-snapshots","Account":"alice","Owner":"seller1","Generation":9}"#,
+                "list-offsite-snapshots",
+                "alice",
+            ),
+            (
+                r#"{"Action":"fetch-offsite-snapshot","Account":"alice","Owner":"seller1","SnapshotId":"0123abcd","Generation":9}"#,
+                "fetch-offsite-snapshot",
+                "alice",
+            ),
+        ] {
+            let req = AgentRequest::parse(json.as_bytes()).unwrap();
+            assert_eq!((req.op_name(), req.account()), (op, account), "{json}");
         }
     }
 

@@ -45,6 +45,8 @@ pub enum JobKind {
     Backup(BackupFormat),
     Inspect,
     Restore,
+    /// Copies an off-server snapshot back as a new local backup.
+    Fetch(String),
 }
 
 impl JobKind {
@@ -53,18 +55,23 @@ impl JobKind {
             JobKind::Backup(_) => "backup",
             JobKind::Inspect => "inspect",
             JobKind::Restore => "restore",
+            JobKind::Fetch(_) => "fetch",
         }
     }
     fn status_file(&self) -> &'static str {
         match self {
-            JobKind::Backup(_) => "status.json",
+            JobKind::Backup(_) | JobKind::Fetch(_) => "status.json",
             JobKind::Inspect => "inspect.json",
             JobKind::Restore => "restore.json",
         }
     }
+    /// The job makes a new backup folder (and its archive).
+    fn creates_backup(&self) -> bool {
+        matches!(self, JobKind::Backup(_) | JobKind::Fetch(_))
+    }
 }
 
-/// Parses `-job=<kind>:<account>:<id>[:<format>]`.
+/// Parses `-job=<kind>:<account>:<id>[:<format or snapshot>]`.
 pub fn parse_job(spec: &str) -> Result<(JobKind, String, String)> {
     let parts: Vec<&str> = spec.split(':').collect();
     let kind = match (parts.first().copied(), parts.len()) {
@@ -74,6 +81,10 @@ pub fn parse_job(spec: &str) -> Result<(JobKind, String, String)> {
             "directadmin" => BackupFormat::Directadmin,
             _ => return Err("unknown backup format".into()),
         }),
+        (Some("fetch"), 4) => {
+            adios_agent_core::offsite::validate_snapshot_id(parts[3])?;
+            JobKind::Fetch(parts[3].to_string())
+        }
         (Some("inspect"), 3) => JobKind::Inspect,
         (Some("restore"), 3) => JobKind::Restore,
         _ => return Err("invalid job specification".into()),
@@ -106,14 +117,14 @@ pub struct JobStatus {
     pub result: Option<Value>,
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
 
-fn root_dir(p: &Path) -> Result<()> {
+pub(crate) fn root_dir(p: &Path) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -124,7 +135,7 @@ fn root_dir(p: &Path) -> Result<()> {
 
 /// A root-owned folder others may pass through but not list, so an account's
 /// user can reach its own staging folder inside it.
-fn traverse_dir(p: &Path) -> Result<()> {
+pub(crate) fn traverse_dir(p: &Path) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o711)
@@ -133,7 +144,7 @@ fn traverse_dir(p: &Path) -> Result<()> {
     Ok(())
 }
 
-fn account_dir(policy: &AgentPolicy, account: &str) -> PathBuf {
+pub(crate) fn account_dir(policy: &AgentPolicy, account: &str) -> PathBuf {
     Path::new(&policy.backup_dir).join(account)
 }
 
@@ -151,7 +162,7 @@ fn write_status(dir: &Path, kind: &JobKind, st: &JobStatus) -> Result<()> {
     write_status_file(dir, kind.status_file(), st)
 }
 
-fn write_status_file(dir: &Path, file: &str, st: &JobStatus) -> Result<()> {
+pub(crate) fn write_status_file(dir: &Path, file: &str, st: &JobStatus) -> Result<()> {
     let tmp = dir.join(format!(".{file}.tmp"));
     let mut f = OpenOptions::new()
         .write(true)
@@ -273,7 +284,7 @@ pub fn start(
     root_dir(Path::new(&policy.backup_dir))?;
     root_dir(&acct_dir)?;
     let id = match (&kind, id) {
-        (JobKind::Backup(_), _) => new_backup_id(&acct_dir),
+        (k, _) if k.creates_backup() => new_backup_id(&acct_dir),
         (_, Some(id)) => {
             validate_backup_id(id)?;
             find_archive(&acct_dir.join(id))?;
@@ -292,6 +303,10 @@ pub fn start(
         JobKind::Backup(f) => Some(f.as_str().to_string()),
         _ => None,
     };
+    let extra = match &kind {
+        JobKind::Fetch(snapshot) => Some(snapshot.clone()),
+        _ => format.clone(),
+    };
     write_status(
         &dir,
         &kind,
@@ -306,7 +321,7 @@ pub fn start(
     )?;
     let (policy_path, state_dir) = JOB_CONTEXT.get().ok_or("job context not set")?;
     let exe = std::env::current_exe()?;
-    let spec = match &format {
+    let spec = match &extra {
         Some(f) => format!("-job={}:{}:{id}:{f}", kind.name(), rec.account),
         None => format!("-job={}:{}:{id}", kind.name(), rec.account),
     };
@@ -402,6 +417,7 @@ pub fn run_job(policy: &AgentPolicy, rec: &AccountRecord, kind: JobKind, id: &st
         JobKind::Backup(f) => backup(policy, rec, &dir, &staging, *f),
         JobKind::Inspect => inspect(policy, &dir),
         JobKind::Restore => restore(policy, rec, &dir, &staging),
+        JobKind::Fetch(snapshot) => fetch(policy, rec, &dir, snapshot),
     };
     let _ = fs::remove_dir_all(&staging);
     st.finished = Some(now());
@@ -416,7 +432,7 @@ pub fn run_job(policy: &AgentPolicy, rec: &AccountRecord, kind: JobKind, id: &st
         Err(e) => {
             st.state = "failed".into();
             st.error = Some(e.to_string());
-            if let JobKind::Backup(_) = kind {
+            if kind.creates_backup() {
                 if let Ok(a) = find_archive(&dir) {
                     let _ = fs::remove_file(a);
                 }
@@ -449,7 +465,7 @@ fn random_hex(n: usize) -> Result<String> {
 }
 
 /// `systemd-run` arguments that run adios-backup as the account's user.
-fn tenant_cmd(
+pub(crate) fn tenant_cmd(
     policy: &AgentPolicy,
     rec: &AccountRecord,
     paths: &AccountPaths,
@@ -523,6 +539,8 @@ fn dump_database(engine: DbEngine, db: &str, out: File) -> Result<()> {
             c.args([
                 "--single-transaction",
                 "--quick",
+                // Same bytes for an unchanged database, for deduplication.
+                "--skip-dump-date",
                 "--routines",
                 "--triggers",
                 "--events",
@@ -573,6 +591,80 @@ fn backup(
     staging: &Path,
     format: BackupFormat,
 ) -> Result<Done> {
+    let paths = AccountPaths::for_account(policy, rec);
+    let (bundle_path, mut warnings) = prepare_staging(policy, rec, staging)?;
+    let name = format.file_name(&rec.account, &rec.owner);
+    let archive = dir.join(&name);
+    let out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&archive)?;
+    let mut args = tenant_cmd(policy, rec, &paths, staging, false);
+    args.extend(pack_args(format, &bundle_path, &paths, staging, false));
+    let stats = run_capture(&args, None, Some(out))?;
+    warnings.extend(pack_warnings(&String::from_utf8_lossy(&stats)));
+    let bytes = fs::metadata(&archive)?.len();
+    Ok(Done {
+        file: Some(name),
+        bytes: Some(bytes),
+        warnings,
+        result: None,
+    })
+}
+
+/// `adios-backup pack` arguments, after `tenant_cmd`. `plain` writes an
+/// uncompressed tar for restic.
+pub(crate) fn pack_args(
+    format: BackupFormat,
+    bundle_path: &Path,
+    paths: &AccountPaths,
+    staging: &Path,
+    plain: bool,
+) -> Vec<String> {
+    let mut a: Vec<String> = vec!["pack".into(), "--format".into(), format.as_str().into()];
+    if plain {
+        a.extend(["--compress".into(), "none".into()]);
+    }
+    a.extend([
+        "--bundle".into(),
+        bundle_path.display().to_string(),
+        "--home".into(),
+        paths.home_dir.clone(),
+        "--dumps".into(),
+        staging.display().to_string(),
+    ]);
+    a
+}
+
+/// Warnings from the statistics `adios-backup pack` prints on stderr.
+pub(crate) fn pack_warnings(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .filter(|v| v.get("files").is_some())
+        .flat_map(|v| {
+            v["warnings"]
+                .as_array()
+                .map(|w| {
+                    w.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Dumps the databases and writes account.json into a fresh staging folder,
+/// then hands it to the account's user. Returns account.json's path and the
+/// warnings so far.
+pub(crate) fn prepare_staging(
+    policy: &AgentPolicy,
+    rec: &AccountRecord,
+    staging: &Path,
+) -> Result<(PathBuf, Vec<String>)> {
     let paths = AccountPaths::for_account(policy, rec);
     traverse_dir(Path::new(&policy.backup_staging_dir))?;
     let _ = fs::remove_dir_all(staging);
@@ -669,7 +761,7 @@ fn backup(
         }
     }
     let bundle = render_bundle(rec, &inputs, now())?;
-    let mut warnings: Vec<String> = bundle["warnings"]
+    let warnings: Vec<String> = bundle["warnings"]
         .as_array()
         .map(|w| {
             w.iter()
@@ -690,43 +782,28 @@ fn backup(
     for entry in walk_files(staging)? {
         std::os::unix::fs::chown(&entry, Some(rec.uid), Some(rec.uid))?;
     }
+    Ok((bundle_path, warnings))
+}
 
-    let name = format.file_name(&rec.account, &rec.owner);
-    let archive = dir.join(&name);
+/// Copies an off-server snapshot of this account into the backup folder.
+fn fetch(policy: &AgentPolicy, rec: &AccountRecord, dir: &Path, snapshot: &str) -> Result<Done> {
+    let name = adios_agent_core::offsite::stdin_file(&rec.account);
     let out = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(&archive)?;
-    let mut args = tenant_cmd(policy, rec, &paths, staging, false);
-    args.extend([
-        "pack".into(),
-        "--format".into(),
-        format.as_str().into(),
-        "--bundle".into(),
-        bundle_path.display().to_string(),
-        "--home".into(),
-        paths.home_dir.clone(),
-        "--dumps".into(),
-        staging.display().to_string(),
-    ]);
-    let stats = run_capture(&args, None, Some(out))?;
-    if let Ok(v) = serde_json::from_slice::<Value>(&stats) {
-        if let Some(w) = v["warnings"].as_array() {
-            warnings.extend(w.iter().filter_map(|x| x.as_str().map(String::from)));
-        }
-    }
-    let bytes = fs::metadata(&archive)?.len();
+        .open(dir.join(&name))?;
+    crate::offsite::dump_snapshot(policy, rec, snapshot, out)?;
+    let bytes = fs::metadata(dir.join(&name))?.len();
     Ok(Done {
         file: Some(name),
         bytes: Some(bytes),
-        warnings,
-        result: None,
+        ..Default::default()
     })
 }
 
-fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut out = vec![root.to_path_buf()];
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -957,6 +1034,12 @@ mod tests {
             parse_job("restore:alice:upload-1").unwrap().0,
             JobKind::Restore
         );
+        assert_eq!(
+            parse_job("fetch:alice:20261217-023000:0123abcd").unwrap().0,
+            JobKind::Fetch("0123abcd".into())
+        );
+        assert!(parse_job("fetch:alice:1:latest").is_err());
+        assert!(parse_job("fetch:alice:1:../../x").is_err());
         for bad in [
             "backup:alice:x",
             "restore:../x:1",

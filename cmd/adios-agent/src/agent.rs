@@ -2184,6 +2184,24 @@ fn execute_mutation(
             return Ok(Some(crate::backupjob::import_file(policy, rec, file_name)?));
         }
 
+        MutationKind::ConfigureOffsite { spec } => {
+            return Ok(Some(crate::offsite::configure(policy, spec)?));
+        }
+
+        MutationKind::RunOffsite => {
+            return Ok(Some(crate::offsite::run_now(policy)?));
+        }
+
+        MutationKind::FetchOffsite { snapshot_id } => {
+            let d = crate::backupjob::start(
+                policy,
+                rec,
+                crate::backupjob::JobKind::Fetch(snapshot_id.clone()),
+                None,
+            )?;
+            return Ok(Some(d));
+        }
+
         MutationKind::Terminate => {
             cleanup_terminated_account(deadline, policy, rec, &paths)?;
             let _ = fs::remove_file(&paths.php_guard_rules_path);
@@ -2743,7 +2761,8 @@ pub fn run() -> Result<RunOutput> {
         | CliMode::Usage
         | CliMode::DbWatchdog
         | CliMode::Snapshot { .. }
-        | CliMode::Job { .. } => None,
+        | CliMode::Job { .. }
+        | CliMode::OffsiteRun => None,
         CliMode::Scan { .. } => unreachable!(),
     };
 
@@ -2768,6 +2787,26 @@ pub fn run() -> Result<RunOutput> {
         return Ok(RunOutput {
             exit_code: 0,
             json: "{\"ok\":true}".to_string(),
+        });
+    }
+
+    if matches!(cfg.mode, CliMode::OffsiteRun) {
+        let snapshot = load_snapshot(&db)?;
+        let mut accounts: Vec<AccountRecord> = snapshot
+            .accounts
+            .values()
+            .filter(|r| r.status != AccountStatus::Terminated)
+            .cloned()
+            .collect();
+        accounts.sort_by(|a, b| a.account.cmp(&b.account));
+        // The run takes hours; requests must not wait on the state lock.
+        drop(snapshot);
+        drop(db);
+        drop(_lock);
+        let summary = crate::offsite::nightly(&policy, &accounts)?;
+        return Ok(RunOutput {
+            exit_code: 0,
+            json: serde_json::to_string(&summary)?,
         });
     }
 
@@ -2834,6 +2873,29 @@ pub fn run() -> Result<RunOutput> {
                 .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
                 .ok_or("unknown account")?;
             let details = crate::backupjob::list(&policy, rec, with_result.as_deref())?;
+            let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
+        // Off-server backup status and lists only read, so they bypass
+        // generations too.
+        if let AgentRequest::OffsiteStatus { .. } = &req {
+            let details = crate::offsite::status(&policy)?;
+            let resp = AgentResponse::ok_with_details(None, details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
+        if let AgentRequest::ListOffsiteSnapshots { account, owner, .. } = &req {
+            let rec = snapshot
+                .accounts
+                .get(account)
+                .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
+                .ok_or("unknown account")?;
+            let details = crate::offsite::list(&policy, rec)?;
             let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
             return Ok(RunOutput {
                 exit_code: 0,

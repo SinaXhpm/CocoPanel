@@ -20,6 +20,8 @@ pub enum CliMode {
     Job {
         spec: String,
     },
+    /// The nightly off-server backup of every account (from its timer).
+    OffsiteRun,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +99,7 @@ where
             "-reconcile" | "--reconcile" => cfg.mode = CliMode::Reconcile,
             "-usage" | "--usage" | "usage" => cfg.mode = CliMode::Usage,
             "-db-watchdog" | "--db-watchdog" => cfg.mode = CliMode::DbWatchdog,
+            "-offsite-run" | "--offsite-run" => cfg.mode = CliMode::OffsiteRun,
             "-scan" | "--scan" | "scan" => {
                 let val = iter.next().ok_or("missing scan document root path")?;
                 cfg.mode = CliMode::Scan {
@@ -155,6 +158,11 @@ mod tests {
             CliMode::Scan {
                 root: "/home/alice/public_html".to_string()
             }
+        );
+
+        assert_eq!(
+            parse_args(["-offsite-run"]).unwrap().mode,
+            CliMode::OffsiteRun
         );
 
         let usage = parse_args(["-usage"]).unwrap();
