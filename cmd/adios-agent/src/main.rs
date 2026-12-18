@@ -35,6 +35,8 @@ mod store;
 #[cfg(unix)]
 mod system;
 #[cfg(unix)]
+mod terminal;
+#[cfg(unix)]
 mod training;
 #[cfg(unix)]
 mod tx;

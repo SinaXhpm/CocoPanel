@@ -201,6 +201,7 @@ pub const PLAN_FEATURES: &[&str] = &[
     "web-settings",
     "dns",
     "processes",
+    "terminal",
     "api-tokens",
 ];
 

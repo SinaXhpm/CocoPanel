@@ -82,7 +82,7 @@ func TestPlanFeatureLists(t *testing.T) {
 		t.Fatalf("plans asked for %d times while the agent was away", n)
 	}
 	_, out = e.alice.do("GET", "/api/v1/plans/features", nil)
-	if f := out["features"].([]any); len(f) != 9 || f[0].(map[string]any)["name"] != "files" {
+	if f := out["features"].([]any); len(f) != 10 || f[0].(map[string]any)["name"] != "files" {
 		t.Fatalf("features: %v", out)
 	}
 }

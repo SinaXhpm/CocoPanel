@@ -2,6 +2,44 @@ use crate::policy::ShellMode;
 use crate::validate::{validate_account_name, validate_ssh_key};
 use crate::Result;
 
+/// Root-owned keys of the panel's web terminal, one file per account: a
+/// single short-lived key the panel made for one session.
+pub const TERMINAL_KEYS_DIR: &str = "/etc/adios/terminal-keys";
+
+/// `expiry-time` for `authorized_keys`: YYYYMMDDHHMM in UTC.
+pub fn expiry_stamp(unix_secs: i64) -> String {
+    let (y, m, d) = crate::account_backup::civil_from_days(unix_secs.div_euclid(86_400));
+    let secs = unix_secs.rem_euclid(86_400);
+    format!(
+        "{y:04}{m:02}{d:02}{:02}{:02}",
+        secs / 3600,
+        secs % 3600 / 60
+    )
+}
+
+/// The `authorized_keys` line of a web terminal session: an ed25519 key
+/// that only the panel on this server may use (from localhost), with a
+/// terminal and nothing else, until `expires` (UTC, YYYYMMDDHHMM).
+pub fn render_terminal_key(public_key: &str, expires: &str) -> Result<String> {
+    let mut parts = public_key.trim().split(' ');
+    let (Some("ssh-ed25519"), Some(body), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("the terminal key must be one ssh-ed25519 key".into());
+    };
+    if !(60..=100).contains(&body.len())
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+    {
+        return Err("the terminal key must be one ssh-ed25519 key".into());
+    }
+    if expires.len() != 12 || !expires.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("bad expiry time".into());
+    }
+    Ok(format!(
+        "restrict,pty,from=\"127.0.0.1,::1\",expiry-time=\"{expires}Z\" ssh-ed25519 {body} adios-terminal\n"
+    ))
+}
+
 /// Renders a deterministic OpenSSH `Match User <account>` drop-in enforcing shell confinement,
 /// forwarding bans, optional key-only authentication, and SFTP/jail restrictions.
 pub fn render_sshd_account_dropin(
@@ -36,6 +74,10 @@ pub fn render_sshd_account_dropin(
             lines.push(format!("    ForceCommand {}", shell.login_shell_path()));
         }
         ShellMode::Jailed => {
+            // The web terminal's session key sits beside the account's own.
+            lines.push(format!(
+                "    AuthorizedKeysFile .ssh/authorized_keys {TERMINAL_KEYS_DIR}/%u"
+            ));
             lines.push(format!("    ForceCommand {}", shell.login_shell_path()));
         }
     }
@@ -79,6 +121,36 @@ mod tests {
 
         let jailed = render_sshd_account_dropin("carol", ShellMode::Jailed, true).unwrap();
         assert!(jailed.contains("ForceCommand /usr/local/bin/adios-jail-shell"));
+        assert!(jailed
+            .contains("    AuthorizedKeysFile .ssh/authorized_keys /etc/adios/terminal-keys/%u\n"));
+        assert!(!sftp.contains("terminal-keys"));
+    }
+
+    #[test]
+    fn stamps_expiry_in_utc() {
+        assert_eq!(
+            expiry_stamp(1_797_552_000 + 3600 * 13 + 60 * 7),
+            "202612181307"
+        );
+    }
+
+    #[test]
+    fn renders_terminal_keys() {
+        let key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq1mXqR3y0ZpZ8f2b5yq0m7G7cN3c8m1n7m0yq2a9b2";
+        assert_eq!(
+            render_terminal_key(key, "202612181200").unwrap(),
+            format!("restrict,pty,from=\"127.0.0.1,::1\",expiry-time=\"202612181200Z\" {key} adios-terminal\n")
+        );
+        for bad in [
+            "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ",
+            "ssh-ed25519 AAAA command=\"x\"",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq1mXqR3y0ZpZ8f2b5yq0m7G7cN3c8m1n7m0yq2a9b2\nssh-ed25519 x",
+            "",
+        ] {
+            assert!(render_terminal_key(bad, "202612181200").is_err(), "{bad:?}");
+        }
+        assert!(render_terminal_key(key, "2026121812").is_err());
     }
 
     #[test]

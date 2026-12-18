@@ -3546,60 +3546,69 @@ pub fn run() -> Result<RunOutput> {
                         .ok_or_else(|| "unknown account".into()),
                 }
             };
-        let system = match &req {
-            AgentRequest::ServiceStatus { .. } => Some(crate::system::status(&policy)),
-            AgentRequest::ServiceAction { unit, verb, .. } => {
-                Some(crate::system::action(&policy, unit, *verb))
-            }
-            AgentRequest::ServiceLogs { unit, lines, .. } => {
-                Some(crate::system::logs(&policy, unit, *lines))
-            }
-            AgentRequest::AppAction {
-                account,
-                owner,
-                name,
-                verb,
-                ..
-            } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
-                crate::apps::app_action(&policy, a.ok_or("unknown account")?, name, verb)
-            })),
-            AgentRequest::AccountLogs {
-                account,
-                owner,
-                kind,
-                lines,
-                ..
-            } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
-                crate::weblogs::logs(&policy, a.ok_or("unknown account")?, kind, *lines)
-            })),
-            AgentRequest::AccountStats {
-                account,
-                owner,
-                domain,
-                days,
-                ..
-            } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
-                crate::weblogs::stats(
-                    &policy,
-                    a.ok_or("unknown account")?,
-                    domain.as_deref(),
-                    *days,
-                )
-            })),
-            AgentRequest::ProcessList { account, owner, .. } => Some(
-                host_scope(account, owner).and_then(|a| crate::system::processes(&snapshot, a)),
-            ),
-            AgentRequest::KillProcess {
-                account,
-                owner,
-                pid,
-                ..
-            } => Some(
-                host_scope(account, owner)
-                    .and_then(|a| crate::system::kill_process(&snapshot, a, *pid)),
-            ),
-            _ => None,
-        };
+        let system =
+            match &req {
+                AgentRequest::ServiceStatus { .. } => Some(crate::system::status(&policy)),
+                AgentRequest::ServiceAction { unit, verb, .. } => {
+                    Some(crate::system::action(&policy, unit, *verb))
+                }
+                AgentRequest::ServiceLogs { unit, lines, .. } => {
+                    Some(crate::system::logs(&policy, unit, *lines))
+                }
+                AgentRequest::TerminalKey {
+                    account,
+                    owner,
+                    public_key,
+                    ..
+                } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
+                    crate::terminal::authorize(a.ok_or("unknown account")?, public_key)
+                })),
+                AgentRequest::AppAction {
+                    account,
+                    owner,
+                    name,
+                    verb,
+                    ..
+                } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
+                    crate::apps::app_action(&policy, a.ok_or("unknown account")?, name, verb)
+                })),
+                AgentRequest::AccountLogs {
+                    account,
+                    owner,
+                    kind,
+                    lines,
+                    ..
+                } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
+                    crate::weblogs::logs(&policy, a.ok_or("unknown account")?, kind, *lines)
+                })),
+                AgentRequest::AccountStats {
+                    account,
+                    owner,
+                    domain,
+                    days,
+                    ..
+                } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
+                    crate::weblogs::stats(
+                        &policy,
+                        a.ok_or("unknown account")?,
+                        domain.as_deref(),
+                        *days,
+                    )
+                })),
+                AgentRequest::ProcessList { account, owner, .. } => Some(
+                    host_scope(account, owner).and_then(|a| crate::system::processes(&snapshot, a)),
+                ),
+                AgentRequest::KillProcess {
+                    account,
+                    owner,
+                    pid,
+                    ..
+                } => Some(
+                    host_scope(account, owner)
+                        .and_then(|a| crate::system::kill_process(&snapshot, a, *pid)),
+                ),
+                _ => None,
+            };
         if let Some(details) = system {
             let resp = AgentResponse::ok_with_details(None, details?);
             return Ok(RunOutput {

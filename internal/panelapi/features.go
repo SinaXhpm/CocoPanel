@@ -30,6 +30,7 @@ var planFeatures = []planFeature{
 	{"web-settings", "Protected folders, hotlink protection, IP blocker and error pages", []string{"/api/v1/web/settings"}},
 	{"dns", "DNS zone editor and DNSSEC", []string{"/api/v1/dns"}},
 	{"processes", "Process list", []string{"/api/v1/system/processes"}},
+	{"terminal", "Terminal (for plans with a shell)", []string{"/api/v1/terminal"}},
 	{"api-tokens", "API tokens", []string{"/api/v1/tokens"}},
 }
 

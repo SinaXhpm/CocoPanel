@@ -538,6 +538,15 @@ pub enum AgentRequest {
         domain: String,
         generation: i64,
     },
+    /// Lets the panel's web terminal log in to the account over SSH once:
+    /// a short-lived ed25519 key from localhost only.
+    #[serde(rename_all = "PascalCase")]
+    TerminalKey {
+        account: String,
+        owner: String,
+        public_key: String,
+        generation: i64,
+    },
     /// Replaces an account's Node.js and Python apps.
     #[serde(rename_all = "PascalCase")]
     ConfigureApps {
@@ -776,6 +785,7 @@ impl AgentRequest {
             | AgentRequest::GitOp { account, .. }
             | AgentRequest::ConfigureApps { account, .. }
             | AgentRequest::AppAction { account, .. }
+            | AgentRequest::TerminalKey { account, .. }
             | AgentRequest::AccountStats { account, .. }
             | AgentRequest::CreateDefaultZone { account, .. }
             | AgentRequest::ConfigureDnssec { account, .. }
@@ -869,6 +879,7 @@ impl AgentRequest {
             | AgentRequest::GitOp { owner, .. }
             | AgentRequest::ConfigureApps { owner, .. }
             | AgentRequest::AppAction { owner, .. }
+            | AgentRequest::TerminalKey { owner, .. }
             | AgentRequest::AccountStats { owner, .. }
             | AgentRequest::AccountUsage { owner, .. }
             | AgentRequest::ServiceStatus { owner, .. }
@@ -942,6 +953,7 @@ impl AgentRequest {
             | AgentRequest::GitOp { generation, .. }
             | AgentRequest::ConfigureApps { generation, .. }
             | AgentRequest::AppAction { generation, .. }
+            | AgentRequest::TerminalKey { generation, .. }
             | AgentRequest::AccountStats { generation, .. }
             | AgentRequest::AccountUsage { generation, .. }
             | AgentRequest::ServiceStatus { generation, .. }
@@ -1015,6 +1027,7 @@ impl AgentRequest {
             AgentRequest::GitOp { .. } => "git-op",
             AgentRequest::ConfigureApps { .. } => "configure-apps",
             AgentRequest::AppAction { .. } => "app-action",
+            AgentRequest::TerminalKey { .. } => "terminal-key",
             AgentRequest::AccountStats { .. } => "account-stats",
             AgentRequest::AccountUsage { .. } => "account-usage",
             AgentRequest::ServiceStatus { .. } => "service-status",

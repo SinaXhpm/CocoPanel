@@ -185,6 +185,15 @@ Whole files up to 1 GiB upload in 16 MiB chunks that survive a dropped connectio
 
 Paths are relative to the account's home. Every step runs as the account's own user, so uploads count against the account's disk space and cannot land where the account cannot write.
 
+## Terminal
+
+For accounts whose plan has a shell (`jailed`), the panel opens the account's shell in the browser:
+
+1. `POST /api/v1/terminal` `{account, cols, rows}` (signed in; API tokens cannot) answers a `ticket` and a `path`. The ticket works once, from the same address, within 30 seconds.
+2. Open a WebSocket to `path` from a page of the panel itself: another site's origin is refused. Send JSON text: `{"i": "keys typed"}` or `{"r": [cols, rows]}`. The output comes back as binary frames.
+
+The panel logs in to this server's sshd as the account, with an ed25519 key it makes for the session and the server's own host key pinned. The agent writes that key to `/etc/adios/terminal-keys/<account>` (root only) with `restrict,pty`, `from="127.0.0.1,::1"` and an `expiry-time` three minutes ahead. So the account's SSH rules and jail apply as for any SSH login. Sessions close after 30 minutes without activity and after 8 hours. Opening and closing are audited. Accounts made before this release get the sshd setting at their next change, or at once with `adios-agent -reconcile`. The `terminal` feature of a plan turns it off.
+
 ## Node.js and Python apps
 
 | Endpoint | What |

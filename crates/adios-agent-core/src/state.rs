@@ -1028,7 +1028,8 @@ pub fn plan_mutation(
     | AgentRequest::AccountStats { .. }
     | AgentRequest::FileOp { .. }
     | AgentRequest::GitOp { .. }
-    | AgentRequest::AppAction { .. } = req
+    | AgentRequest::AppAction { .. }
+    | AgentRequest::TerminalKey { .. } = req
     {
         return Err("plans and usage are answered without planning".into());
     }
@@ -2327,6 +2328,7 @@ pub fn plan_mutation(
         | AgentRequest::FileOp { .. }
         | AgentRequest::GitOp { .. }
         | AgentRequest::AppAction { .. }
+        | AgentRequest::TerminalKey { .. }
         | AgentRequest::TraceMail { .. }
         | AgentRequest::CreateSnapshot { .. } => unreachable!(),
         AgentRequest::ConfigureFtp {

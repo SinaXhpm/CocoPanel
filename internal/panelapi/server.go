@@ -17,6 +17,8 @@ import (
 	"github.com/adios-panel/adiospanel/internal/agentclient"
 	"github.com/adios-panel/adiospanel/internal/guardclient"
 	"github.com/adios-panel/adiospanel/internal/panelauth"
+
+	"golang.org/x/crypto/ssh"
 )
 
 type Config struct {
@@ -62,6 +64,10 @@ type Config struct {
 	TelegramAPI string
 	// LookupDS replaces the DS lookup through dig (tests).
 	LookupDS func(ctx context.Context, domain string) ([]string, error)
+	// TerminalSSHAddr and TerminalHostKey replace this server's sshd
+	// (127.0.0.1:22) and its ed25519 host key (tests).
+	TerminalSSHAddr string
+	TerminalHostKey func() (ssh.PublicKey, error)
 }
 
 type Server struct {
@@ -75,6 +81,7 @@ type Server struct {
 	resets  resetLimiter
 	git     gitState
 	ds      dsState
+	term    terminalState
 	// whm and da serve the billing APIs (WHM API 1 and DirectAdmin).
 	whm, da http.Handler
 }
@@ -140,6 +147,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/reset", s.handleResetPassword)
 	s.mux.HandleFunc("POST /api/v1/users/email", s.withSession(true, s.handleSetUserEmail))
 
+	s.mux.HandleFunc("POST /api/v1/terminal", s.withSession(true, s.handleTerminalTicket))
+	s.mux.HandleFunc("GET /api/v1/terminal/ws", s.handleTerminalWS)
 	s.mux.HandleFunc("GET /api/v1/apps", s.withSession(false, s.handleListApps))
 	s.mux.HandleFunc("POST /api/v1/apps", s.withSession(true, s.handleSaveApps))
 	s.mux.HandleFunc("POST /api/v1/apps/action", s.withSession(true, s.handleAppAction))
