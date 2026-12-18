@@ -15,6 +15,9 @@ const fn default_admin_panel_port() -> u16 {
 const fn default_webmail_port() -> u16 {
     2096
 }
+const fn default_dav_port() -> u16 {
+    2080
+}
 const fn default_true() -> bool {
     true
 }
@@ -30,6 +33,9 @@ pub struct FirewallSpec {
     pub admin_panel_port: u16,
     #[serde(default = "default_webmail_port")]
     pub webmail_port: u16,
+    /// Calendars and contacts (CalDAV, CardDAV).
+    #[serde(default = "default_dav_port")]
+    pub dav_port: u16,
     #[serde(default)]
     pub admin_allow_cidrs: Vec<String>,
     #[serde(default)]
@@ -47,6 +53,7 @@ pub fn validate_and_render(spec: &FirewallSpec, postfix_uid: Option<u32>) -> Res
         || spec.user_panel_port == 0
         || spec.admin_panel_port == 0
         || spec.webmail_port == 0
+        || spec.dav_port == 0
     {
         return Err("firewall service ports must be non-zero".into());
     }
@@ -58,6 +65,7 @@ pub fn validate_and_render(spec: &FirewallSpec, postfix_uid: Option<u32>) -> Res
     tcp.insert(spec.ssh_port);
     tcp.insert(spec.user_panel_port);
     tcp.insert(spec.webmail_port);
+    tcp.insert(spec.dav_port);
     for &p in &spec.tcp_ports {
         if p == 0 {
             return Err("TCP port 0 is invalid".into());
@@ -176,6 +184,7 @@ mod tests {
             user_panel_port: 2083,
             admin_panel_port: 2087,
             webmail_port: 2096,
+            dav_port: 2080,
             admin_allow_cidrs: vec!["192.0.2.0/24".to_string(), "2001:db8::/32".to_string()],
             tcp_ports: vec![80, 443],
             udp_ports: vec![443],
@@ -184,7 +193,7 @@ mod tests {
         };
         let nft = validate_and_render(&spec, Some(107)).unwrap();
         assert!(nft.contains("policy drop;"));
-        assert!(nft.contains("tcp dport { 22, 80, 443, 2083, 2096 } accept"));
+        assert!(nft.contains("tcp dport { 22, 80, 443, 2080, 2083, 2096 } accept"));
         assert!(nft.contains("ip saddr { 192.0.2.0/24 } tcp dport 2087 accept"));
         assert!(nft.contains("ip6 saddr { 2001:db8::/32 } tcp dport 2087 accept"));
         assert!(nft.contains("meta skuid != { 0, 107 } tcp dport 25 counter reject"));
@@ -197,6 +206,7 @@ mod tests {
             user_panel_port: 2083,
             admin_panel_port: 2087,
             webmail_port: 2096,
+            dav_port: 2080,
             admin_allow_cidrs: vec![],
             tcp_ports: vec![],
             udp_ports: vec![],

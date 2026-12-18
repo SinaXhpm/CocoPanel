@@ -8,6 +8,7 @@ pub mod apps;
 pub mod backup;
 pub mod containers;
 pub mod cron;
+pub mod dav;
 pub mod db;
 pub mod dns;
 pub mod dnstransfer;

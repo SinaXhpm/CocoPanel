@@ -367,6 +367,9 @@ fn default_htpasswd_dir() -> String {
 fn default_plans_file() -> String {
     "/etc/adios/plans.json".to_string()
 }
+fn default_dav_users_file() -> String {
+    "/etc/radicale/adios-users".to_string()
+}
 fn default_web_stats_dir() -> String {
     "/var/lib/adios/web-stats".to_string()
 }
@@ -529,6 +532,10 @@ pub struct AgentPolicy {
     /// replaces this file's `Plans`.
     #[serde(default = "default_plans_file")]
     pub plans_file: String,
+    /// Radicale's users (CalDAV/CardDAV), made from Dovecot's; written only
+    /// where Radicale is installed.
+    #[serde(default = "default_dav_users_file")]
+    pub dav_users_file: String,
     /// Each account's visitor statistics history (root only).
     #[serde(default = "default_web_stats_dir")]
     pub web_stats_dir: String,
@@ -758,6 +765,7 @@ impl AgentPolicy {
             (&policy.dns_transfers_file, "zone transfer settings"),
             (&policy.apps_env_dir, "app environment directory"),
             (&policy.web_stats_dir, "visitor statistics directory"),
+            (&policy.dav_users_file, "calendar and contacts users file"),
             (
                 &policy.pdns_transfers_conf,
                 "PowerDNS zone transfer settings",
