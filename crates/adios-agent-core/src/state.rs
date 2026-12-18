@@ -124,6 +124,9 @@ pub struct AccountRecord {
     pub databases: Vec<DatabaseBinding>,
     #[serde(default)]
     pub cron_jobs: Vec<CronJobSpec>,
+    /// Node.js and Python apps.
+    #[serde(default)]
+    pub apps: Vec<crate::apps::AppSpec>,
     #[serde(default)]
     pub ssh_keys_only: bool,
     #[serde(default)]
@@ -255,6 +258,8 @@ pub struct RenderedConfigs {
     pub sandbox_manifest: String,
     /// Snuffleupagus rules, when PHP protection is on.
     pub php_guard_rules: Option<String>,
+    /// Each app's paths, systemd unit, environment file and whether it runs.
+    pub apps: Vec<(crate::render::AppUnitPaths, String, String, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,6 +428,7 @@ pub enum MutationKind {
     ConfigureDnsTransfers {
         spec: crate::dnstransfer::DnsTransfers,
     },
+    ConfigureApps,
     /// Carries the request's settings with their password hashes, which the
     /// executor writes to the password files; the record keeps none.
     ConfigureWebProtection {
@@ -474,6 +480,19 @@ pub fn render_configs(
     let cron_units = render_account_cron_units(&paths, rec)?;
     let sshd_dropin = render_account_sshd_dropin(rec)?;
     let entry_cap = plan.entry_processes();
+    let apps = rec
+        .apps
+        .iter()
+        .zip(&paths.app_units)
+        .map(|(app, unit)| {
+            (
+                unit.clone(),
+                crate::apps::render_app_service(&paths, rec, app, &unit.env_path),
+                crate::apps::render_env_file(app),
+                app.enabled,
+            )
+        })
+        .collect();
     Ok(RenderedConfigs {
         slice_unit: render_systemd_slice(&paths, rec, plan),
         user_slice_dropin: render_user_slice_dropin(&paths, rec, plan),
@@ -488,6 +507,7 @@ pub fn render_configs(
             Some(p) => adios_guard_core::phpguard::render_rules(&rec.account, p)?,
             None => None,
         },
+        apps,
         paths,
     })
 }
@@ -626,6 +646,7 @@ fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
         extra_domains: Vec::new(),
         databases: Vec::new(),
         cron_jobs: Vec::new(),
+        apps: Vec::new(),
         ssh_keys_only: false,
         ftp_logins: Vec::new(),
         mailbox_addresses: Vec::new(),
@@ -1006,7 +1027,8 @@ pub fn plan_mutation(
     | AgentRequest::AccountLogs { .. }
     | AgentRequest::AccountStats { .. }
     | AgentRequest::FileOp { .. }
-    | AgentRequest::GitOp { .. } = req
+    | AgentRequest::GitOp { .. }
+    | AgentRequest::AppAction { .. } = req
     {
         return Err("plans and usage are answered without planning".into());
     }
@@ -1183,6 +1205,7 @@ pub fn plan_mutation(
                 extra_domains: Vec::new(),
                 databases: Vec::new(),
                 cron_jobs: Vec::new(),
+                apps: Vec::new(),
                 ssh_keys_only: false,
                 ftp_logins: Vec::new(),
                 mailbox_addresses: Vec::new(),
@@ -1554,6 +1577,8 @@ pub fn plan_mutation(
             let before = next_record.extra_domains.len();
             next_record.extra_domains.retain(|d| d.domain != normalized);
             next_record.web_settings.remove(&normalized);
+            // Its apps go with it.
+            next_record.apps.retain(|a| a.domain != normalized);
             if !completed && next_record.extra_domains.len() == before {
                 return Err("domain not found on account".into());
             }
@@ -1571,6 +1596,37 @@ pub fn plan_mutation(
                 web_enabled: existing.status == AccountStatus::Active,
                 next_record,
                 configs: Some(configs),
+            })
+        }
+
+        AgentRequest::ConfigureApps {
+            account,
+            owner,
+            apps,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            crate::apps::validate_apps(existing, apps)?;
+            let fp = build_fingerprint(&[owner, &serde_json::to_string(apps)?]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.apps = apps.clone();
+            next_record.generation = generation;
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureApps,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                next_record,
+                configs: Some(configs),
+                web_enabled: true,
             })
         }
 
@@ -2270,6 +2326,7 @@ pub fn plan_mutation(
         | AgentRequest::AccountStats { .. }
         | AgentRequest::FileOp { .. }
         | AgentRequest::GitOp { .. }
+        | AgentRequest::AppAction { .. }
         | AgentRequest::TraceMail { .. }
         | AgentRequest::CreateSnapshot { .. } => unreachable!(),
         AgentRequest::ConfigureFtp {
@@ -2944,6 +3001,64 @@ mod tests {
         store.by_uid.insert(rec.uid, retired.clone());
         store.by_project.insert(rec.project, retired);
         store.accounts.insert(rec.account.clone(), rec);
+    }
+
+    /// The exact JSON the Go panel sends (internal/panelapi/apps.go).
+    #[test]
+    fn plans_apps_and_drops_them_with_their_domain() {
+        let policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+        let create = AgentRequest::parse(
+            br#"{"Action":"create-account","Account":"alice","Owner":"seller","UID":40000,
+                "Project":100000,"Domain":"alice.example.test","Plan":"starter","PhpVersion":"8.4",
+                "Generation":1}"#,
+        )
+        .unwrap();
+        let planned = plan_mutation(&policy, &store, &create).unwrap();
+        apply_to_snapshot(&mut store, &planned);
+        let add = AgentRequest::parse(
+            br#"{"Action":"add-domain","Account":"alice","Owner":"seller","Domain":"shop.example.test",
+                "Kind":"addon","DocrootRel":"shop","PhpVersion":"8.4","Generation":2}"#,
+        )
+        .unwrap();
+        let planned = plan_mutation(&policy, &store, &add).unwrap();
+        apply_to_snapshot(&mut store, &planned);
+
+        let apps = |domain: &str, gen: i64| {
+            AgentRequest::parse(format!(
+                r#"{{"Action":"configure-apps","Account":"alice","Owner":"seller","Apps":[{{"Name":"shop","Kind":"node","Root":"apps/shop","Startup":"server.js","Domain":"{domain}","Path":"/","Env":{{"NODE_OPTIONS":"--max-old-space-size=256"}},"Enabled":true}}],"Generation":{gen}}}"#
+            ).as_bytes())
+            .unwrap()
+        };
+        assert!(plan_mutation(&policy, &store, &apps("elsewhere.example.test", 3)).is_err());
+        let planned = plan_mutation(&policy, &store, &apps("shop.example.test", 3)).unwrap();
+        assert!(matches!(planned.kind, MutationKind::ConfigureApps));
+        let cfg = planned.configs.as_ref().unwrap();
+        assert_eq!(cfg.apps.len(), 1);
+        assert!(cfg.apps[0]
+            .1
+            .contains("ExecStart=/usr/bin/node /home/alice/apps/shop/server.js\n"));
+        assert_eq!(cfg.apps[0].2, "NODE_OPTIONS=\"--max-old-space-size=256\"\n");
+        assert!(cfg.account_nginx_conf.contains("app-shop.sock"));
+        apply_to_snapshot(&mut store, &planned);
+        assert_eq!(store.accounts["alice"].apps.len(), 1);
+
+        let action = AgentRequest::parse(
+            br#"{"Action":"app-action","Account":"alice","Owner":"seller","Name":"shop","Verb":"restart","Generation":3}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (action.op_name(), action.account()),
+            ("app-action", "alice")
+        );
+
+        // Removing the domain takes its apps along.
+        let remove = AgentRequest::parse(
+            br#"{"Action":"remove-domain","Account":"alice","Owner":"seller","Domain":"shop.example.test","Generation":4}"#,
+        )
+        .unwrap();
+        let planned = plan_mutation(&policy, &store, &remove).unwrap();
+        assert!(planned.next_record.apps.is_empty());
     }
 
     #[test]

@@ -24,6 +24,7 @@ type planFeature struct {
 var planFeatures = []planFeature{
 	{"files", "File manager", []string{"/api/v1/files"}},
 	{"git", "Git deployment", []string{"/api/v1/git"}},
+	{"apps", "Node.js and Python apps", []string{"/api/v1/apps"}},
 	{"backups", "Backups and restores", []string{"/api/v1/backups"}},
 	{"logs", "Logs and statistics", []string{"/api/v1/logs", "/api/v1/stats"}},
 	{"web-settings", "Protected folders, hotlink protection, IP blocker and error pages", []string{"/api/v1/web/settings"}},

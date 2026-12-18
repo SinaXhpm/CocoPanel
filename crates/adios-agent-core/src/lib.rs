@@ -4,6 +4,7 @@
 //! configuration rendering logic shared by AdiosPanel's privileged Linux agents.
 
 pub mod account_backup;
+pub mod apps;
 pub mod backup;
 pub mod containers;
 pub mod cron;

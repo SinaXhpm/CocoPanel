@@ -409,6 +409,7 @@ mod tests {
             ],
             databases: vec![],
             cron_jobs: vec![],
+            apps: vec![],
             ssh_keys_only: false,
             ftp_logins: vec![],
             mailbox_addresses: vec![],

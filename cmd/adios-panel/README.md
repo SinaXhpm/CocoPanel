@@ -185,6 +185,25 @@ Whole files up to 1 GiB upload in 16 MiB chunks that survive a dropped connectio
 
 Paths are relative to the account's home. Every step runs as the account's own user, so uploads count against the account's disk space and cannot land where the account cannot write.
 
+## Node.js and Python apps
+
+| Endpoint | What |
+|---|---|
+| `GET /api/v1/apps?account=` | The account's apps (at most 10) and each one's `state` and `restarts` |
+| `POST /api/v1/apps` | `{account, op: "save", app}` adds or changes an app (by name); `{account, op: "delete", name}` removes one |
+| `POST /api/v1/apps/action` | `{account, name, action}`: `start`, `stop`, `restart`, or `install` (dependencies, in the background) |
+| `GET /api/v1/apps/install?account=&name=` | `running`, `exit` and the end of the install log |
+| `GET /api/v1/apps/logs?account=&name=` | The app's last 200 log lines |
+
+An app is `{name, kind, root, startup, domain, path, env, enabled}`:
+
+- `kind: "node"` runs `/usr/bin/node <root>/<startup>`. The app listens on `process.env.PORT`, which is a Unix socket path; Node's `listen()` takes it as it is.
+- `kind: "python"` runs gunicorn with `startup` as `module:callable` (for example `app:app`), from the app's `.venv` when there is one.
+- The account's web server passes `path` (`/`, or for example `/api` with everything below `/api/`) of `domain` to the app, WebSockets included, with `X-Forwarded-Proto`.
+- `env` holds extra variables. They are kept in a root-only file that systemd reads, never in the unit, so other users cannot see them.
+
+Each app is a service of the account's user in the account's slice, sandboxed like its PHP, and restarted when it fails. Apps stop while the account is suspended and go away with their domain. `install` runs `npm ci` (`npm install` without a lock file), or makes `.venv` (seeing the system's gunicorn) and installs `requirements.txt`, as the account's user for up to 15 minutes, writing `.adios-install.log` in the app's folder. The installer's full profile adds `nodejs`, `npm`, `gunicorn` and `python3-venv`. The `apps` feature of a plan turns this off for the account's own login.
+
 ## Git deployment
 
 `GET /api/v1/git?account=` lists an account's repositories (at most 20): `id`, `path`, `url`, `branch`, `target`, `auto_deploy`, `webhook`, `commit`, `subject`, `date`, `deployed`, `last_error`.

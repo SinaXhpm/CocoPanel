@@ -5,6 +5,8 @@ mod cli;
 #[cfg(unix)]
 mod agent;
 #[cfg(unix)]
+mod apps;
+#[cfg(unix)]
 mod backupjob;
 #[cfg(unix)]
 mod exec;

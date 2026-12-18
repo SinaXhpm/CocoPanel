@@ -195,6 +195,7 @@ pub struct PlanPolicy {
 pub const PLAN_FEATURES: &[&str] = &[
     "files",
     "git",
+    "apps",
     "backups",
     "logs",
     "web-settings",
@@ -365,6 +366,9 @@ fn default_htpasswd_dir() -> String {
 fn default_plans_file() -> String {
     "/etc/adios/plans.json".to_string()
 }
+fn default_apps_env_dir() -> String {
+    "/etc/adios/apps".to_string()
+}
 fn default_dns_transfers_file() -> String {
     "/etc/adios/dns-transfers.json".to_string()
 }
@@ -521,6 +525,10 @@ pub struct AgentPolicy {
     /// replaces this file's `Plans`.
     #[serde(default = "default_plans_file")]
     pub plans_file: String,
+    /// Environment files of accounts' Node.js and Python apps (root only:
+    /// they may hold secrets; systemd reads them).
+    #[serde(default = "default_apps_env_dir")]
+    pub apps_env_dir: String,
     /// Zone transfer settings (secondary name servers), written by the agent.
     #[serde(default = "default_dns_transfers_file")]
     pub dns_transfers_file: String,
@@ -741,6 +749,7 @@ impl AgentPolicy {
             (&policy.skel_dir, "skeleton directory"),
             (&policy.plans_file, "plans file"),
             (&policy.dns_transfers_file, "zone transfer settings"),
+            (&policy.apps_env_dir, "app environment directory"),
             (
                 &policy.pdns_transfers_conf,
                 "PowerDNS zone transfer settings",

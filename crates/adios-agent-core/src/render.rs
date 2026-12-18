@@ -27,6 +27,15 @@ pub struct CronUnitPaths {
     pub timer_path: String,
 }
 
+/// One app's systemd unit and environment file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppUnitPaths {
+    pub name: String,
+    pub service_name: String,
+    pub service_path: String,
+    pub env_path: String,
+}
+
 /// Derived, policy-rooted paths for one managed account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountPaths {
@@ -53,6 +62,8 @@ pub struct AccountPaths {
     pub sshd_dropin_path: String,
     pub user_slice_dropin_path: String,
     pub container_units: Vec<(String, String)>,
+    /// The account's apps, in the record's order.
+    pub app_units: Vec<AppUnitPaths>,
     pub tls_dir: String,
     pub acme_webroot: String,
     pub customer_http_port: u16,
@@ -120,6 +131,17 @@ impl AccountPaths {
             })
             .collect();
 
+        let app_units = rec
+            .apps
+            .iter()
+            .map(|app| AppUnitPaths {
+                name: app.name.clone(),
+                service_name: app.unit_name(a),
+                service_path: format!("{}/{}", policy.systemd_unit_dir, app.unit_name(a)),
+                env_path: format!("{}/{a}-{}.env", policy.apps_env_dir, app.name),
+            })
+            .collect();
+
         let container_units = rec
             .container_names
             .iter()
@@ -155,6 +177,7 @@ impl AccountPaths {
                 policy.systemd_unit_dir, rec.uid
             ),
             container_units,
+            app_units,
             tls_dir: policy.tls_dir.clone(),
             acme_webroot: policy.acme_webroot.clone(),
             customer_http_port: policy.customer_http_port,
@@ -483,10 +506,11 @@ pub fn render_account_nginx_conf_with_cap(
             default_type text/html;\n\
             return 508 '{LIMIT_PAGE}';\n\
         }}\n\
-{error_pages}{converted}        location ~ /\\. {{ return 404; }}\n\
+{error_pages}{converted}{apps}        location ~ /\\. {{ return 404; }}\n\
 {php_block}    }}\n",
             web_socket = paths.web_socket,
             domain = dom.domain,
+            apps = crate::apps::render_app_locations(paths, &rec.apps, &dom.domain),
         ));
     }
 
@@ -506,6 +530,7 @@ http {{\n\
     map $http_x_forwarded_proto $adios_scheme {{ https https; default http; }}\n\
     map $http_x_forwarded_proto $adios_https {{ https on; default \"\"; }}\n\
     map $http_x_forwarded_proto $adios_port {{ https 443; default 80; }}\n\
+    map $http_upgrade $adios_connection {{ default upgrade; '' close; }}\n\
     log_format adios_site '$host $remote_addr - $remote_user [$time_local] \"$request\" $status $body_bytes_sent \"$http_referer\" \"$http_user_agent\"';\n\
     access_log {logs_dir}/nginx-access.log adios_site;\n\
     client_body_temp_path {tmp_dir}/nginx-body;\n\
@@ -838,6 +863,7 @@ mod tests {
             }],
             databases: vec![],
             cron_jobs: vec![],
+            apps: vec![],
             ssh_keys_only: false,
             ftp_logins: vec![],
             mailbox_addresses: vec![],
@@ -882,6 +908,74 @@ mod tests {
             assert!(unit.contains("TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev\n"));
             assert!(unit.contains("RequiresMountsFor=/home/alice\n"));
         }
+
+        // Apps: a sandboxed unit each, and a location on their domain.
+        let mut with_apps = rec.clone();
+        with_apps.apps = vec![
+            crate::apps::AppSpec {
+                name: "shop".into(),
+                kind: crate::apps::AppKind::Node,
+                root: "apps/shop".into(),
+                startup: "server.js".into(),
+                domain: "alice.example.test".into(),
+                path: "/".into(),
+                env: Default::default(),
+                enabled: true,
+            },
+            crate::apps::AppSpec {
+                name: "api".into(),
+                kind: crate::apps::AppKind::Python,
+                root: "apps/api".into(),
+                startup: "app:app".into(),
+                domain: "alice.example.test".into(),
+                path: "/api".into(),
+                env: Default::default(),
+                enabled: false,
+            },
+        ];
+        assert!(crate::apps::validate_apps(&with_apps, &with_apps.apps).is_ok());
+        let app_paths = AccountPaths::for_account(&policy, &with_apps);
+        assert_eq!(
+            app_paths.app_units[1].service_name,
+            "adios-app-alice-api.service"
+        );
+        assert_eq!(
+            app_paths.app_units[1].env_path,
+            "/etc/adios/apps/alice-api.env"
+        );
+        let node_unit = crate::apps::render_app_service(
+            &app_paths,
+            &with_apps,
+            &with_apps.apps[0],
+            &app_paths.app_units[0].env_path,
+        );
+        for line in [
+            "User=alice\n",
+            "Slice=adios-acct-alice.slice\n",
+            "PrivateTmp=disconnected\n",
+            "ProtectSystem=strict\n",
+            "NoNewPrivileges=yes\n",
+            "WorkingDirectory=/home/alice/apps/shop\n",
+            "Environment=PORT=/run/adios-accounts/alice/app-shop.sock\n",
+            "EnvironmentFile=-/etc/adios/apps/alice-shop.env\n",
+            "ExecStartPre=/bin/rm -f /run/adios-accounts/alice/app-shop.sock\n",
+            "ExecStart=/usr/bin/node /home/alice/apps/shop/server.js\n",
+        ] {
+            assert!(node_unit.contains(line), "{line}");
+        }
+        let py_unit = crate::apps::render_app_service(
+            &app_paths,
+            &with_apps,
+            &with_apps.apps[1],
+            &app_paths.app_units[1].env_path,
+        );
+        assert!(py_unit.contains("gunicorn \"$$@\"; fi' gunicorn --bind unix:/run/adios-accounts/alice/app-api.sock --umask 0077 --workers 2 --threads 4 --access-logfile - app:app\n"), "{py_unit}");
+        let conf = render_account_nginx_conf_with_cap(&app_paths, &with_apps, 8).unwrap();
+        assert!(conf.contains("map $http_upgrade $adios_connection { default upgrade; '' close; }"));
+        assert!(conf.contains("location ^~ / {\n            proxy_http_version 1.1;"));
+        assert!(conf.contains("proxy_pass http://unix:/run/adios-accounts/alice/app-shop.sock;"));
+        // A stopped app gets no location.
+        assert!(!conf.contains("app-api.sock"));
 
         let acct_nginx = render_account_nginx_conf_with_cap(&paths, &rec, 8).unwrap();
         assert!(acct_nginx.contains("disable_symlinks if_not_owner;"));

@@ -635,6 +635,7 @@ fn apply_configs_tx(
     }
 
     let mut tx = ConfigTransaction::default();
+    let mut changed_apps: Vec<String> = Vec::new();
     let result = (|| -> Result<()> {
         tx.write_atomic(&cfg.paths.slice_unit_path, cfg.slice_unit.as_bytes(), 0o644)?;
         tx.write_atomic(
@@ -718,6 +719,18 @@ fn apply_configs_tx(
             tx.write_atomic(&unit_paths.service_path, svc_body.as_bytes(), 0o644)?;
             tx.write_atomic(&unit_paths.timer_path, timer_body.as_bytes(), 0o644)?;
         }
+        // Apps: restarted below only when their unit or settings changed.
+        if !cfg.apps.is_empty() {
+            crate::backupjob::root_dir(Path::new(&policy.apps_env_dir))?;
+        }
+        for (unit, body, env, _) in &cfg.apps {
+            let same = |p: &str, want: &str| fs::read_to_string(p).is_ok_and(|have| have == want);
+            if !same(&unit.service_path, body) || !same(&unit.env_path, env) {
+                changed_apps.push(unit.service_name.clone());
+            }
+            tx.write_atomic(&unit.env_path, env.as_bytes(), 0o600)?;
+            tx.write_atomic(&unit.service_path, body.as_bytes(), 0o644)?;
+        }
         for old in removed_cron {
             if policy.manage_services {
                 let _ = run_timeout(
@@ -787,6 +800,28 @@ fn apply_configs_tx(
                         None,
                     )?;
                 }
+                // An app that fails to start does not stop the change: its
+                // status and log tell the owner why.
+                for (unit, _, _, enabled) in &cfg.apps {
+                    let name = unit.service_name.as_str();
+                    if *enabled {
+                        let verb = if changed_apps.iter().any(|c| c == name) {
+                            "restart"
+                        } else {
+                            "start"
+                        };
+                        let _ =
+                            run_timeout(deadline, "/usr/bin/systemctl", &["enable", name], None);
+                        let _ = run_timeout(deadline, "/usr/bin/systemctl", &[verb, name], None);
+                    } else {
+                        let _ = run_timeout(
+                            deadline,
+                            "/usr/bin/systemctl",
+                            &["disable", "--now", name],
+                            None,
+                        );
+                    }
+                }
             }
         }
         Ok(())
@@ -803,6 +838,45 @@ fn apply_configs_tx(
             );
         }
         return Err(err);
+    }
+    Ok(())
+}
+
+/// Stops, disables and removes apps the account no longer has (deleted, or
+/// gone with their domain).
+fn remove_stale_apps(
+    deadline: Instant,
+    policy: &AgentPolicy,
+    snapshot: &StoreSnapshot,
+    rec: &AccountRecord,
+) -> Result<()> {
+    let Some(old) = snapshot.accounts.get(&rec.account) else {
+        return Ok(());
+    };
+    let current = AccountPaths::for_account(policy, rec);
+    for stale in AccountPaths::for_account(policy, old)
+        .app_units
+        .into_iter()
+        .filter(|a| {
+            !current
+                .app_units
+                .iter()
+                .any(|c| c.service_name == a.service_name)
+        })
+    {
+        if policy.manage_services {
+            let _ = run_timeout(
+                deadline,
+                "/usr/bin/systemctl",
+                &["disable", "--now", &stale.service_name],
+                None,
+            );
+        }
+        let _ = fs::remove_file(&stale.service_path);
+        let _ = fs::remove_file(&stale.env_path);
+    }
+    if policy.manage_services {
+        let _ = run_timeout(deadline, "/usr/bin/systemctl", &["daemon-reload"], None);
     }
     Ok(())
 }
@@ -867,6 +941,7 @@ fn stop_account_services(
     units.extend(paths.cron_units.iter().map(|c| c.timer_name.as_str()));
     units.push(&paths.web_service_name);
     units.extend(paths.php_pools.iter().map(|p| p.service_name.as_str()));
+    units.extend(paths.app_units.iter().map(|a| a.service_name.as_str()));
     for unit in units {
         let _ = run_timeout(
             deadline,
@@ -968,6 +1043,10 @@ fn cleanup_terminated_account(
         for pool in &paths.php_pools {
             tx.remove_if_exists(&pool.service_path)?;
             tx.remove_if_exists(&pool.conf_path)?;
+        }
+        for app in &paths.app_units {
+            tx.remove_if_exists(&app.service_path)?;
+            tx.remove_if_exists(&app.env_path)?;
         }
         for (svc_name, _) in &paths.container_units {
             let _ = run_timeout(deadline, "/usr/bin/systemctl", &["stop", svc_name], None);
@@ -1970,6 +2049,7 @@ fn execute_mutation(
                 &[],
             )?;
             remove_stale_php_pools(deadline, policy, snapshot, rec)?;
+            remove_stale_apps(deadline, policy, snapshot, rec)?;
             remove_domain_tls_dir(&policy.tls_dir, removed_domain)?;
         }
 
@@ -2387,6 +2467,23 @@ fn execute_mutation(
 
         // The mail maps are rebuilt from the records after every mutation.
         MutationKind::ConfigureMailRouting => {}
+
+        MutationKind::ConfigureApps => {
+            let configs = planned
+                .configs
+                .as_ref()
+                .ok_or("missing rendered configs for apps")?;
+            apply_configs_tx(
+                deadline,
+                policy,
+                rec,
+                configs,
+                rec.status == AccountStatus::Active,
+                None,
+                &[],
+            )?;
+            remove_stale_apps(deadline, policy, snapshot, rec)?;
+        }
 
         MutationKind::ConfigureWebProtection { domain, settings } => {
             let configs = planned
@@ -3456,6 +3553,15 @@ pub fn run() -> Result<RunOutput> {
             AgentRequest::ServiceLogs { unit, lines, .. } => {
                 Some(crate::system::logs(&policy, unit, *lines))
             }
+            AgentRequest::AppAction {
+                account,
+                owner,
+                name,
+                verb,
+                ..
+            } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
+                crate::apps::app_action(&policy, a.ok_or("unknown account")?, name, verb)
+            })),
             AgentRequest::AccountLogs {
                 account,
                 owner,

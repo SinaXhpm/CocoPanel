@@ -538,6 +538,24 @@ pub enum AgentRequest {
         domain: String,
         generation: i64,
     },
+    /// Replaces an account's Node.js and Python apps.
+    #[serde(rename_all = "PascalCase")]
+    ConfigureApps {
+        account: String,
+        owner: String,
+        apps: Vec<crate::apps::AppSpec>,
+        generation: i64,
+    },
+    /// Runs one of an account's apps: start, stop, restart, status, logs,
+    /// install (its dependencies, in the background) or install-status.
+    #[serde(rename_all = "PascalCase")]
+    AppAction {
+        account: String,
+        owner: String,
+        name: String,
+        verb: String,
+        generation: i64,
+    },
     /// One Git deployment step in the account's home, run as the account's
     /// user: key (its deploy key), clone, pull, deploy (a branch's files
     /// into a folder) or status.
@@ -753,6 +771,8 @@ impl AgentRequest {
             | AgentRequest::AccountLogs { account, .. }
             | AgentRequest::FileOp { account, .. }
             | AgentRequest::GitOp { account, .. }
+            | AgentRequest::ConfigureApps { account, .. }
+            | AgentRequest::AppAction { account, .. }
             | AgentRequest::AccountStats { account, .. }
             | AgentRequest::CreateDefaultZone { account, .. }
             | AgentRequest::ConfigureDnssec { account, .. }
@@ -844,6 +864,8 @@ impl AgentRequest {
             | AgentRequest::AccountLogs { owner, .. }
             | AgentRequest::FileOp { owner, .. }
             | AgentRequest::GitOp { owner, .. }
+            | AgentRequest::ConfigureApps { owner, .. }
+            | AgentRequest::AppAction { owner, .. }
             | AgentRequest::AccountStats { owner, .. }
             | AgentRequest::AccountUsage { owner, .. }
             | AgentRequest::ServiceStatus { owner, .. }
@@ -915,6 +937,8 @@ impl AgentRequest {
             | AgentRequest::AccountLogs { generation, .. }
             | AgentRequest::FileOp { generation, .. }
             | AgentRequest::GitOp { generation, .. }
+            | AgentRequest::ConfigureApps { generation, .. }
+            | AgentRequest::AppAction { generation, .. }
             | AgentRequest::AccountStats { generation, .. }
             | AgentRequest::AccountUsage { generation, .. }
             | AgentRequest::ServiceStatus { generation, .. }
@@ -986,6 +1010,8 @@ impl AgentRequest {
             AgentRequest::AccountLogs { .. } => "account-logs",
             AgentRequest::FileOp { .. } => "file-op",
             AgentRequest::GitOp { .. } => "git-op",
+            AgentRequest::ConfigureApps { .. } => "configure-apps",
+            AgentRequest::AppAction { .. } => "app-action",
             AgentRequest::AccountStats { .. } => "account-stats",
             AgentRequest::AccountUsage { .. } => "account-usage",
             AgentRequest::ServiceStatus { .. } => "service-status",

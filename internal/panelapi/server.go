@@ -140,6 +140,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/reset", s.handleResetPassword)
 	s.mux.HandleFunc("POST /api/v1/users/email", s.withSession(true, s.handleSetUserEmail))
 
+	s.mux.HandleFunc("GET /api/v1/apps", s.withSession(false, s.handleListApps))
+	s.mux.HandleFunc("POST /api/v1/apps", s.withSession(true, s.handleSaveApps))
+	s.mux.HandleFunc("POST /api/v1/apps/action", s.withSession(true, s.handleAppAction))
+	s.mux.HandleFunc("GET /api/v1/apps/logs", s.withSession(false, s.handleAppLogs))
+	s.mux.HandleFunc("GET /api/v1/apps/install", s.withSession(false, s.handleAppInstallStatus))
 	s.mux.HandleFunc("GET /api/v1/git", s.withSession(false, s.handleListGit))
 	s.mux.HandleFunc("POST /api/v1/git", s.withSession(true, s.handleGitAction))
 	s.mux.HandleFunc("POST /api/v1/git/hook/{account}/{id}/{key}", s.handleGitHook)
