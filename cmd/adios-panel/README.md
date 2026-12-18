@@ -259,8 +259,21 @@ A plan's `DisabledFeatures` (cPanel's feature lists) keep its accounts' own logi
 | `POST /api/v1/dns/zone/default` | account in scope | `{account, domain}` makes the domain's zone from the template when it has none |
 | `GET /api/v1/dns/dnssec?account=&domain=` | account in scope | The DS records to give the registrar |
 | `POST /api/v1/dns/dnssec` | account in scope | `{account, domain, enabled}` signs the zone or stops; answers the DS records |
+| `GET/POST /api/v1/dns/transfers` | admin | `{secondaries, catalog, tsig}`: zone transfers to secondary name servers (see below) |
 
 New accounts and addon domains get their zone automatically once name servers are set: SOA, NS, CAA (the authorities the panel uses), A/AAAA, MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, `www` and the mail service names.
+
+Every zone change gets a newer SOA serial than the one in use (RFC 1982 order, today's `YYYYMMDD01` at least), so secondaries never miss one.
+
+### Secondary name servers
+
+`POST /api/v1/dns/transfers` with `secondaries` (up to 10 addresses) makes PowerDNS a primary: those servers may copy every zone (AXFR) and are told of each change at once (NOTIFY). PowerDNS restarts only when that list changes; the zones follow in the background (`applying`).
+
+- `catalog`, such as `catalog.invalid`, lists every zone in a catalog zone (RFC 9432). A secondary that consumes it (PowerDNS 4.7+, BIND 9.18+, Knot) adds and drops zones by itself; otherwise add each zone on the secondary by hand.
+- `tsig: true` makes a TSIG key (`adios-transfer`, `hmac-sha256`) and answers it as `tsig_key`; send the same settings again to see it again. Secondaries with the key may transfer from any address. Each secondary needs it, because change notices are signed with it and a secondary without the key ignores them.
+- Signed zones get PowerDNS's `SOA-EDIT` `INCEPTION-INCREMENT`, so the served serial moves with each week's signatures and secondaries copy them before the old ones expire.
+
+Checked with two PowerDNS 4.9 servers: zones added and dropped through the catalog, changes copied within seconds, TSIG transfers from an address outside the list.
 
 ## Email routing
 

@@ -420,6 +420,9 @@ pub enum MutationKind {
         name: String,
         plan: crate::policy::PlanPolicy,
     },
+    ConfigureDnsTransfers {
+        spec: crate::dnstransfer::DnsTransfers,
+    },
     /// Carries the request's settings with their password hashes, which the
     /// executor writes to the password files; the record keeps none.
     ConfigureWebProtection {
@@ -913,6 +916,24 @@ pub fn plan_mutation(
             fingerprint: fp,
             is_idempotent_noop: completed,
             next_record: dummy_host_record("__host_plans__", owner, generation),
+            disk_mib: 0,
+            inodes: 0,
+            configs: None,
+            web_enabled: false,
+        });
+    }
+
+    if let AgentRequest::ConfigureDnsTransfers { owner, spec, .. } = req {
+        spec.validate()?;
+        let fp = build_fingerprint(&[owner, &serde_json::to_string(spec)?]);
+        let completed =
+            check_generation(store, "__host_dns_transfers__", generation, op_name, &fp)?;
+        return Ok(PlannedMutation {
+            kind: MutationKind::ConfigureDnsTransfers { spec: spec.clone() },
+            op_name,
+            fingerprint: fp,
+            is_idempotent_noop: completed,
+            next_record: dummy_host_record("__host_dns_transfers__", owner, generation),
             disk_mib: 0,
             inodes: 0,
             configs: None,
@@ -2237,6 +2258,7 @@ pub fn plan_mutation(
         | AgentRequest::ListPlans { .. }
         | AgentRequest::SavePlan { .. }
         | AgentRequest::DeletePlan { .. }
+        | AgentRequest::ConfigureDnsTransfers { .. }
         | AgentRequest::AccountUsage { .. }
         | AgentRequest::DnssecDs { .. }
         | AgentRequest::ServiceStatus { .. }

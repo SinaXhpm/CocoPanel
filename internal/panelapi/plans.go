@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/adios-panel/adiospanel/internal/agentclient"
 	"github.com/adios-panel/adiospanel/internal/panelauth"
@@ -43,13 +42,7 @@ func (s *Server) plansRaw(ctx context.Context) (map[string]json.RawMessage, erro
 // planGen is the next generation for plan changes, kept ahead of the
 // agent's journal even if the panel's database is restored.
 func (s *Server) planGen(ctx context.Context) (int64, error) {
-	raw, err := s.cfg.Auth.GetMeta(ctx, "plans_gen")
-	if err != nil {
-		return 0, err
-	}
-	prev, _ := strconv.ParseInt(raw, 10, 64)
-	gen := max(prev+1, time.Now().Unix())
-	return gen, s.cfg.Auth.SetMeta(ctx, "plans_gen", strconv.FormatInt(gen, 10))
+	return s.hostGen(ctx, "plans_gen")
 }
 
 // resellerLimits caps one reseller. Zero means no limit; no plans means

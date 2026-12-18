@@ -9,6 +9,7 @@ pub mod containers;
 pub mod cron;
 pub mod db;
 pub mod dns;
+pub mod dnstransfer;
 pub mod export;
 pub mod firewall;
 pub mod ftp;

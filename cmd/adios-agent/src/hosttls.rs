@@ -85,8 +85,10 @@ pub fn set_challenge(
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     crate::pdns::pdnsutil(&argv)?;
     // PowerDNS may still hold the old answer, or "no such name", in its
-    // caches; drop them so the CA sees the new record at once.
+    // caches; drop them so the CA sees the new record at once. The CA may
+    // ask a secondary name server too, so they get the change at once.
     let name = format!("_acme-challenge.{domain}");
     let purged = crate::pdns::purge(&name, true);
+    crate::pdns::changed(policy, zone)?;
     Ok(json!({ "name": name, "zone": zone, "values": values.len(), "purged": purged }))
 }

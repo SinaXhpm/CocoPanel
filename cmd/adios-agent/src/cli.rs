@@ -29,6 +29,9 @@ pub enum CliMode {
     },
     /// Rotates every account's web logs, as each account's user (daily).
     RotateLogs,
+    /// Brings every hosted zone under the zone transfer settings, started
+    /// by the agent after they change.
+    ApplyDnsTransfers,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +83,11 @@ where
                 "-usage" | "--usage" => {
                     if value.parse::<bool>()? {
                         cfg.mode = CliMode::Usage;
+                    }
+                }
+                "-apply-dns-transfers" | "--apply-dns-transfers" => {
+                    if value.parse::<bool>()? {
+                        cfg.mode = CliMode::ApplyDnsTransfers;
                     }
                 }
                 "-apply-plan" | "--apply-plan" => {
@@ -188,6 +196,10 @@ mod tests {
             }
         );
         assert!(parse_args(["-apply-plan=bad name"]).is_err());
+        assert_eq!(
+            parse_args(["-apply-dns-transfers=true"]).unwrap().mode,
+            CliMode::ApplyDnsTransfers
+        );
         assert_eq!(
             parse_args(["-rotate-logs"]).unwrap().mode,
             CliMode::RotateLogs

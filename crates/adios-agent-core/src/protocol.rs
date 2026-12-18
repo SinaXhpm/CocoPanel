@@ -637,6 +637,14 @@ pub enum AgentRequest {
     /// billing systems. Brings the traffic counters up to date.
     #[serde(rename_all = "PascalCase")]
     AccountUsage { owner: String, generation: i64 },
+    /// Zone transfers to secondary name servers, for the whole server.
+    /// Every hosted zone follows in a background job.
+    #[serde(rename_all = "PascalCase")]
+    ConfigureDnsTransfers {
+        owner: String,
+        spec: crate::dnstransfer::DnsTransfers,
+        generation: i64,
+    },
     /// Adds or changes a hosting plan (cPanel's package). Accounts on it get
     /// the new limits from a background job.
     #[serde(rename_all = "PascalCase")]
@@ -765,6 +773,7 @@ impl AgentRequest {
             AgentRequest::ListPlans { .. }
             | AgentRequest::SavePlan { .. }
             | AgentRequest::DeletePlan { .. } => "__host_plans__",
+            AgentRequest::ConfigureDnsTransfers { .. } => "__host_dns_transfers__",
             AgentRequest::AccountUsage { .. } => "__host_usage__",
             AgentRequest::ServiceStatus { .. }
             | AgentRequest::ServiceAction { .. }
@@ -828,6 +837,7 @@ impl AgentRequest {
             | AgentRequest::InstallHostCertificate { owner, .. }
             | AgentRequest::ListPlans { owner, .. }
             | AgentRequest::SavePlan { owner, .. }
+            | AgentRequest::ConfigureDnsTransfers { owner, .. }
             | AgentRequest::DeletePlan { owner, .. }
             | AgentRequest::ConfigureMailRouting { owner, .. }
             | AgentRequest::ConfigureWebProtection { owner, .. }
@@ -898,6 +908,7 @@ impl AgentRequest {
             | AgentRequest::InstallHostCertificate { generation, .. }
             | AgentRequest::ListPlans { generation, .. }
             | AgentRequest::SavePlan { generation, .. }
+            | AgentRequest::ConfigureDnsTransfers { generation, .. }
             | AgentRequest::DeletePlan { generation, .. }
             | AgentRequest::ConfigureMailRouting { generation, .. }
             | AgentRequest::ConfigureWebProtection { generation, .. }
@@ -968,6 +979,7 @@ impl AgentRequest {
             AgentRequest::InstallHostCertificate { .. } => "install-host-certificate",
             AgentRequest::ListPlans { .. } => "list-plans",
             AgentRequest::SavePlan { .. } => "save-plan",
+            AgentRequest::ConfigureDnsTransfers { .. } => "configure-dns-transfers",
             AgentRequest::DeletePlan { .. } => "delete-plan",
             AgentRequest::ConfigureMailRouting { .. } => "configure-mail-routing",
             AgentRequest::ConfigureWebProtection { .. } => "configure-web-protection",
@@ -1318,6 +1330,11 @@ mod tests {
                 r#"{"Action":"list-plans","Owner":"root","Generation":1}"#,
                 "list-plans",
                 "__host_plans__",
+            ),
+            (
+                r#"{"Action":"configure-dns-transfers","Owner":"root","Spec":{"Secondaries":["192.0.2.53"],"Catalog":"catalog.invalid","Tsig":true},"Generation":3}"#,
+                "configure-dns-transfers",
+                "__host_dns_transfers__",
             ),
             (
                 r#"{"Action":"install-host-certificate","Owner":"root","CertPem":"x","KeyPem":"y","Generation":2}"#,

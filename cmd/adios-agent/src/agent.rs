@@ -517,6 +517,16 @@ fn write_plans_file(policy: &AgentPolicy, plans: &BTreeMap<String, PlanPolicy>) 
 /// Re-applies a changed plan to its accounts in the background
 /// (`-apply-plan`), one account at a time.
 fn start_apply_plan(policy: &AgentPolicy, plan: &str) -> Result<()> {
+    start_background(
+        policy,
+        &format!("apply-plan-{plan}"),
+        &format!("-apply-plan={plan}"),
+    )
+}
+
+/// Starts the agent in the background with one mode flag, as a transient
+/// unit named `adios-<name>-<time>`.
+fn start_background(policy: &AgentPolicy, name: &str, flag: &str) -> Result<()> {
     if !policy.manage_services {
         return Ok(());
     }
@@ -535,14 +545,14 @@ fn start_apply_plan(policy: &AgentPolicy, plan: &str) -> Result<()> {
             "--no-block",
             "--collect",
             "--quiet",
-            &format!("--unit=adios-apply-plan-{plan}-{stamp}"),
+            &format!("--unit=adios-{name}-{stamp}"),
             "--property=RuntimeMaxSec=86400",
             "--property=Slice=adios-system.slice",
             "--",
             exe,
             &format!("-policy={}", policy_path.display()),
             &format!("-state={}", state_dir.display()),
-            &format!("-apply-plan={plan}"),
+            flag,
         ],
         None,
     )?;
@@ -1621,12 +1631,33 @@ fn apply_dns_zone_tx(
     domain: &str,
     rendered_zone: &str,
 ) -> Result<()> {
+    use adios_agent_core::dnstransfer::{next_serial, soa_serial, with_soa_serial};
     let zone_path = Path::new(&policy.dns_zone_dir).join(format!("{domain}.zone"));
+    // Every change gets a newer serial than the one in use, or secondaries
+    // would keep the old zone.
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let zone = match soa_serial(rendered_zone) {
+        Some(own) => {
+            let next = next_serial(
+                own,
+                crate::pdns::zone_serial(domain),
+                adios_agent_core::zonetemplate::zone_serial(now),
+            );
+            if next == own {
+                rendered_zone.to_string()
+            } else {
+                with_soa_serial(rendered_zone, next)?
+            }
+        }
+        None => rendered_zone.to_string(),
+    };
     let mut tx = ConfigTransaction::default();
     let res = (|| -> Result<()> {
-        tx.write_atomic(&zone_path, rendered_zone.as_bytes(), 0o644)?;
+        tx.write_atomic(&zone_path, zone.as_bytes(), 0o644)?;
         let zp = zone_path.to_str().ok_or("non-UTF8 DNS zone path")?;
-        crate::pdns::load_zone(domain, zp)
+        crate::pdns::load_zone(policy, domain, zp)
     })();
     if let Err(e) = res {
         let _ = tx.rollback();
@@ -2418,10 +2449,26 @@ fn execute_mutation(
                 return Err("this server does not host DNS".into());
             }
             if *enabled {
-                let ds = crate::pdns::secure(domain)?;
+                let ds = crate::pdns::secure(policy, domain)?;
                 return Ok(Some(serde_json::json!({ "domain": domain, "ds": ds })));
             }
-            crate::pdns::unsecure(domain)?;
+            crate::pdns::unsecure(policy, domain)?;
+        }
+
+        MutationKind::ConfigureDnsTransfers { spec } => {
+            if !policy.manage_dns {
+                return Err("this server does not host DNS".into());
+            }
+            let mut details = crate::pdns::configure_transfers(policy, spec)?;
+            let zones = snapshot
+                .accounts
+                .values()
+                .filter(|r| r.status != AccountStatus::Terminated)
+                .map(|r| r.dns_zones.len())
+                .sum::<usize>();
+            start_background(policy, "dns-transfers", "-apply-dns-transfers=true")?;
+            details["applying"] = serde_json::json!(zones);
+            return Ok(Some(details));
         }
 
         MutationKind::InstallHostTls => {
@@ -3075,6 +3122,7 @@ pub fn run() -> Result<RunOutput> {
         | CliMode::Snapshot { .. }
         | CliMode::Job { .. }
         | CliMode::ApplyPlan { .. }
+        | CliMode::ApplyDnsTransfers
         | CliMode::RotateLogs
         | CliMode::OffsiteRun => None,
         CliMode::Scan { .. } => unreachable!(),
@@ -3104,6 +3152,26 @@ pub fn run() -> Result<RunOutput> {
             exit_code: i32::from(!failed.is_empty()),
             json: serde_json::to_string(&serde_json::json!({
                 "accounts": accounts.len(), "failed": failed
+            }))?,
+        });
+    }
+
+    if matches!(cfg.mode, CliMode::ApplyDnsTransfers) {
+        let zones: Vec<String> = load_snapshot(&db)?
+            .accounts
+            .values()
+            .filter(|r| r.status != AccountStatus::Terminated)
+            .flat_map(|r| r.dns_zones.iter().cloned())
+            .collect();
+        // pdnsutil changes PowerDNS only; requests need not wait.
+        drop(db);
+        drop(_lock);
+        let t = crate::pdns::transfers(&policy);
+        let failed = crate::pdns::apply_transfers_all(&t, &zones);
+        return Ok(RunOutput {
+            exit_code: i32::from(!failed.is_empty()),
+            json: serde_json::to_string(&serde_json::json!({
+                "zones": zones.len(), "failed": failed
             }))?,
         });
     }
