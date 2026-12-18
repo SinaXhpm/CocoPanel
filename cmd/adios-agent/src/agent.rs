@@ -1048,6 +1048,7 @@ fn cleanup_terminated_account(
             tx.remove_if_exists(&app.service_path)?;
             tx.remove_if_exists(&app.env_path)?;
         }
+        tx.remove_if_exists(crate::weblogs::history_path(policy, &rec.account))?;
         for (svc_name, _) in &paths.container_units {
             let _ = run_timeout(deadline, "/usr/bin/systemctl", &["stop", svc_name], None);
         }
@@ -3575,9 +3576,15 @@ pub fn run() -> Result<RunOutput> {
                 account,
                 owner,
                 domain,
+                days,
                 ..
             } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
-                crate::weblogs::stats(&policy, a.ok_or("unknown account")?, domain.as_deref())
+                crate::weblogs::stats(
+                    &policy,
+                    a.ok_or("unknown account")?,
+                    domain.as_deref(),
+                    *days,
+                )
             })),
             AgentRequest::ProcessList { account, owner, .. } => Some(
                 host_scope(account, owner).and_then(|a| crate::system::processes(&snapshot, a)),

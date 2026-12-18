@@ -2,8 +2,10 @@
 Description=AdiosPanel: rotate account web logs daily
 
 [Timer]
-OnCalendar=*-*-* 03:30
-RandomizedDelaySec=20min
+# Just after midnight, so each rotated log is about one day: the
+# statistics history sums each day's log in once.
+OnCalendar=*-*-* 00:05
+RandomizedDelaySec=5min
 Persistent=true
 
 [Install]

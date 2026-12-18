@@ -51,8 +51,17 @@ func (s *Server) handleAccountStats(w http.ResponseWriter, r *http.Request, sess
 		writeErr(w, http.StatusBadRequest, "the domain does not belong to this account")
 		return
 	}
+	days := 0
+	if v := r.URL.Query().Get("days"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 400 {
+			writeErr(w, http.StatusBadRequest, "days must be 1 to 400")
+			return
+		}
+		days = n
+	}
 	if d, ok := s.systemCall(w, r, agentclient.AccountStatsRequest{
-		Action: "account-stats", Account: acct.Account, Owner: acct.Owner, Domain: domain, Generation: acct.Gen,
+		Action: "account-stats", Account: acct.Account, Owner: acct.Owner, Domain: domain, Days: days, Generation: acct.Gen,
 	}); ok {
 		writeDetails(w, d)
 	}

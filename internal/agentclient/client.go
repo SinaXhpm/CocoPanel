@@ -674,6 +674,7 @@ type AccountStatsRequest struct {
 	Account    string `json:"Account"`
 	Owner      string `json:"Owner"`
 	Domain     string `json:"Domain,omitempty"`
+	Days       int    `json:"Days,omitempty"` // of history; 0: the last two logs
 	Generation int64  `json:"Generation"`
 }
 

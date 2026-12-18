@@ -228,7 +228,9 @@ The webhook address (`POST /api/v1/git/hook/<account>/<id>/<key>`) answers at on
 | Endpoint | Who | What |
 |---|---|---|
 | `GET /api/v1/logs?account=&kind=&lines=` | account in scope | The last lines (at most 1000) of the `access`, `error` or `php` log |
-| `GET /api/v1/stats?account=&domain=` | account in scope | `days` (requests, visitors, bytes), `top_pages`, `top_referrers`, `statuses`, from the last two access logs |
+| `GET /api/v1/stats?account=&domain=&days=` | account in scope | `days` (requests, visitors, bytes), `top_pages`, `top_referrers`, `statuses`: from the last two access logs, or with `days` (1 to 400) from the history and today's log |
+
+Each night, just before an account's logs are rotated, the agent sums the day's access log per domain and day into a history kept by root (`/var/lib/adios/web-stats`, 400 days). It reads the log as the account's user. Visitors are distinct addresses per day's log.
 
 `GET /api/v1/stats/resources?account=&range=day|week|month` gives the account's history in 5-minute, 1-hour or 6-hour points: `cpu_percent` (of one core), `mem_bytes`, `io_read_bps`, `io_write_bps`, `pids`, `disk_bytes`, `traffic_bytes`.
 

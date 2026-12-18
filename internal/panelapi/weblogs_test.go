@@ -39,6 +39,18 @@ func TestAccountLogsAndStats(t *testing.T) {
 	if s := e.actions("account-stats"); s[0]["Domain"] != "alice.example.test" {
 		t.Fatalf("stats request: %v", s)
 	}
+	// A year of history: the agent gets the days; nonsense never reaches it.
+	if code, _ := e.alice.do("GET", "/api/v1/stats?account=alice&days=365", nil); code != 200 {
+		t.Fatal("a year of statistics")
+	}
+	if s := e.actions("account-stats"); s[len(s)-1]["Days"] != float64(365) {
+		t.Fatalf("days: %v", s[len(s)-1])
+	}
+	for _, bad := range []string{"0", "401", "x"} {
+		if code, _ := e.alice.do("GET", "/api/v1/stats?account=alice&days="+bad, nil); code != 400 {
+			t.Fatalf("days=%s accepted", bad)
+		}
+	}
 	if code, _ := e.alice.do("GET", "/api/v1/stats?account=alice&domain=bob.example.test", nil); code != 400 {
 		t.Fatal("stats for a domain outside the account")
 	}

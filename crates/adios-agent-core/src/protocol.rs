@@ -613,6 +613,9 @@ pub enum AgentRequest {
         owner: String,
         #[serde(default)]
         domain: Option<String>,
+        /// Days of history (up to 400); 0 for the last two logs only.
+        #[serde(default)]
+        days: u32,
         generation: i64,
     },
     /// The state of the services the panel manages. Read-only.
