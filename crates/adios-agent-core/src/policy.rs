@@ -184,7 +184,24 @@ pub struct PlanPolicy {
     pub allow_container_ports: bool,
     #[serde(default = "default_max_outbound_mail_per_hour")]
     pub max_outbound_mail_per_hour: u32,
+    /// Parts of the panel the account's own login may not use (cPanel's
+    /// feature lists); the panel enforces them. See [`PLAN_FEATURES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_features: Vec<String>,
 }
+
+/// The panel features a plan can leave out. The panel's list
+/// (`internal/panelapi/features.go`) has the same names.
+pub const PLAN_FEATURES: &[&str] = &[
+    "files",
+    "git",
+    "backups",
+    "logs",
+    "web-settings",
+    "dns",
+    "processes",
+    "api-tokens",
+];
 
 impl PlanPolicy {
     pub fn validate(&self) -> Result<()> {
@@ -214,6 +231,18 @@ impl PlanPolicy {
         }
         if self.max_entry_processes != 0 && !(4..=100_000).contains(&self.max_entry_processes) {
             return Err("plan MaxEntryProcesses must be 0 or 4..=100000".into());
+        }
+        for (i, f) in self.disabled_features.iter().enumerate() {
+            if !PLAN_FEATURES.contains(&f.as_str()) {
+                return Err(format!(
+                    "unknown feature {f:?}; features are {}",
+                    PLAN_FEATURES.join(", ")
+                )
+                .into());
+            }
+            if self.disabled_features[..i].contains(f) {
+                return Err(format!("feature {f} is listed twice").into());
+            }
         }
         let _ = self.php_max_children()?;
         Ok(())
@@ -828,6 +857,31 @@ pub(crate) mod tests {
         assert!(p
             .apply_plans_file(&serde_json::to_vec(&bad_name).unwrap())
             .is_err());
+    }
+
+    #[test]
+    fn plans_leave_out_known_features_only() {
+        let p = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut plan = p.plans["starter"].clone();
+        assert!(plan.disabled_features.is_empty());
+        // Unset, the field stays out of the plans file and the panel's list.
+        assert!(!serde_json::to_string(&plan)
+            .unwrap()
+            .contains("DisabledFeatures"));
+        plan.disabled_features = vec!["git".into(), "api-tokens".into()];
+        assert!(plan.validate().is_ok());
+        let json = serde_json::to_string(&plan).unwrap();
+        assert!(json.contains(r#""DisabledFeatures":["git","api-tokens"]"#));
+        let back: PlanPolicy = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, plan);
+        plan.disabled_features = vec!["gti".into()];
+        assert!(plan
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("unknown feature"));
+        plan.disabled_features = vec!["git".into(), "git".into()];
+        assert!(plan.validate().is_err());
     }
 
     #[test]

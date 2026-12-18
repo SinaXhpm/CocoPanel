@@ -60,7 +60,11 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, _ panelaut
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, sess panelauth.Session, _ string) {
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	off := []string{}
+	if sess.Role == panelauth.RoleUser {
+		off = append(off, s.disabledFeatures(r.Context(), sess.Username)...)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                 true,
 		"username":           sess.Username,
@@ -69,6 +73,8 @@ func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, sess panelauth
 		"csrf_token":         sess.CSRFToken,
 		"mfa_setup_required": sess.MFASetupRequired,
 		"via":                sess.Via,
+		// The parts of the panel this login's plan leaves out.
+		"disabled_features": off,
 	})
 }
 

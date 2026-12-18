@@ -151,6 +151,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/web/settings", s.withSession(false, s.handleGetWebSettings))
 	s.mux.HandleFunc("POST /api/v1/web/settings", s.withSession(true, s.handleSetWebSettings))
 	s.mux.HandleFunc("GET /api/v1/plans", s.withSession(false, s.handleListPlans))
+	s.mux.HandleFunc("GET /api/v1/plans/features", s.withSession(false, s.handlePlanFeatures))
 	s.mux.HandleFunc("POST /api/v1/plans", s.withSession(true, s.handleSavePlan))
 	s.mux.HandleFunc("POST /api/v1/plans/delete", s.withSession(true, s.handleDeletePlan))
 	s.mux.HandleFunc("GET /api/v1/resellers/limits", s.withSession(false, s.handleGetResellerLimits))
@@ -322,6 +323,7 @@ func (s *Server) logAuthEvent(success bool, ip netip.Addr, username string) {
 }
 
 func (s *Server) withSession(requireCSRF bool, next authedHandler) http.HandlerFunc {
+	next = s.featureGate(next)
 	return func(w http.ResponseWriter, r *http.Request) {
 		// API tokens come in the Authorization header. Browsers never add
 		// it by themselves, so token requests need no CSRF check.

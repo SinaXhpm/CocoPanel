@@ -189,12 +189,17 @@ type planLimits struct {
 	MaxFtpAccounts    uint32 `json:"MaxFtpAccounts"`
 	MaxMailboxes      uint32 `json:"MaxMailboxes"`
 	MonthlyTrafficMiB uint32 `json:"MonthlyTrafficMiB"`
+	// DisabledFeatures are the panel features the plan leaves out.
+	DisabledFeatures []string `json:"DisabledFeatures"`
 }
 
 type planCache struct {
 	mu    sync.Mutex
 	at    time.Time
 	plans map[string]planLimits
+	// failedAt is the last failed read for feature lists, which then wait
+	// a little before asking the agent again.
+	failedAt time.Time
 }
 
 // listPlans reads the hosting plans from the agent, cached for a minute.

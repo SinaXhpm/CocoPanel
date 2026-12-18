@@ -164,7 +164,8 @@ func TestBackupEndpoints(t *testing.T) {
 	// like every other account action, so later actions are not refused.
 	var gens []string
 	for _, s := range sent {
-		if !strings.Contains(s, `"list-backups"`) {
+		// Reads (the backup list, and the plans for feature lists) come in between.
+		if !strings.Contains(s, `"list-backups"`) && !strings.Contains(s, `"list-plans"`) {
 			gens = append(gens, s[strings.Index(s, `"Generation":`):])
 		}
 	}

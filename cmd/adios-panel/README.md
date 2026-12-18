@@ -235,6 +235,9 @@ A user without `password` keeps its current one. `path` `/` protects the whole s
 | `POST /api/v1/plans/delete` | admin | `{name}`: only a plan no account uses, never the last |
 | `GET /api/v1/resellers/limits?reseller=` | admin, reseller | `{limits: {max_accounts, max_disk_mib, plans}, used: {accounts, disk_mib}}` |
 | `POST /api/v1/resellers/limits` | admin | `{reseller, max_accounts, max_disk_mib, plans}`; 0 or an empty list means no limit. Checked when the reseller (or its billing system) creates an account or changes a plan |
+| `GET /api/v1/plans/features` | anyone signed in | The features a plan can leave out: `files`, `git`, `backups`, `logs`, `web-settings`, `dns`, `processes`, `api-tokens` |
+
+A plan's `DisabledFeatures` (cPanel's feature lists) keep its accounts' own logins from those parts of the panel; `api-tokens` also stops the account's existing tokens. Admins and resellers still manage them for the account. `GET /api/v1/auth/me` lists them as `disabled_features`. Mail, databases, cron jobs, domains and SSH have their own limits in the plan (`MaxMailboxes`, `MaxDatabases`, `MaxCronJobs`, `MaxDomains`, `MaxShell`).
 
 ## Services and processes
 

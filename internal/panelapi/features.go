@@ -1,0 +1,93 @@
+package panelapi
+
+import (
+	"context"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/adios-panel/adiospanel/internal/panelauth"
+)
+
+// Feature lists (cPanel's Feature Manager): a plan's DisabledFeatures keep
+// its accounts' own logins from parts of the panel. Admins and resellers
+// still manage those parts for the account. The names match the agent's
+// PLAN_FEATURES, which checks them when a plan is saved.
+
+type planFeature struct {
+	Name  string   `json:"name"`
+	Title string   `json:"title"`
+	Paths []string `json:"-"`
+}
+
+var planFeatures = []planFeature{
+	{"files", "File manager", []string{"/api/v1/files"}},
+	{"git", "Git deployment", []string{"/api/v1/git"}},
+	{"backups", "Backups and restores", []string{"/api/v1/backups"}},
+	{"logs", "Logs and statistics", []string{"/api/v1/logs", "/api/v1/stats"}},
+	{"web-settings", "Protected folders, hotlink protection, IP blocker and error pages", []string{"/api/v1/web/settings"}},
+	{"dns", "DNS zone editor and DNSSEC", []string{"/api/v1/dns"}},
+	{"processes", "Process list", []string{"/api/v1/system/processes"}},
+	{"api-tokens", "API tokens", []string{"/api/v1/tokens"}},
+}
+
+// featureForPath names the feature an API path belongs to, if any.
+func featureForPath(p string) (planFeature, bool) {
+	for _, f := range planFeatures {
+		for _, prefix := range f.Paths {
+			if p == prefix || strings.HasPrefix(p, prefix+"/") {
+				return f, true
+			}
+		}
+	}
+	return planFeature{}, false
+}
+
+// disabledFeatures lists what an account's plan leaves out. When the agent
+// cannot answer, the plans it gave last still count.
+func (s *Server) disabledFeatures(ctx context.Context, account string) []string {
+	acct, err := s.cfg.Auth.GetManagedAccount(ctx, account)
+	if err != nil {
+		return nil
+	}
+	s.plans.mu.Lock()
+	plans, recentFailure := s.plans.plans, time.Since(s.plans.failedAt) < 15*time.Second
+	s.plans.mu.Unlock()
+	if !recentFailure {
+		if fresh, err := s.listPlans(ctx); err == nil {
+			plans = fresh
+		} else {
+			s.plans.mu.Lock()
+			s.plans.failedAt = time.Now()
+			s.plans.mu.Unlock()
+		}
+	}
+	return plans[acct.Plan].DisabledFeatures
+}
+
+// featureGate keeps an account's own login, and its API tokens, from what
+// the account's plan leaves out.
+func (s *Server) featureGate(next authedHandler) authedHandler {
+	return func(w http.ResponseWriter, r *http.Request, sess panelauth.Session, token string) {
+		_, bearer := bearerToken(r)
+		f, gated := featureForPath(r.URL.Path)
+		if sess.Role == panelauth.RoleUser && (bearer || gated) {
+			off := s.disabledFeatures(r.Context(), sess.Username)
+			if bearer && slices.Contains(off, "api-tokens") {
+				writeErr(w, http.StatusForbidden, "your hosting plan does not include API tokens")
+				return
+			}
+			if gated && slices.Contains(off, f.Name) {
+				writeErr(w, http.StatusForbidden, "your hosting plan does not include this: "+f.Title)
+				return
+			}
+		}
+		next(w, r, sess, token)
+	}
+}
+
+// GET /api/v1/plans/features: the features a plan can leave out.
+func (s *Server) handlePlanFeatures(w http.ResponseWriter, _ *http.Request, _ panelauth.Session, _ string) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "features": planFeatures})
+}

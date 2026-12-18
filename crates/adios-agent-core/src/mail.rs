@@ -1994,6 +1994,7 @@ mod tests {
             max_container_storage_mib: 2048,
             allow_container_ports: false,
             max_outbound_mail_per_hour: 200,
+            disabled_features: Vec::new(),
         };
         let pol = MailSecurityPolicy {
             preset: SpamPreset::Strict,
