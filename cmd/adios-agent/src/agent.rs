@@ -1746,6 +1746,16 @@ fn apply_dns_zone_tx(
     Ok(())
 }
 
+/// Whether the domain's zone file holds a zone. A file that cannot be read
+/// counts as present, so the next safety snapshot reports it.
+fn zone_file_present(policy: &AgentPolicy, domain: &str) -> bool {
+    let path = Path::new(&policy.dns_zone_dir).join(format!("{domain}.zone"));
+    !matches!(
+        read_optional_regular_bounded(&path, 4 << 20),
+        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace)
+    )
+}
+
 struct SnapshotSpec<'a> {
     snapshot_id: &'a str,
     scope: &'a SnapshotScope,
@@ -3724,7 +3734,7 @@ pub fn run() -> Result<RunOutput> {
                 json: serde_json::to_string(&resp)?,
             });
         }
-        let planned = plan_mutation(&policy, &snapshot, &req)?;
+        let mut planned = plan_mutation(&policy, &snapshot, &req)?;
         if planned.is_idempotent_noop {
             let account = Some(planned.next_record.summary());
             let response = if matches!(
@@ -3752,6 +3762,12 @@ pub fn run() -> Result<RunOutput> {
         record_planned(&mut db, policy.panel_uid, &planned)?;
         match execute_mutation(&cfg.state_dir, &db, &snapshot, &policy, &planned, &req) {
             Ok(details) => {
+                // Automatic DNS repair that found nothing to repair wrote no zone.
+                if let Some(zone) = planned.zone_added_by_auto_fix(&snapshot) {
+                    if !zone_file_present(&policy, &zone) {
+                        planned.forget_zone(&zone);
+                    }
+                }
                 record_applied(&mut db, policy.panel_uid, &planned)?;
                 if let Err(e) = refresh_sender_maps(&policy, &snapshot, Some(&planned.next_record))
                 {

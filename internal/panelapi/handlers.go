@@ -776,8 +776,8 @@ func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, 
 	start := 0
 	for i, op := range body.Operations {
 		var step struct {
-			Action, Account, Owner, Domain, SnapshotID string
-			Generation                                 int64
+			Action, Account, Owner, Domain, Plan, SnapshotID string
+			Generation                                       int64
 		}
 		if json.Unmarshal(op, &step) != nil || step.Owner != owner {
 			writeErr(w, http.StatusBadRequest, "invalid migration step or owner")
@@ -805,6 +805,11 @@ func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, 
 				return
 			}
 			body.PrimaryDomain = step.Domain
+			if body.Plan != "" && body.Plan != step.Plan {
+				writeErr(w, http.StatusBadRequest, "inconsistent plan")
+				return
+			}
+			body.Plan = step.Plan
 		case "add-domain":
 			domains = append(domains, step.Domain)
 		case "configure-dns-zone":
@@ -818,6 +823,21 @@ func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, 
 	}
 	if start == len(body.Operations) {
 		writeErr(w, http.StatusBadRequest, "missing account creation step")
+		return
+	}
+	// A migrated account follows the rules of any new account: no reseller's
+	// or admin's login name, and its reseller's limits. Running the same
+	// migration again does not count the account twice.
+	if u, err := s.cfg.Auth.GetUser(r.Context(), body.Account); err == nil && u.Role != panelauth.RoleUser {
+		writeErr(w, http.StatusConflict, "a reseller or admin login has this name")
+		return
+	}
+	changing := ""
+	if a, err := s.cfg.Auth.GetManagedAccount(r.Context(), body.Account); err == nil && a.Owner == owner {
+		changing = body.Account
+	}
+	if err := s.checkResellerLimits(r.Context(), sess, body.Plan, changing); err != nil {
+		writeAPIError(w, err)
 		return
 	}
 	if body.SnapshotID == "" {

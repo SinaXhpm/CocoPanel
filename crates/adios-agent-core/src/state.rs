@@ -462,6 +462,32 @@ pub struct PlannedMutation {
     pub web_enabled: bool,
 }
 
+impl PlannedMutation {
+    /// The zone that automatic DNS repair lists for the first time, if any.
+    /// The executor writes its file only when something needed repair.
+    pub fn zone_added_by_auto_fix(&self, before: &StoreSnapshot) -> Option<String> {
+        let MutationKind::DiagnoseMail {
+            domain,
+            auto_fix_dns: true,
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        let listed = before
+            .accounts
+            .get(&self.next_record.account)
+            .is_some_and(|r| r.dns_zones.contains(domain));
+        (!listed && self.next_record.dns_zones.contains(domain)).then(|| domain.clone())
+    }
+
+    /// Takes back a planned zone whose file was never written, so the record
+    /// lists only zones this server holds.
+    pub fn forget_zone(&mut self, domain: &str) {
+        self.next_record.dns_zones.retain(|z| z != domain);
+    }
+}
+
 pub fn render_configs(
     policy: &AgentPolicy,
     rec: &AccountRecord,
@@ -3061,6 +3087,49 @@ mod tests {
         .unwrap();
         let planned = plan_mutation(&policy, &store, &remove).unwrap();
         assert!(planned.next_record.apps.is_empty());
+    }
+
+    #[test]
+    fn auto_fix_lists_a_zone_only_once_it_is_written() {
+        let policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+        let create = AgentRequest::parse(
+            br#"{"Action":"create-account","Account":"alice","Owner":"seller","UID":40000,
+                "Project":100000,"Domain":"alice.example.test","Plan":"starter","PhpVersion":"8.4",
+                "Generation":1}"#,
+        )
+        .unwrap();
+        let planned = plan_mutation(&policy, &store, &create).unwrap();
+        apply_to_snapshot(&mut store, &planned);
+
+        let diagnose = |fix: bool, gen: i64| {
+            AgentRequest::parse(format!(
+                r#"{{"Action":"diagnose-mail","Account":"alice","Owner":"seller","Domain":"alice.example.test","ServerHostname":"srv1.example.net","AutoFixDns":{fix},"Generation":{gen}}}"#
+            ).as_bytes())
+            .unwrap()
+        };
+        // A check alone never lists a zone.
+        let check = plan_mutation(&policy, &store, &diagnose(false, 2)).unwrap();
+        assert_eq!(check.zone_added_by_auto_fix(&store), None);
+
+        // A repair that found nothing to repair wrote no zone file.
+        let mut fix = plan_mutation(&policy, &store, &diagnose(true, 2)).unwrap();
+        let zone = fix.zone_added_by_auto_fix(&store).unwrap();
+        assert_eq!(zone, "alice.example.test");
+        fix.forget_zone(&zone);
+        assert!(fix.next_record.dns_zones.is_empty());
+        apply_to_snapshot(&mut store, &fix);
+
+        // A repair that wrote the zone keeps it; a later one adds nothing new.
+        let fix = plan_mutation(&policy, &store, &diagnose(true, 3)).unwrap();
+        assert!(fix.zone_added_by_auto_fix(&store).is_some());
+        apply_to_snapshot(&mut store, &fix);
+        assert_eq!(
+            store.accounts["alice"].dns_zones,
+            vec!["alice.example.test"]
+        );
+        let again = plan_mutation(&policy, &store, &diagnose(true, 4)).unwrap();
+        assert_eq!(again.zone_added_by_auto_fix(&store), None);
     }
 
     #[test]
