@@ -55,14 +55,44 @@ var (
 	magicZstd  = []byte{0x28, 0xb5, 0x2f, 0xfd}
 	magicBzip2 = []byte("BZh")
 	magicXz    = []byte{0xfd, '7', 'z', 'X', 'Z', 0}
+	magicZip   = []byte("PK\x03\x04")
 )
+
+// openPGP reports data that starts like an OpenPGP encrypted message, as
+// gpg writes it (RFC 9580: a public-key or symmetric-key encrypted session
+// key packet first), and is not a tar archive.
+func openPGP(head []byte) bool {
+	if len(head) >= 262 && string(head[257:262]) == "ustar" {
+		return false
+	}
+	if bytes.HasPrefix(head, []byte("-----BEGIN PGP MESSAGE-----")) {
+		return true
+	}
+	if len(head) == 0 {
+		return false
+	}
+	var tag byte
+	switch b := head[0]; {
+	case b&0xc0 == 0xc0:
+		tag = b & 0x3f
+	case b&0x80 != 0:
+		tag = b >> 2 & 0x0f
+	default:
+		return false
+	}
+	return tag == 1 || tag == 3
+}
 
 // decompress detects gzip, zstd, bzip2 or plain data. The returned closer
 // releases decoder resources.
 func decompress(r io.Reader) (io.Reader, func(), error) {
 	br := bufio.NewReaderSize(r, 64<<10)
-	head, _ := br.Peek(6)
+	head, _ := br.Peek(512)
 	switch {
+	case bytes.HasPrefix(head, magicZip):
+		return nil, nil, errors.New("ZIP archives are not supported; unpack it and pack the files into a tar")
+	case openPGP(head):
+		return nil, nil, errors.New("the archive is encrypted with OpenPGP (gpg); decrypt it first")
 	case bytes.HasPrefix(head, magicGzip):
 		z, err := gzip.NewReader(br)
 		if err != nil {
@@ -134,6 +164,8 @@ type counter struct {
 	entries   int
 	bytes     int64
 	metaBytes int64
+	expanded  int64 // bytes decompressed from members of the archive
+	nested    int   // compressed members opened
 }
 
 func (c *counter) entry() error {
@@ -142,6 +174,39 @@ func (c *counter) entry() error {
 		return fmt.Errorf("archive has more than %d entries", c.lim.MaxEntries)
 	}
 	return nil
+}
+
+// maxNestedArchives bounds how many archives and compressed dumps inside a
+// backup are opened (Plesk keeps one per mailbox and database).
+const maxNestedArchives = 100_000
+
+// expand opens a compressed member (a nested archive or dump). What it
+// decompresses counts against MaxTotalBytes even when nothing is written,
+// so a small member cannot expand without bound during an inspection.
+func (c *counter) expand(r io.Reader) (io.Reader, func(), error) {
+	c.nested++
+	if c.nested > maxNestedArchives {
+		return nil, nil, fmt.Errorf("backup holds more than %d archives", maxNestedArchives)
+	}
+	plain, done, err := decompress(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &expandReader{r: plain, c: c}, done, nil
+}
+
+type expandReader struct {
+	r io.Reader
+	c *counter
+}
+
+func (e *expandReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	e.c.expanded += int64(n)
+	if e.c.expanded > e.c.lim.MaxTotalBytes {
+		return n, errors.New("archives inside the backup expand beyond the total size limit")
+	}
+	return n, err
 }
 
 // Sink writes archive data into an account home and a dump directory. Both

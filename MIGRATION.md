@@ -40,7 +40,7 @@ $M -execute                   # create and restore the accounts
 $M -execute -resync           # just before switching DNS: copy recent changes again
 ```
 
-Use `-from directadmin` for DirectAdmin and `-accounts alice,bob` to move a few accounts at a time. For backup files that are already on the new server (cPanel, DirectAdmin, HestiaCP/VestaCP, CyberPanel or AdiosPanel), use `-from local -dir FOLDER`. The original files stay where they are.
+Use `-from directadmin` for DirectAdmin and `-accounts alice,bob` to move a few accounts at a time. For backup files that are already on the new server (cPanel, DirectAdmin, HestiaCP/VestaCP, CyberPanel, Plesk, aaPanel, CWP or AdiosPanel), use `-from local -dir FOLDER`. The original files stay where they are. Plesk, aaPanel and CWP backups have their own rules (one Plesk subscription per file, an aaPanel site packed with its databases); see [the backup formats](cmd/adios-backup/README.md#plesk-aapanel-and-cwp-backups).
 
 The two optional IP flags print source and destination `curl --resolve` commands for each planned site. Run them after restore to compare HTTPS responses while keeping the original hostname and certificate checks. These flags leave DNS unchanged. Use `-new-ipv4` or `-new-ipv6` separately to rewrite imported zones.
 

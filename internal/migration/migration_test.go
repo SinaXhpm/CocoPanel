@@ -304,6 +304,53 @@ func TestDatabaseGrantReadiness(t *testing.T) {
 	}
 }
 
+// Databases without users are reported, and a backup reader's own notes
+// reach the report, bounded.
+func TestDatabasesWithoutUsersAndReaderNotes(t *testing.T) {
+	files := map[string]string{
+		"cp/alice":            "DNS=alice.example.test",
+		"mysql_grants.txt":    "alice_app|alice_user|*" + strings.Repeat("AB", 20) + "|localhost\n",
+		"mysql_databases.txt": "alice_app\nalice_logs\nwordpress\n",
+	}
+	notes := make([]string, 300)
+	for i := range notes {
+		notes[i] = "reader note"
+	}
+	plan, err := BuildDryRunPlan(PlanRequest{Inputs: ArchiveInputs{Files: files, Warnings: notes, Holds: []string{"", strings.Repeat("h", 600)}}}, 40010, 100010, time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := plan.Report
+	all := strings.Join(r.Warnings, "\n")
+	if !strings.Contains(all, "database alice_logs has no database user") || strings.Contains(all, "alice_app has no") || len(r.Warnings) > 210 {
+		t.Fatalf("warnings: %d %q", len(r.Warnings), r.Warnings[:2])
+	}
+	if r.ReadyToExecute || len(r.Holds) != 2 || !strings.Contains(strings.Join(r.Holds, "\n"), `Database "wordpress" does not start with alice_`) {
+		t.Fatalf("holds: %q", r.Holds)
+	}
+	for _, h := range r.Holds {
+		if len(h) > 510 {
+			t.Fatalf("a reader's hold was not shortened: %d bytes", len(h))
+		}
+	}
+}
+
+// Names from a grant file are quoted and shortened in the report.
+func TestGrantHoldQuotesNames(t *testing.T) {
+	files := map[string]string{
+		"cp/alice":         "DNS=alice.example.test",
+		"mysql_grants.txt": "x\x1b[2Jy|" + strings.Repeat("u", 200) + "|*" + strings.Repeat("AB", 20) + "|localhost\n",
+	}
+	plan, err := BuildDryRunPlan(PlanRequest{Inputs: ArchiveInputs{Files: files}}, 40010, 100010, time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := strings.Join(plan.Report.Holds, "\n")
+	if strings.Contains(h, "\x1b") || !strings.Contains(h, `database "x\x1b[2Jy", user "uuu`) || strings.Contains(h, strings.Repeat("u", 65)) {
+		t.Fatalf("holds: %q", plan.Report.Holds)
+	}
+}
+
 func TestAccountCredentialOwnershipAndLocks(t *testing.T) {
 	const own = "$6$fixture$accounthash"
 	const other = "$6$fixture$neighborhash"

@@ -37,7 +37,8 @@ is not changed; nothing changes here either until you add -execute.
   # 4. Just before switching DNS: copy recent changes again
   sudo -u adios-panel adios-panel migrate ... -execute -resync
 
-  # Backup files already on this server (cPanel, DirectAdmin, Hestia, CyberPanel, AdiosPanel)
+  # Backup files already on this server (cPanel, DirectAdmin, Hestia, CyberPanel,
+  # Plesk, aaPanel, CWP, AdiosPanel)
   sudo -u adios-panel adios-panel migrate -from local -dir /path/to/backups [-execute]
 
 Flags:

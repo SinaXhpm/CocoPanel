@@ -9,8 +9,11 @@
 | DirectAdmin (`user.<reseller>.<user>.tar.gz` / `.tar.zst`) | yes | yes |
 | HestiaCP, VestaCP, myVesta (`<user>.<date>.tar`) | yes | — |
 | CyberPanel (`backup-<domain>-<date>.tar.gz`) | yes | — |
+| Plesk for Linux 17 and later, one subscription (`backup_info_<ts>.xml` and `backup_*_<ts>.tzst` in a tar) | yes | — |
+| aaPanel (a tar of one `web_<site>_<date>_<time>.tar.gz` and that site's `db_<db>_<date>_<time>.sql.gz`) | yes | — |
+| CWP, Control Web Panel (`<user>.tar.gz`) | yes | — |
 
-Archives may be plain tar, gzip, zstd or bzip2. Any readable format can be converted into any writable one.
+Archives may be plain tar, gzip, zstd or bzip2. ZIP files and files encrypted with gpg are refused with a hint. Any readable format can be converted into any writable one. Plesk, aaPanel and CWP backups are [described below](#plesk-aapanel-and-cwp-backups).
 
 ## The AdiosPanel backup
 
@@ -49,10 +52,73 @@ The panel asks the root agent to start a job. Backups can take a long time, so t
 
 Backups from other panels go through the same restore planner as migrations. Hostile archives are refused or contained:
 - Paths are confined with `os.Root`.
-- Entry counts, sizes and nesting are bounded.
+- Entry counts, sizes and nesting are bounded. Archives inside the backup (Plesk, aaPanel) and compressed dumps count with their unpacked size, so a small file that unpacks to a huge one is stopped.
 - Links that leave the tree, hard links and devices are skipped.
 - setuid bits are dropped.
 - A symlink already in the home is replaced, never written through.
+
+## Plesk, aaPanel and CWP backups
+
+These readers follow what each panel's documentation, support articles and forum say about its backups ([sources](#sources-for-plesk-aapanel-and-cwp)). No code of these panels was read or copied. They have been tested only with archives built from those descriptions, never with a backup made by a real server. Whatever cannot move is in the dry-run report, as a warning or as a hold that stops the restore until someone deals with it.
+
+### Plesk
+
+Plesk for Linux 17 (Onyx) and later. The reader takes a backup of **one subscription**: the file Backup Manager downloads, or `plesk bin pleskbackup --domains-name example.com -output-file /root/example.com.tar`. It is a tar of `backup_info_<ts>.xml` (the description) and compressed archives such as `backup_user-data_<ts>.tzst`, `backup_domainmail_<ts>.tzst` and `databases/<db>_<n>/backup_sqldump_<ts>.tzst` (`.tgz` before Plesk 18.0.40). A customer or server backup is read when it holds one subscription.
+
+- **Carried over:** the subscription's system user (the account name), the main domain with its site in `httpdocs`, subdomains, additional sites (as addon domains), domain aliases, each site's PHP version, mailboxes (Maildir) with their aliases, forwarding and catch-all address, MySQL databases with their users and dumps, DNS zones, certificates, the crontab and scheduled commands, and FTP accounts.
+- **Passwords:** plain passwords are hashed while the backup is read and are never stored or shown. Passwords Plesk encrypted with the server's key or the backup's password cannot be used: the account is held, and those logins need new passwords.
+- **Refused:** Plesk for Windows, incremental backups, backups made before Plesk 17, and backups of more than one subscription.
+- **Held:** sites and mail turned off on the old server, password-protected directories (they would become public), content the reader does not know, and dumps that belong to no database.
+- **Warned about:** web server settings, logs, statistics, mailing lists, autoresponders, the mail of domain aliases, web users, and scheduled tasks that fetch a URL or run a PHP script are not carried over. A site that forwards to an address becomes an alias of the main domain. Mailboxes that forward keep a copy, as Plesk does by default.
+- The description comes last in the archive, so mail archives wait in the dump folder until it names their domains. A restore needs room for them as well, and they count twice toward the size limit.
+
+### aaPanel
+
+aaPanel has no account backup: it backs up each site and each database on its own. Put one site's backup and the backups of its databases into a tar, in any folder:
+
+    tar -cf example.tar web_example.com_20241201_120000_a1B2c3.tar.gz db_example_wp_20241201_120001.sql.gz
+
+- The account is named after the site (`shop.example.com` becomes `shop`), and the report says so. To choose another name, convert the tar first: `adios-backup convert --to adios --account NAME < example.tar > NAME.tar.zst`.
+- The site's files go to `public_html`. Its databases come with their dumps, but aaPanel's backups hold no database users, so they are not created: add each database and its user on AdiosPanel, then restore the backup again to import the data.
+- Not in aaPanel's backups, so not carried over: other domains, the PHP version, SSL certificates, cron jobs, FTP accounts and mail.
+- If the site's `.user.ini` limits PHP to `/www/wwwroot` (`open_basedir`), the report says how to change it.
+- ZIP backups are not read, and a PostgreSQL dump named like a MySQL backup is held.
+- Keep the files at the top of the tar or in a folder of your own. A folder named like one in another panel's backups (such as `backup/` or `home/`) makes the tar look like that panel's, unless the format is named: `--format aapanel`, or `--from aapanel` for `convert`.
+
+### CWP
+
+Control Web Panel, formerly CentOS Web Panel. The reader takes `<user>.tar.gz` from CWP's Backup Manager. CWP does not document this layout. The reader follows what its wiki, forum and changelog and a public import script show: `conf.json`, `domains.json`, `subdomains.json`, `contentBackup.json`, `passwd`, `home/`, `mysql/`, `postfix/`, `vmail/`, `named/` and `ssl/`.
+
+- **Account name:** the backup does not hold it (it is the file's name). The reader takes the user from the folders `domains.json` and `subdomains.json` name, else from the prefix of the database names, else from the main domain, and the report says which.
+- **Carried over:** domains with their folders and PHP versions, the account's password hash, databases with their users and password hashes (`mysql/user_grants.sql`), mailboxes and forwarders (`postfix/*.sql`, read as data and never run), mail, DNS zones and certificates.
+- **Held:** mailboxes turned off on the old server, mailboxes of other domains or with their mail in an unexpected folder, records that cannot be read, and a CWP-to-CWP move archive (`cwpmove-<user>/`), which holds no website files.
+- **Warned about:** cron jobs, FTP accounts and autoresponders are not read, and grants on database name patterns are not carried over.
+
+### What the sources leave open
+
+- **Plesk:** the published schemas are from Plesk 17.8.11; elements added later are ignored. Whether a forwarder was set not to keep a copy (possible since Plesk 18.0.37) is not in the documented form. The `privatekey` archive is not documented and is left out. Backup signatures are not checked; the archive is treated as untrusted either way.
+- **aaPanel:** backups hold no site settings and no database users. The forum reports that some versions leave dot files such as `.htaccess` out of a site's top folder, so check them after the move. How PostgreSQL backups are named is not documented.
+- **CWP:** no public sample of `postfix/mailbox.sql` or `mysql/user_grants.sql` was found. The reader expects mysqldump's `INSERT` statements with PostfixAdmin's columns and MySQL's `SHOW GRANTS` output. An `INSERT` without column names is read in PostfixAdmin's column order, each record is checked against its own address, and the report says so. Whether backups hold `postfix/alias.sql`, and where cron jobs are kept, is not known.
+
+### Sources for Plesk, aaPanel and CWP
+
+**Plesk**
+- Documentation: [Backup file structure](https://docs.plesk.com/en/for-hosters-and-providers/advanced-admin-linux/backing-up-restoring-and-migrating-data/restoring-data/defining-objects-for-restoration/backup-file-structure/), [pleskbackup](https://docs.plesk.com/en/for-hosters-and-providers/cli-linux/using-command-line-utilities/pleskbackup-backing-up-content-and-configuration/), [Uploading, downloading and removing backups](https://docs.plesk.com/en/administrator-documentation/files/backups-and-restoration/uploading-downloading-and-removing-backups/), [Global backup settings](https://docs.plesk.com/en/administrator-documentation/files/backups-and-restoration/global-backup-settings/)
+- Schemas, for element names: [plesk.xsd](https://installer.plesk.com/PSA_17.8.11/microupdates/MU42/common/PMM/plesk.xsd), [pmm-common.xsd](https://installer.plesk.com/PSA_17.8.11/microupdates/MU21/common/PMM/pmm-common.xsd)
+- Support articles: [Local backup structure](https://support.plesk.com/hc/en-us/articles/12377966554135), [Files created during a backup](https://support.plesk.com/hc/en-us/articles/12377245154583), [Extracting files from a backup](https://support.plesk.com/hc/en-us/articles/12376927199895), [Restoring all user databases](https://support.plesk.com/hc/en-us/articles/12387511057175), [Restoring a user database](https://support.plesk.com/hc/en-us/articles/12377479818135), [Database restore: access denied](https://support.plesk.com/hc/en-us/articles/21091750233495), [Encrypting a backup](https://support.plesk.com/hc/en-us/articles/13302875606679), [No space left on device](https://support.plesk.com/hc/en-us/articles/12377379029143), [Cannot open or permission denied](https://support.plesk.com/hc/en-us/articles/12377109846423), [Specified key is not suitable](https://support.plesk.com/hc/en-us/articles/12377675207191), [Mail passwords under symmetric encryption](https://support.plesk.com/hc/en-us/articles/33667433585559), [Forwarding without a copy](https://support.plesk.com/hc/en-us/articles/12377511623703)
+- Forum: [slow full backups](https://talk.plesk.com/threads/364031/), [reading mail from a backup](https://talk.plesk.com/threads/383678/), [restoring from /var/lib/psa/dumps](https://talk.plesk.com/threads/340159/), [corrupt backups](https://talk.plesk.com/threads/364715/), [backup passwords](https://talk.plesk.com/threads/344598/), [backups with a password](https://talk.plesk.com/threads/370445/), [backups between Obsidian versions](https://talk.plesk.com/threads/375568/)
+
+**aaPanel**
+- Documentation: [Cron](https://www.aapanel.com/docs/Function/Cron.html), [PHP projects](https://www.aapanel.com/docs/Function/php.html), [Settings](https://www.aapanel.com/docs/Function/Settings.html), [PgSQL](https://www.aapanel.com/docs/Function/PgSQL.html), API for [MySQL databases](https://www.aapanel.com/docs/openapi/databases-mysql.json) and [PHP sites](https://www.aapanel.com/docs/openapi/website-php.json)
+- Forum: backup file names [6641](https://www.aapanel.com/forum/d/6641), [21933](https://www.aapanel.com/forum/d/21933), [24177](https://www.aapanel.com/forum/d/24177), [26268](https://www.aapanel.com/forum/d/26268), [14109](https://www.aapanel.com/forum/d/14109); database backups [1985](https://www.aapanel.com/forum/d/1985), [19121](https://www.aapanel.com/forum/d/19121), [25019](https://www.aapanel.com/forum/d/25019), [26285](https://www.aapanel.com/forum/d/26285); dot files [24612](https://www.aapanel.com/forum/d/24612); ZIP backups [25051](https://www.aapanel.com/forum/d/25051); `.user.ini` [555](https://www.aapanel.com/forum/d/555), [12324](https://www.aapanel.com/forum/d/12324), [23707](https://www.aapanel.com/forum/d/23707)
+- A third party's import guide: [Nefo](https://nefo.io/docs/import)
+
+**CWP**
+- Documentation: [Backup Manager changes](https://docs.control-webpanel.com/docs/admin-guide/backup-and-restore/backup-manager-changes), [Set up a backup](https://docs.control-webpanel.com/docs/admin-guide/backup-and-restore/set-up-a-backup), [User backups verification](https://docs.control-webpanel.com/docs/admin-guide/backup-and-restore/user-backups-verification), [API v2 backups](https://docs.control-webpanel.com/docs/developer/api/api-v2/api-v2-backups), [CWP to CWP account move](https://docs.control-webpanel.com/docs/admin-guide/user-accounts/cwp-to-cwp-account-move), [Email API](https://docs.control-webpanel.com/docs/developer/api/api-email), [changelog](https://control-webpanel.com/changelog)
+- Wiki: [How to manually import emails](https://wiki.centos-webpanel.com/how-to-manually-import-emails)
+- Forum: [missing conf.json](https://forum.centos-webpanel.com/backup/restore-problem-missing-configuration-file-conf-json/), [Restore backup](https://forum.centos-webpanel.com/backup/restore-backup/), [New Backup 2](https://forum.centos-webpanel.com/backup/new-backup-2/), [Error in transfer file](https://forum.centos-webpanel.com/centos-7-problems/error-in-trasnfer-file/), [Postfix MySQL error](https://forum.centos-webpanel.com/e-mail/postfix-mysql-error/), [Mailbox usage bug](https://forum.centos-webpanel.com/centos-webpanel-bugs/mailbox-usage-bug/), [Forwarding all mail for a domain](https://forum.centos-webpanel.com/e-mail/forwarding-all-email-for-a-domain/), [Roundcube login after a cPanel move](https://forum.centos-webpanel.com/centos-webpanel-bugs/roundcube-mail-login-not-working-for-cpanel-migrated-accounts/)
+- The file names and formats a public import script expects, [v-import-cwp](https://github.com/Skamasle/sk-import-cpanel-backup-to-vestacp/blob/master/v-import-cwp) (its code was not used)
+- PostfixAdmin's `mailbox` and `alias` columns: [Server Fault 797995](https://serverfault.com/questions/797995)
 
 ## Nightly off-server backups
 
@@ -70,12 +136,14 @@ Snapshots carry the tag `adios-account:<account>` and the server's name as the r
 adios-backup inspect [--format F] < archive                      # JSON report, nothing written
 adios-backup unpack  --home DIR --dumps DIR [--account NAME] < archive
 adios-backup pack    --format adios|cpanel|directadmin [--compress none] --bundle account.json --home DIR --dumps DIR > archive
-adios-backup convert --to adios|cpanel|directadmin [--from F] < archive > archive
+adios-backup convert --to adios|cpanel|directadmin [--from F] [--account NAME] < archive > archive
 ```
+
+`F` is one of `adios`, `cpanel`, `directadmin`, `hestia`, `cyberpanel`, `plesk`, `aapanel` or `cwp`; without it the format is detected.
 
 ## Not done yet
 
-- **Tested:** synthetic archives built to each panel's documented layout, round trips through all three writers, and Debian runs as an unprivileged user inside the job sandbox.
-- **Not yet tested:** backups made by real cPanel, DirectAdmin, Hestia or CyberPanel servers (see `TASKS.md`, licensed round trips), and the agent's job path end to end with MariaDB.
-- **Formats:** no Plesk, aaPanel or CWP readers. No Hestia or CyberPanel writers.
+- **Tested:** synthetic archives built to each panel's documented layout, round trips through all three writers, and Debian runs as an unprivileged user inside the job sandbox. The tests of the Plesk, aaPanel and CWP readers have run on Windows only; for Linux the code was built but not run.
+- **Not yet tested:** backups made by real cPanel, DirectAdmin, Hestia, CyberPanel, Plesk, aaPanel or CWP servers (see `TASKS.md`, licensed round trips), and the agent's job path end to end with MariaDB.
+- **Formats:** no Hestia or CyberPanel writers.
 - **PostgreSQL:** dumps are backed up but not imported automatically.

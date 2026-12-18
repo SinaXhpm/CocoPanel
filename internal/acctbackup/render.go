@@ -57,7 +57,11 @@ func renderCPanelMeta(b *Bundle, d cpanelDialect) map[string]string {
 		plan = "default"
 	}
 	f["version"] = "pkgacct version: 10\narchive version: 4\n"
-	f["shadow"] = b.PasswordHash + "\n"
+	// The planner holds an account whose shadow file names no password;
+	// PlannerInputs warns about a missing one instead.
+	if d == cpanelReal || b.PasswordHash != "" {
+		f["shadow"] = b.PasswordHash + "\n"
+	}
 	f["shell"] = cpanelShell(b.Shell, d) + "\n"
 	if b.QuotaMiB > 0 {
 		f["quota"] = fmt.Sprintf("%d\n", b.QuotaMiB)
@@ -188,12 +192,13 @@ func renderCPanelMeta(b *Bundle, d cpanelDialect) map[string]string {
 	}
 
 	// Databases and grants.
-	var grants, plannerGrants strings.Builder
+	var grants, plannerGrants, plannerDBs strings.Builder
 	for _, db := range b.Databases {
 		if db.Engine != "mysql" {
 			continue
 		}
 		f["mysql/"+db.Name+".create"] = fmt.Sprintf("CREATE DATABASE `%s` /*!40100 DEFAULT CHARACTER SET utf8mb4 */;\n", db.Name)
+		plannerDBs.WriteString(db.Name + "\n")
 		for _, u := range db.Users {
 			fmt.Fprintf(&grants, "GRANT USAGE ON *.* TO '%s'@'%s' IDENTIFIED BY PASSWORD '%s';\n", u.Name, u.Host, u.PasswordHash)
 			fmt.Fprintf(&grants, "GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'%s';\n", escapeLikeDB(db.Name), u.Name, u.Host)
@@ -207,6 +212,9 @@ func renderCPanelMeta(b *Bundle, d cpanelDialect) map[string]string {
 	}
 	if d == cpanelPlanner && plannerGrants.Len() > 0 {
 		f["mysql_grants.txt"] = plannerGrants.String()
+	}
+	if d == cpanelPlanner && plannerDBs.Len() > 0 {
+		f["mysql_databases.txt"] = plannerDBs.String()
 	}
 
 	for _, t := range b.TLS {
@@ -260,10 +268,43 @@ func PlannerInputs(res *ReadResult) migration.ArchiveInputs {
 		}
 	}
 	sort.Strings(tree)
+	// What the reader could not carry over goes into the planner's report.
+	b := &res.Bundle
+	warnings := append([]string(nil), b.Warnings...)
+	holds := append([]string(nil), b.Holds...)
+	if b.PasswordHash == "" {
+		warnings = append(warnings, note("the backup has no usable password for the account %s; it is created without one, so set a password after the move", b.Account))
+	}
+	for _, d := range b.Domains {
+		if d.Kind == KindRedirect {
+			warnings = append(warnings, note("%s redirects to %s on the old server; the restore adds it as an alias of %s, so set up the redirect again after the move", d.Name, d.RedirectTarget, b.PrimaryDomain))
+		}
+	}
+	for _, db := range b.Databases {
+		switch {
+		case db.Engine != "mysql":
+			warnings = append(warnings, note("PostgreSQL database %s is not created or imported: the restore handles only MySQL and MariaDB databases so far, so import its dump by hand", db.Name))
+		case db.Dump == "":
+			holds = append(holds, note("database %s is listed in the backup, but its data is not in it", db.Name))
+		}
+		// The planner's files separate fields with | and :.
+		for _, u := range db.Users {
+			if db.Engine == "mysql" && strings.ContainsAny(u.Name+u.Host+u.PasswordHash, "|\r\n") {
+				holds = append(holds, note("the database user %q of %s cannot be passed to the restore: its name, host or password hash holds | or a line break", clip(u.Name), db.Name))
+			}
+		}
+	}
+	for _, f := range b.FTP {
+		if strings.ContainsAny(f.Login+f.PasswordHash+f.DirRel, ":\r\n") {
+			holds = append(holds, note("the FTP account %q cannot be passed to the restore: its login, folder or password hash holds : or a line break", clip(f.Login)))
+		}
+	}
 	return migration.ArchiveInputs{
 		Product:     "cpanel",
 		VersionHint: string(res.Product),
 		Files:       files,
 		TreePaths:   tree,
+		Warnings:    warnings,
+		Holds:       holds,
 	}
 }

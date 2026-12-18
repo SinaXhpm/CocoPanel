@@ -32,6 +32,11 @@ type ArchiveInputs struct {
 	TreePaths   []string          `json:"tree_paths,omitempty"`
 	EntriesRead int               `json:"entries_read"`
 	TotalBytes  int64             `json:"total_bytes"`
+	// Warnings and Holds come from a reader that parsed the backup itself
+	// (internal/acctbackup): what it could not carry over. The planner adds
+	// them to its report.
+	Warnings []string `json:"warnings,omitempty"`
+	Holds    []string `json:"holds,omitempty"`
 }
 
 func validateSafeArchivePath(raw string, isDirectory bool) (string, []string, error) {

@@ -674,6 +674,12 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 				}
 			}
 		}
+		// A parked domain shows the main domain's site.
+		for i := range domains {
+			if domains[i].Kind == "alias" {
+				domains[i].DocrootRel = domains[0].DocrootRel
+			}
+		}
 		// DNS zones
 		for k, content := range inputs.Files {
 			rel := stripWrapperPrefix(k)
@@ -730,6 +736,7 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 			}
 		}
 		// Databases (`mysql_grants.txt`)
+		granted := map[string]bool{}
 		if grants, ok := findMetaFile(inputs.Files, "mysql_grants.txt"); ok {
 			for _, line := range strings.Split(grants, "\n") {
 				if strings.TrimSpace(line) == "" {
@@ -741,12 +748,13 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 					continue
 				}
 				dbName, dbUser, hash := strings.TrimSpace(cols[0]), strings.TrimSpace(cols[1]), strings.TrimSpace(cols[2])
+				granted[dbName] = true
 				host := "localhost"
 				if len(cols) == 4 && strings.TrimSpace(cols[3]) != "" {
 					host = strings.TrimSpace(cols[3])
 				}
 				if !validDBIdentifier(account, dbName) || !validDBIdentifier(account, dbUser) || !validDBHost(host) {
-					holds = append(holds, "Database grant has an unsupported identifier or client host")
+					holds = append(holds, fmt.Sprintf("Database grant has an unsupported identifier or client host: database %s, user %s@%s (names must start with %s_; hosts are localhost, an IP address or a network)", quoteName(dbName), quoteName(dbUser), quoteName(host), account))
 					continue
 				}
 				if strings.HasPrefix(hash, "$A$") {
@@ -770,6 +778,22 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 						DbName: dbName, DbUser: dbUser, Host: host, PasswordHash: hash,
 					})
 				}
+			}
+		}
+		// `mysql_databases.txt` lists every database in the backup. One
+		// without a user is not created here, so its dump waits too.
+		if list, ok := findMetaFile(inputs.Files, "mysql_databases.txt"); ok {
+			for _, line := range strings.Split(list, "\n") {
+				dbName := strings.TrimSpace(line)
+				if dbName == "" || granted[dbName] {
+					continue
+				}
+				granted[dbName] = true
+				if !validDBIdentifier(account, dbName) {
+					holds = append(holds, fmt.Sprintf("Database %s does not start with %s_ as AdiosPanel database names must; rename it, and the site settings that name it, on the old server", quoteName(dbName), account))
+					continue
+				}
+				warnings = append(warnings, fmt.Sprintf("database %s has no database user in the backup, so it is not created: add it and its user to the account, then restore the backup again to import its data", dbName))
 			}
 		}
 		// TLS pairs (`sslcerts/<dom>.crt` + `sslkeys/<dom>.key`)
@@ -942,6 +966,8 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 	if credentialHold != "" {
 		holds = append(holds, credentialHold)
 	}
+	warnings = append(warnings, readerNotes(inputs.Warnings)...)
+	holds = append(holds, readerNotes(inputs.Holds)...)
 	if acctPwHash != "" {
 		settings.AccountHashPreserved = true
 		id, _, _ := strings.Cut(acctPwHash[1:], "$")
@@ -1069,6 +1095,35 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 	}
 	res.Operations = ops
 	return res, nil
+}
+
+// quoteName quotes a name from a backup for a message, clipped, with any
+// control characters escaped.
+func quoteName(s string) string {
+	if len(s) > 64 {
+		s = strings.ToValidUTF8(s[:64], "") + "..."
+	}
+	return strconv.Quote(s)
+}
+
+// readerNotes bounds the notes a backup reader passed on; they come back
+// from stored inspection results.
+func readerNotes(notes []string) []string {
+	var out []string
+	for _, n := range notes {
+		if n = strings.TrimSpace(n); n == "" {
+			continue
+		}
+		if len(out) == 200 {
+			out = append(out, "further notes from the backup reader were left out")
+			break
+		}
+		if len(n) > 500 {
+			n = strings.ToValidUTF8(n[:500], "") + "..."
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 func buildDNSReq(account, owner, dom, zoneText, newIPv4, newIPv6 string) agentclient.ConfigureDNSZoneRequest {

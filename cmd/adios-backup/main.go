@@ -1,6 +1,6 @@
 // adios-backup reads and writes whole-account backups: AdiosPanel's own
-// format, cPanel and DirectAdmin (read and write), HestiaCP/VestaCP and
-// CyberPanel (read).
+// format, cPanel and DirectAdmin (read and write), HestiaCP/VestaCP,
+// CyberPanel, Plesk, aaPanel and CWP (read).
 //
 // The root agent runs it as the account's own user, inside the account's
 // slice, so it can only touch what the customer could:
@@ -53,7 +53,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		return errors.New("usage: adios-backup inspect|unpack|pack|convert [flags]")
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	format := fs.String("format", "", "backup format: adios, cpanel, directadmin, hestia, cyberpanel (default: detect)")
+	format := fs.String("format", "", "backup format: adios, cpanel, directadmin, hestia, cyberpanel, plesk, aapanel, cwp (default: detect)")
 	home := fs.String("home", "", "account home directory")
 	dumps := fs.String("dumps", "", "directory for database dumps")
 	account := fs.String("account", "", "account name to restore as")
@@ -192,6 +192,9 @@ func convert(in io.Reader, out io.Writer, src, dst acctbackup.Product, account s
 	}
 	for _, w := range append(res.Bundle.Warnings, stats.Warnings...) {
 		fmt.Fprintln(os.Stderr, "warning:", w)
+	}
+	for _, h := range res.Bundle.Holds {
+		fmt.Fprintln(os.Stderr, "hold:", h)
 	}
 	return nil
 }

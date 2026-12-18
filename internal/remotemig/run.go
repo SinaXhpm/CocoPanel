@@ -264,7 +264,8 @@ func RunRemote(ctx context.Context, src Source, opt Options) ([]AccountReport, e
 }
 
 // RunLocal imports backup files that are already on this server: cPanel,
-// DirectAdmin, HestiaCP/VestaCP, CyberPanel or AdiosPanel backups.
+// DirectAdmin, HestiaCP/VestaCP, CyberPanel, Plesk, aaPanel, CWP or
+// AdiosPanel backups.
 func RunLocal(ctx context.Context, dir string, opt Options) ([]AccountReport, error) {
 	if err := opt.check(); err != nil {
 		return nil, err

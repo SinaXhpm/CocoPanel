@@ -30,6 +30,9 @@ type MailSummary struct {
 	// DefaultMailbox counts messages in a cPanel account's own mailbox
 	// (~/mail/cur and ~/mail/new), which has no address of its own.
 	DefaultMailbox int `json:"default_mailbox,omitempty"`
+	// CourierUIDs lists mailboxes whose IMAP UIDs are only in Courier's
+	// courierimapuiddb files, which Dovecot does not read.
+	CourierUIDs []string `json:"courier_uids,omitempty"`
 }
 
 // dovecotCache reports Dovecot files that are rebuilt from the messages.
@@ -45,12 +48,16 @@ func dovecotCache(base string, depth int) bool {
 	return false
 }
 
-// mailTracker gathers MailSummary while entries stream by.
+// mailTracker gathers MailSummary while entries stream by. Mailboxes are
+// keyed domain/user.
 type mailTracker struct {
 	boxes   map[string]bool
 	folders map[string]bool
 	mdbox   map[string]bool
-	sum     MailSummary
+	// Mailboxes with Courier's and with Dovecot's UID lists.
+	courier, uidlist map[string]bool
+	msgs             map[string]int // messages in each mailbox
+	sum              MailSummary
 }
 
 // see inspects one home-relative path. It returns false for files to leave out.
@@ -71,12 +78,13 @@ func (m *mailTracker) see(rel string, regular bool) bool {
 	}
 	if m.boxes == nil {
 		m.boxes, m.folders, m.mdbox = map[string]bool{}, map[string]bool{}, map[string]bool{}
+		m.courier, m.uidlist, m.msgs = map[string]bool{}, map[string]bool{}, map[string]int{}
 	}
 	box := parts[1] + "/" + parts[2]
 	m.boxes[box] = true
 	rest := parts[3:]
 	if rest[0] == "storage" || rest[0] == "mailboxes" || rest[0] == "dovecot.map.index" {
-		m.mdbox[parts[2]+"@"+parts[1]] = true
+		m.mdbox[box] = true
 	}
 	depth := 0
 	if strings.HasPrefix(rest[0], ".") && len(rest) > 1 {
@@ -86,24 +94,76 @@ func (m *mailTracker) see(rel string, regular bool) bool {
 	if !regular {
 		return true
 	}
+	if len(rest) == 1 && rest[0] == "courierimapuiddb" {
+		m.courier[box] = true
+	}
+	if len(rest) == 1 && rest[0] == "dovecot-uidlist" {
+		m.uidlist[box] = true
+	}
 	if len(rest) == 1 && dovecotCache(rest[0], depth) {
 		m.sum.CacheDropped++
 		return false
 	}
 	if len(rest) == 2 && (rest[0] == "cur" || rest[0] == "new") {
-		m.sum.Messages++
+		m.msgs[box]++
 	}
 	return true
+}
+
+// boxAddress turns a mailbox key, domain/user, into user@domain.
+func boxAddress(box string) string {
+	dom, user, _ := strings.Cut(box, "/")
+	return user + "@" + dom
 }
 
 func (m *mailTracker) summary() MailSummary {
 	s := m.sum
 	s.Mailboxes, s.Folders = len(m.boxes), len(m.folders)
+	for _, n := range m.msgs {
+		s.Messages += n
+	}
 	for b := range m.mdbox {
-		s.Mdbox = append(s.Mdbox, b)
+		s.Mdbox = append(s.Mdbox, boxAddress(b))
 	}
 	sort.Strings(s.Mdbox)
+	for b := range m.courier {
+		if !m.uidlist[b] {
+			s.CourierUIDs = append(s.CourierUIDs, boxAddress(b))
+		}
+	}
+	sort.Strings(s.CourierUIDs)
 	return s
+}
+
+// renameDomains puts the real domains in place of the stand-ins mail was
+// counted under before its domain was known, and forgets the mail of
+// stand-ins (domains ending in suffix) that got none.
+func (m *mailTracker) renameDomains(to map[string]string, suffix string) {
+	move := func(key string) (string, bool) {
+		dom, rest, _ := strings.Cut(key, "/")
+		if real, ok := to[dom]; ok {
+			return real + "/" + rest, true
+		}
+		return key, !strings.HasSuffix(dom, suffix)
+	}
+	rename := func(set map[string]bool) map[string]bool {
+		out := make(map[string]bool, len(set))
+		for k := range set {
+			if k, ok := move(k); ok {
+				out[k] = true
+			}
+		}
+		return out
+	}
+	m.boxes, m.folders, m.mdbox = rename(m.boxes), rename(m.folders), rename(m.mdbox)
+	m.courier, m.uidlist = rename(m.courier), rename(m.uidlist)
+	msgs := make(map[string]int, len(m.msgs))
+	for k, n := range m.msgs {
+		if k, ok := move(k); ok {
+			msgs[k] += n
+		}
+	}
+	m.msgs = msgs
 }
 
 // ---------- after unpacking ----------

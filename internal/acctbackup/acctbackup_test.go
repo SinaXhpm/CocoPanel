@@ -666,7 +666,7 @@ func TestFormatNamesAndParse(t *testing.T) {
 			t.Fatalf("%s -> %s %v", in, got, err)
 		}
 	}
-	if _, err := ParseProduct("plesk"); err == nil {
+	if _, err := ParseProduct("ispconfig"); err == nil {
 		t.Fatal("unsupported product accepted")
 	}
 }
