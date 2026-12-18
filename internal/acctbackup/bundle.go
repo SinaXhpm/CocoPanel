@@ -333,6 +333,9 @@ func note(format string, args ...any) string {
 	return s
 }
 
+// CleanNote makes text that came from a backup safe to show, as note does.
+func CleanNote(s string) string { return note("%s", s) }
+
 // maxForwardTargets is how many destinations an AdiosPanel forwarder may
 // have.
 const maxForwardTargets = 32

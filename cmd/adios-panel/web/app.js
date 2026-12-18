@@ -76,7 +76,9 @@
     const res = await fetch(path, opts);
     const data = await res.json().catch(() => ({ ok: false, error: "Invalid JSON response" }));
     if (!res.ok || !data.ok) {
-      throw new Error(data.error || ("HTTP " + res.status));
+      const err = new Error(data.error || ("HTTP " + res.status));
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -634,6 +636,52 @@
   let backupPoll = null;
   const fmtBytes = (n) => (n ? (n >= 1 << 30 ? (n / (1 << 30)).toFixed(1) + " GiB" : n >= 1 << 20 ? (n / (1 << 20)).toFixed(1) + " MiB" : Math.max(1, Math.round(n / 1024)) + " KiB") : "");
   const jobState = (j) => (j ? j.state + (j.error ? ": " + j.error : "") : "");
+  const problems = (n) => (n === 1 ? "1 problem" : `${n} problems`);
+
+  // What the backup's check found. Only a check made for this account since
+  // the backup was made counts for a restore.
+  function checkState(b) {
+    const j = b.inspect;
+    if (!j || j.state !== "done") return jobState(j);
+    if (b.restore_refused && b.restore_refused.code === "check-needed") return "done, out of date";
+    const n = j.check ? j.check.hold_count : 0;
+    return n ? `done: ${problems(n)}` : "done";
+  }
+
+  function showRefusal(id, holds, count) {
+    const box = $("backupPlan");
+    box.textContent = "";
+    box.appendChild(el("h3", "", `Backup ${id} was not restored: its check found ${problems(count)}`));
+    const list = el("ul");
+    holds.forEach((h) => list.appendChild(el("li", "", h)));
+    if (count > holds.length) list.appendChild(el("li", "", `and ${count - holds.length} more`));
+    box.appendChild(list);
+  }
+
+  // A backup is restored only after a check that found no problems. Restore
+  // starts the check when there is none, or when it is out of date.
+  async function restoreBackup(account, b) {
+    const why = b.restore_refused || {};
+    if (why.code === "check-needed") {
+      return backupAction("/api/v1/backups/restore", { account, backup_id: b.id, mode: "inspect" }, "A backup is checked before it is restored. Checking it now: press Restore again when the check is done.", account);
+    }
+    if (why.code === "check-running") return setStatus("The backup is still being checked. Press Restore again when the check is done.");
+    if (why.code === "held") {
+      const c = (b.inspect && b.inspect.check) || {};
+      setStatus("Restore refused. Nothing was changed.");
+      return showRefusal(b.id, c.holds || [], c.hold_count || 0);
+    }
+    if (why.code) return setStatus("Restore refused: " + why.message);
+    if (!confirm(`Restore backup ${b.id} into ${account}? Files with the same names are replaced.`)) return;
+    try {
+      await api("POST", "/api/v1/backups/restore", { account, backup_id: b.id, mode: "unpack" });
+      setStatus("Restoring…");
+    } catch (e) {
+      setStatus("Error: " + e.message);
+      if (e.data && e.data.code === "held") showRefusal(b.id, e.data.holds || [], e.data.hold_count || 0);
+    }
+    refreshBackups(account);
+  }
 
   async function backupAction(path, body, msg, account) {
     try {
@@ -683,16 +731,12 @@
         if (ready) {
           actions.appendChild(button("Check", () => backupAction("/api/v1/backups/restore", { account, backup_id: b.id, mode: "inspect" }, "Checking the backup…", account)));
           if (b.inspect && b.inspect.state === "done") actions.appendChild(button("What's inside", () => showPlan(account, b.id)));
-          actions.appendChild(button("Restore", () => {
-            if (confirm(`Restore backup ${b.id} into ${account}? Files with the same names are replaced.`)) {
-              backupAction("/api/v1/backups/restore", { account, backup_id: b.id, mode: "unpack" }, "Restoring…", account);
-            }
-          }));
+          actions.appendChild(button("Restore", () => restoreBackup(account, b)));
         }
         actions.appendChild(button("Delete", () => {
           if (confirm(`Delete backup ${b.id}?`)) backupAction("/api/v1/backups/delete", { account, backup_id: b.id }, "Backup deleted.", account);
         }));
-        return [b.id, b.file || "", fmtBytes(b.bytes), jobState(b.status), jobState(b.inspect), jobState(b.restore), actions];
+        return [b.id, b.file || "", fmtBytes(b.bytes), jobState(b.status), checkState(b), jobState(b.restore), actions];
       });
       box.textContent = "";
       box.appendChild(rows.length ? table(["Backup", "File", "Size", "Backup job", "Check", "Restore", ""], rows) : el("span", "msg", "No backups yet."));

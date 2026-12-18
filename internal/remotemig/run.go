@@ -524,8 +524,10 @@ func (r *runner) process(ctx context.Context, user string, st accountState, rep 
 	}
 	rep.BackupID = st.BackupID
 	opt.Log("%s: restoring files, mail and databases (backup %s)", user, st.BackupID)
+	// The account was planned and its holds refused above, so the agent's
+	// own check of the backup is skipped.
 	if _, err := r.send(ctx, user, func(acct panelauth.ManagedAccount, gen int64) any {
-		return agentclient.StartRestoreRequest{Action: "start-restore", Account: user, Owner: acct.Owner, BackupID: st.BackupID, Mode: "unpack", Generation: gen}
+		return agentclient.StartRestoreRequest{Action: "start-restore", Account: user, Owner: acct.Owner, BackupID: st.BackupID, Mode: "unpack", SkipCheck: true, Generation: gen}
 	}); err != nil {
 		return fail("starting the restore: %v", err)
 	}

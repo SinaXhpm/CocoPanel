@@ -5,12 +5,13 @@
 // The root agent runs it as the account's own user, inside the account's
 // slice, so it can only touch what the customer could:
 //
-//	adios-backup inspect [--format F] [--input-in-home FILE --home DIR] < archive
+//	adios-backup inspect [--format F] [--account NAME] [--input-in-home FILE --home DIR] < archive
 //	adios-backup unpack  --home DIR --dumps DIR [--format F] [--account NAME] [--input-in-home FILE] < archive
 //	adios-backup pack    --format F --bundle FILE [--home DIR] [--dumps DIR] > archive
 //	adios-backup convert --to F [--from F] [--account NAME] < archive > archive
 //
-// inspect and unpack print one JSON report on stdout.
+// inspect and unpack print one JSON report on stdout. inspect's report has
+// the check: the holds that stop a restore into --account.
 package main
 
 import (
@@ -39,6 +40,9 @@ type Report struct {
 	Mail          acctbackup.MailSummary  `json:"mail"`
 	MailFix       *acctbackup.MailFix     `json:"mail_fix,omitempty"`
 	PlannerInputs migration.ArchiveInputs `json:"planner_inputs"`
+	// Check (inspect only): what would stop a restore into --account, or
+	// into the backup's own account without it.
+	Check *acctbackup.Check `json:"check,omitempty"`
 }
 
 func main() {
@@ -105,6 +109,9 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 				return fmt.Errorf("preparing mailboxes: %w", err)
 			}
 			rep.MailFix = &fix
+		} else {
+			check := acctbackup.RestoreCheck(res)
+			rep.Check = &check
 		}
 		return json.NewEncoder(stdout).Encode(rep)
 

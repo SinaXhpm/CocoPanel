@@ -16,8 +16,9 @@
 use crate::exec::run_timeout;
 use crate::fs_ops::{load_etc_file, read_optional_regular_bounded};
 use adios_agent_core::account_backup::{
-    archive_suffix, backup_id_at, render_bundle, shadow_hash, strip_definer, validate_backup_id,
-    validate_incoming_name, BackupFormat, BackupInputs, ARCHIVE_SUFFIXES,
+    archive_suffix, backup_id_at, render_bundle, restore_block, restore_fields, shadow_hash,
+    strip_definer, validate_backup_id, validate_incoming_name, BackupFormat, BackupInputs,
+    CheckSummary, JobTimes, RestoreBlock, ARCHIVE_SUFFIXES,
 };
 use adios_agent_core::db::DbEngine;
 use adios_agent_core::policy::AgentPolicy;
@@ -180,6 +181,68 @@ pub(crate) fn write_status_file(dir: &Path, file: &str, st: &JobStatus) -> Resul
 fn read_status(dir: &Path, file: &str) -> Option<JobStatus> {
     let raw = read_optional_regular_bounded(&dir.join(file), MAX_REPORT).ok()?;
     serde_json::from_slice(&raw).ok()
+}
+
+fn busy(st: &Option<JobStatus>) -> bool {
+    st.as_ref()
+        .is_some_and(|s| s.state == "queued" || s.state == "running")
+}
+
+fn times(st: &JobStatus) -> JobTimes<'_> {
+    JobTimes {
+        state: &st.state,
+        started: st.started,
+        finished: st.finished,
+    }
+}
+
+/// The restore rule (`restore_block`) for a backup, from its status files:
+/// `backup` is status.json, `check` inspect.json with its result.
+fn refusal(
+    backup: Option<&JobStatus>,
+    check: Option<&JobStatus>,
+    account: &str,
+) -> Option<RestoreBlock> {
+    let summary = check
+        .and_then(|c| c.result.as_ref())
+        .and_then(CheckSummary::from_report);
+    restore_block(
+        backup.map(times),
+        check.map(|c| (times(c), summary.as_ref())),
+        account,
+    )
+}
+
+/// Refuses an inspect or restore before the request is recorded, so a
+/// refusal leaves the account's generation free for the next request. The
+/// backup must be complete and no job of the same kind may run on it. A
+/// restore also needs a current check without holds (`restore_block`),
+/// unless `skip_check`: the migration tool plans and holds accounts itself.
+pub fn precheck(
+    policy: &AgentPolicy,
+    rec: &AccountRecord,
+    kind: &JobKind,
+    id: &str,
+    skip_check: bool,
+) -> Result<()> {
+    validate_backup_id(id)?;
+    let dir = account_dir(policy, &rec.account).join(id);
+    find_archive(&dir)?;
+    let backup = read_status(&dir, "status.json");
+    if backup.as_ref().is_some_and(|s| s.state != "done") {
+        return Err("the backup is not complete".into());
+    }
+    if busy(&read_status(&dir, kind.status_file())) {
+        return Err("a job for this backup is already running".into());
+    }
+    if *kind != JobKind::Restore || skip_check {
+        return Ok(());
+    }
+    let check = read_status(&dir, "inspect.json");
+    match refusal(backup.as_ref(), check.as_ref(), &rec.account) {
+        None => Ok(()),
+        Some(block) => Err(block.message().into()),
+    }
 }
 
 /// The archive inside a backup folder.
@@ -354,7 +417,10 @@ pub fn start(
     Ok(json!({"job": id, "kind": kind.name(), "state": "queued"}))
 }
 
-/// Lists backups and job states. Results (with password hashes) only for `with_result`.
+/// Lists backups and job states. Results (with password hashes) only for
+/// `with_result`; a finished check always shows its summary (`check`).
+/// `restorable` says whether the restore rule (`restore_block`, which
+/// `precheck` applies) allows a restore, and `restore_refused` why not.
 pub fn list(policy: &AgentPolicy, rec: &AccountRecord, with_result: Option<&str>) -> Result<Value> {
     let acct_dir = account_dir(policy, &rec.account);
     let mut out = Vec::new();
@@ -377,12 +443,31 @@ pub fn list(policy: &AgentPolicy, rec: &AccountRecord, with_result: Option<&str>
             "file": archive.as_ref().and_then(|a| a.file_name()).map(|n| n.to_string_lossy().into_owned()),
             "bytes": size,
         });
-        for file in ["status.json", "inspect.json", "restore.json"] {
-            if let Some(mut st) = read_status(&dir, file) {
-                if with_result != Some(id.as_str()) || file != "inspect.json" {
+        let statuses =
+            ["status.json", "inspect.json", "restore.json"].map(|f| read_status(&dir, f));
+        let block = match &archive {
+            Some(_) => refusal(statuses[0].as_ref(), statuses[1].as_ref(), &rec.account),
+            None => Some(RestoreBlock::Incomplete),
+        };
+        if let Value::Object(fields) = restore_fields(block.as_ref()) {
+            for (k, v) in fields {
+                item[k] = v;
+            }
+        }
+        for (file, st) in ["status", "inspect", "restore"].into_iter().zip(statuses) {
+            if let Some(mut st) = st {
+                let check = match (file, st.result.as_ref()) {
+                    ("inspect", Some(r)) => CheckSummary::from_report(r),
+                    _ => None,
+                };
+                if with_result != Some(id.as_str()) || file != "inspect" {
                     st.result = None;
                 }
-                item[file.trim_end_matches(".json")] = serde_json::to_value(st)?;
+                let mut v = serde_json::to_value(st)?;
+                if let Some(c) = check {
+                    v["check"] = serde_json::to_value(c)?;
+                }
+                item[file] = v;
             }
         }
         out.push(item);
@@ -415,7 +500,7 @@ pub fn run_job(policy: &AgentPolicy, rec: &AccountRecord, kind: JobKind, id: &st
         Path::new(&policy.backup_staging_dir).join(format!("{}-{id}-{}", rec.account, kind.name()));
     let outcome = match &kind {
         JobKind::Backup(f) => backup(policy, rec, &dir, &staging, *f),
-        JobKind::Inspect => inspect(policy, &dir),
+        JobKind::Inspect => inspect(policy, rec, &dir),
         JobKind::Restore => restore(policy, rec, &dir, &staging),
         JobKind::Fetch(snapshot) => fetch(policy, rec, &dir, snapshot),
     };
@@ -822,9 +907,12 @@ pub(crate) fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn inspect(policy: &AgentPolicy, dir: &Path) -> Result<Done> {
+/// Reads the backup and checks it for a restore into this account: the
+/// report's `check` lists the holds, as the restore will meet them (it
+/// unpacks with the same `--account`).
+fn inspect(policy: &AgentPolicy, rec: &AccountRecord, dir: &Path) -> Result<Done> {
     let archive = File::open(find_archive(dir)?)?;
-    // No account is needed to read a backup: a throwaway user does it.
+    // The account's user is not needed to read a backup: a throwaway user does it.
     let args: Vec<String> = vec![
         "--quiet".into(),
         "--wait".into(),
@@ -839,6 +927,8 @@ fn inspect(policy: &AgentPolicy, dir: &Path) -> Result<Done> {
         "--".into(),
         policy.backup_bin.clone(),
         "inspect".into(),
+        "--account".into(),
+        rec.account.clone(),
     ];
     let report = run_capture(&args, Some(archive), None)?;
     let v: Value =

@@ -1888,6 +1888,13 @@ fn execute_pre_migration_snapshot(
     Ok(manifest)
 }
 
+fn restore_job(mode: RestoreMode) -> crate::backupjob::JobKind {
+    match mode {
+        RestoreMode::Inspect => crate::backupjob::JobKind::Inspect,
+        RestoreMode::Unpack => crate::backupjob::JobKind::Restore,
+    }
+}
+
 fn execute_mutation(
     state_dir: &Path,
     db: &Connection,
@@ -2456,12 +2463,12 @@ fn execute_mutation(
             return Ok(Some(d));
         }
 
-        MutationKind::StartRestore { backup_id, mode } => {
-            let kind = match mode {
-                RestoreMode::Inspect => crate::backupjob::JobKind::Inspect,
-                RestoreMode::Unpack => crate::backupjob::JobKind::Restore,
-            };
-            let d = crate::backupjob::start(policy, rec, kind, Some(backup_id))?;
+        // precheck has refused restores without a current check, before the
+        // request was recorded.
+        MutationKind::StartRestore {
+            backup_id, mode, ..
+        } => {
+            let d = crate::backupjob::start(policy, rec, restore_job(*mode), Some(backup_id))?;
             return Ok(Some(d));
         }
 
@@ -3758,6 +3765,22 @@ pub fn run() -> Result<RunOutput> {
             };
             let json = serde_json::to_string(&response)?;
             return Ok(RunOutput { exit_code: 0, json });
+        }
+        // Refused here, a request leaves the account's generation unused, so
+        // the panel's next request is not taken for a conflicting replay.
+        if let MutationKind::StartRestore {
+            backup_id,
+            mode,
+            skip_check,
+        } = &planned.kind
+        {
+            crate::backupjob::precheck(
+                &policy,
+                &planned.next_record,
+                &restore_job(*mode),
+                backup_id,
+                *skip_check,
+            )?;
         }
         record_planned(&mut db, policy.panel_uid, &planned)?;
         match execute_mutation(&cfg.state_dir, &db, &snapshot, &policy, &planned, &req) {

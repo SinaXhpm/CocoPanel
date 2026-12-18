@@ -127,9 +127,9 @@ Events with no target, with a name the guard cut at 64 characters, or matching n
 
 | Endpoint | Who | What |
 |---|---|---|
-| `GET /api/v1/backups?account=` | account in scope | Backups and the state of their jobs |
+| `GET /api/v1/backups?account=` | account in scope | Backups and the state of their jobs; `restorable`, or `restore_refused` with a `code` (`incomplete`, `check-needed`, `check-running` or `held`) |
 | `POST /api/v1/backups` | account in scope | Start a backup: `format` is `adios`, `cpanel` or `directadmin` |
-| `POST /api/v1/backups/restore` | account in scope | `mode` `inspect` checks a backup; `unpack` restores it into the account |
+| `POST /api/v1/backups/restore` | account in scope | `mode` `inspect` checks a backup; `unpack` restores it into the account, only after a check made for it since the backup found no holds. Otherwise 409 with the `code` and, for `held`, `hold_count` and up to 20 `holds` |
 | `GET /api/v1/backups/plan?account=&backup_id=` | account in scope | What a checked backup holds, as the restore planner's report (no hashes or keys) |
 | `POST /api/v1/backups/delete` | account in scope | Delete a backup |
 

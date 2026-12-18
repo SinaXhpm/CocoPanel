@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/adios-panel/adiospanel/internal/migration"
 )
@@ -307,4 +308,47 @@ func PlannerInputs(res *ReadResult) migration.ArchiveInputs {
 		Warnings:    warnings,
 		Holds:       holds,
 	}
+}
+
+// CheckVersion numbers the rules that find holds. Raise it whenever a reader,
+// PlannerInputs or the planner finds a new kind of hold: backups checked
+// under an older number must be checked again before they are restored. The
+// agent keeps the same number (CHECK_VERSION in
+// crates/adios-agent-core/src/account_backup.rs).
+const CheckVersion = 1
+
+// maxCheckHolds bounds the holds a check lists; HoldCount has them all.
+const maxCheckHolds = 100
+
+// Check is what stops a restore of a backup into Account: the reader's holds
+// and the restore planner's, the same that hold an account in migrate
+// -execute. The panel and the agent refuse a restore while it has holds.
+type Check struct {
+	Version   int      `json:"version"`
+	Account   string   `json:"account"`
+	HoldCount int      `json:"hold_count"`
+	Holds     []string `json:"holds"`
+}
+
+// RestoreCheck checks a read backup for a restore into its account
+// (ReadOptions.Account renames it). A backup the planner cannot plan at all
+// is held too. The holds come from the archive, so they are cleaned and
+// bounded like every note.
+func RestoreCheck(res *ReadResult) Check {
+	c := Check{Version: CheckVersion, Account: res.Bundle.Account, Holds: []string{}}
+	var holds []string
+	plan, err := migration.BuildDryRunPlan(migration.PlanRequest{Inputs: PlannerInputs(res), Account: res.Bundle.Account}, 0, 0, time.Now())
+	if err != nil {
+		holds = []string{"the restore cannot be planned: " + err.Error()}
+	} else {
+		holds = plan.Report.Holds
+	}
+	c.HoldCount = len(holds)
+	for _, h := range holds {
+		if len(c.Holds) == maxCheckHolds {
+			break
+		}
+		c.Holds = append(c.Holds, CleanNote(h))
+	}
+	return c
 }

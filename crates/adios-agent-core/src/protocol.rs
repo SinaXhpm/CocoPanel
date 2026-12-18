@@ -407,13 +407,17 @@ pub enum AgentRequest {
         generation: i64,
     },
     /// Starts a background job that reads (inspect) or restores (unpack) a
-    /// backup stored under the account's backup folder.
+    /// backup stored under the account's backup folder. A restore needs a
+    /// current check of the backup without holds, unless `skip_check`: the
+    /// migration tool plans and holds accounts itself.
     #[serde(rename_all = "PascalCase")]
     StartRestore {
         account: String,
         owner: String,
         backup_id: String,
         mode: RestoreMode,
+        #[serde(default)]
+        skip_check: bool,
         generation: i64,
     },
     /// Lists the account's backups and job states. Read-only.
@@ -1208,6 +1212,10 @@ mod tests {
                 "start-restore",
             ),
             (
+                r#"{"Action":"start-restore","Account":"alice","Owner":"seller1","BackupId":"imp-1","Mode":"unpack","SkipCheck":true,"Generation":18}"#,
+                "start-restore",
+            ),
+            (
                 r#"{"Action":"list-backups","Account":"alice","Owner":"seller1","WithResult":"20261214-100000","Generation":13}"#,
                 "list-backups",
             ),
@@ -1231,6 +1239,17 @@ mod tests {
             let req = AgentRequest::parse(json.as_bytes()).unwrap();
             assert_eq!((req.op_name(), req.account()), (op, "alice"));
         }
+        // Only the migration tool (internal/remotemig) skips the check.
+        let skips = |json: &str| match AgentRequest::parse(json.as_bytes()).unwrap() {
+            AgentRequest::StartRestore { skip_check, .. } => skip_check,
+            _ => panic!("wrong variant"),
+        };
+        assert!(!skips(
+            r#"{"Action":"start-restore","Account":"alice","Owner":"seller1","BackupId":"20261214-100000","Mode":"unpack","Generation":19}"#
+        ));
+        assert!(skips(
+            r#"{"Action":"start-restore","Account":"alice","Owner":"seller1","BackupId":"imp-1","Mode":"unpack","SkipCheck":true,"Generation":18}"#
+        ));
     }
 
     /// The exact JSON the Go panel sends (internal/panelapi/gitdeploy.go).

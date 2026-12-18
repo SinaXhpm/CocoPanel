@@ -394,6 +394,7 @@ pub enum MutationKind {
     StartRestore {
         backup_id: String,
         mode: RestoreMode,
+        skip_check: bool,
     },
     ListBackups {
         with_result: Option<String>,
@@ -2273,12 +2274,19 @@ pub fn plan_mutation(
                     MutationKind::StartBackup { format: *format }
                 }
                 AgentRequest::StartRestore {
-                    backup_id, mode, ..
+                    backup_id,
+                    mode,
+                    skip_check,
+                    ..
                 } => {
                     validate_backup_id(backup_id)?;
+                    if *skip_check && *mode != RestoreMode::Unpack {
+                        return Err("only a restore can skip the check".into());
+                    }
                     MutationKind::StartRestore {
                         backup_id: backup_id.clone(),
                         mode: *mode,
+                        skip_check: *skip_check,
                     }
                 }
                 AgentRequest::ListBackups { with_result, .. } => {
@@ -3087,6 +3095,37 @@ mod tests {
         .unwrap();
         let planned = plan_mutation(&policy, &store, &remove).unwrap();
         assert!(planned.next_record.apps.is_empty());
+    }
+
+    #[test]
+    fn only_a_restore_may_skip_the_check() {
+        let policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+        let create = AgentRequest::parse(
+            br#"{"Action":"create-account","Account":"alice","Owner":"seller","UID":40000,
+                "Project":100000,"Domain":"alice.example.test","Plan":"starter","Generation":1}"#,
+        )
+        .unwrap();
+        let planned = plan_mutation(&policy, &store, &create).unwrap();
+        apply_to_snapshot(&mut store, &planned);
+        let restore = |mode: &str, skip: bool| {
+            AgentRequest::parse(format!(
+                r#"{{"Action":"start-restore","Account":"alice","Owner":"seller","BackupId":"20261214-100000","Mode":"{mode}","SkipCheck":{skip},"Generation":2}}"#
+            ).as_bytes())
+            .unwrap()
+        };
+        let checked = plan_mutation(&policy, &store, &restore("unpack", false)).unwrap();
+        let skipped = plan_mutation(&policy, &store, &restore("unpack", true)).unwrap();
+        assert!(matches!(
+            skipped.kind,
+            MutationKind::StartRestore {
+                skip_check: true,
+                ..
+            }
+        ));
+        // A replay at the same generation cannot turn one into the other.
+        assert_ne!(checked.fingerprint, skipped.fingerprint);
+        assert!(plan_mutation(&policy, &store, &restore("inspect", true)).is_err());
     }
 
     #[test]

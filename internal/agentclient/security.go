@@ -86,12 +86,15 @@ type StartBackupRequest struct {
 }
 
 type StartRestoreRequest struct {
-	Action     string `json:"Action"`
-	Account    string `json:"Account"`
-	Owner      string `json:"Owner"`
-	BackupID   string `json:"BackupId"`
-	Mode       string `json:"Mode"`
-	Generation int64  `json:"Generation"`
+	Action   string `json:"Action"`
+	Account  string `json:"Account"`
+	Owner    string `json:"Owner"`
+	BackupID string `json:"BackupId"`
+	Mode     string `json:"Mode"`
+	// SkipCheck lets a restore start without a current check of the backup.
+	// Only the migration tool sets it: it plans and holds accounts itself.
+	SkipCheck  bool  `json:"SkipCheck,omitempty"`
+	Generation int64 `json:"Generation"`
 }
 
 type ListBackupsRequest struct {

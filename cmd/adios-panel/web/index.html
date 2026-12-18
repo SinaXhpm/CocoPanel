@@ -660,7 +660,7 @@
 
       <section id="tab-backups" class="panel card hidden">
         <h2>Account Backups</h2>
-        <p class="msg">A backup holds the account's files, mail, databases, DNS and settings. An AdiosPanel backup is one plain folder per account (files, mail, databases, dns, ssl, account.json). cPanel and DirectAdmin backups can also be restored on those panels.</p>
+        <p class="msg">A backup holds the account's files, mail, databases, DNS and settings. An AdiosPanel backup is one plain folder per account (files, mail, databases, dns, ssl, account.json). cPanel and DirectAdmin backups can also be restored on those panels. A backup is checked before it is restored, and is not restored while its check finds problems.</p>
         <form id="backupForm" class="row">
           <input name="account" placeholder="Account" required>
           <select name="format" aria-label="Backup format">

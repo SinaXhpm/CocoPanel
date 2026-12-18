@@ -294,14 +294,20 @@ type fakeAgent struct {
 func (a *fakeAgent) apply(_ context.Context, req any) (agentclient.Response, error) {
 	raw, _ := json.Marshal(req)
 	var h struct {
-		Action, Account, FileName, BackupID string
-		Generation                          int64
+		Action, Account, FileName, BackupID, Mode string
+		SkipCheck                                 bool
+		Generation                                int64
 	}
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return agentclient.Response{}, err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// The agent restores an imported backup it never checked only for the
+	// migration tool.
+	if h.Action == "start-restore" && h.Mode == "unpack" && !h.SkipCheck {
+		return agentclient.Response{}, errors.New("the backup needs a current check before it is restored")
+	}
 	if h.Action == "list-backups" {
 		var items []string
 		for id := range a.imported {

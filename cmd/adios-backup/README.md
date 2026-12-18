@@ -45,8 +45,8 @@ Restores keep mail folders, flags and IMAP UIDs. Dovecot's index, cache and quot
 The panel asks the root agent to start a job. Backups can take a long time, so the agent starts a separate systemd unit with idle disk priority and returns immediately. The panel shows the job's state.
 
 - **Backup:** root dumps each database and writes `account.json`. `adios-backup pack` then runs **as the account's own user**, in its slice, with no network. Only the account's home (read-only) and its staging folder are visible. The archive is stored root-only in `<backup_dir>/<account>/<id>/`.
-- **Check (inspect):** `adios-backup inspect` reads the backup as a throwaway user (`DynamicUser`) and changes nothing. The panel turns the result into the restore planner's dry-run report: what will be restored, what changes and what cannot move.
-- **Restore (unpack):** `adios-backup unpack` runs as the account's user and writes files and mail into the home. Root then imports each dump, but only into databases the account already owns, and only through a temporary database user limited to that one database. `DEFINER` clauses are removed during import.
+- **Check (inspect):** `adios-backup inspect --account <account>` reads the backup as a throwaway user (`DynamicUser`) and changes nothing. The panel turns the result into the restore planner's dry-run report: what will be restored, what changes and what cannot move. The report's `check` lists the holds: what a restore into that account would get wrong, the same holds that stop `migrate -execute`.
+- **Restore (unpack):** the agent restores a backup only after a check that found no holds, made for this account after the backup was finished, under the current rules (`CheckVersion`, raised whenever a new kind of hold is found). Otherwise it refuses before anything is recorded, and the Backups tab starts the check or shows the holds. Only the migration tool skips this, because it plans each account and holds it itself. AdiosPanel's own backups, nightly copies included, check clean for their own account. `adios-backup unpack` runs as the account's user and writes files and mail into the home. Root then imports each dump, but only into databases the account already owns, and only through a temporary database user limited to that one database. `DEFINER` clauses are removed during import.
 
 - **Upload:** the panel receives a backup file in chunks into the agent's incoming folder, and the agent moves it, as root, into `<backup_dir>/<account>/<id>/` (only a plain file of the panel's user with one link). It is then checked and restored like any other backup.
 
@@ -133,7 +133,7 @@ Snapshots carry the tag `adios-account:<account>` and the server's name as the r
 ## Commands
 
 ```sh
-adios-backup inspect [--format F] < archive                      # JSON report, nothing written
+adios-backup inspect [--format F] [--account NAME] < archive     # JSON report and its check, nothing written
 adios-backup unpack  --home DIR --dumps DIR [--account NAME] < archive
 adios-backup pack    --format adios|cpanel|directadmin [--compress none] --bundle account.json --home DIR --dumps DIR > archive
 adios-backup convert --to adios|cpanel|directadmin [--from F] [--account NAME] < archive > archive
