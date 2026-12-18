@@ -212,6 +212,8 @@ func (s *Server) notifyOwners(ctx context.Context, rep alertReport) {
 				account = strings.TrimPrefix(a.Key, "traffic:")
 			case strings.HasPrefix(a.Key, "quota:"):
 				account = strings.TrimPrefix(a.Key, "quota:")
+			case strings.HasPrefix(a.Key, "dnssec:"):
+				account = s.dnssecAccount(ctx, strings.TrimPrefix(a.Key, "dnssec:"))
 			case strings.HasPrefix(a.Key, "cert:") && a.Key != "cert:server":
 				if c, ok, _ := s.cfg.Auth.GetTLSCert(ctx, strings.TrimPrefix(a.Key, "cert:")); ok {
 					account = c.Account

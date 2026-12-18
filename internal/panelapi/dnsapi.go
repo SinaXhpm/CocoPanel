@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/adios-panel/adiospanel/internal/acmeissue"
 	"github.com/adios-panel/adiospanel/internal/agentclient"
@@ -243,6 +244,7 @@ func (s *Server) handleSetDNSSEC(w http.ResponseWriter, r *http.Request, sess pa
 		state = "on"
 	}
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "dnssec", domain, ip, "ok "+state)
+	s.watchDNSSEC(r.Context(), acct.Account, domain, body.Enabled, time.Now())
 	var d struct {
 		DS []string `json:"ds"`
 	}
@@ -251,7 +253,8 @@ func (s *Server) handleSetDNSSEC(w http.ResponseWriter, r *http.Request, sess pa
 }
 
 // GET /api/v1/dns/dnssec?account=&domain=: the DS records to give the
-// registrar.
+// registrar, and whether it has them: registrar.status is "published",
+// "missing", "mismatch" (validating resolvers then fail) or "unknown".
 func (s *Server) handleGetDNSSEC(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
 	acct, ok := s.managedAccountFor(w, r, sess, r.URL.Query().Get("account"))
 	if !ok {
@@ -265,13 +268,33 @@ func (s *Server) handleGetDNSSEC(w http.ResponseWriter, r *http.Request, sess pa
 	resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, agentclient.DnssecDsRequest{
 		Action: "dnssec-ds", Account: acct.Account, Owner: acct.Owner, Domain: domain, Generation: acct.Gen,
 	})
+	parent, lookErr := s.lookupDS(r.Context(), domain)
+	registrar := map[string]any{"parent_ds": nonNil(parent)}
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": false, "ds": []string{}, "reason": err.Error()})
+		// Off here: a DS left at the registrar breaks the domain.
+		registrar["status"] = "none"
+		if lookErr != nil {
+			registrar["status"], registrar["error"] = "unknown", lookErr.Error()
+		} else if len(parent) > 0 {
+			registrar["status"] = "mismatch"
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": false, "ds": []string{}, "reason": err.Error(), "registrar": registrar})
 		return
 	}
 	var d struct {
 		DS []string `json:"ds"`
 	}
 	_ = json.Unmarshal(resp.Details, &d)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": true, "ds": nonNil(d.DS)})
+	var ours []string
+	for _, l := range d.DS {
+		if n, ok := normalizeDS(l); ok {
+			ours = append(ours, n)
+		}
+	}
+	if lookErr != nil {
+		registrar["status"], registrar["error"] = "unknown", lookErr.Error()
+	} else {
+		registrar["status"] = dsStatus(ours, parent)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": true, "ds": nonNil(d.DS), "registrar": registrar})
 }

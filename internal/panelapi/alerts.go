@@ -113,6 +113,9 @@ func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, 
 	} else {
 		unknown = append(unknown, "agent", "disk:", "inodes:", "service:", "mail-queue", "backup:")
 	}
+	if s.dnssecAlerts(ctx, now, add) {
+		unknown = append(unknown, "dnssec:")
+	}
 	if raw, err := s.cfg.ReadUsage(ctx); err == nil {
 		s.usageAlerts(raw, add)
 		_ = s.recordUsage(ctx, raw, now)

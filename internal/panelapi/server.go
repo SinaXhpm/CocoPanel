@@ -60,6 +60,8 @@ type Config struct {
 	AlertHTTPClient *http.Client
 	// TelegramAPI replaces https://api.telegram.org (tests).
 	TelegramAPI string
+	// LookupDS replaces the DS lookup through dig (tests).
+	LookupDS func(ctx context.Context, domain string) ([]string, error)
 }
 
 type Server struct {
@@ -72,6 +74,7 @@ type Server struct {
 	usage   usageCache
 	resets  resetLimiter
 	git     gitState
+	ds      dsState
 	// whm and da serve the billing APIs (WHM API 1 and DirectAdmin).
 	whm, da http.Handler
 }

@@ -485,6 +485,7 @@ func (s *Server) handleDomainAction(w http.ResponseWriter, r *http.Request, sess
 		}
 	case "remove":
 		_ = s.cfg.Auth.DeleteTLSCert(r.Context(), body.Domain)
+		s.unwatchDNSSEC(r.Context(), strings.ToLower(body.Domain))
 	case "tls":
 		s.recordCustomCert(r.Context(), acct.Account, strings.ToLower(body.Domain), body.CertPEM)
 	}
