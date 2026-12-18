@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -22,6 +23,8 @@ var (
 	accountRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 	domainRe  = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
 	phpRe     = regexp.MustCompile(`^(5\.6|7\.[0-4]|8\.[0-5])$`)
+	// A cron program name that may be shown in a report.
+	cronProgram = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
 )
 
 // PlanRequest defines inputs for dry-run migration analysis without touching target services.
@@ -651,26 +654,39 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 				}
 			}
 		}
-		// Apply userdata/<domain> document root & PHP overrides
+		// Apply userdata/<domain> document root & PHP overrides. An addon
+		// domain's are in the userdata of the internal subdomain that
+		// userdata/main names for it; that file wins, as in cPanel.
+		userdata := map[string]string{}
+		var addonSubs map[string]string
 		for k, content := range inputs.Files {
-			rel := stripWrapperPrefix(k)
-			if domRaw, ok := strings.CutPrefix(rel, "userdata/"); ok {
-				if dom, err := normalizeDomain(domRaw); err == nil {
-					kv := parseKV(content)
-					for i := range domains {
-						if domains[i].Domain == dom {
-							if kv["documentroot"] != "" {
-								domains[i].DocrootRel = safeDocroot(kv["documentroot"], account, domains[i].DocrootRel)
-							}
-							if kv["phpversion"] != "" {
-								phpVer, w := normalizePHP(kv["phpversion"], defPHP)
-								domains[i].PhpVersion = phpVer
-								if w != "" {
-									warnings = append(warnings, dom+": "+w)
-								}
-							}
-						}
-					}
+			name, ok := strings.CutPrefix(stripWrapperPrefix(k), "userdata/")
+			if !ok {
+				continue
+			}
+			if name == "main" {
+				addonSubs = addonSubdomains(content)
+			} else if dom, err := normalizeDomain(name); err == nil {
+				userdata[dom] = content
+			}
+		}
+		for i := range domains {
+			content, ok := userdata[addonSubs[domains[i].Domain]]
+			if !ok || domains[i].Kind != "addon" {
+				content, ok = userdata[domains[i].Domain]
+			}
+			if !ok {
+				continue
+			}
+			kv := parseKV(content)
+			if kv["documentroot"] != "" {
+				domains[i].DocrootRel = safeDocroot(kv["documentroot"], account, domains[i].DocrootRel)
+			}
+			if kv["phpversion"] != "" {
+				phpVer, w := normalizePHP(kv["phpversion"], defPHP)
+				domains[i].PhpVersion = phpVer
+				if w != "" {
+					warnings = append(warnings, domains[i].Domain+": "+w)
 				}
 			}
 		}
@@ -1181,18 +1197,20 @@ func parseCrontab(content, defPHP string, warnings []string) ([]agentclient.Cron
 			continue
 		}
 		fields := strings.Fields(line)
-		var sched, cmdStr string
+		var when, sched, cmdStr string
 		if strings.HasPrefix(fields[0], "@") && len(fields) >= 2 {
+			when = fields[0]
 			sched = strings.TrimPrefix(strings.ToLower(fields[0]), "@")
 			cmdStr = strings.Join(fields[1:], " ")
 		} else if len(fields) >= 6 {
 			sched = strings.Join(fields[:5], " ")
+			when = sched
 			cmdStr = strings.Join(fields[5:], " ")
 		} else {
 			continue
 		}
 		if strings.ContainsAny(cmdStr, "|;&><`$") {
-			warnings = append(warnings, fmt.Sprintf("cron command %q skipped (uses shell piping/chaining)", cmdStr))
+			warnings = append(warnings, cronLabel(when, cmdStr)+" was not carried over: it uses shell pipes, redirects, chaining or variables; set it up again by hand")
 			continue
 		}
 		cmdFields := strings.Fields(cmdStr)
@@ -1204,7 +1222,7 @@ func parseCrontab(content, defPHP string, warnings []string) ([]agentclient.Cron
 			bin = "/usr/bin/php" + defPHP
 		}
 		if !strings.HasPrefix(bin, "/") {
-			warnings = append(warnings, fmt.Sprintf("relative cron command %q requires absolute path review", bin))
+			warnings = append(warnings, cronLabel(when, cmdStr)+" was not carried over: its program is not given by its full path; set it up again by hand")
 			continue
 		}
 		idx++
@@ -1216,6 +1234,45 @@ func parseCrontab(content, defPHP string, warnings []string) ([]agentclient.Cron
 		})
 	}
 	return jobs, warnings
+}
+
+// cronLabel names a cron job in the report by its schedule and program
+// only: the rest of the command may hold passwords or tokens.
+func cronLabel(when, cmd string) string {
+	prog := "a command"
+	if f := strings.Fields(cmd); len(f) > 0 {
+		if base := path.Base(f[0]); cronProgram.MatchString(base) {
+			prog = quoteName(base)
+		}
+	}
+	return "cron job " + quoteName(when) + " running " + prog
+}
+
+// addonSubdomains maps each addon domain to its internal subdomain, from the
+// addon_domains block of cPanel's userdata/main.
+func addonSubdomains(userdataMain string) map[string]string {
+	out := map[string]string{}
+	in := false
+	for _, raw := range strings.Split(userdataMain, "\n") {
+		line := strings.TrimRight(raw, " \t\r")
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+			in = line == "addon_domains:"
+			continue
+		}
+		k, v, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !in || !ok {
+			continue
+		}
+		addon, err1 := normalizeDomain(strings.Trim(k, `"' `))
+		sub, err2 := normalizeDomain(strings.Trim(v, `"' `))
+		if err1 == nil && err2 == nil {
+			out[addon] = sub
+		}
+	}
+	return out
 }
 
 func parseSSHKeys(content string) []string {

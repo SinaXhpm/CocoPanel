@@ -478,8 +478,18 @@ func TestRealCPanelLayout(t *testing.T) {
 	if readTree(t, home)["public_html/index.php"] != "x" || readTree(t, dumps)["mysql/bob_wp.sql"] != "-- dump\n" {
 		t.Fatal("data not extracted from homedir.tar")
 	}
-	if _, err := migration.BuildDryRunPlan(migration.PlanRequest{Inputs: PlannerInputs(res)}, 40000, 100000, time.Now()); err != nil {
+	plan, err := migration.BuildDryRunPlan(migration.PlanRequest{Inputs: PlannerInputs(res)}, 40000, 100000, time.Now())
+	if err != nil {
 		t.Fatalf("planner: %v", err)
+	}
+	// The plan keeps each domain's folder and PHP version, the addon's too.
+	planned := map[string]string{}
+	for _, d := range plan.Report.Domains {
+		planned[d.Domain] = d.DocrootRel + " " + d.PhpVersion
+	}
+	wantPlanned := map[string]string{"example.com": "public_html 8.1", "addon.net": "addon.net 7.4", "dev.example.com": "public_html/dev 8.1", "parked.org": "public_html 8.1"}
+	if !reflect.DeepEqual(planned, wantPlanned) {
+		t.Fatalf("planned domains %v, want %v", planned, wantPlanned)
 	}
 }
 

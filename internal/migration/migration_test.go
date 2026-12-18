@@ -155,6 +155,82 @@ func TestCPanelTarGzDryRunPreservesHashesDNSWHMCSSnapshotAndRoundTripExport(t *t
 	}
 }
 
+func TestAddonSettingsFromBackingSubdomain(t *testing.T) {
+	inputs := ArchiveInputs{Product: "cpanel", Files: map[string]string{
+		"cp/alice": "DNS=alice.example.test\nPHP_VERSION=ea-php83\n",
+		"shadow":   "alice:$6$salt$hash:19999::::::\n",
+		"addons":   "shop.example.test=public_html/shop\nold.example.test=public_html/old\n",
+		// cPanel keeps an addon's settings under its internal subdomain.
+		"userdata/main":                    "---\naddon_domains:\n  shop.example.test: shop.alice.example.test\nmain_domain: alice.example.test\nsub_domains:\n  - shop.alice.example.test\n",
+		"userdata/shop.alice.example.test": "---\ndocumentroot: /home/alice/shop\nphpversion: ea-php74\n",
+		"userdata/shop.example.test":       "---\nphpversion: ea-php81\n",
+		// An addon that userdata/main does not name keeps its own file.
+		"userdata/old.example.test": "---\nphpversion: ea-php80\n",
+	}}
+	res, err := BuildDryRunPlan(PlanRequest{Inputs: inputs}, 40010, 100010, time.Unix(1700000000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, d := range res.Report.Domains {
+		got[d.Domain] = d.Kind + " " + d.DocrootRel + " " + d.PhpVersion
+	}
+	want := map[string]string{
+		"alice.example.test": "main public_html 8.3",
+		"shop.example.test":  "addon shop 7.4",
+		"old.example.test":   "addon public_html/old 8.0",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("domains %v, want %v", got, want)
+	}
+	for d, w := range want {
+		if got[d] != w {
+			t.Fatalf("domains %v, want %v", got, want)
+		}
+	}
+	for _, raw := range res.Operations {
+		var op map[string]any
+		_ = json.Unmarshal(raw, &op)
+		if op["Action"] == "add-domain" && op["Domain"] == "shop.example.test" && op["PhpVersion"] != "7.4" {
+			t.Fatalf("add-domain step: %v", op)
+		}
+	}
+}
+
+func TestCronWarningsShowNoCommands(t *testing.T) {
+	crontab := strings.Join([]string{
+		`MAILTO=""`,
+		`*/5 * * * * curl -s "https://example.com/cron?token=s3cr3t-token" > /dev/null 2>&1`,
+		`0 3 * * * TOKEN=hunter2 /usr/bin/backup --run`,
+		`@daily backup.sh --password=pw-123`,
+		"*/7\x1b[31m * * * * wget -q -O- https://example.com/x | sh",
+		`@hourly /usr/local/bin/php /home/alice/cron.php`,
+	}, "\n")
+	jobs, warnings := parseCrontab(crontab, "8.3", nil)
+	if len(jobs) != 1 || jobs[0].Command != "/usr/bin/php8.3" || jobs[0].Schedule != "hourly" || len(jobs[0].Args) != 1 {
+		t.Fatalf("jobs: %+v", jobs)
+	}
+	text := strings.Join(warnings, "\n")
+	for _, secret := range []string{"s3cr3t", "hunter2", "pw-123", "example.com", "\x1b"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("a warning shows %q: %q", secret, warnings)
+		}
+	}
+	for _, want := range []string{
+		`cron job "*/5 * * * *" running "curl" was not carried over`,
+		`cron job "0 3 * * *" running a command was not carried over`,
+		`cron job "@daily" running "backup.sh" was not carried over`,
+		`cron job "*/7\x1b[31m * * * *" running "wget" was not carried over`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("no %q in %q", want, warnings)
+		}
+	}
+	if len(warnings) != 4 {
+		t.Fatalf("warnings: %q", warnings)
+	}
+}
+
 func TestArchivePlanFormats(t *testing.T) {
 	const domain = "alice.example.test"
 	const mailbox = "info:$6$mailsalt$mailboxfixture::::::\n"
