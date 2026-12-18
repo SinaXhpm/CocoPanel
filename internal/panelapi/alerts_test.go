@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -88,6 +89,9 @@ func newAlertEnv(t *testing.T) *alertEnv {
 	e.srv, _ = NewServer(Config{
 		Auth: auth, AgentSocket: "/run/adios-agent.sock", TelegramAPI: tg.URL,
 		AlertHTTPClient: &http.Client{Timeout: 5 * time.Second},
+		// One public address, on no blocklist.
+		BlocklistDNS: fakeDNS{},
+		LocalIPs:     func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("46.4.10.20")} },
 		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 			b, _ := json.Marshal(req)
 			var m map[string]any

@@ -355,8 +355,45 @@ The panel reads each account's disk, database and traffic use from the agent (`a
 | `POST /api/v1/alerts/test` | admin | A test message on every channel; replies with each channel's result |
 | `GET /api/v1/alerts/settings` | admin | Settings; secrets only as `*_set` flags |
 | `POST /api/v1/alerts/settings` | admin | `{enabled, emails, mail_via: "server"/"smtp", smtp_host, smtp_port, smtp_security: "starttls"/"tls"/"none", smtp_user, smtp_password, smtp_from, telegram_token, telegram_chat, webhook_url, webhook_secret, daily_summary, summary_hour, disk_warn, disk_high, disk_critical, mail_queue_max, reminder_hours}`; empty secrets keep the saved ones |
+| `GET /api/v1/alerts/blocklists` | admin | The last blocklist check: `{checked_at, next_at, skipped, results: [{address, list, list_name, state: "listed"/"not_listed"/"unknown", codes, reason, lookup}]}` |
 
 Webhooks receive `{"server", "kind": "alerts"/"summary"/"test", "opened", "worse", "reminders", "resolved", "open", "subject", "text"}`; with a secret, `X-Adios-Signature: sha256=<hex HMAC-SHA256 of the body>`. Disk, service and mail-queue data come from the agent's read-only `host-health` action; mail through this server uses its `send-alert-mail` action.
+
+Blocklists: in the first alert round after an hour has passed ("Check now" does not hurry it), the panel asks Spamhaus ZEN (IPv4 and IPv6) and SpamCop (IPv4 only) about each public address of the server, both those on its interfaces and those in `ADIOS_PUBLIC_IPS`. It checks at most 32 addresses and skips private, shared, loopback, link-local, documentation and other reserved ranges. The lookups go through the spam filter's Unbound on 127.0.0.1:5335, because the free lists refuse public resolvers; no Spamhaus DQS key is used. A listing opens a critical alert (`blocklist:<list>:<address>`) that says what the list's code means and links the list's lookup and removal page. Such alerts go to the admin channels, not to account owners. "No such name" means not listed. A Spamhaus error answer (127.255.255.252, .254 or .255), any other unexpected answer, a timeout or a failed lookup means "not checked": it neither opens an alert nor solves one.
+
+## Prometheus metrics
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/monitoring/prometheus` | admin | `{enabled, allow_cidrs, token_created, path: "/metrics"}`; the token is never shown again |
+| `POST /api/v1/monitoring/prometheus` | admin | `{enabled, allow_cidrs: ["192.0.2.10", "2001:db8:1::/48"], new_token}`: at most 20 addresses or networks, `[]` for any, left out to keep the saved ones. Turning the metrics on, or `new_token`, answers once with `token`. The old token then stops working, as it does when the metrics are turned off |
+| `GET /metrics` | scrape token | The metrics, Prometheus text format 0.0.4 |
+
+The metrics are off by default. While they are off, `/metrics` answers exactly like a path that does not exist. API tokens cannot change these settings. Prometheus sends the scrape token (`adiosm_…`) as `Authorization: Bearer <token>`; a panel session does not count. The panel keeps only the token's SHA-256 digest and compares in constant time. Wrong tokens are reported to the guard like failed logins. An address outside `allow_cidrs` gets 403 before the token is looked at. nginx passes `/metrics` on the admin port 2087 only (`deploy/nginx/adios-management.conf`). On a server installed before this, copy that file to `/etc/adios/management-nginx.conf` again and reload `adios-management-nginx`; until then `/metrics` is served on 2083 too, still behind the token.
+
+```yaml
+scrape_configs:
+  - job_name: adios
+    scheme: https
+    authorization:
+      credentials_file: /etc/prometheus/adios-token
+    static_configs:
+      - targets: ["server.example.com:2087"]
+```
+
+A scrape reads a few rows from the panel's database and never asks the agent. Server and account values come from the samples the alert checks take every 5 minutes, so alerts must be on. Samples older than 15 minutes are left out; `adios_server_sample_timestamp_seconds` shows when the newest one was taken. All metrics are gauges. CPU, disk IO and network values are rates between the last two samples, and are left out after a counter went down (a reboot or restart).
+
+| Metrics | Labels |
+|---|---|
+| `adios_server_load1`, `adios_server_cpus`, `adios_server_cpu_usage_ratio` (0 to 1), `adios_server_memory_used_bytes`, `adios_server_memory_total_bytes`, `adios_server_swap_used_bytes`, `adios_server_network_receive_bytes_per_second`, `adios_server_network_transmit_bytes_per_second`, `adios_server_processes`, `adios_server_mail_queue_messages`, `adios_server_fullest_disk_used_ratio`, `adios_server_sample_timestamp_seconds` | |
+| `adios_account_cpu_usage_cores`, `adios_account_memory_bytes`, `adios_account_io_read_bytes_per_second`, `adios_account_io_write_bytes_per_second`, `adios_account_processes`, `adios_account_disk_used_bytes`, `adios_account_monthly_traffic_bytes` | `account` |
+| `adios_accounts`, `adios_accounts_suspended` | |
+| `adios_alerts_open` | `severity`: `warning`, `high`, `critical` |
+| `adios_certificate_expiry_timestamp_seconds` | `domain` |
+| `adios_server_certificate_expiry_timestamp_seconds`, `adios_backup_last_success_timestamp_seconds` (the newest nightly backup without problems), `adios_blocklist_last_check_timestamp_seconds` | |
+| `adios_blocklist_status`: 1 for the address's state on the list, 0 for the other two | `address`, `list`, `status`: `listed`, `not_listed`, `unknown` |
+
+Label values come only from the panel's own records: account names, domains with a certificate, and the at most 32 checked addresses.
 
 ## Migrating accounts
 

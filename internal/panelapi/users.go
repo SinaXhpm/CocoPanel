@@ -430,11 +430,11 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request, sess 
 }
 
 // tokenBlocked lists what an API token may never do: sign-in matters,
-// passwords, and tokens themselves.
+// passwords, and tokens themselves, the metrics' scrape token included.
 func tokenBlocked(path string) bool {
 	return strings.HasPrefix(path, "/api/v1/auth/") || strings.HasPrefix(path, "/api/v1/tokens") ||
 		path == "/api/v1/users/password" || path == "/api/v1/users/email" || path == "/api/v1/whmcs/connect" ||
-		strings.HasPrefix(path, "/api/v1/terminal")
+		strings.HasPrefix(path, "/api/v1/terminal") || path == "/api/v1/monitoring/prometheus"
 }
 
 // bearerToken returns the API token in an Authorization header.

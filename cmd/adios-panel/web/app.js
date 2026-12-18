@@ -1908,6 +1908,7 @@
       const r = await api("POST", "/api/v1/alerts/check");
       setStatus(`Checked: ${r.open} open problem(s), ${r.new} new, ${r.solved} solved.`);
       loadAlerts();
+      loadBlocklists();
     } catch (e) {
       setStatus("Alerts: " + e.message);
     }
@@ -1923,8 +1924,92 @@
     }
   });
 
+  // --- Blocklists and Prometheus metrics (admin) ---
+
+  async function loadBlocklists() {
+    if (sessionRole !== "admin") return;
+    try {
+      const r = await api("GET", "/api/v1/alerts/blocklists");
+      if (!r.checked_at) {
+        $("blocklistStatus").replaceChildren(el("p", "msg", "Not checked yet: the first check runs with the alert checks once alerts are on."));
+        return;
+      }
+      const states = { listed: ["pill-fail", "listed"], not_listed: ["pill-pass", "not listed"], unknown: ["pill-warn", "not checked"] };
+      const rows = (r.results || []).map((x) => {
+        const [cls, label] = states[x.state] || ["pill-warn", x.state];
+        const link = el("a", "", "Look up");
+        link.href = x.lookup;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        return [x.address, x.list_name, el("span", "pill " + cls, label), x.reason || "", link];
+      });
+      const parts = [el("p", "msg", `Last check ${fmtTime(r.checked_at)}; the next one runs after ${fmtTime(r.next_at)}.`)];
+      if (r.skipped) parts.push(el("p", "msg", `${r.skipped} more public address(es) were left out: at most 32 are checked.`));
+      parts.push(rows.length ? table(["Address", "List", "Status", "Details", ""], rows) : el("p", "msg", "This server has no public address to check."));
+      $("blocklistStatus").replaceChildren(...parts);
+    } catch (e) {
+      setStatus("Blocklists: " + e.message);
+    }
+  }
+
+  function showPrometheus(r) {
+    const f = $("promForm").elements;
+    f.enabled.checked = r.enabled;
+    f.allow_cidrs.value = (r.allow_cidrs || []).join("\n");
+    $("promNewTokenBtn").disabled = !r.enabled;
+    $("promState").textContent = r.enabled
+      ? `On: https://${location.hostname}:2087${r.path}, token made ${fmtTime(r.token_created)}.`
+      : "Off: /metrics answers like a page that does not exist.";
+    const box = $("promToken");
+    if (r.token) {
+      box.replaceChildren(
+        el("p", "", "The scrape token, shown only now. Put it in a file for Prometheus (authorization: credentials_file); the panel keeps only its fingerprint."),
+        el("p", "mono", r.token)
+      );
+      box.classList.remove("hidden");
+    } else if (!r.enabled) {
+      box.replaceChildren();
+      box.classList.add("hidden");
+    }
+  }
+
+  async function loadPrometheus() {
+    if (sessionRole !== "admin") return;
+    try {
+      showPrometheus(await api("GET", "/api/v1/monitoring/prometheus"));
+    } catch (e) {
+      setStatus("Metrics: " + e.message);
+    }
+  }
+
+  async function savePrometheus(newToken) {
+    const f = $("promForm").elements;
+    try {
+      const r = await api("POST", "/api/v1/monitoring/prometheus", {
+        enabled: f.enabled.checked,
+        allow_cidrs: f.allow_cidrs.value.split("\n").map((x) => x.trim()).filter(Boolean),
+        new_token: newToken,
+      });
+      showPrometheus(r);
+      setStatus(r.token ? "Metrics on. Copy the scrape token now: it is not shown again." : r.enabled ? "Metrics settings saved." : "Metrics off. No scrape token works while they are off.");
+    } catch (e) {
+      setStatus("Metrics: " + e.message);
+    }
+  }
+
+  $("promForm").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    savePrometheus(false);
+  });
+
+  $("promNewTokenBtn").addEventListener("click", () => {
+    if (confirm("Make a new scrape token? The current one stops working at once.")) savePrometheus(true);
+  });
+
   async function refreshMonitoring() {
     loadAlerts();
+    loadBlocklists();
+    loadPrometheus();
     try {
       const data = await api("GET", "/api/v1/monitoring");
       const mh = data.mail_health || {};

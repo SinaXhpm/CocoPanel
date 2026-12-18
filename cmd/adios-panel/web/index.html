@@ -613,6 +613,25 @@
             <button type="submit">Save alert settings</button>
           </form>
         </div>
+        <div id="blocklistCard" class="card grid admin-only hidden">
+          <h3>Blocklists</h3>
+          <p class="msg">Once an hour, while alerts are on, the panel asks Spamhaus ZEN and SpamCop whether one of this server's public addresses is listed. A listing is a critical alert. "Not checked" means the list did not answer; it neither raises nor solves an alert.</p>
+          <div id="blocklistStatus"></div>
+        </div>
+        <div id="promCard" class="card grid admin-only hidden">
+          <h3>Prometheus metrics</h3>
+          <p class="msg">Off by default. When on, Prometheus can read the usage of the server and the accounts, open alerts, certificate expiry, the last good nightly backup and the blocklist results at /metrics on the admin port (2087), with a scrape token. The usage values come from the alert checks, so they need alerts on.</p>
+          <form id="promForm" class="grid">
+            <label class="row"><input type="checkbox" name="enabled"> Serve metrics at /metrics</label>
+            <label>Addresses or networks that may read them, one per line (empty: any address with the token) <textarea name="allow_cidrs" rows="2" placeholder="192.0.2.10&#10;2001:db8:1::/48"></textarea></label>
+            <div class="row">
+              <button type="submit">Save metrics settings</button>
+              <button type="button" id="promNewTokenBtn" class="secondary">Make a new token</button>
+              <span id="promState" class="msg"></span>
+            </div>
+          </form>
+          <div id="promToken" class="notice hidden"></div>
+        </div>
       </section>
 
       <section id="tab-migrate" class="panel card hidden">

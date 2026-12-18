@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -81,9 +82,9 @@ func diskSeverity(used int, st panelauth.AlertSettings) string {
 	return ""
 }
 
-// collectAlerts finds what is wrong now. It also returns the key prefixes
-// it could not check this time: their alerts stay as they are, rather than
-// look solved.
+// collectAlerts finds what is wrong now. It also returns what it could not
+// check this time, as key prefixes ending in ":" (such as "disk:") or as
+// single keys: their alerts stay as they are, rather than look solved.
 func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, now time.Time) ([]alertCondition, []string) {
 	var out []alertCondition
 	var unknown []string
@@ -116,6 +117,7 @@ func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, 
 	if s.dnssecAlerts(ctx, now, add) {
 		unknown = append(unknown, "dnssec:")
 	}
+	unknown = append(unknown, s.blocklistAlerts(ctx, now, add)...)
 	if raw, err := s.cfg.ReadUsage(ctx); err == nil {
 		s.usageAlerts(raw, add)
 		_ = s.recordUsage(ctx, raw, now)
@@ -290,7 +292,22 @@ func (s *Server) backupAlerts(ctx context.Context, raw json.RawMessage, now time
 	}
 	if len(problems) > 0 {
 		add("backup:nightly", "critical", fmt.Sprintf("The last nightly backup had %d problem(s)", len(problems)), strings.Join(problems, "\n"))
+	} else if lr.Finished > 0 {
+		s.noteBackupSuccess(ctx, lr.Finished)
 	}
+}
+
+// noteBackupSuccess keeps when the newest nightly backup without problems
+// finished, for the metrics; the time only moves forward.
+func (s *Server) noteBackupSuccess(ctx context.Context, finished int64) {
+	old, err := s.cfg.Auth.GetMeta(ctx, "backup_last_success")
+	if err != nil {
+		return
+	}
+	if n, err := strconv.ParseInt(old, 10, 64); err == nil && n >= finished {
+		return
+	}
+	_ = s.cfg.Auth.SetMeta(ctx, "backup_last_success", strconv.FormatInt(finished, 10))
 }
 
 type alertReport struct {
@@ -349,7 +366,7 @@ func (s *Server) reconcileAlerts(ctx context.Context, conds []alertCondition, un
 		}
 		unchecked := false
 		for _, p := range unknown {
-			unchecked = unchecked || strings.HasPrefix(a.Key, p)
+			unchecked = unchecked || a.Key == p || (strings.HasSuffix(p, ":") && strings.HasPrefix(a.Key, p))
 		}
 		if unchecked {
 			continue

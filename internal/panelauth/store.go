@@ -792,6 +792,13 @@ func (s *Store) ListManagedAccounts(ctx context.Context, role, ownerFilter strin
 	return out, rows.Err()
 }
 
+// CountManagedAccounts returns how many accounts there are, and how many
+// of them are suspended.
+func (s *Store) CountManagedAccounts(ctx context.Context) (total, suspended int, err error) {
+	err = s.db.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(suspended), 0) FROM managed_accounts").Scan(&total, &suspended)
+	return total, suspended, err
+}
+
 func (s *Store) DeleteManagedAccount(ctx context.Context, account string) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM managed_accounts WHERE account=?", account)
 	return err

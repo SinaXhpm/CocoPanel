@@ -135,6 +135,10 @@ func (s *Server) Handler() http.Handler {
 			bh.ServeHTTP(w, r)
 			return
 		}
+		if r.URL.Path == metricsPath {
+			s.handleMetrics(w, r)
+			return
+		}
 		s.mux.ServeHTTP(w, r)
 	})
 }
@@ -214,6 +218,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/services", s.withSession(true, s.handleServices))
 	s.mux.HandleFunc("POST /api/v1/tuning", s.withSession(true, s.handleHostTuning))
 	s.mux.HandleFunc("GET /api/v1/monitoring", s.withSession(false, s.handleMonitoring))
+	s.mux.HandleFunc("GET /api/v1/monitoring/prometheus", s.withSession(false, s.handleGetPrometheus))
+	s.mux.HandleFunc("POST /api/v1/monitoring/prometheus", s.withSession(true, s.handleSetPrometheus))
 	s.mux.HandleFunc("GET /api/v1/email/overview", s.withSession(false, s.handleEmailOverview))
 	s.mux.HandleFunc("POST /api/v1/email/diagnose", s.withSession(true, s.handleEmailDiagnose))
 	s.mux.HandleFunc("POST /api/v1/email/spam-check", s.withSession(true, s.handleEmailSpamCheck))
@@ -259,6 +265,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/backups/delete", s.withSession(true, s.handleDeleteBackup))
 	s.mux.HandleFunc("GET /api/v1/alerts", s.withSession(false, s.handleListAlerts))
 	s.mux.HandleFunc("POST /api/v1/alerts/check", s.withSession(true, s.handleCheckAlerts))
+	s.mux.HandleFunc("GET /api/v1/alerts/blocklists", s.withSession(false, s.handleBlocklistStatus))
 	s.mux.HandleFunc("POST /api/v1/alerts/test", s.withSession(true, s.handleTestAlerts))
 	s.mux.HandleFunc("GET /api/v1/alerts/settings", s.withSession(false, s.handleGetAlertSettings))
 	s.mux.HandleFunc("POST /api/v1/alerts/settings", s.withSession(true, s.handleSetAlertSettings))
