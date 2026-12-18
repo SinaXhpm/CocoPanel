@@ -11,6 +11,9 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhpPoolPaths {
     pub version: String,
+    /// `/usr/sbin/php-fpm8.4`, or `/usr/sbin/php-fpm` for the policy's
+    /// `SystemPhpVersion`.
+    pub fpm_binary: String,
     pub tag: String,
     pub socket: String,
     pub service_name: String,
@@ -50,6 +53,8 @@ pub struct AccountPaths {
     pub web_socket: String,
     pub customer_nginx_group: String,
     pub php_pools: Vec<PhpPoolPaths>,
+    /// The policy's `SystemPhpVersion`: its CLI is `/usr/bin/php`.
+    pub system_php_version: Option<String>,
     pub cron_units: Vec<CronUnitPaths>,
     pub slice_name: String,
     pub slice_unit_path: String,
@@ -79,6 +84,12 @@ pub struct AccountPaths {
     pub guard_gate_socket: Option<String>,
     /// A path on the tenant volume; systemd applies `IO*Max=` to its disk.
     pub io_limit_path: String,
+    /// How units that run account code get their own `/tmp`.
+    pub tenant_tmp: TenantTmp,
+    /// nginx before 1.25.1: `listen ... ssl http2` instead of `http2 on;`.
+    pub nginx_http2_on_listen: bool,
+    /// nginx 1.19.5 and later: account web servers start with `-e stderr`.
+    pub nginx_stderr_flag: bool,
 }
 
 impl AccountPaths {
@@ -100,6 +111,11 @@ impl AccountPaths {
             .map(|version| {
                 let tag = version.replace('.', "");
                 PhpPoolPaths {
+                    fpm_binary: if policy.system_php_version.as_ref() == Some(&version) {
+                        "/usr/sbin/php-fpm".into()
+                    } else {
+                        format!("/usr/sbin/php-fpm{version}")
+                    },
                     socket: format!("{run_dir}/php{tag}.sock"),
                     service_name: format!("adios-fpm-{a}-{tag}.service"),
                     service_path: format!(
@@ -154,6 +170,14 @@ impl AccountPaths {
             .collect();
 
         Self {
+            system_php_version: policy.system_php_version.clone(),
+            tenant_tmp: if policy.systemd_disconnected_tmp() {
+                TenantTmp::Disconnected
+            } else {
+                TenantTmp::Tmpfs
+            },
+            nginx_http2_on_listen: policy.nginx_http2_on_listen(),
+            nginx_stderr_flag: policy.nginx_stderr_flag(),
             docroot_dir: format!("{home_dir}/{}", rec.docroot_rel),
             logs_dir: format!("{home_dir}/logs"),
             tmp_dir: format!("{home_dir}/tmp"),
@@ -206,6 +230,16 @@ impl AccountPaths {
             .iter()
             .find(|p| p.version == ver)
             .map(|p| p.socket.as_str())
+    }
+
+    /// The PHP command line binary of a version: `/usr/bin/php8.4`, or
+    /// `/usr/bin/php` for the system version.
+    pub fn php_cli_path(&self, ver: &str) -> String {
+        if self.system_php_version.as_deref() == Some(ver) {
+            "/usr/bin/php".to_string()
+        } else {
+            format!("/usr/bin/php{ver}")
+        }
     }
 }
 
@@ -382,6 +416,50 @@ pub const TENANT_PRIVATE_TMP: &str = "PrivateTmp=disconnected\n\
 PrivateIPC=yes\n\
 TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev\n";
 
+/// [`TENANT_PRIVATE_TMP`] for systemd before 257, which does not know
+/// `PrivateTmp=disconnected`: the same private tmpfs mounts, made with
+/// `TemporaryFileSystem=`.
+pub const TENANT_PRIVATE_TMP_TMPFS: &str =
+    "TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev /var/tmp:mode=1777,nosuid,nodev\n\
+PrivateIPC=yes\n\
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev\n";
+
+/// How units that run account code get their own `/tmp` and `/var/tmp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenantTmp {
+    /// `PrivateTmp=disconnected`, systemd 257 and later.
+    Disconnected,
+    /// `TemporaryFileSystem=` on older systemd.
+    Tmpfs,
+}
+
+impl TenantTmp {
+    /// The line for `/tmp` and `/var/tmp` alone.
+    pub fn tmp_line(self) -> &'static str {
+        match self {
+            TenantTmp::Disconnected => "PrivateTmp=disconnected\n",
+            TenantTmp::Tmpfs => {
+                "TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev /var/tmp:mode=1777,nosuid,nodev\n"
+            }
+        }
+    }
+
+    /// `/tmp`, `/var/tmp`, `/dev/shm` and IPC lines.
+    pub fn unit_lines(self) -> &'static str {
+        match self {
+            TenantTmp::Disconnected => TENANT_PRIVATE_TMP,
+            TenantTmp::Tmpfs => TENANT_PRIVATE_TMP_TMPFS,
+        }
+    }
+
+    fn manifest_name(self) -> &'static str {
+        match self {
+            TenantTmp::Disconnected => "disconnected",
+            TenantTmp::Tmpfs => "tmpfs",
+        }
+    }
+}
+
 pub fn render_php_fpm_service(
     paths: &AccountPaths,
     pool: &PhpPoolPaths,
@@ -417,21 +495,22 @@ ProtectKernelTunables=yes\n\
 ProtectControlGroups=yes\n\
 ProtectKernelModules=yes\n\
 RestrictSUIDSGID=yes\n\
-ExecStartPre=/usr/sbin/php-fpm{php_ver}{guard} -t -y {conf}\n\
-ExecStart=/usr/sbin/php-fpm{php_ver}{guard} --nodaemonize --fpm-config {conf}\n\
+ExecStartPre={fpm}{guard} -t -y {conf}\n\
+ExecStart={fpm}{guard} --nodaemonize --fpm-config {conf}\n\
 Restart=on-failure\n\
 RestartSec=2s\n\
 \n\
 [Install]\n\
 WantedBy=multi-user.target\n",
         php_ver = pool.version,
+        fpm = pool.fpm_binary,
         account = rec.account,
         slice = paths.slice_name,
         home_dir = paths.home_dir,
         run_dir = paths.run_dir,
         conf = pool.conf_path,
         guard = php_guard_flag(paths, rec),
-        private_tmp = TENANT_PRIVATE_TMP,
+        private_tmp = paths.tenant_tmp.unit_lines(),
     )
 }
 
@@ -585,8 +664,8 @@ ProtectKernelModules=yes\n\
 RestrictSUIDSGID=yes\n\
 UMask=0000\n\
 ExecStartPre=/usr/bin/setfacl -m g:{frontend_group}:--x {run_dir}\n\
-ExecStartPre=/usr/sbin/nginx -e stderr -t -c {conf}\n\
-ExecStart=/usr/sbin/nginx -e stderr -g \"daemon off;\" -c {conf}\n\
+ExecStartPre=/usr/sbin/nginx {stderr}-t -c {conf}\n\
+ExecStart=/usr/sbin/nginx {stderr}-g \"daemon off;\" -c {conf}\n\
 ExecReload=/bin/kill -HUP $MAINPID\n\
 Restart=on-failure\n\
 RestartSec=2s\n\
@@ -599,7 +678,12 @@ WantedBy=multi-user.target\n",
         run_dir = paths.run_dir,
         conf = paths.account_nginx_conf_path,
         frontend_group = paths.customer_nginx_group,
-        private_tmp = TENANT_PRIVATE_TMP,
+        private_tmp = paths.tenant_tmp.unit_lines(),
+        stderr = if paths.nginx_stderr_flag {
+            "-e stderr "
+        } else {
+            ""
+        },
     )
 }
 
@@ -761,10 +845,15 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
             } else {
                 site.clone()
             };
+            let (listen_extra, http2) = if paths.nginx_http2_on_listen {
+                (" ssl http2", "")
+            } else {
+                (" ssl", "http2 on;\n")
+            };
             out.push_str(&format!(
                 "server {{\n\
 {listen_https}\
-    http2 on;\n\
+{http2}\
     server_name {domain};\n\
     ssl_certificate {cert};\n\
     ssl_certificate_key {key};\n\
@@ -774,7 +863,7 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
 {guard_lines}\
     if (!-x {web_access}) {{ return 403; }}\n\
 {https_body}}}\n",
-                listen_https = listen(paths.customer_https_port, " ssl"),
+                listen_https = listen(paths.customer_https_port, listen_extra),
                 domain = dom.domain,
                 web_access = paths.web_access_file,
             ));
@@ -786,10 +875,11 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
 pub fn render_sandbox_manifest(paths: &AccountPaths, rec: &AccountRecord) -> String {
     let php_shims = rec.php_version.as_deref().map(|v| {
         let short = v.replace('.', "");
+        let cli = paths.php_cli_path(v);
         json!({
-            "/usr/local/bin/php": format!("/usr/bin/php{v}"),
-            format!("/opt/cpanel/ea-php{short}/root/usr/bin/php"): format!("/usr/bin/php{v}"),
-            format!("/usr/local/php{short}/bin/php"): format!("/usr/bin/php{v}"),
+            "/usr/local/bin/php": cli,
+            format!("/opt/cpanel/ea-php{short}/root/usr/bin/php"): cli,
+            format!("/usr/local/php{short}/bin/php"): cli,
         })
     });
     serde_json::to_string_pretty(&json!({
@@ -801,7 +891,7 @@ pub fn render_sandbox_manifest(paths: &AccountPaths, rec: &AccountRecord) -> Str
         "slice": paths.slice_name,
         "home": paths.home_dir,
         "domains": rec.all_domains().into_iter().map(|d| d.domain).collect::<Vec<_>>(),
-        "private_tmp": "disconnected",
+        "private_tmp": paths.tenant_tmp.manifest_name(),
         "private_ipc": true,
         "private_dev_shm": true,
         "protect_home": "tmpfs",
@@ -817,7 +907,23 @@ pub fn render_account_cron_units(
 ) -> Result<Vec<(CronUnitPaths, String, String)>> {
     let mut rendered = Vec::with_capacity(rec.cron_jobs.len());
     for (unit_paths, job) in paths.cron_units.iter().zip(rec.cron_jobs.iter()) {
-        let (svc, tmr) = render_cron_units(&rec.account, &paths.home_dir, &paths.slice_name, job)?;
+        // Jobs name a versioned PHP (from the panel or a migration); the
+        // system version has only the unversioned binary.
+        let mut job = job.clone();
+        if job
+            .command
+            .strip_prefix("/usr/bin/php")
+            .is_some_and(|ver| paths.system_php_version.as_deref() == Some(ver))
+        {
+            job.command = "/usr/bin/php".to_string();
+        }
+        let (svc, tmr) = render_cron_units(
+            &rec.account,
+            &paths.home_dir,
+            &paths.slice_name,
+            paths.tenant_tmp.unit_lines(),
+            &job,
+        )?;
         rendered.push((unit_paths.clone(), svc, tmr));
     }
     Ok(rendered)
@@ -1143,5 +1249,442 @@ mod tests {
         assert!(!rendered.contains("IOWriteIOPSMax"));
         assert!(rendered.contains("IOWriteBandwidthMax=/home 50M\n"));
         assert!(rendered.contains("IOReadIOPSMax=/home 2000\n"));
+    }
+
+    /// The policy the installer writes: the shipped example with this
+    /// host's identifiers and the platform's settings from
+    /// `deploy/platform-policy.json`, plus the component versions it detects.
+    fn platform_policy(platform: &str, versions: serde_json::Value) -> AgentPolicy {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../deploy/agent.json.example")).unwrap();
+        v["PanelUID"] = json!(997);
+        v["VolumeUUID"] = json!("6f1d2c3b-4a59-4e8f-9d7c-1b2a3c4d5e6f");
+        let platforms: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../deploy/platform-policy.json")).unwrap();
+        let settings = platforms[platform]["agent"].as_object().unwrap().clone();
+        assert!(versions
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|k| k.ends_with("Version")));
+        for (key, value) in settings
+            .into_iter()
+            .chain(versions.as_object().unwrap().clone())
+        {
+            v[key] = value;
+        }
+        AgentPolicy::from_json_bytes(&serde_json::to_vec(&v).unwrap()).unwrap()
+    }
+
+    fn debian_policy() -> AgentPolicy {
+        platform_policy("debian-13", json!({}))
+    }
+
+    /// One account that uses every per-account file the agent writes: two
+    /// PHP versions (the main domain's and an addon's), TLS, a redirect,
+    /// protected folders, PHP protection, cron jobs (PHP and not), apps and
+    /// a container.
+    fn platform_record(main_php: &str, addon_php: &str) -> AccountRecord {
+        let domain =
+            |domain: &str, kind, docroot: &str, php: Option<&str>, tls: bool| DomainEntry {
+                domain: domain.into(),
+                kind,
+                docroot_rel: docroot.into(),
+                php_version: php.map(Into::into),
+                htaccess: None,
+                force_https: false,
+                has_tls: tls,
+                redirect_target: None,
+                redirect_status: 301,
+            };
+        let mut redirect = domain(
+            "old.example.test",
+            DomainKind::Redirect,
+            "public_html",
+            None,
+            false,
+        );
+        redirect.redirect_target = Some("https://alice.example.test/".into());
+        let mut web_settings = std::collections::BTreeMap::new();
+        web_settings.insert(
+            "alice.example.test".to_string(),
+            crate::webprotect::DomainWebSettings {
+                deny_ips: vec!["198.51.100.7".into()],
+                protected_dirs: vec![crate::webprotect::ProtectedDir {
+                    path: "/admin".into(),
+                    realm: "Staff".into(),
+                    users: vec![crate::webprotect::DirUser {
+                        name: "ana".into(),
+                        password_hash: None,
+                    }],
+                }],
+                error_pages: vec![crate::webprotect::ErrorPage {
+                    code: 404,
+                    path: "/missing.html".into(),
+                }],
+                hotlink: None,
+            },
+        );
+        let cron =
+            |name: &str, schedule: &str, command: &str, args: &[&str]| crate::cron::CronJobSpec {
+                name: name.into(),
+                schedule: schedule.into(),
+                command: command.into(),
+                args: args.iter().map(|a| a.to_string()).collect(),
+            };
+        let app = |name: &str, kind, root: &str, startup: &str, path: &str, enabled| {
+            crate::apps::AppSpec {
+                name: name.into(),
+                kind,
+                root: root.into(),
+                startup: startup.into(),
+                domain: "alice.example.test".into(),
+                path: path.into(),
+                env: [("MODE".to_string(), "live".to_string())].into(),
+                enabled,
+            }
+        };
+        AccountRecord {
+            account: "alice".into(),
+            owner: "seller".into(),
+            uid: 40001,
+            project: 100001,
+            domain: "alice.example.test".into(),
+            docroot_rel: "public_html".into(),
+            plan: "starter".into(),
+            shell: ShellMode::Jailed,
+            php_version: Some(main_php.into()),
+            htaccess: Some("Options -Indexes\n".into()),
+            force_https: true,
+            has_tls: true,
+            extra_domains: vec![
+                domain(
+                    "shop.example.test",
+                    DomainKind::Addon,
+                    "shop",
+                    Some(addon_php),
+                    true,
+                ),
+                domain(
+                    "blog.alice.example.test",
+                    DomainKind::Subdomain,
+                    "public_html/blog",
+                    Some(main_php),
+                    false,
+                ),
+                domain(
+                    "alias.example.test",
+                    DomainKind::Alias,
+                    "public_html",
+                    Some(main_php),
+                    false,
+                ),
+                redirect,
+            ],
+            databases: vec![],
+            cron_jobs: vec![
+                cron(
+                    "wp",
+                    "*:0/15",
+                    &format!("/usr/bin/php{main_php}"),
+                    &["/home/alice/public_html/wp-cron.php"],
+                ),
+                cron(
+                    "shop",
+                    "hourly",
+                    &format!("/usr/bin/php{addon_php}"),
+                    &["/home/alice/shop/cron.php", "--quiet"],
+                ),
+                cron("report", "daily", "/home/alice/bin/report.sh", &[]),
+            ],
+            apps: vec![
+                app(
+                    "web",
+                    crate::apps::AppKind::Node,
+                    "apps/web",
+                    "server.js",
+                    "/app",
+                    true,
+                ),
+                app(
+                    "api",
+                    crate::apps::AppKind::Python,
+                    "apps/api",
+                    "app:app",
+                    "/api",
+                    false,
+                ),
+            ],
+            ssh_keys_only: false,
+            ftp_logins: vec![],
+            mailbox_addresses: vec![],
+            dns_zones: vec![],
+            container_names: vec!["cache".into()],
+            remote_mail_domains: vec![],
+            dnssec_zones: vec![],
+            web_settings,
+            db_read_only: false,
+            mail_policy: Default::default(),
+            php_guard: Some(adios_guard_core::phpguard::PhpGuardPolicy {
+                mode: adios_guard_core::phpguard::PhpGuardMode::Enforce,
+                ..Default::default()
+            }),
+            status: AccountStatus::Active,
+            suspend_reason: String::new(),
+            keep_dns: false,
+            generation: 7,
+        }
+    }
+
+    fn platform_container() -> crate::containers::ContainerWorkloadSpec {
+        serde_json::from_value(json!({
+            "Name": "cache",
+            "Image": "docker.io/library/redis:7",
+            "MemoryMaxMiB": 256,
+            "CPUQuotaPercent": 50,
+            "PidsLimit": 64,
+            "StorageMiB": 512,
+            "Mounts": [{"SourceRel": "data/redis", "Target": "/data"}],
+            "Ports": [{"HostPort": 16379, "ContainerPort": 6379}]
+        }))
+        .unwrap()
+    }
+
+    /// Every file the agent writes for `platform_record`, with its path, in
+    /// a fixed order, and the services the panel may control.
+    fn render_account(policy: &AgentPolicy, main_php: &str, addon_php: &str) -> String {
+        let rec = platform_record(main_php, addon_php);
+        let plan = &policy.plans[&rec.plan];
+        let cfg = crate::state::render_configs(policy, &rec, plan).unwrap();
+        let mut out = String::new();
+        let mut put = |name: &str, body: &str| {
+            out.push_str(&format!("=== {name}\n{body}"));
+            if !body.ends_with('\n') {
+                out.push('\n');
+            }
+        };
+        put(&cfg.paths.slice_unit_path, &cfg.slice_unit);
+        put(&cfg.paths.user_slice_dropin_path, &cfg.user_slice_dropin);
+        for pool in &cfg.php_pools {
+            put(&pool.paths.service_path, &pool.service_unit);
+            put(&pool.paths.conf_path, &pool.pool_conf);
+        }
+        put(&cfg.paths.account_nginx_conf_path, &cfg.account_nginx_conf);
+        put(&cfg.paths.web_service_path, &cfg.account_nginx_service);
+        put(&cfg.paths.customer_vhost_path, &cfg.customer_vhost);
+        for (unit, service, timer) in &cfg.cron_units {
+            put(&unit.service_path, service);
+            put(&unit.timer_path, timer);
+        }
+        for (unit, service, env, _) in &cfg.apps {
+            put(&unit.service_path, service);
+            put(&unit.env_path, env);
+        }
+        put(&cfg.paths.sandbox_manifest_path, &cfg.sandbox_manifest);
+        put(&cfg.paths.sshd_dropin_path, &cfg.sshd_dropin);
+        let (unit, env) = crate::containers::render_rootless_container_service(
+            &rec.account,
+            &cfg.paths.home_dir,
+            &cfg.paths.run_dir,
+            &cfg.paths.slice_name,
+            cfg.paths.tenant_tmp.tmp_line(),
+            &platform_container(),
+        )
+        .unwrap();
+        put(&cfg.paths.container_units[0].1, &unit);
+        put("container env", &env);
+        let units = crate::services::managed_units(policy);
+        let stoppable: Vec<&str> = units
+            .iter()
+            .map(|u| {
+                if crate::services::may_stop(policy, u) {
+                    "stop"
+                } else {
+                    "keep"
+                }
+            })
+            .collect();
+        put("managed units", &format!("{units:?}\n{stoppable:?}"));
+        out
+    }
+
+    /// Debian 13 output is fixed: this file was rendered by the agent before
+    /// other platforms were added. Set ADIOS_WRITE_GOLDEN=1 to write it again
+    /// after a deliberate change.
+    #[test]
+    fn debian_render_matches_golden_file() {
+        let got = render_account(&debian_policy(), "8.4", "8.3");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/debian13-account.txt");
+        if std::env::var_os("ADIOS_WRITE_GOLDEN").is_some() {
+            std::fs::write(path, &got).unwrap();
+        }
+        let want = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        assert!(got == want, "Debian render changed; compare with {path}");
+    }
+
+    /// Asserts that `platform` renders exactly the Debian 13 files with
+    /// `changes` applied, each of which must occur.
+    fn assert_render_differs_by(
+        platform: &str,
+        versions: serde_json::Value,
+        changes: &[(&str, &str)],
+    ) {
+        // 8.3 is the main domain's version, so EL's system PHP shows up in
+        // the PHP shims of the sandbox manifest too.
+        let debian = render_account(&debian_policy(), "8.3", "8.4");
+        let mut want = debian.clone();
+        for (from, to) in changes {
+            assert!(
+                debian.contains(from),
+                "{platform}: Debian render has no {from:?}"
+            );
+            want = want.replace(from, to);
+        }
+        let got = render_account(&platform_policy(platform, versions), "8.3", "8.4");
+        if got != want {
+            let (g, w): (Vec<_>, Vec<_>) = (got.lines().collect(), want.lines().collect());
+            let first = g
+                .iter()
+                .zip(&w)
+                .position(|(a, b)| a != b)
+                .unwrap_or(g.len().min(w.len()));
+            panic!(
+                "{platform}: line {} is {:?}, expected {:?}",
+                first + 1,
+                g.get(first),
+                w.get(first)
+            );
+        }
+    }
+
+    const PRIVATE_TMP_TMPFS: &str =
+        "TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev /var/tmp:mode=1777,nosuid,nodev\n";
+
+    // Versions are the ones each release ships (Launchpad and the AlmaLinux
+    // repositories, December 2026); the installer reads them from the host.
+    #[test]
+    fn ubuntu_2204_renders_for_nginx_118_and_systemd_249() {
+        assert_render_differs_by(
+            "ubuntu-22.04",
+            json!({"NginxVersion": "1.18.0", "SystemdVersion": 249}),
+            &[
+                ("PrivateTmp=disconnected\n", PRIVATE_TMP_TMPFS),
+                (
+                    "\"private_tmp\": \"disconnected\"",
+                    "\"private_tmp\": \"tmpfs\"",
+                ),
+                (
+                    "listen 443 ssl;\nlisten [::]:443 ssl;\nhttp2 on;\n",
+                    "listen 443 ssl http2;\nlisten [::]:443 ssl http2;\n",
+                ),
+                ("/usr/sbin/nginx -e stderr ", "/usr/sbin/nginx "),
+            ],
+        );
+    }
+
+    #[test]
+    fn ubuntu_2404_renders_for_nginx_124_and_systemd_255() {
+        assert_render_differs_by(
+            "ubuntu-24.04",
+            json!({"NginxVersion": "1.24.0", "SystemdVersion": 255}),
+            &[
+                ("PrivateTmp=disconnected\n", PRIVATE_TMP_TMPFS),
+                (
+                    "\"private_tmp\": \"disconnected\"",
+                    "\"private_tmp\": \"tmpfs\"",
+                ),
+                (
+                    "listen 443 ssl;\nlisten [::]:443 ssl;\nhttp2 on;\n",
+                    "listen 443 ssl http2;\nlisten [::]:443 ssl http2;\n",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn ubuntu_2604_renders_like_debian() {
+        assert_render_differs_by(
+            "ubuntu-26.04",
+            json!({"NginxVersion": "1.28.3", "SystemdVersion": 259}),
+            &[],
+        );
+    }
+
+    #[test]
+    fn el10_renders_system_php_and_its_unit_and_group_names() {
+        assert_render_differs_by(
+            "el-10",
+            json!({"NginxVersion": "1.26.3", "SystemdVersion": 257}),
+            &[
+                ("/usr/sbin/php-fpm8.3 ", "/usr/sbin/php-fpm "),
+                ("/usr/bin/php8.3\"", "/usr/bin/php\""),
+                ("ExecStart=/usr/bin/php8.3 ", "ExecStart=/usr/bin/php "),
+                ("g:www-data:--x", "g:nginx:--x"),
+                ("\"ssh.service\"", "\"sshd.service\""),
+                ("\"cron.service\"", "\"crond.service\""),
+            ],
+        );
+    }
+
+    #[test]
+    fn el_traffic_log_rotation_differs_only_in_user_and_reopen() {
+        let settings = |text: &str| -> String {
+            text.lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        };
+        let debian = settings(include_str!("../../../deploy/logrotate/adios-web"));
+        let el = settings(include_str!("../../../deploy/logrotate/adios-web-el"));
+        let mut want = debian.clone();
+        for (from, to) in [
+            ("\tcreate 0640 www-data adm\n", "\tcreate 0640 nginx adm\n"),
+            (
+                "\t\tinvoke-rc.d nginx rotate >/dev/null 2>&1 || true\n",
+                "\t\t/bin/kill -USR1 `cat /run/nginx.pid 2>/dev/null` 2>/dev/null || true\n",
+            ),
+        ] {
+            assert!(debian.contains(from), "adios-web has no {from:?}");
+            want = want.replace(from, to);
+        }
+        assert_eq!(el, want);
+    }
+
+    #[test]
+    fn every_installer_platform_has_a_valid_policy() {
+        let platforms: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../deploy/platform-policy.json")).unwrap();
+        let script = include_str!("../../../deploy/platform.sh");
+        let mut names: Vec<&str> = platforms
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "debian-13",
+                "el-10",
+                "ubuntu-22.04",
+                "ubuntu-24.04",
+                "ubuntu-26.04"
+            ]
+        );
+        for name in names {
+            assert!(
+                script.contains(&format!(") echo {name} ;;")),
+                "deploy/platform.sh does not detect {name}"
+            );
+            let policy = platform_policy(
+                name,
+                json!({"NginxVersion": "1.18.0", "SystemdVersion": 249}),
+            );
+            assert!(!policy.php_versions.is_empty());
+            if let Some(native) = &policy.system_php_version {
+                assert!(policy.php_versions.contains(native));
+            }
+        }
     }
 }

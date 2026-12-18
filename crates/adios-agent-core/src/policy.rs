@@ -316,6 +316,12 @@ fn default_customer_nginx_conf() -> String {
 fn default_customer_nginx_group() -> String {
     "www-data".to_string()
 }
+fn default_ssh_unit() -> String {
+    "ssh.service".to_string()
+}
+fn default_cron_unit() -> String {
+    "cron.service".to_string()
+}
 fn default_tls_dir() -> String {
     "/etc/adios/tls".to_string()
 }
@@ -565,6 +571,23 @@ pub struct AgentPolicy {
     pub customer_nginx_conf: String,
     #[serde(default = "default_customer_nginx_group")]
     pub customer_nginx_group: String,
+    /// The installed nginx version, such as `1.24.0`. The installer writes it
+    /// on distributions other than Debian 13. Unset means a current nginx.
+    /// Older versions get the syntax they understand: see
+    /// [`AgentPolicy::nginx_http2_on_listen`] and
+    /// [`AgentPolicy::nginx_stderr_flag`].
+    #[serde(default)]
+    pub nginx_version: Option<String>,
+    /// The installed systemd version, written like `NginxVersion`. Unset
+    /// means a current systemd; see [`AgentPolicy::systemd_disconnected_tmp`].
+    #[serde(default)]
+    pub systemd_version: Option<u32>,
+    /// The SSH server's unit: `sshd.service` on AlmaLinux and Rocky Linux.
+    #[serde(default = "default_ssh_unit")]
+    pub ssh_unit: String,
+    /// The cron daemon's unit: `crond.service` on AlmaLinux and Rocky Linux.
+    #[serde(default = "default_cron_unit")]
+    pub cron_unit: String,
     #[serde(default = "default_http_port")]
     pub customer_http_port: u16,
     #[serde(default = "default_https_port")]
@@ -596,6 +619,12 @@ pub struct AgentPolicy {
     pub project_range: IdRange,
     #[serde(default)]
     pub php_versions: Vec<String>,
+    /// The PHP version of the distribution's unversioned binaries
+    /// (`/usr/sbin/php-fpm`, `/usr/bin/php`), as on AlmaLinux and Rocky
+    /// Linux. It must be one of `PhpVersions`; the other versions keep
+    /// versioned names such as `/usr/sbin/php-fpm8.4`.
+    #[serde(default)]
+    pub system_php_version: Option<String>,
     #[serde(default)]
     pub plans: HashMap<String, PlanPolicy>,
     /// ModSecurity rules file loaded by the front nginx.
@@ -662,6 +691,24 @@ pub struct AgentPolicy {
     pub rspamd_maps_dir: String,
 }
 
+/// `1.24` or `1.24.0`: up to three numbers of at most four digits.
+fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = v.split('.').map(|p| {
+        if (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()) {
+            p.parse::<u32>().ok()
+        } else {
+            None
+        }
+    });
+    let major = parts.next()??;
+    let minor = parts.next()??;
+    let patch = match parts.next() {
+        Some(p) => p?,
+        None => 0,
+    };
+    parts.next().is_none().then_some((major, minor, patch))
+}
+
 fn validate_unit_name(unit: &str) -> Result<()> {
     if !unit.ends_with(".service") || unit.len() <= ".service".len() || unit.len() > 128 {
         return Err("invalid systemd service unit name".into());
@@ -676,6 +723,32 @@ fn validate_unit_name(unit: &str) -> Result<()> {
 }
 
 impl AgentPolicy {
+    fn nginx_older_than(&self, version: (u32, u32, u32)) -> bool {
+        self.nginx_version
+            .as_deref()
+            .and_then(parse_version)
+            .is_some_and(|have| have < version)
+    }
+
+    /// nginx before 1.25.1 has no `http2` directive; HTTP/2 is turned on
+    /// with the `listen` line instead.
+    pub fn nginx_http2_on_listen(&self) -> bool {
+        self.nginx_older_than((1, 25, 1))
+    }
+
+    /// `nginx -e stderr` (1.19.5) keeps an account's nginx from opening the
+    /// system error log, which it cannot write, before it reads its own
+    /// configuration. Older nginx only warns about that log.
+    pub fn nginx_stderr_flag(&self) -> bool {
+        !self.nginx_older_than((1, 19, 5))
+    }
+
+    /// `PrivateTmp=disconnected` arrived in systemd 257. Older versions
+    /// ignore the value and would share the host's `/tmp`.
+    pub fn systemd_disconnected_tmp(&self) -> bool {
+        self.systemd_version.is_none_or(|v| v >= 257)
+    }
+
     /// Replaces the plans with those of the panel's plans file.
     pub fn apply_plans_file(&mut self, data: &[u8]) -> Result<()> {
         let plans: HashMap<String, PlanPolicy> = serde_json::from_slice(data)?;
@@ -793,9 +866,24 @@ impl AgentPolicy {
         }
         validate_unit_name(&policy.customer_nginx_unit)?;
         validate_unit_name(&policy.management_nginx_unit)?;
+        validate_unit_name(&policy.ssh_unit)?;
+        validate_unit_name(&policy.cron_unit)?;
         validate_abs_clean_path(&policy.customer_nginx_conf)?;
         if !is_valid_name(&policy.customer_nginx_group) {
             return Err("invalid customer nginx group".into());
+        }
+        if policy
+            .nginx_version
+            .as_deref()
+            .is_some_and(|v| parse_version(v).is_none())
+        {
+            return Err("NginxVersion must be a version such as 1.24.0".into());
+        }
+        if policy
+            .systemd_version
+            .is_some_and(|v| !(200..=9999).contains(&v))
+        {
+            return Err("SystemdVersion must be a systemd release number such as 255".into());
         }
         if policy.uid_range.first < 1000
             || policy.uid_range.last < policy.uid_range.first
@@ -810,6 +898,11 @@ impl AgentPolicy {
             return Err("ProjectRange must be an inclusive range within 1..=i32::MAX".into());
         }
         let mut seen_php = HashSet::new();
+        if let Some(native) = &policy.system_php_version {
+            if !policy.php_versions.contains(native) {
+                return Err("SystemPhpVersion must be one of PhpVersions".into());
+            }
+        }
         for ver in &policy.php_versions {
             validate_php_version(ver)?;
             if !seen_php.insert(ver.as_str()) {
@@ -985,5 +1078,105 @@ pub(crate) mod tests {
         }))
         .unwrap();
         assert!(AgentPolicy::from_json_bytes(&bad_uid).is_err());
+    }
+
+    #[test]
+    fn platform_fields_default_to_debian_13() {
+        let p = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        assert_eq!(p.ssh_unit, "ssh.service");
+        assert_eq!(p.cron_unit, "cron.service");
+        assert_eq!(p.system_php_version, None);
+        assert_eq!(
+            (p.nginx_version.as_deref(), p.systemd_version),
+            (None, None)
+        );
+        assert!(!p.nginx_http2_on_listen());
+        assert!(p.nginx_stderr_flag());
+        assert!(p.systemd_disconnected_tmp());
+    }
+
+    #[test]
+    fn platform_versions_pick_the_syntax() {
+        let with = |key: &str, value: serde_json::Value| {
+            let mut v: serde_json::Value = serde_json::from_slice(&sample_policy_json()).unwrap();
+            v[key] = value;
+            AgentPolicy::from_json_bytes(&serde_json::to_vec(&v).unwrap())
+        };
+        for (version, http2_on_listen, stderr) in [
+            ("1.18.0", true, false),
+            ("1.19.4", true, false),
+            ("1.19.5", true, true),
+            ("1.24", true, true),
+            ("1.25.0", true, true),
+            ("1.25.1", false, true),
+            ("1.26.3", false, true),
+            ("2.0", false, true),
+        ] {
+            let p = with("NginxVersion", serde_json::json!(version)).unwrap();
+            assert_eq!(p.nginx_http2_on_listen(), http2_on_listen, "{version}");
+            assert_eq!(p.nginx_stderr_flag(), stderr, "{version}");
+        }
+        for bad in [
+            "", "1", "1.x", "1.24.0.1", "1.24.", "v1.24", "12345.1", "1.24.0 ",
+        ] {
+            assert!(
+                with("NginxVersion", serde_json::json!(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+        for (version, disconnected) in [
+            (249, false),
+            (255, false),
+            (256, false),
+            (257, true),
+            (259, true),
+        ] {
+            let p = with("SystemdVersion", serde_json::json!(version)).unwrap();
+            assert_eq!(p.systemd_disconnected_tmp(), disconnected, "{version}");
+        }
+        for bad in [0, 199, 10000] {
+            assert!(
+                with("SystemdVersion", serde_json::json!(bad)).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn platform_names_are_checked() {
+        let with = |key: &str, value: serde_json::Value| {
+            let mut v: serde_json::Value = serde_json::from_slice(&sample_policy_json()).unwrap();
+            v[key] = value;
+            AgentPolicy::from_json_bytes(&serde_json::to_vec(&v).unwrap())
+        };
+        assert_eq!(
+            with("SshUnit", serde_json::json!("sshd.service"))
+                .unwrap()
+                .ssh_unit,
+            "sshd.service"
+        );
+        assert_eq!(
+            with("CronUnit", serde_json::json!("crond.service"))
+                .unwrap()
+                .cron_unit,
+            "crond.service"
+        );
+        for bad in ["sshd", "ssh service", "../ssh.service", ".service", ""] {
+            assert!(with("SshUnit", serde_json::json!(bad)).is_err(), "{bad:?}");
+            assert!(with("CronUnit", serde_json::json!(bad)).is_err(), "{bad:?}");
+        }
+        let versions = sample_policy_json_value()["PhpVersions"].clone();
+        let native = versions[0].as_str().unwrap().to_string();
+        assert_eq!(
+            with("SystemPhpVersion", serde_json::json!(native))
+                .unwrap()
+                .system_php_version,
+            Some(native)
+        );
+        assert!(with("SystemPhpVersion", serde_json::json!("7.4")).is_err());
+    }
+
+    fn sample_policy_json_value() -> serde_json::Value {
+        serde_json::from_slice(&sample_policy_json()).unwrap()
     }
 }

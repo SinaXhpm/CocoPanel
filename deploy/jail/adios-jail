@@ -14,6 +14,12 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 077
 
+# The installer sets these for distributions other than Debian
+# (deploy/platform.sh): the SFTP server, and the names under /etc where a
+# distribution keeps shell, TLS and PHP settings that Debian keeps elsewhere.
+sftp_server=/usr/lib/openssh/sftp-server
+platform_etc=
+
 mode=${1:-}
 case $mode in
 	sftp | shell) ;;
@@ -71,7 +77,7 @@ for p in alternatives bash.bashrc ca-certificates ca-certificates.conf \
 	hosts inputrc issue ld.so.cache ld.so.conf ld.so.conf.d locale.alias \
 	locale.conf localtime magic mime.types mysql nanorc nsswitch.conf \
 	os-release php postgresql-common profile profile.d protocols resolv.conf \
-	services ssl terminfo timezone vim wgetrc; do
+	services ssl terminfo timezone vim wgetrc $platform_etc; do
 	set -- "$@" --ro-bind-try "/etc/$p" "/etc/$p"
 done
 
@@ -109,7 +115,7 @@ EOF
 
 case $mode in
 	sftp)
-		exec "$@" --new-session -- /usr/lib/openssh/sftp-server
+		exec "$@" --new-session -- "$sftp_server"
 		;;
 	shell)
 		# sshd puts the command a client asked for (scp, rsync, git, sftp)

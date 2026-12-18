@@ -312,4 +312,32 @@ mod tests {
             .allows("pure-ftpd", Some("proftpd.service"), Some(0)));
         assert!(c.trusted_units.allows("sshd", Some("ssh.service"), Some(0)));
     }
+
+    /// The installer writes guard.json.example plus the distribution's
+    /// settings from deploy/platform-policy.json.
+    #[test]
+    fn installer_settings_for_each_platform_parse() {
+        let platforms: serde_json::Value =
+            serde_json::from_str(include_str!("../../../deploy/platform-policy.json")).unwrap();
+        for (name, platform) in platforms.as_object().unwrap() {
+            let mut cfg: serde_json::Value =
+                serde_json::from_str(include_str!("../../../deploy/guard.json.example")).unwrap();
+            for (key, value) in platform["guard"].as_object().unwrap() {
+                cfg[key] = value.clone();
+            }
+            let c = Config::parse(&cfg.to_string()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (group, ssh) = if name == "el-10" {
+                ("nginx", "sshd.service")
+            } else {
+                ("www-data", "ssh.service")
+            };
+            assert_eq!(c.web_group, group, "{name}");
+            assert!(
+                c.trusted_units.allows("sshd-session", Some(ssh), Some(0)),
+                "{name}"
+            );
+            assert_eq!(c.trusted_units.ssh.len(), 1, "{name}");
+            assert_eq!(c.trusted_units.dovecot, units_dovecot(), "{name}");
+        }
+    }
 }

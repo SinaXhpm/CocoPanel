@@ -239,11 +239,13 @@ pub fn render_container_env_file(env: &BTreeMap<String, String>) -> String {
 
 /// Renders a hardened rootless Podman systemd service unit pinned directly inside `adios-acct-<account>.slice`.
 /// Never touches any shared root Docker daemon socket; binds published ports strictly to `127.0.0.1`.
+/// `tmp_line` gives the unit its own `/tmp` ([`crate::render::TenantTmp::tmp_line`]).
 pub fn render_rootless_container_service(
     account: &str,
     home_dir: &str,
     run_dir: &str,
     slice_name: &str,
+    tmp_line: &str,
     spec: &ContainerWorkloadSpec,
 ) -> Result<(String, String)> {
     validate_account_name(account)?;
@@ -322,7 +324,7 @@ WorkingDirectory={home_dir}\n\
 Delegate=yes\n\
 Environment=XDG_RUNTIME_DIR={run_dir}/podman\n\
 Environment=TMPDIR={home_dir}/tmp\n\
-PrivateTmp=disconnected\n\
+{tmp_line}\
 ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
 BindPaths={home_dir}\n\
@@ -391,6 +393,7 @@ mod tests {
             "/home/alice",
             "/run/adios-accounts/alice",
             "adios-acct-alice.slice",
+            "PrivateTmp=disconnected\n",
             &spec,
         )
         .unwrap();

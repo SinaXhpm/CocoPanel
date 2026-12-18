@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# One-command AdiosPanel installer for a fresh, minimal Debian 13 (trixie) host.
+# One-command AdiosPanel installer for a fresh, minimal Debian 13 (trixie)
+# host, or a candidate platform from deploy/PLATFORMS.md. What differs per
+# distribution is in deploy/platform.sh and deploy/platform-policy.json.
 set -euo pipefail
 
 ADIOS_PROFILE="full"     # full | web-only
@@ -14,7 +16,9 @@ usage() {
   cat <<'EOF'
 Usage: sudo bash deploy/install.sh [--check] [--bin-dir PATH] [--profile full|web-only] [--home-base /home] [--public-ip IP[,IP]] [--admin-user admin] [--scheduled-reboots]
 --check runs preflight checks without changing the host. --bin-dir uses trusted prebuilt Linux binaries.
-Requires a clean Debian 13 (trixie) host with ext4 + prjquota support on home storage.
+Requires a clean Debian 13 (trixie) host with ext4 + prjquota support on home storage. Ubuntu 22.04,
+24.04 and 26.04 LTS, AlmaLinux 10 and Rocky Linux 10 are untested candidates for --profile web-only
+(see deploy/PLATFORMS.md).
 EOF
 }
 
@@ -34,6 +38,8 @@ done
 
 case "$ADIOS_PROFILE" in full|web-only) ;; *) echo "Invalid --profile. Choose full or web-only." >&2; exit 2 ;; esac
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=deploy/platform.sh
+. "$repo_root/deploy/platform.sh"
 rust_bins=(adios-agent adios-quota-agent adios-guard)
 go_bins=(adios-panel adios-billing adios-account-id adios-web-access adios-fpm-plan adios-backup adios-files)
 if [[ -n "$binary_dir" ]]; then
@@ -75,11 +81,14 @@ if [[ ! -r /etc/os-release ]]; then
 else
   # shellcheck source=/dev/null
   . /etc/os-release
-  if [[ "${ID:-}" != "debian" || "${VERSION_ID:-}" != "13" ]]; then
-    echo "ERROR: Debian 13 (trixie) required; found ID=${ID:-unknown} VERSION_ID=${VERSION_ID:-unknown}" >&2
+  if ! platform="$(adios_platform "${ID:-}" "${VERSION_ID:-}")"; then
+    echo "ERROR: Debian 13 (trixie) required; found ID=${ID:-unknown} VERSION_ID=${VERSION_ID:-unknown}. deploy/PLATFORMS.md lists the candidate platforms." >&2
     exit 1
   fi
+  adios_platform_load "$platform"
 fi
+# The checks for this distribution (nothing more on Debian 13).
+adios_preflight "$ADIOS_PROFILE" || exit 1
 
 # 1. Refuse to install over existing conflicting web, mail, DB, or panel stacks.
 for svc in nginx apache2 httpd lsws postfix exim4 dovecot pdns mariadb postgresql cpanel directadmin adios-panel; do
@@ -133,6 +142,7 @@ vol_uuid="$(findmnt -no UUID -T "$ADIOS_HOME_BASE")"
 mount_opts="$(findmnt -no OPTIONS -T "$ADIOS_HOME_BASE")"
 if [[ "$fstype" != "ext4" || -z "$vol_uuid" ]]; then
   echo "ERROR: ${ADIOS_HOME_BASE} must live on ext4 with a valid UUID (found ${fstype})." >&2
+  [[ -z "$adios_fs_hint" ]] || echo "$adios_fs_hint" >&2
   exit 1
 fi
 if [[ "$mount_opts" != *prjquota* ]]; then
@@ -141,7 +151,9 @@ if [[ "$mount_opts" != *prjquota* ]]; then
 fi
 
 # The SSH/SFTP account jail (bubblewrap) runs without privileges and needs
-# unprivileged user namespaces, which Debian 13 allows by default.
+# unprivileged user namespaces, which Debian 13 allows by default. (EL's
+# kernel has no kernel.unprivileged_userns_clone, only the second setting;
+# Ubuntu's AppArmor limit is checked by adios_preflight.)
 if [[ "$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || echo 1)" != "1" \
    || "$(sysctl -n user.max_user_namespaces 2>/dev/null || echo 1)" == "0" ]]; then
   echo "ERROR: Unprivileged user namespaces are disabled; the SSH/SFTP account jail needs them." >&2
@@ -161,15 +173,15 @@ if [[ -z "$binary_dir" ]]; then
     CGO_ENABLED=0 go build -o "$binary_dir/$cmd" "./cmd/$cmd"
   done
 fi
-if [[ "${need_ntp:-false}" == true ]]; then systemctl enable --now systemd-timesyncd 2>/dev/null || true; fi
-echo "==> Installing base Debian packages..."
-export DEBIAN_FRONTEND=noninteractive
-apt-get -o Acquire::Retries=2 update
-base_pkgs=(nginx php8.4-fpm openssl acl quota e2fsprogs libsqlite3-0 nftables openssh-server openssh-sftp-server openssh-client bubblewrap logrotate cron ca-certificates curl restic git bind9-dnsutils)
+if [[ "${need_ntp:-false}" == true ]]; then systemctl enable --now "$adios_ntp_unit" 2>/dev/null || true; fi
+echo "==> Installing base $adios_label packages..."
+adios_pkg_update
+base_pkgs=("${adios_base_pkgs[@]}")
 if [[ "$ADIOS_PROFILE" == "full" ]]; then
-  base_pkgs+=(mariadb-server postgresql pdns-server pdns-backend-sqlite3 postfix postfix-pcre postsrsd dovecot-imapd dovecot-pop3d pure-ftpd unbound dns-root-data podman nodejs npm gunicorn python3-venv)
+  base_pkgs+=("${adios_full_pkgs[@]}")
 fi
-apt-get install -y --no-install-recommends "${base_pkgs[@]}"
+adios_pkg_install "${base_pkgs[@]}"
+adios_after_packages
 
 if [[ "$ADIOS_PROFILE" == "full" ]]; then
   echo "==> Adding Rspamd's signed package repository (Debian's copy lags)..."
@@ -221,6 +233,7 @@ done
 # SSH/SFTP account jail: login shells for SFTP-only and jailed-shell accounts.
 install -d -m 0755 /usr/local/lib/adios
 install -m 0755 deploy/jail/adios-jail /usr/local/lib/adios/adios-jail
+adios_configure_jail /usr/local/lib/adios/adios-jail
 install -m 0755 deploy/jail/adios-sftp-shell /usr/local/bin/adios-sftp-shell
 install -m 0755 deploy/jail/adios-jail-shell /usr/local/bin/adios-jail-shell
 
@@ -239,7 +252,7 @@ install -d -m 0700 -o root -g root /etc/adios/backup /etc/adios/backup/ssh /var/
 install -d -m 0700 -o adios-panel -g adios-panel /var/backups/adios-incoming
 # Front web server traffic log: root-owned, outside every home.
 install -d -m 0750 -o root -g adm /var/log/adios-web
-install -m 0644 deploy/logrotate/adios-web /etc/logrotate.d/adios-web
+install -m 0644 "deploy/logrotate/$adios_logrotate" /etc/logrotate.d/adios-web
 
 if [[ ! -f /var/lib/adios-account-id/identities.sqlite3 ]]; then
   runuser -u adios-panel -- /usr/local/bin/adios-account-id init -state /var/lib/adios-account-id -uid-range 40000-49999 -project-range 100000-109999
@@ -261,10 +274,23 @@ fi
 
 if [[ ! -f /etc/adios/guard.json ]]; then
   install -m 0640 -o root -g adios-guard deploy/guard.json.example /etc/adios/guard.json
+  # This distribution's guard settings, if it has any (none on Debian 13).
+  python3 - "$platform" <<'PY'
+import json, sys
+with open("deploy/platform-policy.json", "r", encoding="utf-8") as f:
+    override = json.load(f)[sys.argv[1]]["guard"]
+if override:
+    with open("/etc/adios/guard.json", "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    cfg.update(override)
+    with open("/etc/adios/guard.json", "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+PY
 fi
 
 if [[ ! -f /etc/adios/agent.json ]]; then
-  python3 - "$panel_uid" "$vol_uuid" "$ADIOS_HOME_BASE" "$ADIOS_PROFILE" <<'PY'
+  python3 - "$panel_uid" "$vol_uuid" "$ADIOS_HOME_BASE" "$ADIOS_PROFILE" "$platform" "${adios_nginx_version:-}" "${adios_systemd_version:-}" <<'PY'
 import json, os, sys
 with open("deploy/agent.json.example", "r", encoding="utf-8") as f:
     pol = json.load(f)
@@ -276,6 +302,13 @@ pol["CustomerIPv6"] = os.path.exists("/proc/net/if_inet6")
 if sys.argv[4] == "web-only":
     for service in ("Databases", "Ftp", "Mail", "Dns", "Containers"):
         pol["Manage" + service] = False
+# This distribution's PHP, names and versions; Debian 13 has none.
+with open("deploy/platform-policy.json", "r", encoding="utf-8") as f:
+    pol.update(json.load(f)[sys.argv[5]]["agent"])
+if sys.argv[6]:
+    pol["NginxVersion"] = sys.argv[6]
+if sys.argv[7]:
+    pol["SystemdVersion"] = int(sys.argv[7])
 with open("/etc/adios/agent.json", "w", encoding="utf-8") as f:
     json.dump(pol, f, indent=2)
 PY
@@ -349,6 +382,12 @@ if [[ -n "$ADIOS_PUBLIC_IPS" || ! -f /etc/adios/panel.env ]]; then
   printf 'ADIOS_PUBLIC_IPS=%s\n' "$ADIOS_PUBLIC_IPS" > /etc/adios/panel.env
   chmod 0644 /etc/adios/panel.env
 fi
+# The panel's forms suggest this distribution's PHP for new sites where it
+# is not the panel's built-in 8.4.
+if [[ -n "$adios_panel_php" ]]; then
+  install -d -m 0755 /etc/systemd/system/adios-panel.service.d
+  printf '[Service]\nEnvironment=ADIOS_DEFAULT_PHP=%s\n' "$adios_panel_php" > /etc/systemd/system/adios-panel.service.d/50-adios-platform.conf
+fi
 
 echo "==> Installing hardened systemd slices, sockets, and management proxy..."
 install -m 0644 deploy/systemd/*.slice deploy/systemd/*.socket deploy/systemd/*.service deploy/systemd/*.timer /etc/systemd/system/
@@ -365,6 +404,8 @@ install -m 0644 deploy/nginx/adios-guard.conf /etc/nginx/conf.d/adios-guard.conf
 rm -f /etc/nginx/sites-enabled/default
 install -m 0644 deploy/nginx/adios-default.conf /etc/nginx/conf.d/adios-default.conf
 [[ -e /proc/net/if_inet6 ]] || sed -i '/listen \[::\]/d' /etc/nginx/conf.d/adios-default.conf
+# Older nginx, the guard's groups and the firewall (nothing on Debian 13).
+adios_configure_host
 nginx -t -c /etc/nginx/nginx.conf
 systemctl reload-or-restart nginx.service
 systemctl daemon-reload
@@ -420,3 +461,6 @@ for address in $management_ips; do
 done
 echo "Local management URL (on the server): https://127.0.0.1:2087/"
 openssl x509 -in /etc/adios/management-chain.pem -noout -fingerprint -sha256
+if $adios_candidate; then
+  echo "NOTE: ${PRETTY_NAME:-$platform} is a candidate platform that has not been tested yet. deploy/PLATFORMS.md lists what to check before hosting customers."
+fi

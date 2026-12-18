@@ -1,0 +1,1150 @@
+=== /etc/systemd/system/adios-acct-alice.slice
+[Unit]
+Description=AdiosPanel tenant slice for alice
+Before=slices.target
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=384M
+MemoryMax=512M
+MemorySwapMax=0M
+CPUAccounting=yes
+CPUQuota=100%
+CPUWeight=100
+IOAccounting=yes
+IOWeight=100
+IOReadBandwidthMax=/home 100M
+IOWriteBandwidthMax=/home 50M
+IOReadIOPSMax=/home 2000
+IOWriteIOPSMax=/home 1000
+TasksAccounting=yes
+TasksMax=128
+=== /etc/systemd/system/user-40001.slice.d/50-adios.conf
+[Unit]
+Description=AdiosPanel session slice limits for alice (uid=40001)
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=384M
+MemoryMax=512M
+MemorySwapMax=0M
+CPUAccounting=yes
+CPUQuota=100%
+CPUWeight=100
+IOAccounting=yes
+IOWeight=100
+IOReadBandwidthMax=/home 100M
+IOWriteBandwidthMax=/home 50M
+IOReadIOPSMax=/home 2000
+IOWriteIOPSMax=/home 1000
+TasksAccounting=yes
+TasksMax=128
+=== /etc/systemd/system/adios-fpm-alice-83.service
+[Unit]
+Description=AdiosPanel PHP 8.3 FPM for alice
+After=adios-acct-alice.slice
+Requires=adios-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=simple
+Slice=adios-acct-alice.slice
+User=alice
+Group=alice
+RuntimeDirectory=adios-accounts/alice
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0710
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice /run/adios-accounts/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+ExecStartPre=/usr/sbin/php-fpm8.3 -d sp.configuration_file=/etc/adios/php-guard/alice.rules -t -y /etc/adios/php-fpm/alice-php83.conf
+ExecStart=/usr/sbin/php-fpm8.3 -d sp.configuration_file=/etc/adios/php-guard/alice.rules --nodaemonize --fpm-config /etc/adios/php-fpm/alice-php83.conf
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
+=== /etc/adios/php-fpm/alice-php83.conf
+[global]
+pid = /run/adios-accounts/alice/php83.pid
+error_log = /home/alice/logs/php83-fpm-error.log
+
+[alice]
+user = alice
+group = alice
+listen = /run/adios-accounts/alice/php83.sock
+listen.owner = alice
+listen.group = alice
+listen.mode = 0600
+pm = ondemand
+pm.max_children = 1
+pm.process_idle_timeout = 10s
+; Uploads, temp files and sessions stay in the home, inside the disk quota.
+; The system session folder is read-only in the sandbox.
+php_admin_value[upload_tmp_dir] = /home/alice/tmp
+php_admin_value[sys_temp_dir] = /home/alice/tmp
+php_value[session.save_path] = /home/alice/tmp/sessions
+php_value[session.gc_probability] = 1
+=== /etc/systemd/system/adios-fpm-alice-84.service
+[Unit]
+Description=AdiosPanel PHP 8.4 FPM for alice
+After=adios-acct-alice.slice
+Requires=adios-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=simple
+Slice=adios-acct-alice.slice
+User=alice
+Group=alice
+RuntimeDirectory=adios-accounts/alice
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0710
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice /run/adios-accounts/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+ExecStartPre=/usr/sbin/php-fpm8.4 -d sp.configuration_file=/etc/adios/php-guard/alice.rules -t -y /etc/adios/php-fpm/alice-php84.conf
+ExecStart=/usr/sbin/php-fpm8.4 -d sp.configuration_file=/etc/adios/php-guard/alice.rules --nodaemonize --fpm-config /etc/adios/php-fpm/alice-php84.conf
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
+=== /etc/adios/php-fpm/alice-php84.conf
+[global]
+pid = /run/adios-accounts/alice/php84.pid
+error_log = /home/alice/logs/php84-fpm-error.log
+
+[alice]
+user = alice
+group = alice
+listen = /run/adios-accounts/alice/php84.sock
+listen.owner = alice
+listen.group = alice
+listen.mode = 0600
+pm = ondemand
+pm.max_children = 1
+pm.process_idle_timeout = 10s
+; Uploads, temp files and sessions stay in the home, inside the disk quota.
+; The system session folder is read-only in the sandbox.
+php_admin_value[upload_tmp_dir] = /home/alice/tmp
+php_admin_value[sys_temp_dir] = /home/alice/tmp
+php_value[session.save_path] = /home/alice/tmp/sessions
+php_value[session.gc_probability] = 1
+=== /etc/adios/nginx-accounts/alice.conf
+pid /run/adios-accounts/alice/nginx.pid;
+error_log /home/alice/logs/nginx-error.log warn;
+events {
+worker_connections 256;
+}
+http {
+include /etc/nginx/mime.types;
+default_type application/octet-stream;
+set_real_ip_from unix:;
+real_ip_header X-Real-IP;
+map $http_x_forwarded_proto $adios_scheme { https https; default http; }
+map $http_x_forwarded_proto $adios_https { https on; default ""; }
+map $http_x_forwarded_proto $adios_port { https 443; default 80; }
+map $http_upgrade $adios_connection { default upgrade; '' close; }
+log_format adios_site '$host $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"';
+access_log /home/alice/logs/nginx-access.log adios_site;
+client_body_temp_path /home/alice/tmp/nginx-body;
+proxy_temp_path /home/alice/tmp/nginx-proxy;
+fastcgi_temp_path /home/alice/tmp/nginx-fastcgi;
+uwsgi_temp_path /home/alice/tmp/nginx-uwsgi;
+scgi_temp_path /home/alice/tmp/nginx-scgi;
+map $host $adios_account { default "alice"; }
+limit_conn_zone $adios_account zone=acct_entry:1m;
+limit_conn_status 508;
+    server {
+listen unix:/run/adios-accounts/alice/web.sock;
+server_name alice.example.test;
+root /home/alice/public_html;
+disable_symlinks if_not_owner;
+limit_conn acct_entry 20;
+error_page 508 @adios_limit;
+location @adios_limit {
+default_type text/html;
+return 508 '<!doctype html><html><head><meta charset=utf-8><title>Resource limit reached</title></head><body><h1>Resource limit reached</h1><p>This website is handling too many requests at once. Please try again in a moment.</p></body></html>';
+}
+        error_page 404 /missing.html;
+        autoindex off;
+        location = /app {
+            proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $adios_scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $adios_connection;
+proxy_read_timeout 300s;
+proxy_pass http://unix:/run/adios-accounts/alice/app-web.sock;
+        }
+        location ^~ /app/ {
+            proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $adios_scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $adios_connection;
+proxy_read_timeout 300s;
+proxy_pass http://unix:/run/adios-accounts/alice/app-web.sock;
+        }
+        location ~ /\. { return 404; }
+        location ~ \.php$ {
+try_files $uri =404;
+include /etc/nginx/fastcgi_params;
+fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+fastcgi_param HTTPS $adios_https if_not_empty;
+fastcgi_param REQUEST_SCHEME $adios_scheme;
+fastcgi_param SERVER_PORT $adios_port;
+fastcgi_pass unix:/run/adios-accounts/alice/php84.sock;
+}
+    }
+    server {
+listen unix:/run/adios-accounts/alice/web.sock;
+server_name shop.example.test;
+root /home/alice/shop;
+disable_symlinks if_not_owner;
+limit_conn acct_entry 20;
+error_page 508 @adios_limit;
+location @adios_limit {
+default_type text/html;
+return 508 '<!doctype html><html><head><meta charset=utf-8><title>Resource limit reached</title></head><body><h1>Resource limit reached</h1><p>This website is handling too many requests at once. Please try again in a moment.</p></body></html>';
+}
+        location ~ /\. { return 404; }
+        location ~ \.php$ {
+try_files $uri =404;
+include /etc/nginx/fastcgi_params;
+fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+fastcgi_param HTTPS $adios_https if_not_empty;
+fastcgi_param REQUEST_SCHEME $adios_scheme;
+fastcgi_param SERVER_PORT $adios_port;
+fastcgi_pass unix:/run/adios-accounts/alice/php83.sock;
+}
+    }
+    server {
+listen unix:/run/adios-accounts/alice/web.sock;
+server_name blog.alice.example.test;
+root /home/alice/public_html/blog;
+disable_symlinks if_not_owner;
+limit_conn acct_entry 20;
+error_page 508 @adios_limit;
+location @adios_limit {
+default_type text/html;
+return 508 '<!doctype html><html><head><meta charset=utf-8><title>Resource limit reached</title></head><body><h1>Resource limit reached</h1><p>This website is handling too many requests at once. Please try again in a moment.</p></body></html>';
+}
+        location ~ /\. { return 404; }
+        location ~ \.php$ {
+try_files $uri =404;
+include /etc/nginx/fastcgi_params;
+fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+fastcgi_param HTTPS $adios_https if_not_empty;
+fastcgi_param REQUEST_SCHEME $adios_scheme;
+fastcgi_param SERVER_PORT $adios_port;
+fastcgi_pass unix:/run/adios-accounts/alice/php84.sock;
+}
+    }
+    server {
+listen unix:/run/adios-accounts/alice/web.sock;
+server_name alias.example.test;
+root /home/alice/public_html;
+disable_symlinks if_not_owner;
+limit_conn acct_entry 20;
+error_page 508 @adios_limit;
+location @adios_limit {
+default_type text/html;
+return 508 '<!doctype html><html><head><meta charset=utf-8><title>Resource limit reached</title></head><body><h1>Resource limit reached</h1><p>This website is handling too many requests at once. Please try again in a moment.</p></body></html>';
+}
+        location ~ /\. { return 404; }
+        location ~ \.php$ {
+try_files $uri =404;
+include /etc/nginx/fastcgi_params;
+fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+fastcgi_param HTTPS $adios_https if_not_empty;
+fastcgi_param REQUEST_SCHEME $adios_scheme;
+fastcgi_param SERVER_PORT $adios_port;
+fastcgi_pass unix:/run/adios-accounts/alice/php84.sock;
+}
+    }
+}
+=== /etc/systemd/system/adios-web-alice.service
+[Unit]
+Description=AdiosPanel per-account nginx for alice
+After=adios-acct-alice.slice
+Requires=adios-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=simple
+Slice=adios-acct-alice.slice
+User=alice
+Group=alice
+RuntimeDirectory=adios-accounts/alice
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0710
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice /run/adios-accounts/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+UMask=0000
+ExecStartPre=/usr/bin/setfacl -m g:www-data:--x /run/adios-accounts/alice
+ExecStartPre=/usr/sbin/nginx -e stderr -t -c /etc/adios/nginx-accounts/alice.conf
+ExecStart=/usr/sbin/nginx -e stderr -g "daemon off;" -c /etc/adios/nginx-accounts/alice.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
+=== /etc/nginx/adios-sites.d/alice.conf
+map $host $adios_fe_alice { default "alice"; }
+limit_conn_zone $adios_fe_alice zone=adios_fe_alice:32k;
+server {
+listen 80;
+listen [::]:80;
+server_name alice.example.test;
+open_file_cache off;
+    limit_conn adios_fe_alice 80;
+    limit_conn_status 508;
+    deny 198.51.100.7;
+if (!-x /var/lib/adios-web-access/100001) { return 403; }
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/adios-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @adios_site;
+}
+location @adios_site {
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+    location / { return 301 https://$host$request_uri; }
+}
+server {
+listen 443 ssl;
+listen [::]:443 ssl;
+http2 on;
+server_name alice.example.test;
+ssl_certificate /etc/adios/tls/alice.example.test/fullchain.pem;
+ssl_certificate_key /etc/adios/tls/alice.example.test/privkey.pem;
+ssl_protocols TLSv1.2 TLSv1.3;
+open_file_cache off;
+    limit_conn adios_fe_alice 80;
+    limit_conn_status 508;
+    deny 198.51.100.7;
+if (!-x /var/lib/adios-web-access/100001) { return 403; }
+    location ^~ /admin/ {
+        auth_basic "Staff";
+        auth_basic_user_file /etc/adios/htpasswd/alice/alice.example.test_admin.htpasswd;
+        include /etc/adios/traffic/alice.conf*;
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+    location = /admin {
+        auth_basic "Staff";
+        auth_basic_user_file /etc/adios/htpasswd/alice/alice.example.test_admin.htpasswd;
+        include /etc/adios/traffic/alice.conf*;
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+    location = /__adios/challenge.js {
+proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge.js;
+}
+location = /__adios/verify {
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/verify;
+}
+location = /__adios_gate {
+internal;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header Cookie $http_cookie;
+proxy_set_header X-Adios-Login 1;
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/check;
+}
+location @adios_challenge {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge;
+}
+location @adios_denied {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Adios-Verdict $adios_verdict;
+proxy_set_header X-Adios-Retry $adios_retry;
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/denied;
+}
+location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+auth_request /__adios_gate;
+auth_request_set $adios_verdict $upstream_http_x_adios_verdict;
+auth_request_set $adios_retry $upstream_http_retry_after;
+error_page 401 = @adios_challenge;
+error_page 403 = @adios_denied;
+# If the guard is unreachable, serve the login normally.
+error_page 500 502 503 504 = @adios_open;
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+location @adios_open {
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+    location / {
+        include /etc/adios/traffic/alice.conf*;
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+}
+server {
+listen 80;
+listen [::]:80;
+server_name shop.example.test;
+open_file_cache off;
+    limit_conn adios_fe_alice 80;
+    limit_conn_status 508;
+if (!-x /var/lib/adios-web-access/100001) { return 403; }
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/adios-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @adios_site;
+}
+location @adios_site {
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+    location = /__adios/challenge.js {
+proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge.js;
+}
+location = /__adios/verify {
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/verify;
+}
+location = /__adios_gate {
+internal;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header Cookie $http_cookie;
+proxy_set_header X-Adios-Login 1;
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/check;
+}
+location @adios_challenge {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge;
+}
+location @adios_denied {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Adios-Verdict $adios_verdict;
+proxy_set_header X-Adios-Retry $adios_retry;
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/denied;
+}
+location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+auth_request /__adios_gate;
+auth_request_set $adios_verdict $upstream_http_x_adios_verdict;
+auth_request_set $adios_retry $upstream_http_retry_after;
+error_page 401 = @adios_challenge;
+error_page 403 = @adios_denied;
+# If the guard is unreachable, serve the login normally.
+error_page 500 502 503 504 = @adios_open;
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+location @adios_open {
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+    location / {
+        include /etc/adios/traffic/alice.conf*;
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+}
+server {
+listen 443 ssl;
+listen [::]:443 ssl;
+http2 on;
+server_name shop.example.test;
+ssl_certificate /etc/adios/tls/shop.example.test/fullchain.pem;
+ssl_certificate_key /etc/adios/tls/shop.example.test/privkey.pem;
+ssl_protocols TLSv1.2 TLSv1.3;
+open_file_cache off;
+    limit_conn adios_fe_alice 80;
+    limit_conn_status 508;
+if (!-x /var/lib/adios-web-access/100001) { return 403; }
+    location = /__adios/challenge.js {
+proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge.js;
+}
+location = /__adios/verify {
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/verify;
+}
+location = /__adios_gate {
+internal;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header Cookie $http_cookie;
+proxy_set_header X-Adios-Login 1;
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/check;
+}
+location @adios_challenge {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge;
+}
+location @adios_denied {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Adios-Verdict $adios_verdict;
+proxy_set_header X-Adios-Retry $adios_retry;
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/denied;
+}
+location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+auth_request /__adios_gate;
+auth_request_set $adios_verdict $upstream_http_x_adios_verdict;
+auth_request_set $adios_retry $upstream_http_retry_after;
+error_page 401 = @adios_challenge;
+error_page 403 = @adios_denied;
+# If the guard is unreachable, serve the login normally.
+error_page 500 502 503 504 = @adios_open;
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+location @adios_open {
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+    location / {
+        include /etc/adios/traffic/alice.conf*;
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+}
+server {
+listen 80;
+listen [::]:80;
+server_name blog.alice.example.test;
+open_file_cache off;
+    limit_conn adios_fe_alice 80;
+    limit_conn_status 508;
+if (!-x /var/lib/adios-web-access/100001) { return 403; }
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/adios-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @adios_site;
+}
+location @adios_site {
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+    location = /__adios/challenge.js {
+proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge.js;
+}
+location = /__adios/verify {
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/verify;
+}
+location = /__adios_gate {
+internal;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header Cookie $http_cookie;
+proxy_set_header X-Adios-Login 1;
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/check;
+}
+location @adios_challenge {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge;
+}
+location @adios_denied {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Adios-Verdict $adios_verdict;
+proxy_set_header X-Adios-Retry $adios_retry;
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/denied;
+}
+location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+auth_request /__adios_gate;
+auth_request_set $adios_verdict $upstream_http_x_adios_verdict;
+auth_request_set $adios_retry $upstream_http_retry_after;
+error_page 401 = @adios_challenge;
+error_page 403 = @adios_denied;
+# If the guard is unreachable, serve the login normally.
+error_page 500 502 503 504 = @adios_open;
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+location @adios_open {
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+    location / {
+        include /etc/adios/traffic/alice.conf*;
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+}
+server {
+listen 80;
+listen [::]:80;
+server_name alias.example.test;
+open_file_cache off;
+    limit_conn adios_fe_alice 80;
+    limit_conn_status 508;
+if (!-x /var/lib/adios-web-access/100001) { return 403; }
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/adios-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @adios_site;
+}
+location @adios_site {
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+    location = /__adios/challenge.js {
+proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge.js;
+}
+location = /__adios/verify {
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/verify;
+}
+location = /__adios_gate {
+internal;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header Cookie $http_cookie;
+proxy_set_header X-Adios-Login 1;
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/check;
+}
+location @adios_challenge {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge;
+}
+location @adios_denied {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Adios-Verdict $adios_verdict;
+proxy_set_header X-Adios-Retry $adios_retry;
+proxy_set_header X-Adios-IP $remote_addr;
+        proxy_set_header X-Adios-Host $host;
+        proxy_set_header X-Adios-Proto $scheme;
+proxy_pass http://unix:/run/adios-guard/gate.sock:/denied;
+}
+location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+auth_request /__adios_gate;
+auth_request_set $adios_verdict $upstream_http_x_adios_verdict;
+auth_request_set $adios_retry $upstream_http_retry_after;
+error_page 401 = @adios_challenge;
+error_page 403 = @adios_denied;
+# If the guard is unreachable, serve the login normally.
+error_page 500 502 503 504 = @adios_open;
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+location @adios_open {
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+    location / {
+        include /etc/adios/traffic/alice.conf*;
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+}
+server {
+listen 80;
+listen [::]:80;
+server_name old.example.test;
+open_file_cache off;
+    limit_conn adios_fe_alice 80;
+    limit_conn_status 508;
+if (!-x /var/lib/adios-web-access/100001) { return 403; }
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/adios-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @adios_site;
+}
+location @adios_site {
+        proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://unix:/run/adios-accounts/alice/web.sock;
+    }
+    location / { return 301 https://alice.example.test/; }
+}
+=== /etc/systemd/system/adios-cron-alice-wp.service
+[Unit]
+Description=AdiosPanel cron job wp for alice
+After=adios-acct-alice.slice
+Requires=adios-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=oneshot
+Slice=adios-acct-alice.slice
+User=alice
+Group=alice
+WorkingDirectory=/home/alice
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+ExecStart=/usr/bin/php8.4 /home/alice/public_html/wp-cron.php
+=== /etc/systemd/system/adios-cron-alice-wp.timer
+[Unit]
+Description=AdiosPanel cron timer wp for alice
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=false
+Unit=adios-cron-alice-wp.service
+
+[Install]
+WantedBy=timers.target
+=== /etc/systemd/system/adios-cron-alice-shop.service
+[Unit]
+Description=AdiosPanel cron job shop for alice
+After=adios-acct-alice.slice
+Requires=adios-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=oneshot
+Slice=adios-acct-alice.slice
+User=alice
+Group=alice
+WorkingDirectory=/home/alice
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+ExecStart=/usr/bin/php8.3 /home/alice/shop/cron.php --quiet
+=== /etc/systemd/system/adios-cron-alice-shop.timer
+[Unit]
+Description=AdiosPanel cron timer shop for alice
+
+[Timer]
+OnCalendar=hourly
+Persistent=false
+Unit=adios-cron-alice-shop.service
+
+[Install]
+WantedBy=timers.target
+=== /etc/systemd/system/adios-cron-alice-report.service
+[Unit]
+Description=AdiosPanel cron job report for alice
+After=adios-acct-alice.slice
+Requires=adios-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=oneshot
+Slice=adios-acct-alice.slice
+User=alice
+Group=alice
+WorkingDirectory=/home/alice
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+ExecStart=/home/alice/bin/report.sh
+=== /etc/systemd/system/adios-cron-alice-report.timer
+[Unit]
+Description=AdiosPanel cron timer report for alice
+
+[Timer]
+OnCalendar=daily
+Persistent=false
+Unit=adios-cron-alice-report.service
+
+[Install]
+WantedBy=timers.target
+=== /etc/systemd/system/adios-app-alice-web.service
+[Unit]
+Description=AdiosPanel Node.js app web of alice
+After=adios-acct-alice.slice
+Requires=adios-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=simple
+Slice=adios-acct-alice.slice
+User=alice
+Group=alice
+RuntimeDirectory=adios-accounts/alice
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0710
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice /run/adios-accounts/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+UMask=0077
+WorkingDirectory=/home/alice/apps/web
+Environment=HOME=/home/alice
+Environment=PORT=/run/adios-accounts/alice/app-web.sock
+EnvironmentFile=-/etc/adios/apps/alice-web.env
+ExecStartPre=/bin/rm -f /run/adios-accounts/alice/app-web.sock
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node /home/alice/apps/web/server.js
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+=== /etc/adios/apps/alice-web.env
+MODE="live"
+=== /etc/systemd/system/adios-app-alice-api.service
+[Unit]
+Description=AdiosPanel Python app api of alice
+After=adios-acct-alice.slice
+Requires=adios-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=simple
+Slice=adios-acct-alice.slice
+User=alice
+Group=alice
+RuntimeDirectory=adios-accounts/alice
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0710
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice /run/adios-accounts/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+UMask=0077
+WorkingDirectory=/home/alice/apps/api
+Environment=HOME=/home/alice
+Environment=PORT=/run/adios-accounts/alice/app-api.sock
+EnvironmentFile=-/etc/adios/apps/alice-api.env
+ExecStartPre=/bin/rm -f /run/adios-accounts/alice/app-api.sock
+ExecStart=/bin/sh -c 'if [ -x .venv/bin/python ]; then exec .venv/bin/python -m gunicorn "$$@"; else exec /usr/bin/gunicorn "$$@"; fi' gunicorn --bind unix:/run/adios-accounts/alice/app-api.sock --umask 0077 --workers 2 --threads 4 --access-logfile - app:app
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+=== /etc/adios/apps/alice-api.env
+MODE="live"
+=== /etc/adios/nginx-accounts/alice.sandbox.json
+{
+  "account": "alice",
+  "domains": [
+    "alice.example.test",
+    "shop.example.test",
+    "blog.alice.example.test",
+    "alias.example.test",
+    "old.example.test"
+  ],
+  "gid": 40001,
+  "home": "/home/alice",
+  "php_shims": {
+    "/opt/cpanel/ea-php84/root/usr/bin/php": "/usr/bin/php8.4",
+    "/usr/local/bin/php": "/usr/bin/php8.4",
+    "/usr/local/php84/bin/php": "/usr/bin/php8.4"
+  },
+  "private_dev_shm": true,
+  "private_ipc": true,
+  "private_tmp": "disconnected",
+  "project": 100001,
+  "protect_home": "tmpfs",
+  "protect_proc": "invisible",
+  "shell": "jailed",
+  "slice": "adios-acct-alice.slice",
+  "uid": 40001
+}
+=== /etc/ssh/sshd_config.d/50-adios-alice.conf
+Match User alice
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    AuthorizedKeysFile .ssh/authorized_keys /etc/adios/terminal-keys/%u
+    ForceCommand /usr/local/bin/adios-jail-shell
+=== /etc/systemd/system/adios-ctr-alice-cache.service
+[Unit]
+Description=AdiosPanel rootless container cache for alice
+After=adios-acct-alice.slice
+Requires=adios-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=simple
+Slice=adios-acct-alice.slice
+User=alice
+Group=alice
+WorkingDirectory=/home/alice
+Delegate=yes
+Environment=XDG_RUNTIME_DIR=/run/adios-accounts/alice/podman
+Environment=TMPDIR=/home/alice/tmp
+PrivateTmp=disconnected
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice /run/adios-accounts/alice
+ProtectProc=invisible
+ProcSubset=pid
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /run/adios-accounts/alice/podman
+ExecStop=/usr/bin/podman --cgroup-manager=cgroupfs stop -t 10 adios-alice-cache
+ExecStart=/usr/bin/podman --cgroup-manager=cgroupfs run --rm --replace --name adios-alice-cache --cgroups=split --cap-drop=ALL --security-opt=no-new-privileges:true --memory=256m --memory-swap=256m --cpus=0.50 --pids-limit=64 --log-driver=k8s-file --log-opt=max-size=10485760 --network=slirp4netns:allow_host_loopback=false --env-file=/run/adios-accounts/alice/ctr-cache.env --read-only -v /home/alice/data/redis:/data:rw -p 127.0.0.1:16379:6379/tcp docker.io/library/redis:7
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
+=== container env
+
+=== managed units
+["nginx.service", "postfix.service", "dovecot.service", "rspamd.service", "postsrsd.service", "redis-server.service", "unbound.service", "pdns.service", "mariadb.service", "postgresql.service", "pure-ftpd.service", "ssh.service", "cron.service", "nftables.service", "adios-guard.service", "adios-management-nginx.service"]
+["stop", "stop", "stop", "stop", "stop", "stop", "stop", "stop", "stop", "stop", "stop", "keep", "stop", "stop", "stop", "keep"]

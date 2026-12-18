@@ -249,6 +249,7 @@ func (s *Server) handleBackupPlan(w http.ResponseWriter, r *http.Request, sess p
 		}
 		plan, err := migration.BuildDryRunPlan(migration.PlanRequest{
 			Inputs: b.Inspect.Result.PlannerInputs, Account: acct.Account, Owner: acct.Owner, RunID: "restore-" + id, SnapshotID: "restore-" + id,
+			DefaultPHP: s.cfg.DefaultPHP,
 		}, 0, 0, time.Now())
 		if err != nil {
 			writeErr(w, http.StatusUnprocessableEntity, "the backup cannot be planned: "+err.Error())

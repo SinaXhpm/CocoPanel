@@ -73,10 +73,13 @@ pub fn validate_cron_jobs(jobs: &[CronJobSpec], max_jobs: u32) -> Result<()> {
     Ok(())
 }
 
+/// `private_tmp` is the account's `/tmp` sandbox block
+/// ([`crate::render::TenantTmp::unit_lines`]).
 pub fn render_cron_units(
     account: &str,
     home_dir: &str,
     slice_name: &str,
+    private_tmp: &str,
     job: &CronJobSpec,
 ) -> Result<(String, String)> {
     validate_account_name(account)?;
@@ -125,7 +128,6 @@ ProtectKernelModules=yes\n\
 RestrictSUIDSGID=yes\n\
 ExecStart={exec_line}\n",
         name = job.name,
-        private_tmp = crate::render::TENANT_PRIVATE_TMP,
     );
 
     let timer = format!(
@@ -159,8 +161,14 @@ mod tests {
             args: vec!["/home/alice/public_html/wp-cron.php".to_string()],
         };
         validate_cron_jobs(std::slice::from_ref(&job), 5).unwrap();
-        let (svc, tmr) =
-            render_cron_units("alice", "/home/alice", "adios-acct-alice.slice", &job).unwrap();
+        let (svc, tmr) = render_cron_units(
+            "alice",
+            "/home/alice",
+            "adios-acct-alice.slice",
+            crate::render::TENANT_PRIVATE_TMP,
+            &job,
+        )
+        .unwrap();
         assert!(svc.contains("Slice=adios-acct-alice.slice"));
         assert!(svc.contains("ProtectHome=tmpfs"));
         assert!(svc.contains("PrivateTmp=disconnected\n"));

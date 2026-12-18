@@ -61,6 +61,8 @@ Quarantine moves files to `~/.adios-quarantine/` with no permissions. Per-accoun
 | `/run/adios-guard/weblog.sock` | `www-data` | nginx syslog datagrams for every POST ([snippet](../../deploy/nginx/adios-guard.conf)) |
 | `/run/adios-guard/control.sock` | `adios-panel` | Panel: `status`, `list`, `lookup`, `lift`, `ban`, `incidents`, `attacked` (one JSON line each way) |
 
+The nginx sockets belong to `web-group`. On AlmaLinux and Rocky Linux the installer sets it to `nginx`, `trusted-units` `ssh` to `sshd.service`, and gives the service the `nginx` group with a drop-in ([platforms](../../deploy/PLATFORMS.md)).
+
 When `GuardGateSocket` is set in the agent policy, customer vhosts send login URLs through the gate. If the guard is down, nginx serves the login normally (`@adios_open`).
 
 ## Measured

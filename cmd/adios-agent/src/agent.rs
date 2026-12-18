@@ -418,8 +418,7 @@ fn run_tenant_guard(
 fn php_guard_status(deadline: Instant, cfg: &RenderedConfigs) -> serde_json::Value {
     let mut loaded = serde_json::Map::new();
     for pool in &cfg.php_pools {
-        let bin = format!("/usr/sbin/php-fpm{}", pool.paths.version);
-        let present = run_timeout(deadline, &bin, &["-m"], None)
+        let present = run_timeout(deadline, &pool.paths.fpm_binary, &["-m"], None)
             .map(|out| {
                 out.lines()
                     .any(|l| l.trim().eq_ignore_ascii_case("snuffleupagus"))
@@ -662,11 +661,10 @@ fn apply_configs_tx(
         for pool in &cfg.php_pools {
             tx.write_atomic(&pool.paths.conf_path, pool.pool_conf.as_bytes(), 0o644)?;
             if policy.manage_services {
-                let bin = format!("/usr/sbin/php-fpm{}", pool.paths.version);
                 test_tenant_config(
                     deadline,
                     rec.uid,
-                    &bin,
+                    &pool.paths.fpm_binary,
                     &["-t", "-y", &pool.paths.conf_path],
                 )?;
             }
@@ -756,7 +754,7 @@ fn apply_configs_tx(
                 let _ = run_timeout(
                     deadline,
                     "/usr/bin/systemctl",
-                    &["reload-or-restart", "ssh.service"],
+                    &["reload-or-restart", &policy.ssh_unit],
                     None,
                 );
             }
@@ -1089,7 +1087,7 @@ fn cleanup_terminated_account(
                 let _ = run_timeout(
                     deadline,
                     "/usr/bin/systemctl",
-                    &["reload-or-restart", "ssh.service"],
+                    &["reload-or-restart", &policy.ssh_unit],
                     None,
                 );
             }

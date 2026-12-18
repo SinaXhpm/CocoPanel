@@ -5,7 +5,7 @@
 //! `listen()` takes a path; gunicorn binds to `unix:`), and the account's
 //! own web server passes one path of a domain to it.
 
-use crate::render::{AccountPaths, TENANT_PRIVATE_TMP};
+use crate::render::AccountPaths;
 use crate::state::AccountRecord;
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -255,7 +255,7 @@ WantedBy=multi-user.target\n",
         slice = paths.slice_name,
         home_dir = paths.home_dir,
         run_dir = paths.run_dir,
-        private_tmp = TENANT_PRIVATE_TMP,
+        private_tmp = paths.tenant_tmp.unit_lines(),
     )
 }
 

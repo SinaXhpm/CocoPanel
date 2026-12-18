@@ -171,6 +171,14 @@
   }
 
   function enterSession(info) {
+    // The server's PHP for new sites, where it is not the forms' 8.4. The
+    // default value survives the forms' reset() after a submit.
+    if (info.default_php) {
+      document.querySelectorAll("input[name=php_version]").forEach((input) => {
+        input.defaultValue = info.default_php;
+        input.value = info.default_php;
+      });
+    }
     csrfToken = info.csrf_token || "";
     sessionRole = info.role || "";
     $("loginView").classList.add("hidden");

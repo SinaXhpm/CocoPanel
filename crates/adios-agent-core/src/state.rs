@@ -2563,6 +2563,7 @@ pub fn plan_mutation(
                     &new_paths.home_dir,
                     &new_paths.run_dir,
                     &new_paths.slice_name,
+                    new_paths.tenant_tmp.tmp_line(),
                     spec,
                 )?;
                 let env_path = format!("{}/ctr-{}.env", new_paths.run_dir, spec.name);

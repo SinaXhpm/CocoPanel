@@ -24,6 +24,10 @@ import (
 type Config struct {
 	Auth        *panelauth.Store
 	AgentSocket string
+	// DefaultPHP is the PHP version the forms suggest for new sites, where
+	// the distribution's is not the built-in 8.4 (ADIOS_DEFAULT_PHP, set by
+	// the installer). Empty keeps 8.4.
+	DefaultPHP  string
 	IdentityDir string
 	StaticFS    http.FileSystem
 	ApplyAgent  func(context.Context, string, any) (agentclient.Response, error)

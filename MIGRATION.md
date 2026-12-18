@@ -13,6 +13,8 @@ sudo bash deploy/install.sh --public-ip 203.0.113.8,2001:db8::8
 
 The check inspects host prerequisites and tool availability without installing packages. Source builds require Go, Cargo, Rust and a C compiler on root's PATH. To skip compilation, add `--bin-dir /path/to/trusted/linux/binaries` to both commands. Use a verified build for this host and release. The installer checks file presence and execute permissions only. Keep the default full profile for migrations with local DNS, mail or databases.
 
+Ubuntu 22.04, 24.04 and 26.04 LTS, AlmaLinux 10 and Rocky Linux 10 are untested candidates for `--profile web-only` only: sites, PHP, cron jobs and SSH/SFTP accounts, with mail, DNS and databases on other servers. [PLATFORMS.md](deploy/PLATFORMS.md) lists what differs and what to check first. Their PHP is not 8.4, and the agent accepts only the server's version. Migrations assume 8.4 when the old server does not name one, so pass the server's version, for example `adios-panel migrate -php 8.3`. The panel's forms and restore previews use the server's version by themselves. The source server's distribution does not matter: cPanel and DirectAdmin backups from older releases, such as CentOS 7 or AlmaLinux 8 and 9, can be imported on any destination.
+
 Save the printed management URL and SHA-256 certificate fingerprint securely. If hostname resolution fails, use the direct IP on port 2087, for example `https://[2001:db8::8]:2087/`. The management nginx runs separately from customer nginx. Verify the initial self-signed certificate against the saved fingerprint before entering credentials. From the server itself, use `https://127.0.0.1:2087/`.
 
 ## Moving accounts from a live server

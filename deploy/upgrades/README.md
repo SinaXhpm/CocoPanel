@@ -12,7 +12,16 @@ By default the new kernel starts at the next operator reboot. To enable automati
 
 Create `/run/adios-defer-reboot` to defer scheduled reboots until the file is removed or the host restarts. Rerun setup with `--manual-reboots` to disable the reboot timer. The upgrade policy disables unattended kernel pruning. Monitor free space in `/boot`. If a newly activated kernel fails to boot, select a previously installed kernel through the host's boot console. Package and boot rollback are manual.
 
+## Candidate platforms
+
+The same script sets up the candidate platforms in [PLATFORMS.md](../PLATFORMS.md). None of this has run on a real host yet.
+
+- **Ubuntu 22.04, 24.04 and 26.04** use the Debian schedule and reboot timer. [90adios-ubuntu](90adios-ubuntu) keeps the origins of Ubuntu's own `50unattended-upgrades` (the security pocket, and ESM with Ubuntu Pro) and adds the release and `-updates` pockets, as Debian's policy does. The kernel tracking package is the installed `linux-image-*` package that depends on the running kernel, such as `linux-image-generic` or `linux-image-generic-hwe-22.04`. If there is none, or more than one, set `ADIOS_KERNEL_METAPACKAGE`. `update-notifier-common` writes `/run/reboot-required`.
+- **AlmaLinux and Rocky Linux 10** use `dnf-automatic`. Its `dnf-automatic-install.timer` runs at 03:00 with [AdiosPanel's settings](dnf-automatic.conf) (all updates, no reboot by dnf). After a successful run and a healthy management endpoint, the service writes `/run/adios-dnf-upgrade-success`. At 04:00 the reboot timer checks [its EL conditions](reboot-el10.conf): a successful run that day, an inactive upgrade service, a default boot kernel from `grubby --default-kernel` that exists, and `dnf needs-restarting -r` reporting that updated core packages (kernel, glibc, systemd and the like) need a reboot. DNF keeps three kernels (`installonly_limit=3`) and never removes the running one. `journalctl -u dnf-automatic-install.service` shows each run.
+
 ## Verification
+
+From a repository checkout on a disposable Debian 13 systemd guest, run `sudo python3 lab/upgrade_policy_live.py`. It exercises the shipped timer schedules and the reboot conditions, with a private HTTP health endpoint, and records reboot eligibility in a temporary file instead of rebooting. It covers the APT conditions only; the EL conditions have no live test yet.
 
 ```sh
 systemctl list-timers --all apt-daily.timer apt-daily-upgrade.timer adios-maintenance-reboot.timer

@@ -21,8 +21,8 @@ pub fn managed_units(policy: &AgentPolicy) -> Vec<String> {
         "mariadb.service",
         "postgresql.service",
         "pure-ftpd.service",
-        "ssh.service",
-        "cron.service",
+        policy.ssh_unit.as_str(),
+        policy.cron_unit.as_str(),
         "nftables.service",
         "adios-guard.service",
     ]
@@ -40,7 +40,7 @@ pub fn managed_units(policy: &AgentPolicy) -> Vec<String> {
 /// Stopping the management web server or SSH would lock the admin out;
 /// they may only be restarted or reloaded.
 pub fn may_stop(policy: &AgentPolicy, unit: &str) -> bool {
-    unit != policy.management_nginx_unit && unit != "ssh.service"
+    unit != policy.management_nginx_unit && unit != policy.ssh_unit
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]

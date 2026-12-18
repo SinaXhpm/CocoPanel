@@ -1,0 +1,11 @@
+APT::Periodic::Enable "1";
+APT::Periodic::Update-Package-Lists "always";
+APT::Periodic::Unattended-Upgrade "always";
+// Adds the release and -updates pockets to the origins of Ubuntu's
+// 50unattended-upgrades (security, and ESM with Ubuntu Pro), which stay.
+Unattended-Upgrade::Allowed-Origins {
+    "Ubuntu:${distro_codename}";
+    "Ubuntu:${distro_codename}-updates";
+};
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";

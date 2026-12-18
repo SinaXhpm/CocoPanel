@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"strings"
 	"time"
 
@@ -46,14 +47,30 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	s.logAuthEvent(true, ip, body.Username)
 	s.noteSignIn(r.Context(), sess.Username, ip, time.Now())
 	setSessionCookie(w, tok)
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeJSON(w, http.StatusOK, s.withDefaultPHP(map[string]any{
 		"ok":                 true,
 		"username":           sess.Username,
 		"role":               sess.Role,
 		"owner":              sess.Owner,
 		"csrf_token":         sess.CSRFToken,
 		"mfa_setup_required": sess.MFASetupRequired,
-	})
+	}))
+}
+
+// withDefaultPHP adds the PHP version the forms suggest, when the server
+// has one other than the built-in 8.4.
+func (s *Server) withDefaultPHP(resp map[string]any) map[string]any {
+	if s.cfg.DefaultPHP != "" {
+		resp["default_php"] = s.cfg.DefaultPHP
+	}
+	return resp
+}
+
+var phpVersionRe = regexp.MustCompile(`^[0-9]\.[0-9]{1,2}$`)
+
+// ValidDefaultPHP reports whether v can be Config.DefaultPHP, such as 8.3.
+func ValidDefaultPHP(v string) bool {
+	return phpVersionRe.MatchString(v)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, _ panelauth.Session, token string) {
@@ -67,7 +84,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, sess panelauth
 	if sess.Role == panelauth.RoleUser {
 		off = append(off, s.disabledFeatures(r.Context(), sess.Username)...)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeJSON(w, http.StatusOK, s.withDefaultPHP(map[string]any{
 		"ok":                 true,
 		"username":           sess.Username,
 		"role":               sess.Role,
@@ -77,7 +94,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, sess panelauth
 		"via":                sess.Via,
 		// The parts of the panel this login's plan leaves out.
 		"disabled_features": off,
-	})
+	}))
 }
 
 func (s *Server) handleSetupTOTP(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
