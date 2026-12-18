@@ -35,6 +35,9 @@ var severityRank = map[string]int{"warning": 1, "high": 2, "critical": 3}
 
 type alertCondition struct {
 	Key, Severity, Title, Detail string
+	// Account is the account the problem belongs to, "" for the server's
+	// own; OwnerTitle and OwnerDetail say it to the account's owner.
+	Account, OwnerTitle, OwnerDetail string
 }
 
 type alertState struct {
@@ -88,8 +91,14 @@ func diskSeverity(used int, st panelauth.AlertSettings) string {
 func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, now time.Time) ([]alertCondition, []string) {
 	var out []alertCondition
 	var unknown []string
+	put := func(c alertCondition) {
+		if c.Account == "" {
+			c.OwnerTitle, c.OwnerDetail = "", ""
+		}
+		out = append(out, c)
+	}
 	add := func(key, sev, title, detail string) {
-		out = append(out, alertCondition{Key: key, Severity: sev, Title: title, Detail: detail})
+		put(alertCondition{Key: key, Severity: sev, Title: title, Detail: detail})
 	}
 	if apply := s.agentApply(); apply != nil {
 		health := func() (agentclient.Response, error) {
@@ -114,7 +123,12 @@ func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, 
 	} else {
 		unknown = append(unknown, "agent", "disk:", "inodes:", "service:", "mail-queue", "backup:")
 	}
-	if s.dnssecAlerts(ctx, now, add) {
+	// Whose a problem is comes from the accounts. Without them the
+	// accounts' problems wait for the next round, as they are.
+	ix, ixErr := s.loadAccountIndex(ctx)
+	if ixErr != nil {
+		unknown = append(unknown, "dnssec:", "traffic:", "quota:", "cert:", "token:")
+	} else if s.dnssecAlerts(ctx, now, ix, put) {
 		unknown = append(unknown, "dnssec:")
 	}
 	unknown = append(unknown, s.blocklistAlerts(ctx, now, add)...)
@@ -122,86 +136,140 @@ func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, 
 		unknown = append(unknown, "guard", "guard:")
 	}
 	if raw, err := s.cfg.ReadUsage(ctx); err == nil {
-		s.usageAlerts(raw, add)
+		if ixErr == nil {
+			s.usageAlerts(raw, ix, put)
+		}
 		_ = s.recordUsage(ctx, raw, now)
 	} else {
 		unknown = append(unknown, "traffic:", "quota:")
 	}
+	if ixErr == nil {
+		s.accountCertAlerts(ctx, ix, now, put)
+	}
+	if h, err := s.cfg.Auth.GetHostCert(ctx); err == nil && h.NotAfter > 0 {
+		why := "Automatic renewal has not worked yet."
+		if h.LastError != "" {
+			why += " Last error: " + cleanLine(h.LastError)
+		}
+		certAlert(put, alertCondition{Key: "cert:server"}, "The server's certificate (panel and mail)", "", time.Unix(h.NotAfter, 0).Sub(now), why, "")
+	}
+	return out, unknown
+}
+
+// accountCertAlerts raises the expiry of the domains' certificates and of
+// API tokens. A certificate's problem is its account's when the account
+// lists the domain and no other account does; a token's when it belongs
+// to an account's own login.
+func (s *Server) accountCertAlerts(ctx context.Context, ix accountIndex, now time.Time, put func(alertCondition)) {
 	certs, _ := s.cfg.Auth.ListTLSCerts(ctx, "")
 	for _, c := range certs {
 		if c.NotAfter == 0 {
 			continue
 		}
-		left := time.Unix(c.NotAfter, 0).Sub(now)
 		why := "It was uploaded by hand: upload a new one, or get a free certificate for the domain."
 		if c.Source == "acme" {
 			why = "Automatic renewal has not worked yet."
 			if c.LastError != "" {
-				why += " Last error: " + c.LastError
+				why += " Last error: " + cleanLine(c.LastError)
 			}
 		}
-		certAlert(add, "cert:"+c.Domain, "The certificate for "+c.Domain, left, why)
+		cond := alertCondition{Key: "cert:" + c.Domain}
+		if ix.owns(c.Account, c.Domain) {
+			cond.Account = c.Account
+		}
+		dom := cleanName(c.Domain)
+		certAlert(put, cond, "The certificate for "+dom, "Your site "+dom+"'s certificate", time.Unix(c.NotAfter, 0).Sub(now), why, why)
 	}
 	// API tokens: billing systems stop working when theirs expires.
-	if toks, err := s.cfg.Auth.ListAllAPITokens(ctx); err == nil {
-		for _, tk := range toks {
-			left := time.Unix(tk.ExpiresAt, 0).Sub(now)
-			if left <= 0 {
-				continue // expired tokens are removed when the login makes a new one
+	toks, err := s.cfg.Auth.ListAllAPITokens(ctx)
+	if err != nil {
+		return
+	}
+	for _, tk := range toks {
+		left := time.Unix(tk.ExpiresAt, 0).Sub(now)
+		if left <= 0 {
+			continue // expired tokens are removed when the login makes a new one
+		}
+		cond := alertCondition{Key: "token:" + tk.Username + ":" + tk.Name}
+		if ix.owns(tk.Username, "") {
+			if u, err := s.cfg.Auth.GetUser(ctx, tk.Username); err == nil && u.Role == panelauth.RoleUser {
+				cond.Account = tk.Username
 			}
-			certAlert(add, "token:"+tk.Username+":"+tk.Name, "The API token "+tk.Name+" of "+tk.Username, left,
-				"Whatever uses it, such as WHMCS, stops working when it expires. Make a new token and put it there; \"Connect WHMCS\" does both.")
 		}
+		certAlert(put, cond, "The API token "+tk.Name+" of "+cleanName(tk.Username), "Your API token "+tk.Name, left,
+			"Whatever uses it, such as WHMCS, stops working when it expires. Make a new token and put it there; \"Connect WHMCS\" does both.",
+			"Whatever uses it stops working when it expires. Make a new token and put it there.")
 	}
-	if h, err := s.cfg.Auth.GetHostCert(ctx); err == nil && h.NotAfter > 0 {
-		why := "Automatic renewal has not worked yet."
-		if h.LastError != "" {
-			why += " Last error: " + h.LastError
-		}
-		certAlert(add, "cert:server", "The server's certificate (panel and mail)", time.Unix(h.NotAfter, 0).Sub(now), why)
-	}
-	return out, unknown
 }
 
 // certAlert raises a certificate's expiry: a warning two weeks ahead,
-// critical in the last three days.
-func certAlert(add func(key, sev, title, detail string), key, what string, left time.Duration, why string) {
-	days := int(left.Hours() / 24)
+// critical in the last three days. what names it for the staff, mine for
+// the account's owner.
+func certAlert(put func(alertCondition), c alertCondition, what, mine string, left time.Duration, why, mineWhy string) {
+	var when string
 	switch {
 	case left <= 0:
-		add(key, "critical", what+" has expired", why)
+		c.Severity, when = "critical", "has expired"
 	case left < 72*time.Hour:
-		add(key, "critical", fmt.Sprintf("%s expires in %d days", what, days), why)
+		c.Severity, when = "critical", "expires in "+daysLeft(left)
 	case left < 14*24*time.Hour:
-		add(key, "warning", fmt.Sprintf("%s expires in %d days", what, days), why)
+		c.Severity, when = "warning", "expires in "+daysLeft(left)
+	default:
+		return
 	}
+	c.Title, c.Detail = what+" "+when, why
+	c.OwnerTitle, c.OwnerDetail = mine+" "+when, mineWhy
+	put(c)
+}
+
+// daysLeft is "1 day", "5 days" or "less than a day".
+func daysLeft(left time.Duration) string {
+	if d := int(left.Hours() / 24); d > 0 {
+		return plural(d, "day", "days")
+	}
+	return "less than a day"
 }
 
 // usageAlerts warns about accounts near or over their monthly traffic and
 // disk space.
-func (s *Server) usageAlerts(raw []byte, add func(key, sev, title, detail string)) {
+func (s *Server) usageAlerts(raw []byte, ix accountIndex, put func(alertCondition)) {
 	var rows []usageRow
 	if json.Unmarshal(raw, &rows) != nil {
 		return
 	}
 	for _, u := range rows {
+		name, account := cleanName(u.User), ""
+		if ix.owns(u.User, "") {
+			account = u.User
+		}
+		say := func(key, sev, title, detail, mine, mineDetail string) {
+			put(alertCondition{Key: key + u.User, Severity: sev, Title: title, Detail: detail,
+				Account: account, OwnerTitle: mine, OwnerDetail: mineDetail})
+		}
 		if u.TrafficLimitMiB > 0 {
 			used := humanBytes(int64(u.MonthlyBandwidthBytes)) + " of " + humanBytes(int64(u.TrafficLimitMiB)<<20)
 			switch {
 			case u.TrafficExceeded:
-				add("traffic:"+u.User, "high", "Account "+u.User+" has used all of its monthly traffic",
-					used+". Its plan decides what happens: a warning only, a slower site, or a \"bandwidth limit exceeded\" page until next month. A bigger plan lifts it at once.")
+				say("traffic:", "high", "Account "+name+" has used all of its monthly traffic",
+					used+". Its plan decides what happens: a warning only, a slower site, or a \"bandwidth limit exceeded\" page until next month. A bigger plan lifts it at once.",
+					"Your account has used all of its monthly traffic",
+					used+". Your plan decides what happens now: only this warning, a slower site, or a \"bandwidth limit exceeded\" page until next month. A bigger plan lifts it at once.")
 			case u.TrafficPercent >= 80:
-				add("traffic:"+u.User, "warning", fmt.Sprintf("Account %s has used %d%% of its monthly traffic", u.User, u.TrafficPercent), used+" this month.")
+				say("traffic:", "warning", fmt.Sprintf("Account %s has used %d%% of its monthly traffic", name, u.TrafficPercent), used+" this month.",
+					fmt.Sprintf("Your account has used %d%% of its monthly traffic", u.TrafficPercent), used+" this month.")
 			}
 		}
 		switch {
 		case u.Exceeded:
-			add("quota:"+u.User, "high", "Account "+u.User+" is out of disk space",
-				"New files, mail and database writes fail until it deletes something or gets a bigger plan.")
+			say("quota:", "high", "Account "+name+" is out of disk space",
+				"New files, mail and database writes fail until it deletes something or gets a bigger plan.",
+				"Your account is out of disk space",
+				"New files, mail and database writes fail until you delete something or get a bigger plan.")
 		case u.QuotaPercent >= 90:
-			add("quota:"+u.User, "warning", fmt.Sprintf("Account %s has used %d%% of its disk space", u.User, u.QuotaPercent),
-				"Old backups, mail and logs are the usual space users.")
+			say("quota:", "warning", fmt.Sprintf("Account %s has used %d%% of its disk space", name, u.QuotaPercent),
+				"Old backups, mail and logs are the usual space users.",
+				fmt.Sprintf("Your account has used %d%% of its disk space", u.QuotaPercent),
+				"Old backups, mail and logs usually take the most space.")
 		}
 	}
 }
@@ -342,7 +410,8 @@ func (s *Server) reconcileAlerts(ctx context.Context, conds []alertCondition, un
 		seen[c.Key] = true
 		a, ok := byKey[c.Key]
 		if !ok {
-			a = panelauth.Alert{Key: c.Key, Severity: c.Severity, Title: c.Title, Detail: c.Detail, OpenedAt: t, LastSeen: t, LastNotified: t}
+			a = panelauth.Alert{Key: c.Key, Severity: c.Severity, Title: c.Title, Detail: c.Detail, OpenedAt: t, LastSeen: t, LastNotified: t,
+				Account: c.Account, OwnerTitle: c.OwnerTitle, OwnerDetail: c.OwnerDetail}
 			if a.ID, err = s.cfg.Auth.InsertAlert(ctx, a); err != nil {
 				return rep, err
 			}
@@ -351,6 +420,7 @@ func (s *Server) reconcileAlerts(ctx context.Context, conds []alertCondition, un
 		}
 		worse := severityRank[c.Severity] > severityRank[a.Severity]
 		a.Severity, a.Title, a.Detail, a.LastSeen = c.Severity, c.Title, c.Detail, t
+		a.Account, a.OwnerTitle, a.OwnerDetail = c.Account, c.OwnerTitle, c.OwnerDetail
 		switch {
 		case worse:
 			a.LastNotified = t
@@ -457,8 +527,8 @@ func (s *Server) checkAlerts(ctx context.Context, now time.Time) (alertReport, e
 	if !rep.empty() {
 		subject, text := alertMessage(server, rep, false)
 		s.deliver(ctx, st, subject, text, alertPayload(server, "alerts", rep))
-		s.notifyOwners(ctx, rep)
 	}
+	s.sendAccountAlerts(ctx, st, now)
 	s.sendGuardNotices(ctx, now)
 	if st.DailySummary && now.Hour() == st.SummaryHour {
 		day := now.Format("2006-01-02")
@@ -501,10 +571,13 @@ func (s *Server) RunAlerts(ctx context.Context) {
 	}
 }
 
-// GET /api/v1/alerts (admin): open problems, those solved in the last
-// week, and how the last report was delivered.
+// GET /api/v1/alerts[?account=NAME]: for admins, open problems, those
+// solved in the last week, and how the last report was delivered.
+// Resellers and users (and admins with ?account=) get their accounts'
+// problems only.
 func (s *Server) handleListAlerts(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
-	if !requireAdmin(w, sess) {
+	if sess.Role != panelauth.RoleAdmin || r.URL.Query().Has("account") {
+		s.listAccountAlerts(w, r, sess)
 		return
 	}
 	open, err := s.cfg.Auth.OpenAlerts(r.Context())

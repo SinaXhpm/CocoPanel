@@ -38,7 +38,7 @@
         <button type="button" class="tab" data-tab="dns">DNS Zone Editor</button>
         <button type="button" class="tab" data-tab="email">Email Hub</button>
         <button type="button" class="tab" data-tab="services">Services &amp; Containers</button>
-        <button type="button" class="tab" data-tab="monitoring">Monitoring</button>
+        <button type="button" class="tab" data-tab="monitoring">Monitoring<span id="monAlertBadge" class="badge hidden"></span></button>
         <button type="button" class="tab" data-tab="migrate">cPanel / DA Migration &amp; WHMCS</button>
         <button type="button" class="tab" data-tab="backups">Backups</button>
         <button type="button" class="tab" data-tab="security">Security &amp; Audit</button>
@@ -560,6 +560,17 @@
             <div class="kpi-label">Delivery Issues</div>
             <div id="monDelivCount" class="kpi-val">0</div>
           </div>
+        </div>
+        <div id="myAlertsCard" class="card grid hidden">
+          <h3>Alerts</h3>
+          <p id="myAlertIntro" class="msg"></p>
+          <div id="myAlertOpen"></div>
+          <details class="adv-box">
+            <summary>Solved in the last 7 days</summary>
+            <div id="myAlertSolved"></div>
+          </details>
+          <label class="row"><input type="checkbox" id="myAlertMail"> Email me about these problems</label>
+          <p id="myAlertMailOut" class="msg"></p>
         </div>
         <div id="monUsageList" class="card-stack">Loading resource metrics...</div>
         <div id="alertsCard" class="card grid admin-only hidden">

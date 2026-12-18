@@ -11,9 +11,10 @@ import (
 	"github.com/adios-panel/adiospanel/internal/panelauth"
 )
 
-// Contact addresses, password resets by email, and notices to account
-// owners. A reset link works once, within half an hour; asking for one
-// answers the same whether the login exists or not; 2FA still applies.
+// Contact addresses and password resets by email. A reset link works once,
+// within half an hour; asking for one answers the same whether the login
+// exists or not; 2FA still applies. Owners hear of their accounts'
+// problems through accountalerts.go.
 
 // validEmail accepts a plain address such as owner@example.com.
 func validEmail(e string) bool {
@@ -198,36 +199,4 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.cfg.Auth.AppendAudit(ctx, name, u.Role, "password-reset", name, ip.String(), "ok")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-// notifyOwners mails each account's owner about new or worse problems of
-// that account: its disk space, its monthly traffic and its domains'
-// certificates. The admin's own channels get every problem anyway.
-func (s *Server) notifyOwners(ctx context.Context, rep alertReport) {
-	for _, list := range [][]panelauth.Alert{rep.Opened, rep.Worse} {
-		for _, a := range list {
-			account := ""
-			switch {
-			case strings.HasPrefix(a.Key, "traffic:"):
-				account = strings.TrimPrefix(a.Key, "traffic:")
-			case strings.HasPrefix(a.Key, "quota:"):
-				account = strings.TrimPrefix(a.Key, "quota:")
-			case strings.HasPrefix(a.Key, "dnssec:"):
-				account = s.dnssecAccount(ctx, strings.TrimPrefix(a.Key, "dnssec:"))
-			case strings.HasPrefix(a.Key, "cert:") && a.Key != "cert:server":
-				if c, ok, _ := s.cfg.Auth.GetTLSCert(ctx, strings.TrimPrefix(a.Key, "cert:")); ok {
-					account = c.Account
-				}
-			}
-			if account == "" {
-				continue
-			}
-			u, err := s.cfg.Auth.GetUser(ctx, account)
-			if err != nil || u.Email == "" {
-				continue
-			}
-			text := a.Title + ".\n\n" + a.Detail + "\n\nThis is about your hosting account " + account + "."
-			_ = s.sendMailTo(ctx, []string{u.Email}, "Your hosting account "+account+": "+a.Title, text)
-		}
-	}
 }

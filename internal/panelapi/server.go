@@ -265,6 +265,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/backups/plan", s.withSession(false, s.handleBackupPlan))
 	s.mux.HandleFunc("POST /api/v1/backups/delete", s.withSession(true, s.handleDeleteBackup))
 	s.mux.HandleFunc("GET /api/v1/alerts", s.withSession(false, s.handleListAlerts))
+	s.mux.HandleFunc("POST /api/v1/alerts/mail", s.withSession(true, s.handleSetAlertMail))
 	s.mux.HandleFunc("POST /api/v1/alerts/check", s.withSession(true, s.handleCheckAlerts))
 	s.mux.HandleFunc("GET /api/v1/alerts/blocklists", s.withSession(false, s.handleBlocklistStatus))
 	s.mux.HandleFunc("POST /api/v1/alerts/test", s.withSession(true, s.handleTestAlerts))

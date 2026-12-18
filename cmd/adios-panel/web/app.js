@@ -187,6 +187,7 @@
       return;
     }
     refreshAccounts();
+    loadMyAlerts();
   }
 
   $("loginForm").addEventListener("submit", async (ev) => {
@@ -1962,6 +1963,7 @@
         return card;
       });
       $("alertOpen").replaceChildren(...(items.length ? items : [el("p", "msg", "No problems right now.")]));
+      showAlertBadge(res.open || []);
       const d = res.delivery;
       $("alertDelivery").textContent = d && d.results
         ? `Last report ${since(d.time)}: ` + Object.entries(d.results).map(([k, v]) => `${k} ${v === "ok" ? "delivered" : "failed (" + v + ")"}`).join(", ")
@@ -2033,6 +2035,71 @@
     } catch (e) {
       setStatus("Alerts: " + e.message);
     }
+  });
+
+  // The number of open problems on the Monitoring tab, in the colour of the worst.
+  function showAlertBadge(open) {
+    const worst = ["critical", "high", "warning"].find((s) => open.some((a) => a.severity === s)) || "warning";
+    const badge = $("monAlertBadge");
+    badge.textContent = String(open.length);
+    badge.title = open.length === 1 ? "1 open problem" : `${open.length} open problems`;
+    badge.className = "badge sev-" + worst + (open.length ? "" : " hidden");
+  }
+
+  // --- Alerts (account owners and resellers): their own accounts' problems ---
+
+  async function loadMyAlerts() {
+    if (!sessionRole || sessionRole === "admin") return;
+    const mine = sessionRole === "user";
+    try {
+      const res = await api("GET", "/api/v1/alerts");
+      const when = (unix) => new Date(unix * 1000).toLocaleString();
+      const item = (a, solved) => {
+        const card = el("div", "card alert-item");
+        card.append(el("span", "badge sev-" + a.severity, a.severity), el("strong", "", " " + a.title));
+        if (!solved && a.detail) card.append(el("p", "msg", a.detail));
+        const at = solved ? "Solved " + when(a.resolved_at) : "Since " + when(a.opened_at);
+        card.append(el("p", "msg", mine ? at : `Account ${a.account} · ${at}`));
+        return card;
+      };
+      const open = res.open || [];
+      const solved = res.resolved || [];
+      const h = res.reminder_hours || 0;
+      const every = h === 24 ? "once a day" : h % 24 === 0 ? `every ${h / 24} days` : h === 1 ? "every hour" : `every ${h} hours`;
+      const mailed = ["when it starts", "when it gets worse"].concat(h > 0 ? [`again ${every} while it lasts`] : [], ["and when it is solved"]);
+      $("myAlertIntro").textContent = res.checking === false
+        ? (mine ? "Your hosting provider has turned the server's checks off, so problems are not found or mailed now."
+          : "An admin has turned the server's checks off, so problems are not found or mailed now.")
+        : (mine
+          ? "The panel checks your account's disk space and monthly traffic, your sites' certificates, your domains' DNSSEC and your API tokens every 5 minutes."
+          : "The panel checks the disk space and monthly traffic of your accounts, their sites' certificates, their domains' DNSSEC and their API tokens every 5 minutes.")
+          + " A problem is mailed to you " + mailed.join(", ") + ".";
+      $("myAlertOpen").replaceChildren(...(open.length ? open.map((a) => item(a, false))
+        : [el("p", "msg", mine ? "Nothing is wrong with your account right now." : "Nothing is wrong with your accounts right now.")]));
+      $("myAlertSolved").replaceChildren(...(solved.length ? solved.map((a) => item(a, true)) : [el("p", "msg", "Nothing was solved in the last 7 days.")]));
+      showAlertBadge(open);
+      const m = res.mail || {};
+      $("myAlertMail").checked = !!m.enabled;
+      $("myAlertMailOut").textContent = !m.email
+        ? "You have no contact address here, so these mails cannot reach you. " + (mine ? "Your hosting provider can add one." : "An admin can add one.")
+        : m.enabled ? `They go to ${m.email}.`
+          : "They are off. " + (mine ? "Mails about attacks on your account and about new sign-ins still come." : "Mails about new sign-ins to your login still come.");
+      $("myAlertsCard").classList.remove("hidden");
+    } catch (e) {
+      setStatus("Alerts: " + e.message);
+    }
+  }
+
+  $("myAlertMail").addEventListener("change", async (ev) => {
+    const on = ev.target.checked;
+    try {
+      await api("POST", "/api/v1/alerts/mail", { enabled: on });
+      setStatus(on ? "You get mail about these problems again." : "No more mail about these problems.");
+    } catch (e) {
+      ev.target.checked = !on;
+      setStatus("Alerts: " + e.message);
+    }
+    loadMyAlerts();
   });
 
   // --- Blocklists and Prometheus metrics (admin) ---
@@ -2119,6 +2186,7 @@
 
   async function refreshMonitoring() {
     loadAlerts();
+    loadMyAlerts();
     loadBlocklists();
     loadPrometheus();
     try {

@@ -261,6 +261,14 @@ func Open(dir string) (*Store, error) {
 	  username TEXT NOT NULL, network TEXT NOT NULL, last_seen INTEGER NOT NULL,
 	  noticed_at INTEGER NOT NULL DEFAULT 0,
 	  PRIMARY KEY(username, network)
+	);
+	CREATE TABLE IF NOT EXISTS alert_notices (
+	  alert_id INTEGER NOT NULL, username TEXT NOT NULL, severity TEXT NOT NULL,
+	  told_at INTEGER NOT NULL,
+	  PRIMARY KEY(alert_id, username)
+	);
+	CREATE TABLE IF NOT EXISTS alert_mails (
+	  username TEXT NOT NULL, sent_at INTEGER NOT NULL
 	);`)
 	if err != nil {
 		db.Close()
@@ -283,6 +291,22 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	if err = addColumnIfMissing(db, "users", "last_totp_step", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = addColumnIfMissing(db, "users", "alert_mail", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = addColumnIfMissing(db, "alerts", "account", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = addColumnIfMissing(db, "alerts", "owner_title", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = addColumnIfMissing(db, "alerts", "owner_detail", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		db.Close()
 		return nil, err
 	}

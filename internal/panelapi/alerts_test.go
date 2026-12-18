@@ -257,8 +257,11 @@ func TestAlertLifecycle(t *testing.T) {
 func TestAlertSettingsAPI(t *testing.T) {
 	e := newAlertEnv(t)
 	alice := login(t, e.srv.Handler(), "alice", "Password-1234!", "")
-	if code, _ := alice.do("GET", "/api/v1/alerts", nil); code != 403 {
-		t.Fatal("a user read the alerts")
+	for _, c := range [][2]string{{"GET", "/api/v1/alerts/settings"}, {"POST", "/api/v1/alerts/settings"}, {"POST", "/api/v1/alerts/check"},
+		{"POST", "/api/v1/alerts/test"}, {"GET", "/api/v1/alerts/blocklists"}} {
+		if code, _ := alice.do(c[0], c[1], map[string]any{}); code != 403 {
+			t.Fatalf("a user reached %s %s: %d", c[0], c[1], code)
+		}
 	}
 	next, _ := panelauth.ComputeTOTP(e.rootSecret, time.Now().Add(30*time.Second))
 	root := login(t, e.srv.Handler(), "root", "Password-1234!", next)
@@ -311,6 +314,21 @@ func TestAlertSettingsAPI(t *testing.T) {
 	}
 	if code, out := root.do("GET", "/api/v1/alerts", nil); code != 200 || len(out["open"].([]any)) != 4 || out["open"].([]any)[0].(map[string]any)["severity"] != "critical" {
 		t.Fatalf("list: %d %v", code, out)
+	}
+	// alice has a login but no account here: the shop.example certificate
+	// that names her stays the admins', and so does the server.
+	code, out = alice.do("GET", "/api/v1/alerts", nil)
+	if code != 200 || len(out["open"].([]any)) != 0 || len(out["resolved"].([]any)) != 0 {
+		t.Fatalf("alice's list: %d %v", code, out)
+	}
+	if _, ok := out["delivery"]; ok {
+		t.Fatalf("alice saw how the admins' reports went: %v", out)
+	}
+	if _, ok := out["server"]; ok {
+		t.Fatalf("alice saw the server's name: %v", out)
+	}
+	if m, _ := out["mail"].(map[string]any); m["enabled"] != true || m["email"] != "" {
+		t.Fatalf("alice's mail setting: %v", out)
 	}
 }
 

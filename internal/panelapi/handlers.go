@@ -341,6 +341,11 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 		// never find this token.
 		_, _ = s.forgetCloudflare(ctx, acct.Account)
 		_ = s.cfg.Auth.DeleteManagedAccount(ctx, acct.Account)
+		// After the account itself: an alert round running now cannot
+		// give an alert back to an account that is gone. The account's
+		// alerts stay the admins', and a later account of the same name
+		// never sees them.
+		_ = s.cfg.Auth.DetachAccountAlerts(ctx, acct.Account)
 		// A later account of the same name starts without its repositories
 		// and webhooks.
 		_ = s.cfg.Auth.DeleteMeta(ctx, gitMetaKey(acct.Account))
