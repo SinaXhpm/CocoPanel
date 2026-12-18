@@ -438,10 +438,26 @@
     }
   }
 
+  function incidentDetails(i) {
+    if (i.kind === "auth") return `${i.reason} ${describeStep({ step: i.response })}`;
+    if (i.kind === "waf") return `${i.blocked ? "blocked" : "logged"} ${i.method} ${i.path}`;
+    return `${i.action}: ${i.message}`;
+  }
+
+  function fill(id, node) {
+    const box = $(id);
+    box.textContent = "";
+    box.appendChild(node);
+  }
+
   async function refreshGuard() {
     refreshMyIp();
-    if (sessionRole !== "admin") return;
-    $("guardAdmin").classList.remove("hidden");
+    $("guardAdmin").classList.toggle("hidden", sessionRole !== "admin");
+    $("guardMine").classList.toggle("hidden", sessionRole === "admin");
+    if (sessionRole !== "admin") {
+      refreshOwnGuard();
+      return;
+    }
     try {
       const o = await api("GET", "/api/v1/security/overview");
       const st = (o.status && o.status.stats) || {};
@@ -471,7 +487,7 @@
         i.kind,
         i.source || i.client_ip || i.account || "",
         i.target || i.host || "",
-        i.kind === "auth" ? `${i.reason} ${describeStep({ step: i.response })}` : i.kind === "waf" ? `${i.blocked ? "blocked" : "logged"} ${i.method} ${i.path}` : `${i.action}: ${i.message}`,
+        incidentDetails(i),
       ]);
       const ibox = $("guardIncidents");
       ibox.textContent = "";
@@ -481,7 +497,38 @@
     }
   }
 
+  // Resellers and users: blocks, attacks and events aimed at their own
+  // accounts. Only an admin can lift a block on another address.
+  async function refreshOwnGuard() {
+    $("guardMineOut").textContent = "";
+    try {
+      const o = await api("GET", "/api/v1/security/overview");
+      const rows = (o.active || []).map((a) => [
+        a.account, a.source, describeStep(a.decision), a.decision.reason, a.decision.family, fmtTime(a.decision.until),
+      ]);
+      fill("guardMineActive", rows.length ? table(["Account", "Source", "Response", "Reason", "Service", "Until"], rows)
+        : el("span", "msg", "No address is blocked for attacking your accounts."));
+      const arows = (o.attacked || []).map((a) => [a.account, a.target, a.family, fmtTime(a.until)]);
+      fill("guardMineAttacked", arows.length ? table(["Account", "Login or site", "Service", "Until"], arows)
+        : el("span", "msg", "None of your accounts is under attack from many addresses."));
+      const inc = await api("GET", "/api/v1/security/incidents?limit=50");
+      const irows = (inc.incidents || []).slice().reverse().map((i) => [
+        fmtTime(i.at),
+        i.account,
+        i.kind,
+        i.source || i.client_ip || "",
+        i.target || i.host || "",
+        incidentDetails(i),
+      ]);
+      fill("guardMineIncidents", irows.length ? table(["Time", "Account", "Kind", "Source", "Target", "Details"], irows)
+        : el("span", "msg", "No recent events for your accounts."));
+    } catch (e) {
+      $("guardMineOut").textContent = e.message;
+    }
+  }
+
   $("guardRefreshBtn").addEventListener("click", refreshGuard);
+  $("guardMineRefreshBtn").addEventListener("click", refreshGuard);
 
   $("liftMyIpBtn").addEventListener("click", async () => {
     try {

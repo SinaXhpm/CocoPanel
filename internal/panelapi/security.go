@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
-	"strconv"
 	"time"
 
 	"github.com/adios-panel/adiospanel/internal/agentclient"
@@ -52,8 +51,17 @@ func requireAdmin(w http.ResponseWriter, sess panelauth.Session) bool {
 	return true
 }
 
+// GET /api/v1/security/overview[?account=NAME]: for admins the guard's
+// counters, every active block and every target under attack. Resellers and
+// users (and admins with ?account=) get only the blocks and targets of their
+// own accounts, each with its "account", and no counters.
 func (s *Server) handleSecurityOverview(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
-	if !requireAdmin(w, sess) {
+	sc, ok := s.securityScope(w, r, sess)
+	if !ok {
+		return
+	}
+	if sc != nil {
+		s.scopedOverview(w, r, sc)
 		return
 	}
 	status, err := s.guard(r.Context(), map[string]any{"op": "status"})
@@ -80,22 +88,72 @@ func (s *Server) handleSecurityOverview(w http.ResponseWriter, r *http.Request, 
 	})
 }
 
-func (s *Server) handleSecurityIncidents(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
-	if !requireAdmin(w, sess) {
-		return
-	}
-	q := r.URL.Query()
-	since, _ := strconv.ParseUint(q.Get("since"), 10, 64)
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	if limit <= 0 || limit > 2000 {
-		limit = 200
-	}
-	out, err := s.guard(r.Context(), map[string]any{"op": "incidents", "since": since, "limit": limit})
+func (s *Server) scopedOverview(w http.ResponseWriter, r *http.Request, sc *secScope) {
+	list, err := s.guard(r.Context(), map[string]any{"op": "list"})
 	if err != nil {
 		s.guardErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "incidents": out["incidents"]})
+	attacked, err := s.guard(r.Context(), map[string]any{"op": "attacked"})
+	if err != nil {
+		s.guardErr(w, err)
+		return
+	}
+	incidents, err := s.guardIncidents(r.Context(), 0, maxGuardIncidents)
+	if err != nil {
+		s.guardErr(w, err)
+		return
+	}
+	active, err := sc.active(list["active"], incidents)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "security guard: malformed reply")
+		return
+	}
+	targets, err := sc.attacked(attacked["attacked"])
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "security guard: malformed reply")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "active": active, "attacked": targets})
+}
+
+// GET /api/v1/security/incidents?since=&limit=[&account=]: login, WAF and
+// PHP events, oldest first. Admins get every event; resellers and users
+// (and admins with ?account=) the newest limit of those aimed at their own
+// accounts, each with its "account".
+func (s *Server) handleSecurityIncidents(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	since, limit, ok := incidentQuery(w, r.URL.Query())
+	if !ok {
+		return
+	}
+	sc, ok := s.securityScope(w, r, sess)
+	if !ok {
+		return
+	}
+	if sc == nil {
+		out, err := s.guard(r.Context(), map[string]any{"op": "incidents", "since": since, "limit": limit})
+		if err != nil {
+			s.guardErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "incidents": out["incidents"]})
+		return
+	}
+	// The guard returns its newest records; only theirs are kept.
+	raw, err := s.guardIncidents(r.Context(), since, maxGuardIncidents)
+	if err != nil {
+		s.guardErr(w, err)
+		return
+	}
+	list, err := sc.incidents(raw)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "security guard: malformed reply")
+		return
+	}
+	if len(list) > limit {
+		list = list[len(list)-limit:]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "incidents": list})
 }
 
 // handleSecurityMyIP shows any signed-in user the response on their own address.

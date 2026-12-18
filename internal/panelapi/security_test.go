@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/adios-panel/adiospanel/internal/guardclient"
 	"github.com/adios-panel/adiospanel/internal/panelauth"
 )
 
@@ -53,6 +55,14 @@ func TestSecurityRequestsMatchAgentWireFormat(t *testing.T) {
 type fakeGuard struct {
 	calls    []map[string]any
 	decision string
+	// The "list" and "attacked" lists as JSON; empty means the defaults.
+	active, attacked string
+	// records is the incident ring, oldest first, with "at" as int64.
+	records []map[string]any
+	// err fails every call; a reply for more than maxLimit incidents is
+	// too large for the client.
+	err      error
+	maxLimit int
 }
 
 func (f *fakeGuard) call(_ context.Context, _ string, req any) (json.RawMessage, error) {
@@ -60,6 +70,9 @@ func (f *fakeGuard) call(_ context.Context, _ string, req any) (json.RawMessage,
 	var m map[string]any
 	_ = json.Unmarshal(b, &m)
 	f.calls = append(f.calls, m)
+	if f.err != nil {
+		return nil, f.err
+	}
 	switch m["op"] {
 	case "lookup":
 		return json.RawMessage(`{"ok":true,"decision":` + f.decision + `}`), nil
@@ -68,13 +81,51 @@ func (f *fakeGuard) call(_ context.Context, _ string, req any) (json.RawMessage,
 	case "status":
 		return json.RawMessage(`{"ok":true,"stats":{"bans":1},"active":1}`), nil
 	case "list":
+		if f.active != "" {
+			return json.RawMessage(`{"ok":true,"active":` + f.active + `}`), nil
+		}
 		return json.RawMessage(`{"ok":true,"active":[{"source":"203.0.113.5"}]}`), nil
 	case "attacked":
+		if f.attacked != "" {
+			return json.RawMessage(`{"ok":true,"attacked":` + f.attacked + `}`), nil
+		}
 		return json.RawMessage(`{"ok":true,"attacked":[]}`), nil
 	case "ban":
 		return json.RawMessage(`{"ok":true,"decision":{"reason":"manual"}}`), nil
+	case "incidents":
+		// Like the guard: the newest limit records at or after since, oldest first.
+		since, _ := m["since"].(float64)
+		limit := 200
+		if l, ok := m["limit"].(float64); ok {
+			limit = int(l)
+		}
+		if f.maxLimit > 0 && limit > f.maxLimit {
+			return nil, guardclient.ErrReplyTooLarge
+		}
+		out := []map[string]any{}
+		for i := len(f.records) - 1; i >= 0 && len(out) < limit; i-- {
+			if f.records[i]["at"].(int64) >= int64(since) {
+				out = append(out, f.records[i])
+			}
+		}
+		slices.Reverse(out)
+		raw, _ := json.Marshal(map[string]any{"ok": true, "incidents": out})
+		return raw, nil
 	}
 	return json.RawMessage(`{"ok":true}`), nil
+}
+
+// authIncident is a guard login incident; step "" means no response.
+func authIncident(at int64, reason, family, source, target, step string, secs int64) map[string]any {
+	r := map[string]any{"kind": "auth", "at": at, "reason": reason, "family": family, "source": source,
+		"target": nil, "response": nil, "count": 10}
+	if target != "" {
+		r["target"] = target
+	}
+	if step != "" {
+		r["response"] = map[string]any{"step": step, "secs": secs}
+	}
+	return r
 }
 
 func TestSecurityEndpoints(t *testing.T) {
@@ -151,9 +202,11 @@ func TestSecurityEndpoints(t *testing.T) {
 	admin := login("root1", "RootPassword1!", next, "192.0.2.1")
 	alice := login("alice", "AlicePassword1!", "", "203.0.113.5")
 
+	// A user sees only what concerns their own account, and no counters.
 	for _, path := range []string{"/api/v1/security/overview", "/api/v1/security/incidents"} {
-		if rec := do(alice, "GET", path, nil); rec.Code != http.StatusForbidden {
-			t.Fatalf("user reached %s: %d", path, rec.Code)
+		rec := do(alice, "GET", path, nil)
+		if body := rec.Body.String(); rec.Code != 200 || strings.Contains(body, "203.0.113.5") || strings.Contains(body, "stats") {
+			t.Fatalf("user view of %s: %d %s", path, rec.Code, body)
 		}
 	}
 	if rec := do(admin, "GET", "/api/v1/security/overview", nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "203.0.113.5") {

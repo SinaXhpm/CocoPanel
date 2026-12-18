@@ -3,6 +3,7 @@ package guardclient
 import (
 	"bufio"
 	"context"
+	"errors"
 	"net"
 	"path/filepath"
 	"strings"
@@ -50,5 +51,9 @@ func TestCallTurnsGuardErrorsIntoErrors(t *testing.T) {
 	sock, _ = serveOnce(t, "not json\n")
 	if _, err := Call(context.Background(), sock, map[string]string{"op": "status"}); err == nil {
 		t.Fatal("malformed reply accepted")
+	}
+	sock, _ = serveOnce(t, `{"ok":true,"incidents":["`+strings.Repeat("a", maxReply)+`"]}`+"\n")
+	if _, err := Call(context.Background(), sock, map[string]string{"op": "incidents"}); !errors.Is(err, ErrReplyTooLarge) {
+		t.Fatalf("expected the size limit, got %v", err)
 	}
 }

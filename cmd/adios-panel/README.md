@@ -102,8 +102,8 @@ Every login result goes to stderr as `auth-failure ip=… user=…` or `auth-suc
 |---|---|---|
 | `GET /api/v1/security/my-ip` | anyone signed in | The block on the caller's own address, if any |
 | `POST /api/v1/security/lift` | anyone signed in | Lift an automatic service block on the caller's own address (3 a day). Admins may lift any address. |
-| `GET /api/v1/security/overview` | admin | Guard counters, active blocks, sites and logins under attack |
-| `GET /api/v1/security/incidents` | admin | Login, WAF and PHP protection events |
+| `GET /api/v1/security/overview` | anyone signed in | Admins: guard counters, every active block, sites and logins under attack. Resellers and users (and admins with `?account=`): only the blocks and targets of their own accounts, each with its `account`, and no counters |
+| `GET /api/v1/security/incidents` | anyone signed in | Login, WAF and PHP protection events, oldest first. `?since=` (Unix seconds) and `?limit=` (1 to 2000, default 200). Admins get every event; resellers and users (and admins with `?account=`) the newest `limit` of those aimed at their own accounts, each with its `account` |
 | `POST /api/v1/security/ban` | admin | Block an address (not the caller's own) |
 | `POST /api/v1/security/waf` | admin | ModSecurity/CRS settings through the agent |
 | `POST /api/v1/security/php-guard` | admin, reseller | Snuffleupagus policy for an account in scope |
@@ -111,6 +111,15 @@ Every login result goes to stderr as `auth-failure ip=… user=…` or `auth-suc
 | `POST /api/v1/security/malware/action` | account in scope | `quarantine`, `clean` or `restore` one file |
 
 `serve -guard-socket` sets the guard control socket (default `/run/adios-guard/control.sock`). Every change is written to the audit log.
+
+The guard knows addresses, login names and site names, not accounts, so the panel matches each event to the account it is aimed at when it reads them:
+
+- a login name that is an account, for SSH, FTP and the panel (exact case);
+- a mail, webmail or FTP address (`name@domain`) whose domain belongs to one account;
+- a website: the account's domains, addon domains, aliases and subdomains, with or without `www.`;
+- for PHP events, the account the guard names.
+
+Events with no target, with a name the guard cut at 64 characters, or matching no account or two accounts stay admin-only. A block is shown when an event in the guard's newest 2000 set it (same address, service, reason and step, ending at the same time). The guard forgets its events when it restarts, so blocks from before then stay admin-only. Resellers and users read only the guard's newest 2000 events (fewer when WAF records are large), so a quiet account's older events may be missing on a busy server. `?account=` must be a valid account name (else 400) that exists (404) and that the caller manages (403). A bad `since` or `limit` is a 400 for every role. The Security tab shows these views to resellers and users, read-only: only admins lift blocks on other addresses.
 
 ## Account backups
 
