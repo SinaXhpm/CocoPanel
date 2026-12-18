@@ -562,3 +562,38 @@ type DnssecDsRequest struct {
 	Domain     string `json:"Domain"`
 	Generation int64  `json:"Generation"`
 }
+
+// ServiceActionRequest starts, stops, restarts or reloads a managed service.
+type ServiceActionRequest struct {
+	Action     string `json:"Action"` // service-action
+	Owner      string `json:"Owner"`
+	Unit       string `json:"Unit"`
+	Verb       string `json:"Verb"` // start, stop, restart, reload
+	Generation int64  `json:"Generation"`
+}
+
+// ServiceLogsRequest reads a managed service's recent log lines.
+type ServiceLogsRequest struct {
+	Action     string `json:"Action"` // service-logs
+	Owner      string `json:"Owner"`
+	Unit       string `json:"Unit"`
+	Lines      uint32 `json:"Lines"`
+	Generation int64  `json:"Generation"`
+}
+
+// ProcessListRequest lists the busiest processes, all or one account's.
+type ProcessListRequest struct {
+	Action     string `json:"Action"` // process-list
+	Owner      string `json:"Owner"`
+	Account    string `json:"Account,omitempty"`
+	Generation int64  `json:"Generation"`
+}
+
+// KillProcessRequest stops a hosting account's process.
+type KillProcessRequest struct {
+	Action     string `json:"Action"` // kill-process
+	Owner      string `json:"Owner"`
+	Account    string `json:"Account,omitempty"`
+	Pid        uint32 `json:"Pid"`
+	Generation int64  `json:"Generation"`
+}

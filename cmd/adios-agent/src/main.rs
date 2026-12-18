@@ -27,6 +27,8 @@ mod scanner;
 #[cfg(unix)]
 mod store;
 #[cfg(unix)]
+mod system;
+#[cfg(unix)]
 mod training;
 #[cfg(unix)]
 mod tx;

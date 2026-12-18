@@ -132,6 +132,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/totp/enable", s.withSession(true, s.handleEnableTOTP))
 	s.mux.HandleFunc("GET /api/v1/auth/link", s.handleUseLoginLink)
 
+	s.mux.HandleFunc("GET /api/v1/system/services", s.withSession(false, s.handleServiceStatus))
+	s.mux.HandleFunc("POST /api/v1/system/services", s.withSession(true, s.handleServiceAction))
+	s.mux.HandleFunc("GET /api/v1/system/services/logs", s.withSession(false, s.handleServiceLogs))
+	s.mux.HandleFunc("GET /api/v1/system/processes", s.withSession(false, s.handleProcessList))
+	s.mux.HandleFunc("POST /api/v1/system/processes/kill", s.withSession(true, s.handleKillProcess))
 	s.mux.HandleFunc("GET /api/v1/dns/settings", s.withSession(false, s.handleGetDNSSettings))
 	s.mux.HandleFunc("POST /api/v1/dns/settings", s.withSession(true, s.handleSetDNSSettings))
 	s.mux.HandleFunc("POST /api/v1/dns/zone/default", s.withSession(true, s.handleDefaultZone))

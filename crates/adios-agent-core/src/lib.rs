@@ -24,6 +24,7 @@ pub mod policy;
 pub mod protocol;
 pub mod quota;
 pub mod render;
+pub mod services;
 pub mod sieve;
 pub mod snapshot;
 pub mod spamfilter;

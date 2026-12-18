@@ -528,6 +528,42 @@ pub enum AgentRequest {
         domain: String,
         generation: i64,
     },
+    /// The state of the services the panel manages. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    ServiceStatus { owner: String, generation: i64 },
+    /// Starts, stops, restarts or reloads one managed service.
+    #[serde(rename_all = "PascalCase")]
+    ServiceAction {
+        owner: String,
+        unit: String,
+        verb: ServiceVerb,
+        generation: i64,
+    },
+    /// A managed service's recent log lines. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    ServiceLogs {
+        owner: String,
+        unit: String,
+        lines: u32,
+        generation: i64,
+    },
+    /// The busiest processes: every one, or one account's. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    ProcessList {
+        owner: String,
+        #[serde(default)]
+        account: Option<String>,
+        generation: i64,
+    },
+    /// Stops a process of a hosting account (never a system one).
+    #[serde(rename_all = "PascalCase")]
+    KillProcess {
+        owner: String,
+        #[serde(default)]
+        account: Option<String>,
+        pid: u32,
+        generation: i64,
+    },
     /// Each account's disk, database and traffic use, for the panel and
     /// billing systems. Brings the traffic counters up to date.
     #[serde(rename_all = "PascalCase")]
@@ -554,6 +590,15 @@ pub enum AgentRequest {
         snapshot_id: String,
         generation: i64,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceVerb {
+    Start,
+    Stop,
+    Restart,
+    Reload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -629,6 +674,13 @@ impl AgentRequest {
             AgentRequest::InstallHostCertificate { .. } => "__host_tls__",
             AgentRequest::ListPlans { .. } => "__host_plans__",
             AgentRequest::AccountUsage { .. } => "__host_usage__",
+            AgentRequest::ServiceStatus { .. }
+            | AgentRequest::ServiceAction { .. }
+            | AgentRequest::ServiceLogs { .. } => "__host_services__",
+            AgentRequest::ProcessList { account, .. }
+            | AgentRequest::KillProcess { account, .. } => {
+                account.as_deref().unwrap_or("__host_processes__")
+            }
             AgentRequest::CreateSnapshot { account, .. } => {
                 account.as_deref().unwrap_or("__system_snapshot__")
             }
@@ -685,6 +737,11 @@ impl AgentRequest {
             | AgentRequest::ListPlans { owner, .. }
             | AgentRequest::ConfigureMailRouting { owner, .. }
             | AgentRequest::AccountUsage { owner, .. }
+            | AgentRequest::ServiceStatus { owner, .. }
+            | AgentRequest::ServiceAction { owner, .. }
+            | AgentRequest::ServiceLogs { owner, .. }
+            | AgentRequest::ProcessList { owner, .. }
+            | AgentRequest::KillProcess { owner, .. }
             | AgentRequest::CreateDefaultZone { owner, .. }
             | AgentRequest::ConfigureDnssec { owner, .. }
             | AgentRequest::DnssecDs { owner, .. }
@@ -743,6 +800,11 @@ impl AgentRequest {
             | AgentRequest::ListPlans { generation, .. }
             | AgentRequest::ConfigureMailRouting { generation, .. }
             | AgentRequest::AccountUsage { generation, .. }
+            | AgentRequest::ServiceStatus { generation, .. }
+            | AgentRequest::ServiceAction { generation, .. }
+            | AgentRequest::ServiceLogs { generation, .. }
+            | AgentRequest::ProcessList { generation, .. }
+            | AgentRequest::KillProcess { generation, .. }
             | AgentRequest::CreateDefaultZone { generation, .. }
             | AgentRequest::ConfigureDnssec { generation, .. }
             | AgentRequest::DnssecDs { generation, .. }
@@ -801,6 +863,11 @@ impl AgentRequest {
             AgentRequest::ListPlans { .. } => "list-plans",
             AgentRequest::ConfigureMailRouting { .. } => "configure-mail-routing",
             AgentRequest::AccountUsage { .. } => "account-usage",
+            AgentRequest::ServiceStatus { .. } => "service-status",
+            AgentRequest::ServiceAction { .. } => "service-action",
+            AgentRequest::ServiceLogs { .. } => "service-logs",
+            AgentRequest::ProcessList { .. } => "process-list",
+            AgentRequest::KillProcess { .. } => "kill-process",
             AgentRequest::CreateDefaultZone { .. } => "create-default-zone",
             AgentRequest::ConfigureDnssec { .. } => "configure-dnssec",
             AgentRequest::DnssecDs { .. } => "dnssec-ds",
@@ -1070,6 +1137,21 @@ mod tests {
                 r#"{"Action":"configure-mail-routing","Account":"alice","Owner":"seller1","Domain":"alice.example","Remote":true,"Generation":9}"#,
                 "configure-mail-routing",
                 "alice",
+            ),
+            (
+                r#"{"Action":"service-action","Owner":"root","Unit":"nginx.service","Verb":"restart","Generation":1}"#,
+                "service-action",
+                "__host_services__",
+            ),
+            (
+                r#"{"Action":"process-list","Owner":"seller1","Account":"alice","Generation":1}"#,
+                "process-list",
+                "alice",
+            ),
+            (
+                r#"{"Action":"kill-process","Owner":"root","Pid":812,"Generation":1}"#,
+                "kill-process",
+                "__host_processes__",
             ),
             (
                 r#"{"Action":"create-default-zone","Account":"alice","Owner":"seller1","Domain":"alice.example","Template":{"Nameservers":["ns1.host.example","ns2.host.example"],"Ipv4":"203.0.113.10","CaaIssuers":["letsencrypt.org"]},"Generation":9}"#,

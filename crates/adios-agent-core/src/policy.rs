@@ -327,6 +327,9 @@ fn default_sysctl_tuning_path() -> String {
 fn default_host_slice_dropin_path() -> String {
     "/etc/systemd/system/adios-system.slice.d/50-adios.conf".to_string()
 }
+fn default_skel_dir() -> String {
+    "/etc/adios/skel".to_string()
+}
 fn default_traffic_dir() -> String {
     "/etc/adios/traffic".to_string()
 }
@@ -466,6 +469,10 @@ pub struct AgentPolicy {
     /// monthly traffic; empty while it is within the plan.
     #[serde(default = "default_traffic_dir")]
     pub traffic_dir: String,
+    /// Files every new account starts with (cPanel's skeleton directory),
+    /// copied as the account's own user; missing means none.
+    #[serde(default = "default_skel_dir")]
+    pub skel_dir: String,
     /// udev rule that puts BFQ on rotational disks, where `IOWeight` applies.
     #[serde(default = "default_io_scheduler_rule_path")]
     pub io_scheduler_rule_path: String,
@@ -654,6 +661,7 @@ impl AgentPolicy {
             (&policy.rspamd_maps_dir, "Rspamd maps directory"),
             (&policy.web_log_dir, "web traffic log directory"),
             (&policy.traffic_dir, "traffic limit directory"),
+            (&policy.skel_dir, "skeleton directory"),
             (&policy.io_scheduler_rule_path, "I/O scheduler udev rule"),
         ] {
             validate_abs_clean_path(p).map_err(|e| format!("{what}: {e}"))?;

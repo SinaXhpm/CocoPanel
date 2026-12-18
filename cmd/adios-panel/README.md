@@ -168,6 +168,16 @@ Recent mail comes from the agent's read-only `trace-mail` action. Without the ag
 
 A sender is an address, `@domain` or `domain`; a domain also covers its subdomains. `POST /api/v1/email/policy` keeps the lists when they are left out.
 
+## Services and processes
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/system/services` | admin | State of each hosting service: `unit`, `load`, `active`, `sub`, `since`, `memory_bytes`, `restarts` |
+| `POST /api/v1/system/services` | admin | `{unit, action}`: `start`, `stop`, `restart` or `reload`. nginx configurations are checked first; the management web server and SSH cannot be stopped |
+| `GET /api/v1/system/services/logs?unit=&lines=` | admin | The last lines of the service's log (at most 500) |
+| `GET /api/v1/system/processes?account=` | any | The busiest processes: all (admins, without `account`) or one account's |
+| `POST /api/v1/system/processes/kill` | any | `{pid, account}` stops a process of a hosting account; users and resellers only their own accounts' |
+
 ## DNS
 
 | Endpoint | Who | What |

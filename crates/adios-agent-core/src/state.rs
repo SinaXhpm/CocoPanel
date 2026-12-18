@@ -904,7 +904,12 @@ pub fn plan_mutation(
 
     if let AgentRequest::ListPlans { .. }
     | AgentRequest::AccountUsage { .. }
-    | AgentRequest::DnssecDs { .. } = req
+    | AgentRequest::DnssecDs { .. }
+    | AgentRequest::ServiceStatus { .. }
+    | AgentRequest::ServiceAction { .. }
+    | AgentRequest::ServiceLogs { .. }
+    | AgentRequest::ProcessList { .. }
+    | AgentRequest::KillProcess { .. } = req
     {
         return Err("plans and usage are answered without planning".into());
     }
@@ -2102,6 +2107,11 @@ pub fn plan_mutation(
         | AgentRequest::ListPlans { .. }
         | AgentRequest::AccountUsage { .. }
         | AgentRequest::DnssecDs { .. }
+        | AgentRequest::ServiceStatus { .. }
+        | AgentRequest::ServiceAction { .. }
+        | AgentRequest::ServiceLogs { .. }
+        | AgentRequest::ProcessList { .. }
+        | AgentRequest::KillProcess { .. }
         | AgentRequest::TraceMail { .. }
         | AgentRequest::CreateSnapshot { .. } => unreachable!(),
         AgentRequest::ConfigureFtp {

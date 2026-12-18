@@ -433,6 +433,43 @@ fn php_guard_status(deadline: Instant, cfg: &RenderedConfigs) -> serde_json::Val
     })
 }
 
+/// Copies the skeleton directory into a new home as the account's own user,
+/// so nothing in it can make root write elsewhere. Existing files win. A
+/// missing skeleton means none; one others can write is refused.
+fn copy_skeleton(
+    deadline: Instant,
+    policy: &AgentPolicy,
+    rec: &AccountRecord,
+    paths: &AccountPaths,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(&policy.skel_dir) else {
+        return Ok(());
+    };
+    if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        return Err(
+            "the skeleton directory must be a root-owned folder others cannot write".into(),
+        );
+    }
+    let src = format!("{}/.", policy.skel_dir);
+    run_timeout(
+        deadline,
+        "/usr/sbin/runuser",
+        &[
+            "-u",
+            &rec.account,
+            "--",
+            "/usr/bin/cp",
+            "-rnP",
+            "--preserve=mode",
+            &src,
+            &paths.home_dir,
+        ],
+        None,
+    )?;
+    Ok(())
+}
+
 fn prepare_docroots_for_record(
     deadline: Instant,
     policy: &AgentPolicy,
@@ -1628,6 +1665,7 @@ fn execute_mutation(
                 set_account_password(deadline, &rec.account, hash)?;
             }
             prepare_docroots_for_record(deadline, policy, &paths, rec, ssh_keys)?;
+            copy_skeleton(deadline, policy, rec, &paths)?;
             set_project_quota(
                 deadline,
                 &dev,
@@ -3053,6 +3091,50 @@ pub fn run() -> Result<RunOutput> {
                 .ok_or("unknown account")?;
             let details = crate::offsite::list(&policy, rec)?;
             let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
+        // The service manager and process list act on the running system,
+        // not on account records, so they bypass generations too; the panel
+        // records who did what.
+        let host_scope =
+            |account: &Option<String>, owner: &str| -> Result<Option<&AccountRecord>> {
+                match account {
+                    None => Ok(None),
+                    Some(a) => snapshot
+                        .accounts
+                        .get(a)
+                        .filter(|r| r.owner == owner && r.status != AccountStatus::Terminated)
+                        .map(Some)
+                        .ok_or_else(|| "unknown account".into()),
+                }
+            };
+        let system = match &req {
+            AgentRequest::ServiceStatus { .. } => Some(crate::system::status(&policy)),
+            AgentRequest::ServiceAction { unit, verb, .. } => {
+                Some(crate::system::action(&policy, unit, *verb))
+            }
+            AgentRequest::ServiceLogs { unit, lines, .. } => {
+                Some(crate::system::logs(&policy, unit, *lines))
+            }
+            AgentRequest::ProcessList { account, owner, .. } => Some(
+                host_scope(account, owner).and_then(|a| crate::system::processes(&snapshot, a)),
+            ),
+            AgentRequest::KillProcess {
+                account,
+                owner,
+                pid,
+                ..
+            } => Some(
+                host_scope(account, owner)
+                    .and_then(|a| crate::system::kill_process(&snapshot, a, *pid)),
+            ),
+            _ => None,
+        };
+        if let Some(details) = system {
+            let resp = AgentResponse::ok_with_details(None, details?);
             return Ok(RunOutput {
                 exit_code: 0,
                 json: serde_json::to_string(&resp)?,
