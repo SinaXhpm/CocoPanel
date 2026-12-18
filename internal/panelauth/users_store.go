@@ -421,6 +421,32 @@ func (s *Store) RevokeAPIToken(ctx context.Context, username, name string) error
 	return nil
 }
 
+// LoginToken is one login's token, for expiry warnings.
+type LoginToken struct {
+	Username string
+	APIToken
+}
+
+// ListAllAPITokens returns every login's tokens.
+func (s *Store) ListAllAPITokens(ctx context.Context) ([]LoginToken, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT username, name, scopes, allow_cidr, expires_at FROM api_tokens ORDER BY username, name")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LoginToken
+	for rows.Next() {
+		var t LoginToken
+		var scopes string
+		if err := rows.Scan(&t.Username, &t.Name, &scopes, &t.AllowCIDR, &t.ExpiresAt); err != nil {
+			return nil, err
+		}
+		t.ReadOnly = scopes == "read"
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 // RevokeAllAPITokens deletes every token of a login.
 func (s *Store) RevokeAllAPITokens(ctx context.Context, username string) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM api_tokens WHERE username=?", username)

@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/adios-panel/adiospanel/internal/agentclient"
 	"github.com/adios-panel/adiospanel/internal/panelauth"
@@ -73,5 +75,27 @@ func TestBillingSeesUsage(t *testing.T) {
 	acct := out["data"].(map[string]any)["acct"].([]any)[0].(map[string]any)
 	if acct["user"] != "erin" || acct["diskused"] != "3M" || fmt.Sprint(acct["disklimit"]) != "2048" {
 		t.Fatalf("listaccts: %v", acct)
+	}
+}
+
+func TestTokenExpiryAlerts(t *testing.T) {
+	e := newCertEnv(t, Config{})
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := e.auth.CreateAPIToken(ctx, "alice", "whmcs", false, "", now.Add(10*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.auth.CreateAPIToken(ctx, "alice", "fresh", false, "", now.Add(200*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	conds, _ := e.srv.collectAlerts(ctx, panelauth.DefaultAlertSettings(), now)
+	var found []alertCondition
+	for _, c := range conds {
+		if strings.HasPrefix(c.Key, "token:") {
+			found = append(found, c)
+		}
+	}
+	if len(found) != 1 || found[0].Key != "token:alice:whmcs" || found[0].Severity != "warning" || !strings.Contains(found[0].Title, "expires in 9 days") {
+		t.Fatalf("token alerts: %+v", found)
 	}
 }

@@ -133,6 +133,17 @@ func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, 
 		}
 		certAlert(add, "cert:"+c.Domain, "The certificate for "+c.Domain, left, why)
 	}
+	// API tokens: billing systems stop working when theirs expires.
+	if toks, err := s.cfg.Auth.ListAllAPITokens(ctx); err == nil {
+		for _, tk := range toks {
+			left := time.Unix(tk.ExpiresAt, 0).Sub(now)
+			if left <= 0 {
+				continue // expired tokens are removed when the login makes a new one
+			}
+			certAlert(add, "token:"+tk.Username+":"+tk.Name, "The API token "+tk.Name+" of "+tk.Username, left,
+				"Whatever uses it, such as WHMCS, stops working when it expires. Make a new token and put it there; \"Connect WHMCS\" does both.")
+		}
+	}
 	if h, err := s.cfg.Auth.GetHostCert(ctx); err == nil && h.NotAfter > 0 {
 		why := "Automatic renewal has not worked yet."
 		if h.LastError != "" {
