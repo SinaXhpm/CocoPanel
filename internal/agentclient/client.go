@@ -615,3 +615,45 @@ type DeletePlanRequest struct {
 	Name       string `json:"Name"`
 	Generation int64  `json:"Generation"`
 }
+
+// WebSettings are a domain's protected folders, hotlink protection,
+// blocked addresses and error pages.
+type WebSettings struct {
+	ProtectedDirs []ProtectedDir `json:"ProtectedDirs"`
+	Hotlink       *Hotlink       `json:"Hotlink,omitempty"`
+	DenyIps       []string       `json:"DenyIps"`
+	ErrorPages    []ErrorPage    `json:"ErrorPages"`
+}
+
+type ProtectedDir struct {
+	Path  string    `json:"Path"`
+	Realm string    `json:"Realm"`
+	Users []DirUser `json:"Users"`
+}
+
+// DirUser's PasswordHash left empty keeps the user's current password.
+type DirUser struct {
+	Name         string `json:"Name"`
+	PasswordHash string `json:"PasswordHash,omitempty"`
+}
+
+type Hotlink struct {
+	Extensions   []string `json:"Extensions"`
+	AllowedSites []string `json:"AllowedSites"`
+	AllowDirect  bool     `json:"AllowDirect"`
+}
+
+type ErrorPage struct {
+	Code int    `json:"Code"`
+	Path string `json:"Path"`
+}
+
+// ConfigureWebProtectionRequest replaces a domain's web settings.
+type ConfigureWebProtectionRequest struct {
+	Action     string      `json:"Action"` // configure-web-protection
+	Account    string      `json:"Account"`
+	Owner      string      `json:"Owner"`
+	Domain     string      `json:"Domain"`
+	Settings   WebSettings `json:"Settings"`
+	Generation int64       `json:"Generation"`
+}

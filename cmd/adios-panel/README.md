@@ -168,6 +168,21 @@ Recent mail comes from the agent's read-only `trace-mail` action. Without the ag
 
 A sender is an address, `@domain` or `domain`; a domain also covers its subdomains. `POST /api/v1/email/policy` keeps the lists when they are left out.
 
+## Web settings per domain
+
+`GET /api/v1/web/settings?account=&domain=` and `POST /api/v1/web/settings` (replaces them):
+
+```json
+{"account": "alice", "domain": "shop.example",
+ "protected_dirs": [{"path": "/admin", "realm": "Staff only",
+                     "users": [{"name": "ana", "password": "..."}, {"name": "ben"}]}],
+ "hotlink": {"extensions": ["jpg", "png"], "allowed_sites": ["*.cdn.example"], "allow_direct": true},
+ "deny_ips": ["198.51.100.7", "2001:db8::/32"],
+ "error_pages": [{"code": 404, "path": "/404.html"}]}
+```
+
+A user without `password` keeps its current one. `path` `/` protects the whole site. Passwords are never returned or stored by the panel.
+
 ## Plans and reseller limits
 
 | Endpoint | Who | What |

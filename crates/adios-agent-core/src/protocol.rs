@@ -488,6 +488,16 @@ pub enum AgentRequest {
         values: Vec<String>,
         generation: i64,
     },
+    /// A domain's protected folders, hotlink protection, blocked addresses
+    /// and error pages. Replaces what the domain had.
+    #[serde(rename_all = "PascalCase")]
+    ConfigureWebProtection {
+        account: String,
+        owner: String,
+        domain: String,
+        settings: crate::webprotect::DomainWebSettings,
+        generation: i64,
+    },
     /// Whether a domain's mail is handled here (local) or by another server
     /// (remote: not a local mail domain, so mail sent from here follows its
     /// MX). cPanel's "Email Routing".
@@ -672,6 +682,7 @@ impl AgentRequest {
             | AgentRequest::FetchOffsiteSnapshot { account, .. }
             | AgentRequest::SetAcmeChallenge { account, .. }
             | AgentRequest::ConfigureMailRouting { account, .. }
+            | AgentRequest::ConfigureWebProtection { account, .. }
             | AgentRequest::CreateDefaultZone { account, .. }
             | AgentRequest::ConfigureDnssec { account, .. }
             | AgentRequest::DnssecDs { account, .. }
@@ -756,6 +767,7 @@ impl AgentRequest {
             | AgentRequest::SavePlan { owner, .. }
             | AgentRequest::DeletePlan { owner, .. }
             | AgentRequest::ConfigureMailRouting { owner, .. }
+            | AgentRequest::ConfigureWebProtection { owner, .. }
             | AgentRequest::AccountUsage { owner, .. }
             | AgentRequest::ServiceStatus { owner, .. }
             | AgentRequest::ServiceAction { owner, .. }
@@ -821,6 +833,7 @@ impl AgentRequest {
             | AgentRequest::SavePlan { generation, .. }
             | AgentRequest::DeletePlan { generation, .. }
             | AgentRequest::ConfigureMailRouting { generation, .. }
+            | AgentRequest::ConfigureWebProtection { generation, .. }
             | AgentRequest::AccountUsage { generation, .. }
             | AgentRequest::ServiceStatus { generation, .. }
             | AgentRequest::ServiceAction { generation, .. }
@@ -886,6 +899,7 @@ impl AgentRequest {
             AgentRequest::SavePlan { .. } => "save-plan",
             AgentRequest::DeletePlan { .. } => "delete-plan",
             AgentRequest::ConfigureMailRouting { .. } => "configure-mail-routing",
+            AgentRequest::ConfigureWebProtection { .. } => "configure-web-protection",
             AgentRequest::AccountUsage { .. } => "account-usage",
             AgentRequest::ServiceStatus { .. } => "service-status",
             AgentRequest::ServiceAction { .. } => "service-action",

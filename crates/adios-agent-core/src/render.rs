@@ -60,6 +60,8 @@ pub struct AccountPaths {
     pub customer_ipv6: bool,
     /// The account's traffic-limit snippet (see [`traffic_snippet`]).
     pub traffic_snippet_path: String,
+    /// The account's protected-folder password files.
+    pub htpasswd_dir: String,
     /// Snuffleupagus rules for this account.
     pub php_guard_rules_path: String,
     /// Brute-force gate socket, when the guard is enabled in policy.
@@ -160,6 +162,7 @@ impl AccountPaths {
             customer_https_port: policy.customer_https_port,
             customer_ipv6: policy.customer_ipv6,
             traffic_snippet_path: format!("{}/{a}.conf", policy.traffic_dir),
+            htpasswd_dir: format!("{}/{a}", policy.htpasswd_dir),
             php_guard_rules_path: format!("{}/{a}.rules", policy.php_guard_dir),
             guard_gate_socket: policy.guard_gate_socket.clone(),
             io_limit_path: policy.home_base.clone(),
@@ -460,6 +463,11 @@ pub fn render_account_nginx_conf_with_cap(
             );
         }
         let docroot = format!("{}/{}", paths.home_dir, dom.docroot_rel);
+        let error_pages = rec
+            .web_settings
+            .get(&dom.domain)
+            .map(crate::webprotect::render_error_pages)
+            .unwrap_or_default();
         servers.push_str(&format!(
             "    server {{\n\
         listen unix:{web_socket};\n\
@@ -472,7 +480,7 @@ pub fn render_account_nginx_conf_with_cap(
             default_type text/html;\n\
             return 508 '{LIMIT_PAGE}';\n\
         }}\n\
-{converted}        location ~ /\\. {{ return 404; }}\n\
+{error_pages}{converted}        location ~ /\\. {{ return 404; }}\n\
 {php_block}    }}\n",
             web_socket = paths.web_socket,
             domain = dom.domain,
@@ -577,6 +585,7 @@ fn render_proxy_directives(web_sock: &str) -> String {
 fn render_acme_location(paths: &AccountPaths) -> String {
     format!(
         "    location ^~ /.well-known/acme-challenge/ {{\n\
+        auth_basic off;\n\
         root {root};\n\
         default_type text/plain;\n\
         disable_symlinks on;\n\
@@ -596,11 +605,20 @@ fn render_proxy_location(paths: &AccountPaths) -> String {
         .as_deref()
         .and_then(|sock| adios_guard_core::gate::render_nginx_locations(sock, &directives).ok())
         .unwrap_or_default();
-    // The traffic snippet may be missing (no limit reached yet): an include
-    // pattern with a wildcard matches nothing without an error.
     format!(
-        "{gate}    location / {{\n        include {snippet}*;\n{directives}    }}\n",
-        snippet = paths.traffic_snippet_path
+        "{gate}    location / {{\n{}    }}\n",
+        render_proxy_body(paths)
+    )
+}
+
+/// What passes a request on to the account's web server. The traffic
+/// snippet may be missing (no limit reached yet): an include pattern with a
+/// wildcard matches nothing without an error.
+fn render_proxy_body(paths: &AccountPaths) -> String {
+    format!(
+        "        include {snippet}*;\n{directives}",
+        snippet = paths.traffic_snippet_path,
+        directives = render_proxy_directives(&paths.web_socket)
     )
 }
 
@@ -654,6 +672,18 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
     let acme = render_acme_location(paths);
 
     for dom in rec.all_domains() {
+        // Protected folders and hotlink rules go before the site's own
+        // location; blocked addresses and a whole-site password on the server.
+        let (guard_lines, protect) = match rec.web_settings.get(&dom.domain) {
+            Some(ws) if dom.kind != DomainKind::Redirect => crate::webprotect::render_front(
+                ws,
+                &dom.domain,
+                &paths.htpasswd_dir,
+                &render_proxy_body(paths),
+            ),
+            _ => (String::new(), String::new()),
+        };
+        let site = format!("{protect}{proxy}");
         let http_body = if dom.kind == DomainKind::Redirect {
             let target = dom.redirect_target.as_deref().unwrap_or("");
             format!(
@@ -663,7 +693,7 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
         } else if dom.has_tls && dom.force_https {
             format!("{acme}    location / {{ return 301 https://$host$request_uri; }}\n")
         } else {
-            format!("{acme}{proxy}")
+            format!("{acme}{site}")
         };
 
         // IPv4 and, when the server has it, IPv6 (an AAAA record would
@@ -681,6 +711,7 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
     server_name {domain};\n\
     open_file_cache off;\n\
 {limits}\
+{guard_lines}\
     if (!-x {web_access}) {{ return 403; }}\n\
 {http_body}}}\n",
             listen_http = listen(paths.customer_http_port, ""),
@@ -694,7 +725,7 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
                 let target = dom.redirect_target.as_deref().unwrap_or("");
                 format!("    return {} {target};\n", dom.redirect_status)
             } else {
-                proxy.clone()
+                site.clone()
             };
             out.push_str(&format!(
                 "server {{\n\
@@ -706,6 +737,7 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
     ssl_protocols TLSv1.2 TLSv1.3;\n\
     open_file_cache off;\n\
 {limits}\
+{guard_lines}\
     if (!-x {web_access}) {{ return 403; }}\n\
 {https_body}}}\n",
                 listen_https = listen(paths.customer_https_port, " ssl"),
@@ -804,6 +836,7 @@ mod tests {
             container_names: vec![],
             remote_mail_domains: vec![],
             dnssec_zones: vec![],
+            web_settings: Default::default(),
             db_read_only: false,
             mail_policy: Default::default(),
             php_guard: None,
@@ -888,6 +921,73 @@ mod tests {
         assert!(traffic_snippet(Some(TrafficOver::Throttle)).contains("limit_rate 64k;"));
         assert!(!traffic_snippet(None).contains("return"));
         assert!(!traffic_snippet(Some(TrafficOver::Notify)).contains("return"));
+        // Protection settings reach both servers of the domain.
+        let mut guarded = rec.clone();
+        guarded.web_settings.insert(
+            "alice.example.test".into(),
+            crate::webprotect::DomainWebSettings {
+                deny_ips: vec!["198.51.100.7".into()],
+                protected_dirs: vec![crate::webprotect::ProtectedDir {
+                    path: "/admin".into(),
+                    realm: "Staff".into(),
+                    users: vec![crate::webprotect::DirUser {
+                        name: "ana".into(),
+                        password_hash: None,
+                    }],
+                }],
+                error_pages: vec![crate::webprotect::ErrorPage {
+                    code: 404,
+                    path: "/missing.html".into(),
+                }],
+                hotlink: Some(crate::webprotect::Hotlink {
+                    extensions: vec!["jpg".into()],
+                    allowed_sites: vec![],
+                    allow_direct: true,
+                }),
+            },
+        );
+        let gv = render_customer_vhost(&paths, &guarded, 8);
+        // For live nginx checks: the same site over plain HTTP, and a second
+        // site with a password on everything.
+        if std::env::var_os("ADIOS_PRINT_GUARDED").is_some() {
+            let mut plain = guarded.clone();
+            plain.has_tls = false;
+            plain.force_https = false;
+            plain.extra_domains = vec![DomainEntry {
+                domain: "whole.example.test".to_string(),
+                kind: DomainKind::Addon,
+                docroot_rel: "public_html".to_string(),
+                php_version: None,
+                htaccess: None,
+                force_https: false,
+                has_tls: false,
+                redirect_target: None,
+                redirect_status: 301,
+            }];
+            plain.web_settings.insert(
+                "whole.example.test".into(),
+                crate::webprotect::DomainWebSettings {
+                    protected_dirs: vec![crate::webprotect::ProtectedDir {
+                        path: "/".into(),
+                        realm: "Whole".into(),
+                        users: vec![crate::webprotect::DirUser {
+                            name: "ana".into(),
+                            password_hash: None,
+                        }],
+                    }],
+                    ..Default::default()
+                },
+            );
+            println!(
+                "BEGIN-VHOST\n{}END-VHOST",
+                render_customer_vhost(&paths, &plain, 8)
+            );
+        }
+        assert_eq!(gv.matches("deny 198.51.100.7;").count(), 2);
+        assert!(gv.contains("location ^~ /admin/ {\n        auth_basic \"Staff\";\n        auth_basic_user_file /etc/adios/htpasswd/alice/alice.example.test_admin.htpasswd;\n        include /etc/adios/traffic/alice.conf*;"));
+        assert!(render_account_nginx_conf_with_cap(&paths, &guarded, 8)
+            .unwrap()
+            .contains("error_page 404 /missing.html;"));
         let mut v4 = paths.clone();
         v4.customer_ipv6 = false;
         assert!(!render_customer_vhost(&v4, &rec, 8).contains("[::]"));
@@ -899,7 +999,7 @@ mod tests {
         assert_eq!(http_blocks, 2);
         assert_eq!(
             vhost
-                .matches("location ^~ /.well-known/acme-challenge/ {\nroot /var/lib/adios-acme;\n")
+                .matches("location ^~ /.well-known/acme-challenge/ {\nauth_basic off;\nroot /var/lib/adios-acme;\n")
                 .count(),
             http_blocks
         );

@@ -327,6 +327,9 @@ fn default_sysctl_tuning_path() -> String {
 fn default_host_slice_dropin_path() -> String {
     "/etc/systemd/system/adios-system.slice.d/50-adios.conf".to_string()
 }
+fn default_htpasswd_dir() -> String {
+    "/etc/adios/htpasswd".to_string()
+}
 fn default_plans_file() -> String {
     "/etc/adios/plans.json".to_string()
 }
@@ -480,6 +483,10 @@ pub struct AgentPolicy {
     /// replaces this file's `Plans`.
     #[serde(default = "default_plans_file")]
     pub plans_file: String,
+    /// Password files of protected folders, per account; readable by the
+    /// front web server's group only.
+    #[serde(default = "default_htpasswd_dir")]
+    pub htpasswd_dir: String,
     /// udev rule that puts BFQ on rotational disks, where `IOWeight` applies.
     #[serde(default = "default_io_scheduler_rule_path")]
     pub io_scheduler_rule_path: String,
@@ -686,6 +693,7 @@ impl AgentPolicy {
             (&policy.traffic_dir, "traffic limit directory"),
             (&policy.skel_dir, "skeleton directory"),
             (&policy.plans_file, "plans file"),
+            (&policy.htpasswd_dir, "password folder directory"),
             (&policy.io_scheduler_rule_path, "I/O scheduler udev rule"),
         ] {
             validate_abs_clean_path(p).map_err(|e| format!("{what}: {e}"))?;

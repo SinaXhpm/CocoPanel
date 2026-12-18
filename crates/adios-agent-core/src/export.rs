@@ -416,6 +416,7 @@ mod tests {
             container_names: vec![],
             remote_mail_domains: vec![],
             dnssec_zones: vec![],
+            web_settings: Default::default(),
             db_read_only: false,
             mail_policy: Default::default(),
             php_guard: None,

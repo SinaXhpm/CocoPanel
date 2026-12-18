@@ -142,6 +142,9 @@ pub struct AccountRecord {
     /// Hosted zones signed with DNSSEC.
     #[serde(default)]
     pub dnssec_zones: Vec<String>,
+    /// Per-domain protection and error pages, without passwords.
+    #[serde(default)]
+    pub web_settings: std::collections::BTreeMap<String, crate::webprotect::DomainWebSettings>,
     #[serde(default)]
     pub db_read_only: bool,
     #[serde(default)]
@@ -417,6 +420,12 @@ pub enum MutationKind {
         name: String,
         plan: crate::policy::PlanPolicy,
     },
+    /// Carries the request's settings with their password hashes, which the
+    /// executor writes to the password files; the record keeps none.
+    ConfigureWebProtection {
+        domain: String,
+        settings: crate::webprotect::DomainWebSettings,
+    },
     DeletePlan {
         name: String,
     },
@@ -621,6 +630,7 @@ fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
         container_names: Vec::new(),
         remote_mail_domains: Vec::new(),
         dnssec_zones: Vec::new(),
+        web_settings: Default::default(),
         db_read_only: false,
         mail_policy: MailSecurityPolicy::default(),
         php_guard: None,
@@ -1155,6 +1165,7 @@ pub fn plan_mutation(
                 container_names: Vec::new(),
                 remote_mail_domains: Vec::new(),
                 dnssec_zones: Vec::new(),
+                web_settings: Default::default(),
                 db_read_only: false,
                 mail_policy: MailSecurityPolicy::default(),
                 php_guard: None,
@@ -1517,6 +1528,7 @@ pub fn plan_mutation(
             let mut next_record = existing.clone();
             let before = next_record.extra_domains.len();
             next_record.extra_domains.retain(|d| d.domain != normalized);
+            next_record.web_settings.remove(&normalized);
             if !completed && next_record.extra_domains.len() == before {
                 return Err("domain not found on account".into());
             }
@@ -1525,6 +1537,58 @@ pub fn plan_mutation(
             Ok(PlannedMutation {
                 kind: MutationKind::RemoveDomain {
                     removed_domain: normalized,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: Some(configs),
+            })
+        }
+
+        AgentRequest::ConfigureWebProtection {
+            account,
+            owner,
+            domain,
+            settings,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let normalized = normalize_domain(domain)?;
+            match existing
+                .all_domains()
+                .iter()
+                .find(|d| d.domain == normalized)
+            {
+                None => return Err("domain does not belong to account".into()),
+                Some(d) if d.kind == crate::protocol::DomainKind::Redirect => {
+                    return Err("a redirect domain serves no site to protect".into())
+                }
+                Some(_) => {}
+            }
+            settings.validate()?;
+            let kept = settings.without_secrets();
+            let fp = build_fingerprint(&[owner, &normalized, &serde_json::to_string(&kept)?]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            if kept.is_empty() {
+                next_record.web_settings.remove(&normalized);
+            } else {
+                next_record.web_settings.insert(normalized.clone(), kept);
+            }
+            next_record.generation = generation;
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureWebProtection {
+                    domain: normalized,
+                    settings: settings.clone(),
                 },
                 op_name,
                 fingerprint: fp,

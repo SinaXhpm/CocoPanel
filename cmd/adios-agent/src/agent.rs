@@ -433,6 +433,81 @@ fn php_guard_status(deadline: Instant, cfg: &RenderedConfigs) -> serde_json::Val
     })
 }
 
+/// Writes a domain's protected-folder password files (readable by the front
+/// web server's group only), applies the web configuration, and removes
+/// files of folders that are no longer protected. A user sent without a new
+/// password keeps the one it has.
+fn write_htpasswd_files(
+    deadline: Instant,
+    policy: &AgentPolicy,
+    rec: &AccountRecord,
+    paths: &AccountPaths,
+    domain: &str,
+    settings: &adios_agent_core::webprotect::DomainWebSettings,
+    configs: &RenderedConfigs,
+) -> Result<()> {
+    use adios_agent_core::webprotect::{htpasswd_path, parse_htpasswd, render_htpasswd};
+    use nix::unistd::{chown, Gid, Group, Uid};
+    let gid: Gid = Group::from_name(&policy.customer_nginx_group)?
+        .ok_or("the front web server's group is missing")?
+        .gid;
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(&policy.htpasswd_dir)?;
+    let dir = Path::new(&paths.htpasswd_dir);
+    DirBuilder::new().recursive(true).mode(0o750).create(dir)?;
+    chown(dir, Some(Uid::from_raw(0)), Some(gid))?;
+    let mut tx = ConfigTransaction::default();
+    let mut keep = Vec::new();
+    let res = (|| -> Result<()> {
+        for d in &settings.protected_dirs {
+            let file = htpasswd_path(&paths.htpasswd_dir, domain, &d.path);
+            let old = fs::read_to_string(&file)
+                .map(|t| parse_htpasswd(&t))
+                .unwrap_or_default();
+            let mut users = Vec::new();
+            for u in &d.users {
+                let hash = u
+                    .password_hash
+                    .clone()
+                    .or_else(|| old.get(&u.name).cloned())
+                    .ok_or_else(|| format!("{} needs a password", u.name))?;
+                users.push((u.name.clone(), hash));
+            }
+            tx.write_atomic(&file, render_htpasswd(&users).as_bytes(), 0o640)?;
+            chown(Path::new(&file), Some(Uid::from_raw(0)), Some(gid))?;
+            keep.push(file);
+        }
+        apply_configs_tx(
+            deadline,
+            policy,
+            rec,
+            configs,
+            rec.status == AccountStatus::Active,
+            None,
+            &[],
+        )
+    })();
+    if let Err(e) = res {
+        let _ = tx.rollback();
+        return Err(e);
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let path = e.path().to_string_lossy().into_owned();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&format!("{domain}_"))
+                && name.ends_with(".htpasswd")
+                && !keep.contains(&path)
+            {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Writes the panel's plans file (root-only).
 fn write_plans_file(policy: &AgentPolicy, plans: &BTreeMap<String, PlanPolicy>) -> Result<()> {
     let text = serde_json::to_string_pretty(plans)?;
@@ -2281,6 +2356,14 @@ fn execute_mutation(
 
         // The mail maps are rebuilt from the records after every mutation.
         MutationKind::ConfigureMailRouting => {}
+
+        MutationKind::ConfigureWebProtection { domain, settings } => {
+            let configs = planned
+                .configs
+                .as_ref()
+                .ok_or("missing rendered configs for web protection")?;
+            write_htpasswd_files(deadline, policy, rec, &paths, domain, settings, configs)?;
+        }
 
         MutationKind::SavePlan { name, plan } => {
             let mut plans: BTreeMap<String, PlanPolicy> =
