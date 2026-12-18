@@ -154,6 +154,7 @@ fi
 echo "==> Creating isolated panel & billing accounts..."
 id -u adios-panel >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin adios-panel
 id -u adios-billing >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin adios-billing
+id -u adios-webmail >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin adios-webmail
 id -u adios-management >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin adios-management
 id -u adios-guard >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin adios-guard
 panel_uid="$(id -u adios-panel)"
@@ -238,6 +239,24 @@ if [[ "$ADIOS_PROFILE" == "full" ]]; then
       /var/lib/powerdns/adios.sqlite3 /usr/share/doc/pdns-backend-sqlite3/schema.sqlite3.sql
   fi
   systemctl restart pdns.service
+
+  echo "==> Configuring webmail: Roundcube on port 2096..."
+  echo "roundcube-core roundcube/dbconfig-install boolean true" | debconf-set-selections
+  echo "roundcube-core roundcube/database-type select sqlite3" | debconf-set-selections
+  apt-get install -y --no-install-recommends roundcube-core roundcube-sqlite3 roundcube-plugins
+  # Webmail runs as its own user: its database, temporary files and logs.
+  for d in /var/lib/dbconfig-common/sqlite3/roundcube /var/lib/roundcube/temp /var/log/roundcube; do
+    install -d "$d" && chown -R adios-webmail:adios-webmail "$d"
+  done
+  if ! grep -q "AdiosPanel webmail" /etc/roundcube/config.inc.php 2>/dev/null; then
+    des_key="$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | cut -c1-24)"
+    sed "s|@DES_KEY@|${des_key}|" deploy/webmail/config.inc.php > /etc/roundcube/config.inc.php
+  fi
+  chown root:adios-webmail /etc/roundcube/config.inc.php /etc/roundcube/debian-db-roundcube.php
+  chmod 0640 /etc/roundcube/config.inc.php /etc/roundcube/debian-db-roundcube.php
+  install -m 0644 deploy/webmail/php-fpm-webmail.conf /etc/php/8.4/fpm/pool.d/adios-webmail.conf
+  php-fpm8.4 -t
+  systemctl restart php8.4-fpm.service
 
   echo "==> Configuring mail: Dovecot folders, Rspamd spam filter and its resolver..."
   install -d -m 0755 /etc/dovecot/sieve /etc/rspamd/adios /etc/rspamd/local.d /etc/rspamd/lua.local.d
