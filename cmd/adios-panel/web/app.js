@@ -1717,14 +1717,17 @@
   });
 
   // ---------- Server-wide blocklists (admin) ----------
+  let spamFilterSaved = {};
   async function loadSpamFilter() {
     if (sessionRole !== "admin") return;
     try {
       const res = await api("GET", "/api/v1/email/spam-filter");
       const f = $("spamFilterForm");
       const st = res.settings || {};
+      spamFilterSaved = st;
       f.elements.dqs_key.value = "";
       f.elements.dqs_key.placeholder = st.spamhaus_dqs_key_set ? "Saved (type a new key to replace it)" : "Not set";
+      $("dqsRemoveBtn").classList.toggle("hidden", !st.spamhaus_dqs_key_set);
       f.elements.global_block.value = (st.global_block || []).join("\n");
       f.elements.global_allow.value = (st.global_allow || []).join("\n");
       $("extraBlocklists").replaceChildren(...(res.available_blocklists || []).map((b) => {
@@ -1754,6 +1757,23 @@
     try {
       await api("POST", "/api/v1/email/spam-filter", body);
       setStatus("Spam blocklists saved.");
+      loadSpamFilter();
+    } catch (e) {
+      setStatus("Blocklists: " + e.message);
+    }
+  });
+  // Removes only the key: the lists go back as they were saved.
+  $("dqsRemoveBtn").addEventListener("click", async () => {
+    if (!confirm("Remove the saved Spamhaus DQS key? Spamhaus is then asked through its free public list again.")) return;
+    const st = spamFilterSaved;
+    try {
+      await api("POST", "/api/v1/email/spam-filter", {
+        spamhaus_dqs_key: "",
+        extra_blocklists: st.extra_blocklists || [],
+        global_block: st.global_block || [],
+        global_allow: st.global_allow || []
+      });
+      setStatus("The Spamhaus DQS key was removed.");
       loadSpamFilter();
     } catch (e) {
       setStatus("Blocklists: " + e.message);

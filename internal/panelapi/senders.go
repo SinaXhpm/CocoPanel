@@ -211,6 +211,10 @@ func (s *Server) handleSetSpamFilter(w http.ResponseWriter, r *http.Request, ses
 	}
 	if body.DQSKey != nil {
 		key := strings.ToLower(strings.TrimSpace(*body.DQSKey))
+		if key != "" && !validDQSKey(key) {
+			writeErr(w, http.StatusBadRequest, "That is not a Spamhaus DQS key: it should be the 26 letters and digits Spamhaus gave.")
+			return
+		}
 		if key != f.DQSKey {
 			f.DQSKeyGen++
 		}

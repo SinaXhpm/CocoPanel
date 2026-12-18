@@ -271,10 +271,10 @@ func (s *Server) blocklistStatus(ctx context.Context) (blocklistStatus, error) {
 	return st, err
 }
 
-// validDQSKey is the agent's rule for the key, lowercase letters and
-// digits, but at most 63 characters, the longest DNS label: Go's resolver
-// answers "no such host" for a malformed name, which would read as not
-// listed.
+// validDQSKey is the agent's rule for the key (valid_dqs_key in
+// crates/adios-agent-core/src/spamfilter.rs): 16 to 63 lowercase letters
+// and digits. 63 is the longest DNS label; Go's resolver answers "no such
+// host" for a malformed name, which would read as not listed.
 func validDQSKey(k string) bool {
 	if len(k) < 16 || len(k) > 63 {
 		return false

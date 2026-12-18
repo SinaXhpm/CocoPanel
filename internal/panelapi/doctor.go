@@ -310,25 +310,39 @@ func (s *Server) handleMailDoctor(w http.ResponseWriter, r *http.Request, sess p
 		} else {
 			add(DoctorCheck{ID: "auth", Level: "ok", Title: "SPF, DKIM and DMARC are published for " + domain})
 		}
+		// Spamhaus ZEN is asked as the hourly blocklist checks ask it:
+		// through DQS when the spam filter has a key. Why a check failed
+		// concerns the server's settings, so only admins are told.
+		var v4 []netip.Addr
 		for _, ip := range myIPs {
-			if !ip.Is4() {
-				continue
+			if ip.Is4() {
+				v4 = append(v4, ip)
 			}
-			b := ip.As4()
-			q := fmt.Sprintf("%d.%d.%d.%d.zen.spamhaus.org", b[3], b[2], b[1], b[0])
-			ans, err := s.cfg.BlocklistDNS.LookupHost(dnsCtx, q)
-			var dnsErr *net.DNSError
-			switch {
-			case err != nil && (!asDNSError(err, &dnsErr) || !dnsErr.IsNotFound):
-				add(DoctorCheck{ID: "blocklist", Level: "info", Title: "Could not check whether " + ip.String() + " is on the Spamhaus blocklist"})
-			case err != nil:
+		}
+		var zen dnsbl
+		var skip string
+		if len(v4) > 0 {
+			filter, err := s.cfg.Auth.GetSpamFilter(ctx)
+			zen, skip = s.zenList(dnsCtx, filter.DQSKey, err)
+		}
+		for _, ip := range v4 {
+			r := blocklistResult{Address: ip.String(), List: zen.ID, State: "unknown", Reason: skip}
+			if skip == "" {
+				s.askBlocklist(dnsCtx, zen, &r)
+			}
+			switch r.State {
+			case "not_listed":
 				add(DoctorCheck{ID: "blocklist", Level: "ok", Title: "This server (" + ip.String() + ") is not on the Spamhaus blocklist"})
-			case slices.ContainsFunc(ans, func(a string) bool { return strings.HasPrefix(a, "127.255.255.") }):
-				add(DoctorCheck{ID: "blocklist", Level: "info", Title: "Spamhaus refused to answer, so the blocklist check was skipped"})
-			default:
+			case "listed":
 				add(DoctorCheck{ID: "blocklist", Level: "fail", Title: "This server (" + ip.String() + ") is on the Spamhaus blocklist",
-					Detail: "Many providers refuse mail from listed addresses. Answer: " + strings.Join(ans, ", "),
+					Detail: "Many providers refuse mail from listed addresses. " + r.Reason,
 					Fix:    "Look for a hacked mailbox or website sending spam, stop it, then request removal at check.spamhaus.org."})
+			default:
+				c := DoctorCheck{ID: "blocklist", Level: "info", Title: "Could not check whether " + ip.String() + " is on the Spamhaus blocklist"}
+				if sess.Role == panelauth.RoleAdmin {
+					c.Detail = r.Reason
+				}
+				add(c)
 			}
 		}
 	}
