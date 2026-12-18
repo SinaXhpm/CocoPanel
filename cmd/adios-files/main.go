@@ -6,6 +6,7 @@
 //	adios-files list     --home DIR --path P
 //	adios-files read     --home DIR --path P [--offset N]          (512 KiB a call)
 //	adios-files write    --home DIR --path P [--append] [--b64] [--mode M] < data (256 KiB a call)
+//	adios-files upload   --home DIR --path P [--mode M] < data        (a whole file, up to 1 GiB)
 //	adios-files mkdir    --home DIR --path P
 //	adios-files rename   --home DIR --path P --to Q
 //	adios-files delete   --home DIR --path P
@@ -38,6 +39,7 @@ import (
 const (
 	readChunk   = 512 << 10
 	writeChunk  = 256 << 10
+	maxUpload   = 1 << 30
 	maxEntries  = 200_000
 	maxListed   = 5_000
 	maxUnpacked = 8 << 30 // bytes an archive may unpack to
@@ -180,6 +182,34 @@ func write(root *os.Root, p string, appendMode, b64 bool, mode fs.FileMode, in i
 		return nil, err
 	}
 	return map[string]any{"path": p, "size": info.Size()}, nil
+}
+
+// upload writes a whole file from stdin: into a hidden file next to the
+// target first, then renamed over it, so the target is never half written.
+func upload(root *os.Root, p string, mode fs.FileMode, in io.Reader) (any, error) {
+	if p == "." {
+		return nil, errors.New("choose a file name")
+	}
+	tmp := path.Join(path.Dir(p), fmt.Sprintf(".adios-upload-%d", os.Getpid()))
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return nil, err
+	}
+	n, err := io.Copy(f, io.LimitReader(in, maxUpload+1))
+	if err == nil && n > maxUpload {
+		err = errors.New("files over 1 GiB go over SFTP")
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = root.Rename(tmp, p)
+	}
+	if err != nil {
+		_ = root.Remove(tmp)
+		return nil, err
+	}
+	return map[string]any{"path": p, "size": n}, nil
 }
 
 // count walks a tree, stopping past maxEntries.
@@ -423,6 +453,12 @@ func run(args []string, in io.Reader) (any, error) {
 			return nil, err
 		}
 		return write(root, src, *appendMode, *b64, mode, in)
+	case "upload":
+		mode, err := parseMode(*modeStr, 0o644)
+		if err != nil {
+			return nil, err
+		}
+		return upload(root, src, mode, in)
 	case "mkdir":
 		return map[string]any{"path": src}, root.MkdirAll(src, 0o755)
 	case "delete":

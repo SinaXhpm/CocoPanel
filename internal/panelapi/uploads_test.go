@@ -219,3 +219,55 @@ func TestUploadSpaceAndCount(t *testing.T) {
 		t.Fatalf("after cancelling one: %d", code)
 	}
 }
+
+func TestFileManagerUploads(t *testing.T) {
+	e := newUploadEnv(t)
+	alice := login(t, e.h, "alice", "Password-1234!", "")
+	data := bytes.Repeat([]byte("0123456789abcdef"), 1<<16) // 1 MiB
+	// Account owners may upload files even where backup uploads are off.
+	code, out := alice.do("POST", "/api/v1/files/uploads", map[string]any{"account": "alice", "dest": "/public_html/video.bin", "size": len(data)})
+	if code != http.StatusCreated {
+		t.Fatalf("start: %d %v", code, out)
+	}
+	id := out["id"].(string)
+	if code, _ := alice.do("POST", "/api/v1/files/uploads", map[string]any{"account": "alice", "dest": "public_html/", "size": 10}); code != 400 {
+		t.Fatal("a folder as the destination")
+	}
+	if code, _ := alice.do("POST", "/api/v1/files/uploads", map[string]any{"account": "alice", "dest": "big.iso", "size": 2 << 30}); code != http.StatusRequestEntityTooLarge {
+		t.Fatal("a file over 1 GiB")
+	}
+	// The backup endpoints do not see file uploads, nor the other way round.
+	if code, _ := put(alice, "/api/v1/backups/uploads/"+id+"?offset=0", data); code != 404 {
+		t.Fatalf("a file upload through the backup endpoint: %d", code)
+	}
+	if _, out := alice.do("GET", "/api/v1/backups/uploads?account=alice", nil); len(out["uploads"].([]any)) != 0 {
+		t.Fatalf("listed as a backup: %v", out)
+	}
+	if code, out := put(alice, "/api/v1/files/uploads/"+id+"?offset=0", data); code != 200 || out["received"] != float64(len(data)) {
+		t.Fatalf("chunk: %d %v", code, out)
+	}
+	_, list := alice.do("GET", "/api/v1/files/uploads?account=alice", nil)
+	if ups := list["uploads"].([]any); len(ups) != 1 || ups[0].(map[string]any)["dest"] != "public_html/video.bin" {
+		t.Fatalf("list: %v", list)
+	}
+	code, out = alice.do("POST", "/api/v1/files/uploads/"+id+"/finish", nil)
+	if code != 200 {
+		t.Fatalf("finish: %d %v", code, out)
+	}
+	e.mu.Lock()
+	last := e.sent[len(e.sent)-1]
+	e.mu.Unlock()
+	if last["Action"] != "file-op" || last["Op"] != "import" || last["Path"] != "public_html/video.bin" || last["To"] != "up-"+id+".file" || last["Owner"] != "seller1" {
+		t.Fatalf("agent request: %v", last)
+	}
+	// The staged file and the record are gone.
+	if entries, _ := os.ReadDir(e.incoming); len(entries) != 0 {
+		t.Fatalf("left in the incoming folder: %v", entries)
+	}
+	if _, out := alice.do("GET", "/api/v1/files/uploads?account=alice", nil); len(out["uploads"].([]any)) != 0 {
+		t.Fatalf("after finish: %v", out)
+	}
+	if code, _ := alice.do("POST", "/api/v1/files/uploads", map[string]any{"account": "bob", "dest": "x.bin", "size": 1}); code != 403 {
+		t.Fatal("an upload into another account")
+	}
+}

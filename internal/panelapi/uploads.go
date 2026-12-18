@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -27,6 +29,10 @@ import (
 // it is complete the agent takes it over as a new backup of the account, and
 // the owner checks and restores it like any other backup. Nothing here reads
 // the archive.
+//
+// The file manager uploads the same way under /api/v1/files/uploads, with
+// a destination in the account's home: up to 1 GiB, which the agent copies
+// in as the account's user once complete.
 
 const (
 	uploadChunk = 16 << 20
@@ -78,8 +84,27 @@ func (s *Server) uploadPart(id string) string {
 }
 
 func (s *Server) uploadFinal(u panelauth.BackupUpload) string {
+	if u.Dest != "" {
+		return filepath.Join(s.cfg.IncomingDir, "up-"+u.ID+".file")
+	}
 	suffix, _ := uploadSuffix(u.Name)
 	return filepath.Join(s.cfg.IncomingDir, "up-"+u.ID+suffix)
+}
+
+// maxFileUpload is the largest file manager upload: the agent copies it
+// within its 50 seconds.
+const maxFileUpload = 1 << 30
+
+// fileUploads says whether a request is for the file manager's uploads.
+func fileUploads(r *http.Request) bool {
+	return strings.HasPrefix(r.URL.Path, "/api/v1/files/")
+}
+
+// validDest is a file path in the home as the file manager takes it.
+func validDest(p string) bool {
+	p = strings.TrimPrefix(p, "/")
+	return p != "" && len(p) <= 4096 && !strings.HasPrefix(p, "-") && !strings.HasSuffix(p, "/") &&
+		!strings.ContainsAny(p, "\x00\r\n")
 }
 
 // fileSize is the size of a regular file, or -1.
@@ -159,7 +184,7 @@ func (s *Server) ownUpload(w http.ResponseWriter, r *http.Request, sess panelaut
 		return panelauth.BackupUpload{}, false
 	}
 	u, ok, err := s.cfg.Auth.GetBackupUpload(r.Context(), id)
-	if err != nil || !ok || (u.Username != sess.Username && sess.Role != panelauth.RoleAdmin) {
+	if err != nil || !ok || (u.Username != sess.Username && sess.Role != panelauth.RoleAdmin) || (u.Dest != "") != fileUploads(r) {
 		writeErr(w, http.StatusNotFound, "no such upload")
 		return u, false
 	}
@@ -180,7 +205,13 @@ func (s *Server) handleListUploads(w http.ResponseWriter, r *http.Request, sess 
 	}
 	out := []map[string]any{}
 	for _, u := range list {
-		out = append(out, uploadView(u, s.received(u)))
+		if (u.Dest != "") == fileUploads(r) {
+			v := uploadView(u, s.received(u))
+			if u.Dest != "" {
+				v["dest"] = u.Dest
+			}
+			out = append(out, v)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uploads": out})
 }
@@ -196,8 +227,9 @@ func (s *Server) handleStartUpload(w http.ResponseWriter, r *http.Request, sess 
 		Account string `json:"account"`
 		Name    string `json:"name"`
 		Size    int64  `json:"size"`
+		Dest    string `json:"dest"` // file manager: the path in the home
 	}
-	if err := decodeJSON(r, 4<<10, &body); err != nil {
+	if err := decodeJSON(r, 8<<10, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid upload request")
 		return
 	}
@@ -205,22 +237,37 @@ func (s *Server) handleStartUpload(w http.ResponseWriter, r *http.Request, sess 
 	if !ok {
 		return
 	}
-	limit, err := s.uploadLimit(r.Context(), sess)
-	if err != nil {
-		writeErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	name := strings.TrimSpace(filepath.Base(strings.ReplaceAll(body.Name, "\\", "/")))
-	if _, ok := uploadSuffix(name); !ok || len(name) > 255 {
-		writeErr(w, http.StatusBadRequest, "choose a backup file: .tar.gz, .tgz, .tar.zst, .tar.bz2 or .tar")
-		return
+	var limit int64
+	var name, dest string
+	if fileUploads(r) {
+		dest = strings.TrimPrefix(body.Dest, "/")
+		if !validDest(dest) {
+			writeErr(w, http.StatusBadRequest, "dest must be a file path in the home, such as public_html/video.mp4")
+			return
+		}
+		name, limit = path.Base(dest), maxFileUpload
+	} else {
+		var err error
+		if limit, err = s.uploadLimit(r.Context(), sess); err != nil {
+			writeErr(w, http.StatusForbidden, err.Error())
+			return
+		}
+		name = strings.TrimSpace(filepath.Base(strings.ReplaceAll(body.Name, "\\", "/")))
+		if _, ok := uploadSuffix(name); !ok || len(name) > 255 {
+			writeErr(w, http.StatusBadRequest, "choose a backup file: .tar.gz, .tgz, .tar.zst, .tar.bz2 or .tar")
+			return
+		}
 	}
 	if body.Size <= 0 {
 		writeErr(w, http.StatusBadRequest, "the file is empty")
 		return
 	}
 	if body.Size > limit {
-		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("the file is larger than the %d GiB allowed", limit>>30))
+		msg := fmt.Sprintf("the file is larger than the %d GiB allowed", limit>>30)
+		if dest != "" {
+			msg = "files over 1 GiB go over SFTP"
+		}
+		writeErr(w, http.StatusRequestEntityTooLarge, msg)
 		return
 	}
 	s.sweepUploads(r.Context())
@@ -234,7 +281,7 @@ func (s *Server) handleStartUpload(w http.ResponseWriter, r *http.Request, sess 
 		if u.Username != sess.Username {
 			continue
 		}
-		if u.Account == acct.Account && u.Name == name && u.Size == body.Size {
+		if u.Account == acct.Account && u.Name == name && u.Size == body.Size && u.Dest == dest {
 			if got := s.received(u); got >= 0 {
 				v := uploadView(u, got)
 				v["ok"], v["resumed"] = true, true
@@ -268,7 +315,7 @@ func (s *Server) handleStartUpload(w http.ResponseWriter, r *http.Request, sess 
 		writeErr(w, http.StatusInternalServerError, "could not start the upload")
 		return
 	}
-	u := panelauth.BackupUpload{ID: hex.EncodeToString(raw), Account: acct.Account, Username: sess.Username, Name: name, Size: body.Size}
+	u := panelauth.BackupUpload{ID: hex.EncodeToString(raw), Account: acct.Account, Username: sess.Username, Name: name, Size: body.Size, Dest: dest}
 	f, err := os.OpenFile(s.uploadPart(u.ID), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not start the upload")
@@ -280,7 +327,11 @@ func (s *Server) handleStartUpload(w http.ResponseWriter, r *http.Request, sess 
 		writeErr(w, http.StatusInternalServerError, "could not start the upload")
 		return
 	}
-	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "backup-upload", acct.Account, peerIP(r).String(), "started")
+	kind := "backup-upload"
+	if dest != "" {
+		kind = "file-upload"
+	}
+	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, kind, acct.Account, peerIP(r).String(), "started")
 	v := uploadView(u, 0)
 	v["ok"] = true
 	writeJSON(w, http.StatusCreated, v)
@@ -381,6 +432,24 @@ func (s *Server) handleFinishUpload(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 	ip := peerIP(r).String()
+	if u.Dest != "" {
+		// Copied in as the account's user; the staged file goes either way
+		// once the agent has answered, as a retry would fail the same.
+		resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, agentclient.FileOpRequest{Action: "file-op",
+			Account: acct.Account, Owner: acct.Owner, Op: "import", Path: u.Dest, To: filepath.Base(final), Generation: acct.Gen})
+		if err != nil {
+			_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "file-upload", acct.Account+":"+u.Dest, ip, "failed")
+			s.removeUpload(r.Context(), u)
+			writeErr(w, http.StatusBadRequest, "the file could not be saved: "+err.Error())
+			return
+		}
+		s.removeUpload(r.Context(), u)
+		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "file-upload", acct.Account+":"+u.Dest, ip, "ok")
+		var out map[string]any
+		_ = json.Unmarshal(resp.Details, &out)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file": out})
+		return
+	}
 	resp, err := s.applyNextGen(r, &acct, func(gen int64) any {
 		return agentclient.ImportBackupFileRequest{Action: "import-backup-file", Account: acct.Account, Owner: acct.Owner,
 			FileName: filepath.Base(final), Generation: gen}

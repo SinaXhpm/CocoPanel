@@ -19,21 +19,24 @@ type BackupUpload struct {
 	Size      int64  `json:"size"`
 	CreatedAt int64  `json:"created_at"`
 	UpdatedAt int64  `json:"updated_at"`
+	// Dest is where a file manager upload goes in the account's home;
+	// empty for a backup.
+	Dest string `json:"dest,omitempty"`
 }
 
-const uploadColumns = "id, account, username, name, size, created_at, updated_at"
+const uploadColumns = "id, account, username, name, size, created_at, updated_at, dest"
 
 func scanUpload(row interface{ Scan(...any) error }) (BackupUpload, error) {
 	var u BackupUpload
-	err := row.Scan(&u.ID, &u.Account, &u.Username, &u.Name, &u.Size, &u.CreatedAt, &u.UpdatedAt)
+	err := row.Scan(&u.ID, &u.Account, &u.Username, &u.Name, &u.Size, &u.CreatedAt, &u.UpdatedAt, &u.Dest)
 	return u, err
 }
 
 // CreateBackupUpload records a new upload.
 func (s *Store) CreateBackupUpload(ctx context.Context, u BackupUpload) error {
 	now := time.Now().Unix()
-	_, err := s.db.ExecContext(ctx, "INSERT INTO backup_uploads("+uploadColumns+") VALUES(?,?,?,?,?,?,?)",
-		u.ID, u.Account, u.Username, u.Name, u.Size, now, now)
+	_, err := s.db.ExecContext(ctx, "INSERT INTO backup_uploads("+uploadColumns+") VALUES(?,?,?,?,?,?,?,?)",
+		u.ID, u.Account, u.Username, u.Name, u.Size, now, now, u.Dest)
 	return err
 }
 

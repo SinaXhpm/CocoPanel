@@ -132,3 +132,38 @@ func TestFileOperations(t *testing.T) {
 		t.Fatal("not deleted")
 	}
 }
+
+func TestUpload(t *testing.T) {
+	home := t.TempDir()
+	big := strings.Repeat("x", 3<<20) // larger than one write call
+	m, err := call(t, home, big, "upload", "--path", "public_html/video.bin")
+	if err == nil {
+		t.Fatal("upload into a missing folder")
+	}
+	if _, err := call(t, home, "", "mkdir", "--path", "public_html"); err != nil {
+		t.Fatal(err)
+	}
+	m, err = call(t, home, big, "upload", "--path", "public_html/video.bin")
+	if err != nil || m["size"] != float64(len(big)) {
+		t.Fatalf("upload: %v %v", m, err)
+	}
+	// A second upload replaces the file whole, and leaves no temporary file.
+	if _, err := call(t, home, "short", "upload", "--path", "public_html/video.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(home, "public_html/video.bin")); string(b) != "short" {
+		t.Fatalf("replaced: %d bytes", len(b))
+	}
+	entries, _ := os.ReadDir(filepath.Join(home, "public_html"))
+	if len(entries) != 1 {
+		t.Fatalf("left behind: %v", entries)
+	}
+	// ".." cannot climb out: the path stays inside the home.
+	_, _ = call(t, home, "x", "upload", "--path", "../outside.bin")
+	if _, err := os.Stat(filepath.Join(filepath.Dir(home), "outside.bin")); err == nil {
+		t.Fatal("a file was written outside the home")
+	}
+	if _, err := call(t, home, "x", "upload", "--path", "/"); err == nil {
+		t.Fatal("upload over the home itself")
+	}
+}

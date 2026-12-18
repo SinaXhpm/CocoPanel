@@ -181,7 +181,9 @@ A sender is an address, `@domain` or `domain`; a domain also covers its subdomai
 | `POST /api/v1/files/write` | `{account, path, content_b64, append, mode}`: at most 256 KiB a call; `append` adds to the file |
 | `POST /api/v1/files/action` | `{account, op, path, to, mode}`: `mkdir`, `rename`, `delete`, `chmod`, `extract` (zip, tar, tar.gz), `compress` (to a .zip) |
 
-Paths are relative to the account's home. Every step runs as the account's own user.
+Whole files up to 1 GiB upload in 16 MiB chunks that survive a dropped connection, like backups: `POST /api/v1/files/uploads` `{account, dest, size}` answers an `id`; `PUT /api/v1/files/uploads/<id>?offset=N` sends each chunk (a wrong offset answers where to continue); `POST /api/v1/files/uploads/<id>/finish` saves the file at `dest`, replacing any file there whole. `GET` lists unfinished uploads and `DELETE` cancels one.
+
+Paths are relative to the account's home. Every step runs as the account's own user, so uploads count against the account's disk space and cannot land where the account cannot write.
 
 ## Git deployment
 
