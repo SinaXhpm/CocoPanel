@@ -165,7 +165,7 @@ cargo build --workspace --release --locked
 install -m 0755 target/release/adios-agent /usr/local/sbin/adios-agent
 install -m 0755 target/release/adios-quota-agent /usr/local/sbin/adios-quota-agent
 install -m 0755 target/release/adios-guard /usr/local/sbin/adios-guard
-for cmd in adios-panel adios-billing adios-account-id adios-web-access adios-fpm-plan adios-backup; do
+for cmd in adios-panel adios-billing adios-account-id adios-web-access adios-fpm-plan adios-backup adios-files; do
   CGO_ENABLED=0 go build -o "/usr/local/bin/${cmd}" "./cmd/${cmd}"
   chmod 0755 "/usr/local/bin/${cmd}"
 done

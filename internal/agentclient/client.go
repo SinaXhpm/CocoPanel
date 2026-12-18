@@ -676,3 +676,18 @@ type AccountStatsRequest struct {
 	Domain     string `json:"Domain,omitempty"`
 	Generation int64  `json:"Generation"`
 }
+
+// FileOpRequest is one file manager operation in an account's home.
+type FileOpRequest struct {
+	Action     string `json:"Action"` // file-op
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Op         string `json:"Op"`
+	Path       string `json:"Path"`
+	To         string `json:"To,omitempty"`
+	Mode       string `json:"Mode,omitempty"`
+	Offset     int64  `json:"Offset,omitempty"`
+	Append     bool   `json:"Append,omitempty"`
+	ContentB64 string `json:"ContentB64,omitempty"`
+	Generation int64  `json:"Generation"`
+}

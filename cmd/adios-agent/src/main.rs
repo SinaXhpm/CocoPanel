@@ -9,6 +9,8 @@ mod backupjob;
 #[cfg(unix)]
 mod exec;
 #[cfg(unix)]
+mod files;
+#[cfg(unix)]
 mod fs_ops;
 #[cfg(unix)]
 mod health;

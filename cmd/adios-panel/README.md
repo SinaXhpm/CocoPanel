@@ -168,6 +168,18 @@ Recent mail comes from the agent's read-only `trace-mail` action. Without the ag
 
 A sender is an address, `@domain` or `domain`; a domain also covers its subdomains. `POST /api/v1/email/policy` keeps the lists when they are left out.
 
+## File manager
+
+| Endpoint | What |
+|---|---|
+| `GET /api/v1/files?account=&path=` | A folder's entries: `name`, `type` (file, dir, link), `size`, `mode`, `mtime` |
+| `GET /api/v1/files/read?account=&path=&offset=` | 512 KiB of a file as `content_b64`, with `size` and `eof` |
+| `GET /api/v1/files/download?account=&path=` | The file itself, at most 64 MiB |
+| `POST /api/v1/files/write` | `{account, path, content_b64, append, mode}`: at most 256 KiB a call; `append` adds to the file |
+| `POST /api/v1/files/action` | `{account, op, path, to, mode}`: `mkdir`, `rename`, `delete`, `chmod`, `extract` (zip, tar, tar.gz), `compress` (to a .zip) |
+
+Paths are relative to the account's home. Every step runs as the account's own user.
+
 ## Logs and visitor statistics
 
 | Endpoint | Who | What |

@@ -538,6 +538,28 @@ pub enum AgentRequest {
         domain: String,
         generation: i64,
     },
+    /// One file manager operation in the account's home, run as the
+    /// account's user: list, read, write, mkdir, rename, delete, chmod,
+    /// extract or compress. Changes only the customer's own files.
+    #[serde(rename_all = "PascalCase")]
+    FileOp {
+        account: String,
+        owner: String,
+        op: String,
+        path: String,
+        #[serde(default)]
+        to: Option<String>,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        offset: u64,
+        #[serde(default)]
+        append: bool,
+        /// Base64 data for write (at most 256 KiB once decoded).
+        #[serde(default)]
+        content_b64: Option<String>,
+        generation: i64,
+    },
     /// The last lines of one of the account's web logs. Read-only.
     #[serde(rename_all = "PascalCase")]
     AccountLogs {
@@ -703,6 +725,7 @@ impl AgentRequest {
             | AgentRequest::ConfigureMailRouting { account, .. }
             | AgentRequest::ConfigureWebProtection { account, .. }
             | AgentRequest::AccountLogs { account, .. }
+            | AgentRequest::FileOp { account, .. }
             | AgentRequest::AccountStats { account, .. }
             | AgentRequest::CreateDefaultZone { account, .. }
             | AgentRequest::ConfigureDnssec { account, .. }
@@ -790,6 +813,7 @@ impl AgentRequest {
             | AgentRequest::ConfigureMailRouting { owner, .. }
             | AgentRequest::ConfigureWebProtection { owner, .. }
             | AgentRequest::AccountLogs { owner, .. }
+            | AgentRequest::FileOp { owner, .. }
             | AgentRequest::AccountStats { owner, .. }
             | AgentRequest::AccountUsage { owner, .. }
             | AgentRequest::ServiceStatus { owner, .. }
@@ -858,6 +882,7 @@ impl AgentRequest {
             | AgentRequest::ConfigureMailRouting { generation, .. }
             | AgentRequest::ConfigureWebProtection { generation, .. }
             | AgentRequest::AccountLogs { generation, .. }
+            | AgentRequest::FileOp { generation, .. }
             | AgentRequest::AccountStats { generation, .. }
             | AgentRequest::AccountUsage { generation, .. }
             | AgentRequest::ServiceStatus { generation, .. }
@@ -926,6 +951,7 @@ impl AgentRequest {
             AgentRequest::ConfigureMailRouting { .. } => "configure-mail-routing",
             AgentRequest::ConfigureWebProtection { .. } => "configure-web-protection",
             AgentRequest::AccountLogs { .. } => "account-logs",
+            AgentRequest::FileOp { .. } => "file-op",
             AgentRequest::AccountStats { .. } => "account-stats",
             AgentRequest::AccountUsage { .. } => "account-usage",
             AgentRequest::ServiceStatus { .. } => "service-status",

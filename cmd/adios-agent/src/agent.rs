@@ -3328,6 +3328,30 @@ pub fn run() -> Result<RunOutput> {
             AgentRequest::ServiceLogs { unit, lines, .. } => {
                 Some(crate::system::logs(&policy, unit, *lines))
             }
+            AgentRequest::FileOp {
+                account,
+                owner,
+                op,
+                path,
+                to,
+                mode,
+                offset,
+                append,
+                content_b64,
+                ..
+            } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
+                crate::files::file_op(
+                    &policy,
+                    a.ok_or("unknown account")?,
+                    op,
+                    path,
+                    to.as_deref(),
+                    mode.as_deref(),
+                    *offset,
+                    *append,
+                    content_b64.as_deref(),
+                )
+            })),
             AgentRequest::AccountLogs {
                 account,
                 owner,
