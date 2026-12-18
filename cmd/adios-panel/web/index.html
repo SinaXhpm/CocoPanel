@@ -390,7 +390,7 @@
             </div>
             <form class="card grid admin-only hidden" id="spamFilterForm">
               <h3>Server-wide spam blocklists</h3>
-              <p class="msg">The spam filter already checks Spamhaus, Mailspike, SURBL, URIBL and other public blocklists through this server's own DNS resolver. Spamhaus is free only for small, non-commercial servers; for anything else get a free Data Query Service key and enter it here.</p>
+              <p class="msg">The spam filter already checks Spamhaus, Mailspike, SURBL, URIBL and other public blocklists through this server's own DNS resolver. Spamhaus is free only for small, non-commercial servers; for anything else get a free Data Query Service key and enter it here. The hourly blocklist checks under Monitoring use it too.</p>
               <label>Spamhaus DQS key
                 <input name="dqs_key" type="password" autocomplete="off" placeholder="Not set">
               </label>
@@ -615,7 +615,7 @@
         </div>
         <div id="blocklistCard" class="card grid admin-only hidden">
           <h3>Blocklists</h3>
-          <p class="msg">Once an hour, while alerts are on, the panel asks Spamhaus ZEN and SpamCop whether one of this server's public addresses is listed. A listing is a critical alert. "Not checked" means the list did not answer; it neither raises nor solves an alert.</p>
+          <p class="msg">Once an hour, while alerts are on, the panel asks Spamhaus ZEN and SpamCop whether one of this server's public addresses is listed; Spamhaus through DQS when the spam filter has a DQS key. A listing is a critical alert. "Not checked" means the list did not answer; it neither raises nor solves an alert.</p>
           <div id="blocklistStatus"></div>
         </div>
         <div id="promCard" class="card grid admin-only hidden">

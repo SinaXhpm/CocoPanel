@@ -2,9 +2,13 @@ package panelapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -72,6 +76,14 @@ func TestDNSBLNames(t *testing.T) {
 	want := strings.Join(strings.Split(string(digits), ""), ".") + ".zen.spamhaus.org."
 	if got := dnsblName(ip, "zen.spamhaus.org."); got != want || !strings.HasPrefix(got, "3."+strings.Repeat("0.", 15)+"2.0.0.0.1.0.0.0.8.f.4.0.1.0.a.2.") {
 		t.Fatalf("IPv6:\n got %s\nwant %s", got, want)
+	}
+	// Spamhaus's examples for DQS ("Blocklists via DNS Query Requests").
+	zone := "abcdefghijklmnop1234567890." + dqsZone
+	if got := dnsblName(netip.MustParseAddr("203.0.113.79"), zone); got != "79.113.0.203.abcdefghijklmnop1234567890.zen.dq.spamhaus.net." {
+		t.Fatalf("DQS, IPv4: %s", got)
+	}
+	if got := dnsblName(netip.MustParseAddr("2001:db8:7ca6:22::45"), zone); got != "5.4.0.0.0.0.0.0.0.0.0.0.0.0.0.0.2.2.0.0.6.a.c.7.8.b.d.0.1.0.0.2."+zone {
+		t.Fatalf("DQS, IPv6: %s", got)
 	}
 }
 
@@ -147,7 +159,8 @@ func TestBlocklistAnswers(t *testing.T) {
 		dns.set(name, tc.answer, tc.err)
 		s, _ := NewServer(Config{Auth: &panelauth.Store{}, BlocklistDNS: dns})
 		r := blocklistResult{Address: "46.4.10.20", List: tc.list}
-		s.askBlocklist(context.Background(), &r)
+		l, _ := blocklistByID(tc.list)
+		s.askBlocklist(context.Background(), l, &r)
 		if r.State != tc.state || !strings.Contains(r.Reason, tc.reason) {
 			t.Errorf("%s %v %v: %s %q", tc.list, tc.answer, tc.err, r.State, r.Reason)
 		}
@@ -164,7 +177,8 @@ func TestBlocklistAnswers(t *testing.T) {
 	dns.set(zen, []string{"127.0.0.10", "127.0.0.4", "127.0.0.2", "127.0.0.4"}, nil)
 	s, _ := NewServer(Config{Auth: &panelauth.Store{}, BlocklistDNS: dns})
 	r := blocklistResult{Address: "46.4.10.20", List: "spamhaus-zen"}
-	s.askBlocklist(context.Background(), &r)
+	l, _ := blocklistByID("spamhaus-zen")
+	s.askBlocklist(context.Background(), l, &r)
 	lines := strings.Split(r.Reason, "\n")
 	if strings.Join(r.Codes, " ") != "127.0.0.2 127.0.0.4 127.0.0.10" || len(lines) != 3 ||
 		!strings.HasPrefix(lines[0], "SBL") || !strings.HasPrefix(lines[1], "XBL") || !strings.HasPrefix(lines[2], "PBL (127.0.0.10)") {
@@ -291,5 +305,342 @@ func TestBlocklistAlerts(t *testing.T) {
 	if len(states) != 5 || states["spamhaus-zen 46.4.10.1"] != "unknown" || states["spamhaus-zen 46.4.10.10"] != "not_listed" ||
 		states["spamcop 46.4.10.10"] != "not_listed" || states["spamhaus-zen 2a01:4f8:1:2::3"] != "unknown" {
 		t.Fatalf("states: %v", states)
+	}
+}
+
+// With a DQS key the key's test entry is asked first, then each address.
+// No result holds the key or a query name, although the resolver's errors
+// name the query.
+func TestBlocklistDQSAnswers(t *testing.T) {
+	const key = "abcdefghijklmnop1234567890"
+	zone := key + "." + dqsZone
+	test, zen, cop := "2.0.0.127."+zone, "20.10.4.46."+zone, "20.10.4.46.bl.spamcop.net."
+	works := []string{"127.0.0.10", "127.0.0.2", "127.0.0.4"}
+	// Through Unbound, a query Spamhaus refuses fails with SERVFAIL.
+	servfail := func(name string) error {
+		return &net.DNSError{Err: "server misbehaving", Name: name, Server: SpamResolverAddr, IsTemporary: true}
+	}
+	run := func(what string, filter panelauth.SpamFilterSettings, filterErr error, set func(*listsDNS), state, reason string, want ...string) blocklistStatus {
+		t.Helper()
+		dns := &listsDNS{}
+		dns.set(cop, []string{"127.0.0.2"}, nil)
+		set(dns)
+		s, _ := NewServer(Config{Auth: &panelauth.Store{}, BlocklistDNS: dns,
+			LocalIPs: func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("46.4.10.20")} }})
+		st := s.checkBlocklists(context.Background(), time.Now(), filter, filterErr)
+		if len(st.Results) != 2 || st.Results[0].List != "spamhaus-zen" || st.Results[1].List != "spamcop" {
+			t.Fatalf("%s: results %+v", what, st.Results)
+		}
+		if z := st.Results[0]; z.State != state || !strings.Contains(z.Reason, reason) {
+			t.Errorf("%s: %s %q", what, z.State, z.Reason)
+		}
+		if c := st.Results[1]; c.State != "listed" {
+			t.Errorf("%s: SpamCop %s %q", what, c.State, c.Reason)
+		}
+		raw, _ := json.Marshal(st)
+		if strings.Contains(string(raw), key) || strings.Contains(string(raw), "spamhaus.net") || strings.Contains(string(raw), "refused") ||
+			(filter.DQSKey != "" && strings.Contains(string(raw), filter.DQSKey)) {
+			t.Errorf("%s: the key or a query name was kept: %s", what, raw)
+		}
+		asked := dns.names()
+		slices.Sort(asked)
+		slices.Sort(want)
+		if !slices.Equal(asked, want) {
+			t.Errorf("%s: asked %v, want %v", what, asked, want)
+		}
+		return st
+	}
+	withKey := panelauth.SpamFilterSettings{DQSKey: key, DQSKeyGen: 2}
+
+	// The key works: each address is read as on the public mirror, but
+	// with DQS's error answers, which concern the key.
+	for _, tc := range []struct {
+		answer        []string
+		err           error
+		state, reason string
+	}{
+		{nil, nil, "not_listed", ""},
+		{[]string{"127.0.0.2"}, nil, "listed", "SBL (127.0.0.2): Spamhaus lists the address as a source of spam"},
+		{[]string{"127.0.0.9", "127.0.0.3"}, nil, "listed", "CSS (127.0.0.3)"},
+		{[]string{"127.0.0.4", "127.0.0.10"}, nil, "listed", "PBL (127.0.0.10)"},
+		{[]string{"127.0.0.11"}, nil, "listed", "PBL (127.0.0.11)"},
+		{[]string{"127.0.0.30"}, nil, "listed", "BCL (127.0.0.30)"},
+		{[]string{"127.0.0.99"}, nil, "listed", "Listed (127.0.0.99) in a Spamhaus list the panel does not know"},
+		{[]string{"127.255.255.250"}, nil, "unknown", "Spamhaus did not check the address (127.255.255.250): the DQS key is disabled. " + dqsKeyHint},
+		{[]string{"127.255.255.251"}, nil, "unknown", "(127.255.255.251): Spamhaus reports the DQS key as illegally used. " + dqsKeyHint},
+		{[]string{"127.255.255.252"}, nil, "unknown", "(127.255.255.252): the list's name was mistyped. " + dqsKeyHint},
+		{[]string{"127.255.255.254"}, nil, "unknown", "(127.255.255.254): it answered with an error. " + dqsKeyHint},
+		{[]string{"127.0.0.2", "127.255.255.250"}, nil, "unknown", "the DQS key is disabled"},
+		{[]string{"127.1.0.2"}, nil, "unknown", "undocumented answer (127.1.0.2)"},
+		{[]string{"127.0.0.2", "198.51.100.7"}, nil, "unknown", "outside 127.0.0.0/8 (198.51.100.7)"},
+		{[]string{}, nil, "unknown", "empty"},
+		{nil, &net.DNSError{Err: "i/o timeout", Name: zen, IsTimeout: true}, "unknown", "did not answer in time"},
+		{nil, servfail(zen), "unknown", "The lookup failed: the spam filter's resolver (Unbound on 127.0.0.1:5335) is down or could not reach the list. " +
+			"Spamhaus also refuses all queries with a DQS key that may not ask its IP lists. " + dqsKeyHint},
+	} {
+		st := run(fmt.Sprint(tc.answer, tc.err), withKey, nil, func(d *listsDNS) {
+			d.set(test, works, nil)
+			d.set(zen, tc.answer, tc.err)
+		}, tc.state, tc.reason, test, zen, cop)
+		if !st.DQS || st.DQSKeyGen != 2 {
+			t.Errorf("DQS %v, key changes %d", st.DQS, st.DQSKeyGen)
+		}
+	}
+
+	// The key's test entry is not listed: no address is asked, and every
+	// ZEN result says why.
+	for _, tc := range []struct {
+		answer []string
+		err    error
+		reason string
+	}{
+		{[]string{"127.255.255.250"}, nil, "Spamhaus did not check the address (127.255.255.250): the DQS key is disabled. " + dqsKeyHint},
+		{[]string{"127.255.255.251"}, nil, "Spamhaus reports the DQS key as illegally used. " + dqsKeyHint},
+		{[]string{"127.255.255.252"}, nil, "mistyped. " + dqsKeyHint},
+		{nil, nil, "Spamhaus has no listing for its test address 127.0.0.2 with the DQS key, though every key that works gets one: " +
+			"the key is probably mistyped or no longer valid. " + dqsKeyHint},
+		{nil, servfail(test), "Spamhaus also refuses all queries with a DQS key that may not ask its IP lists. " + dqsKeyHint},
+		{nil, &net.DNSError{Err: "i/o timeout", Name: test, IsTimeout: true}, "did not answer in time"},
+		{nil, context.DeadlineExceeded, "did not answer in time"},
+		{[]string{}, nil, "empty"},
+		{[]string{"127.1.0.2"}, nil, "undocumented answer (127.1.0.2)"},
+		{[]string{"192.0.2.1"}, nil, "outside 127.0.0.0/8"},
+		{[]string{"listed"}, nil, "not an address"},
+	} {
+		run(fmt.Sprint("test entry ", tc.answer, tc.err), withKey, nil, func(d *listsDNS) {
+			d.set(test, tc.answer, tc.err)
+			d.set(zen, []string{"127.0.0.2"}, nil)
+		}, "unknown", tc.reason, test, cop)
+	}
+
+	// Without a key: the public mirror, as before.
+	pub := "20.10.4.46.zen.spamhaus.org."
+	if st := run("no key", panelauth.SpamFilterSettings{DQSKeyGen: 3}, nil, func(d *listsDNS) {
+		d.set(test, works, nil)
+		d.set(pub, []string{"127.0.0.2"}, nil)
+	}, "listed", "SBL (127.0.0.2)", pub, cop); st.DQS || st.DQSKeyGen != 3 {
+		t.Errorf("no key: DQS %v, key changes %d", st.DQS, st.DQSKeyGen)
+	}
+
+	// A key the agent would refuse, or settings that cannot be read: ZEN
+	// is not asked at all.
+	for _, tc := range []struct {
+		key    string
+		err    error
+		reason string
+	}{
+		{"bad key", nil, "The saved Spamhaus DQS key is not valid: it should be the 26 letters and digits Spamhaus gave. " + dqsKeyHint},
+		{"abcdef123456", nil, "is not valid"},
+		{strings.Repeat("a", 64), nil, "is not valid"},
+		{"ABCDEFGHIJKLMNOP1234567890", nil, "is not valid"},
+		{"abcdefghijklmnop-234567890", nil, "is not valid"},
+		{"abcdefghijklmnop.example.net", nil, "is not valid"},
+		{"", errors.New("sealed secret cannot be opened with this key"), "The spam filter settings, which hold the Spamhaus DQS key, could not be read."},
+	} {
+		run("key "+tc.key, panelauth.SpamFilterSettings{DQSKey: tc.key}, tc.err, func(d *listsDNS) {
+			d.set(pub, []string{"127.0.0.2"}, nil)
+		}, "unknown", tc.reason, cop)
+	}
+}
+
+// With a DQS key the hourly check asks Spamhaus through DQS, again as soon
+// as the key changes, under the same alert keys, and the key reaches
+// nothing the panel keeps, shows or sends.
+func TestBlocklistDQSAlerts(t *testing.T) {
+	e := newAlertEnv(t)
+	dns := &listsDNS{}
+	e.srv.cfg.BlocklistDNS = dns
+	v6 := netip.MustParseAddr("2a01:4f8:1:2::3")
+	e.srv.cfg.LocalIPs = func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("46.4.10.10"), v6} }
+	ctx := context.Background()
+	const key, key2 = "abcdefghijklmnop1234567890", "zyxwvutsrqponmlk0987654321"
+	pub, pub6, cop := "10.10.4.46.zen.spamhaus.org.", dnsblName(v6, "zen.spamhaus.org."), "10.10.4.46.bl.spamcop.net."
+	names := func(k string) (string, string, string) {
+		zone := k + "." + dqsZone
+		return "2.0.0.127." + zone, "10.10.4.46." + zone, dnsblName(v6, zone)
+	}
+	test1, dq4, dq6 := names(key)
+	test2, dq4b, dq6b := names(key2)
+	works := []string{"127.0.0.2", "127.0.0.4", "127.0.0.10"}
+	dns.set(pub, []string{"127.0.0.2"}, nil)
+	dns.set(test1, works, nil)
+	dns.set(dq4, []string{"127.0.0.3"}, nil)
+	dns.set(dq6, nil, &net.DNSError{Err: "server misbehaving", Name: dq6, Server: SpamResolverAddr, IsTemporary: true})
+	dns.set(test2, works, nil)
+	askedSince := func(n int, want ...string) {
+		t.Helper()
+		got := slices.Clone(dns.names()[n:])
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Fatalf("asked:\n%v\nwant\n%v", got, want)
+		}
+	}
+	now := time.Now()
+	check := func(at time.Time) alertReport {
+		t.Helper()
+		rep, err := e.srv.checkAlerts(ctx, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+	zenKey := "blocklist:spamhaus-zen:46.4.10.10"
+	alert := func(list []panelauth.Alert) panelauth.Alert {
+		for _, a := range list {
+			if a.Key == zenKey {
+				return a
+			}
+		}
+		return panelauth.Alert{}
+	}
+	open := func() []panelauth.Alert {
+		list, _ := e.auth.OpenAlerts(ctx)
+		return list
+	}
+
+	// Without a key: the public mirror.
+	first := alert(check(now).Opened)
+	if first.Title != "46.4.10.10 is on the Spamhaus ZEN blocklist" {
+		t.Fatalf("public listing: %+v", first)
+	}
+	askedSince(0, pub, pub6, cop)
+
+	// A key is saved. The status says the next round checks again, and
+	// "Check now" does, through DQS: the same alert, now with DQS's answer.
+	next, _ := panelauth.ComputeTOTP(e.rootSecret, time.Now().Add(30*time.Second))
+	root := login(t, e.srv.Handler(), "root", "Password-1234!", next)
+	save := func(body map[string]any) {
+		t.Helper()
+		if code, out := root.do("POST", "/api/v1/email/spam-filter", body); code != 200 {
+			t.Fatalf("spam filter: %d %v", code, out)
+		}
+	}
+	save(map[string]any{"spamhaus_dqs_key": " ABCDEFGHIJKLMNOP1234567890 "})
+	if _, out := root.do("GET", "/api/v1/alerts/blocklists", nil); out["dqs"] != false ||
+		out["next_at"].(float64) < float64(now.Unix()) || out["next_at"].(float64) > float64(time.Now().Unix()) {
+		t.Fatalf("status after the key changed: %v", out)
+	}
+	n := len(dns.names())
+	if code, out := root.do("POST", "/api/v1/alerts/check", nil); code != 200 || out["new"] != float64(0) || out["solved"] != float64(0) {
+		t.Fatalf("check now: %d %v", code, out)
+	}
+	askedSince(n, test1, dq4, dq6, cop)
+	if a := alert(open()); a.ID != first.ID || a.Title != "46.4.10.10 is on the Spamhaus ZEN (DQS) blocklist" ||
+		!strings.Contains(a.Detail, "CSS (127.0.0.3)") || strings.Contains(a.Detail, "SBL") || !strings.Contains(a.Detail, "https://spamhaus.org/query/ip/46.4.10.10") {
+		t.Fatalf("alert: %+v", a)
+	}
+
+	// Rounds within the hour repeat the stored answers.
+	n = len(dns.names())
+	check(now.Add(20 * time.Minute))
+	askedSince(n)
+	_, out := root.do("GET", "/api/v1/alerts/blocklists", nil)
+	if out["dqs"] != true || out["next_at"] != out["checked_at"].(float64)+3600 {
+		t.Fatalf("status: %v", out)
+	}
+	rows := map[string]map[string]any{}
+	for _, r := range out["results"].([]any) {
+		r := r.(map[string]any)
+		rows[r["list"].(string)+" "+r["address"].(string)] = r
+	}
+	if r := rows["spamhaus-zen 46.4.10.10"]; len(rows) != 3 || r["list_name"] != "Spamhaus ZEN (DQS)" || r["state"] != "listed" ||
+		r["lookup"] != "https://spamhaus.org/query/ip/46.4.10.10" || r["codes"].([]any)[0] != "127.0.0.3" {
+		t.Fatalf("rows: %v", rows)
+	}
+	if r := rows["spamhaus-zen 2a01:4f8:1:2::3"]; r["list_name"] != "Spamhaus ZEN (DQS)" || r["state"] != "unknown" ||
+		!strings.Contains(r["reason"].(string), "refuses all queries with a DQS key") {
+		t.Fatalf("IPv6 row: %v", r)
+	}
+	if r := rows["spamcop 46.4.10.10"]; r["list_name"] != "SpamCop" || r["state"] != "not_listed" {
+		t.Fatalf("SpamCop row: %v", r)
+	}
+	if m := e.srv.metricsText(ctx, now.Add(20*time.Minute)); !strings.Contains(m, `adios_blocklist_status{address="46.4.10.10",list="spamhaus-zen",status="listed"} 1`) ||
+		!strings.Contains(m, `adios_blocklist_status{address="2a01:4f8:1:2::3",list="spamhaus-zen",status="unknown"} 1`) {
+		t.Fatalf("metrics:\n%s", m)
+	}
+
+	// An hour later Spamhaus has disabled the key: no address is asked,
+	// every ZEN result is "not checked", and the listing stays open.
+	dns.set(test1, []string{"127.255.255.250"}, nil)
+	n = len(dns.names())
+	rep := check(now.Add(75 * time.Minute))
+	askedSince(n, test1, cop)
+	if len(rep.Resolved) != 0 || alert(rep.Open).ID != first.ID {
+		t.Fatalf("solved %+v", rep.Resolved)
+	}
+	st, _ := e.srv.blocklistStatus(ctx)
+	for _, r := range st.Results {
+		if r.List == "spamhaus-zen" && (r.State != "unknown" || !strings.HasSuffix(r.Reason, "the DQS key is disabled. "+dqsKeyHint)) {
+			t.Fatalf("disabled key: %+v", r)
+		}
+	}
+
+	// Another key is asked at once. 46.4.10.10 is not listed there, so the
+	// alert is solved.
+	save(map[string]any{"spamhaus_dqs_key": key2})
+	n = len(dns.names())
+	if a := alert(check(now.Add(80 * time.Minute)).Resolved); a.ID != first.ID {
+		t.Fatal("the listing was not solved")
+	}
+	askedSince(n, test2, dq4b, dq6b, cop)
+
+	// Saving other settings keeps the key and does not check again.
+	save(map[string]any{"global_allow": []string{"partner.test"}})
+	n = len(dns.names())
+	check(now.Add(85 * time.Minute))
+	askedSince(n)
+
+	// Without the key: the public mirror again, at once.
+	save(map[string]any{"spamhaus_dqs_key": ""})
+	dns.set(pub, nil, nil)
+	n = len(dns.names())
+	check(now.Add(90 * time.Minute))
+	askedSince(n, pub, pub6, cop)
+	_, out = root.do("GET", "/api/v1/alerts/blocklists", nil)
+	for _, r := range out["results"].([]any) {
+		if r := r.(map[string]any); out["dqs"] != false || (r["list"] == "spamhaus-zen" && r["list_name"] != "Spamhaus ZEN") {
+			t.Fatalf("status without the key: %v", out)
+		}
+	}
+
+	// Neither key is in anything the panel keeps, shows or sends.
+	seen := map[string]string{"metrics": e.srv.metricsText(ctx, now.Add(90*time.Minute))}
+	keep := func(what string, v any) {
+		raw, _ := json.Marshal(v)
+		seen[what] = string(raw)
+	}
+	for _, path := range []string{"/api/v1/alerts/blocklists", "/api/v1/alerts", "/api/v1/email/spam-filter"} {
+		_, out := root.do("GET", path, nil)
+		keep(path, out)
+	}
+	solved, _ := e.auth.ResolvedAlertsSince(ctx, 0)
+	audit, _ := e.auth.ListAudit(ctx, 1000)
+	keep("open alerts", open())
+	keep("solved alerts", solved)
+	keep("audit log", audit)
+	e.mu.Lock()
+	keep("alert mails", e.mails)
+	keep("webhooks", e.hooks)
+	keep("Telegram", e.telegrams)
+	e.mu.Unlock()
+	files, err := os.ReadDir(e.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		raw, err := os.ReadFile(filepath.Join(e.dir, f.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[f.Name()] = string(raw)
+	}
+	if len(solved) == 0 || len(seen["alert mails"]) < 100 || seen["panel.sqlite3"] == "" {
+		t.Fatalf("nothing to look at: %d solved, %d files", len(solved), len(files))
+	}
+	for what, text := range seen {
+		if strings.Contains(text, key) || strings.Contains(text, key2) || strings.Contains(text, "dq.spamhaus.net") {
+			t.Errorf("a DQS key or query name reached %s", what)
+		}
 	}
 }

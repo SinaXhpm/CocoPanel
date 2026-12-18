@@ -210,7 +210,11 @@ func (s *Server) handleSetSpamFilter(w http.ResponseWriter, r *http.Request, ses
 		return
 	}
 	if body.DQSKey != nil {
-		f.DQSKey = strings.ToLower(strings.TrimSpace(*body.DQSKey))
+		key := strings.ToLower(strings.TrimSpace(*body.DQSKey))
+		if key != f.DQSKey {
+			f.DQSKeyGen++
+		}
+		f.DQSKey = key
 	}
 	f.ExtraLists = []string{}
 	for _, n := range body.ExtraLists {

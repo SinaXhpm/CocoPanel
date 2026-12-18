@@ -22,24 +22,39 @@ import (
 // the list and what its answer means. A list that refuses to answer, an
 // unexpected answer or a failed lookup counts as not checked: it neither
 // raises an alert nor solves one.
+//
+// When the spam filter has a Spamhaus DQS key, ZEN is asked through DQS
+// with that key instead, once a test query shows that Spamhaus accepts it.
+// The key is part of every DQS query name, so query names and lookup
+// errors are never kept or shown.
 
 const (
 	blocklistEvery    = time.Hour
 	blocklistTimeout  = 15 * time.Second
 	blocklistMaxAddrs = 32
 	blocklistMeta     = "blocklist_status"
+	// dqsZone follows the key in DQS names for ZEN (docs.spamhaus.com,
+	// "Migration from Spamhaus Legacy Public Mirrors").
+	dqsZone = "zen.dq.spamhaus.net."
+	// dqsTestAddr is listed in every Spamhaus IP zone for testing, so a key
+	// that works always gets a listing for it (docs.spamhaus.com, "Testing").
+	dqsTestAddr = "127.0.0.2"
+	dqsKeyHint  = "Check the Spamhaus DQS key in the spam filter settings."
 )
 
-// dnsbl is a public blocklist that needs no registration.
+// dnsbl is a blocklist: a public one that needs no registration, or ZEN
+// asked through DQS for one round.
 type dnsbl struct {
 	ID, Name string
-	// Zone is rooted, so the resolver never tries search domains.
+	// Zone is rooted, so the resolver never tries search domains. With DQS
+	// it holds the key.
 	Zone string
 	IPv6 bool
 	// Page looks the address up and explains removal; the address goes at
 	// the end.
 	Page string
 	read func(answers []netip.Addr) (state, reason string)
+	dqs  bool
 }
 
 // Spamhaus ZEN combines SBL, CSS, XBL and PBL and answers for IPv6 too.
@@ -80,6 +95,14 @@ var spamhausErrors = map[string]string{
 	"127.255.255.255": "too many queries came from this server's resolver",
 }
 
+// dqsErrors are DQS's error answers, given to any query with a key it does
+// not accept (docs.spamhaus.com, "Available Zones", zone ANY).
+var dqsErrors = map[string]string{
+	"127.255.255.250": "the DQS key is disabled",
+	"127.255.255.251": "Spamhaus reports the DQS key as illegally used",
+	"127.255.255.252": "the list's name was mistyped",
+}
+
 var (
 	loopback4      = netip.MustParsePrefix("127.0.0.0/8")
 	spamhausListed = netip.MustParsePrefix("127.0.0.0/16")
@@ -90,16 +113,25 @@ var (
 // readSpamhaus reads every answer: one error code or unexpected answer
 // makes the whole lookup "not checked".
 func readSpamhaus(answers []netip.Addr) (string, string) {
+	return readZEN(answers, spamhausErrors, "")
+}
+
+// readSpamhausDQS reads DQS answers the same way; its errors concern the key.
+func readSpamhausDQS(answers []netip.Addr) (string, string) {
+	return readZEN(answers, dqsErrors, " "+dqsKeyHint)
+}
+
+func readZEN(answers []netip.Addr, errs map[string]string, hint string) (string, string) {
 	var meanings []string
 	for _, a := range answers {
 		code := a.String()
 		switch {
 		case spamhausError.Contains(a):
-			why, ok := spamhausErrors[code]
+			why, ok := errs[code]
 			if !ok {
 				why = "it answered with an error"
 			}
-			return "unknown", "Spamhaus did not check the address (" + code + "): " + why + "."
+			return "unknown", "Spamhaus did not check the address (" + code + "): " + why + "." + hint
 		case spamhausListed.Contains(a):
 			m, ok := spamhausCodes[code]
 			if !ok {
@@ -204,11 +236,29 @@ type blocklistResult struct {
 	Reason  string   `json:"reason,omitempty"`
 }
 
-// blocklistStatus is the last check, kept in panel_meta.
+// blocklistStatus is the last check, kept in panel_meta. DQS says the spam
+// filter had a DQS key for ZEN then, and DQSKeyGen how often the key had
+// changed, so the next round notices a change.
 type blocklistStatus struct {
 	CheckedAt int64             `json:"checked_at"`
 	Skipped   int               `json:"skipped,omitempty"`
 	Results   []blocklistResult `json:"results"`
+	DQS       bool              `json:"dqs,omitempty"`
+	DQSKeyGen int64             `json:"dqs_key_gen,omitempty"`
+}
+
+// dqsChanged says whether the DQS key was added, removed or replaced since
+// the check.
+func (st blocklistStatus) dqsChanged(f panelauth.SpamFilterSettings) bool {
+	return st.DQS != (f.DQSKey != "") || st.DQSKeyGen != f.DQSKeyGen
+}
+
+// listName is the list's name as the check asked it.
+func (st blocklistStatus) listName(l dnsbl) string {
+	if st.DQS && l.ID == "spamhaus-zen" {
+		return l.Name + " (DQS)"
+	}
+	return l.Name
 }
 
 func (s *Server) blocklistStatus(ctx context.Context) (blocklistStatus, error) {
@@ -221,11 +271,54 @@ func (s *Server) blocklistStatus(ctx context.Context) (blocklistStatus, error) {
 	return st, err
 }
 
+// validDQSKey is the agent's rule for the key, lowercase letters and
+// digits, but at most 63 characters, the longest DNS label: Go's resolver
+// answers "no such host" for a malformed name, which would read as not
+// listed.
+func validDQSKey(k string) bool {
+	if len(k) < 16 || len(k) > 63 {
+		return false
+	}
+	for _, c := range k {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// zenList is how this round asks Spamhaus ZEN: the public mirror without a
+// DQS key, otherwise DQS once a test query shows that Spamhaus accepts the
+// key. A reason means ZEN is not asked this round.
+func (s *Server) zenList(ctx context.Context, key string, keyErr error) (dnsbl, string) {
+	zen, _ := blocklistByID("spamhaus-zen")
+	switch {
+	case keyErr != nil:
+		return zen, "The spam filter settings, which hold the Spamhaus DQS key, could not be read."
+	case key == "":
+		return zen, ""
+	case !validDQSKey(key):
+		return zen, "The saved Spamhaus DQS key is not valid: it should be the 26 letters and digits Spamhaus gave. " + dqsKeyHint
+	}
+	zen.Zone, zen.read, zen.dqs = key+"."+dqsZone, readSpamhausDQS, true
+	test := blocklistResult{Address: dqsTestAddr, List: zen.ID}
+	s.askBlocklist(ctx, zen, &test)
+	switch test.State {
+	case "listed":
+		return zen, ""
+	case "not_listed":
+		return zen, "Spamhaus has no listing for its test address " + dqsTestAddr + " with the DQS key, though every key that works gets one: the key is probably mistyped or no longer valid. " + dqsKeyHint
+	}
+	return zen, test.Reason
+}
+
 // checkBlocklists asks every list about every public address, eight
-// lookups at a time, all within blocklistTimeout.
-func (s *Server) checkBlocklists(ctx context.Context, now time.Time) blocklistStatus {
+// lookups at a time, all within blocklistTimeout. The first ZEN lookup
+// finds out how to ask ZEN; the others wait for it.
+func (s *Server) checkBlocklists(ctx context.Context, now time.Time, filter panelauth.SpamFilterSettings, filterErr error) blocklistStatus {
 	addrs, skipped := blocklistAddrs(s.cfg.LocalIPs())
-	st := blocklistStatus{CheckedAt: now.Unix(), Skipped: skipped, Results: []blocklistResult{}}
+	st := blocklistStatus{CheckedAt: now.Unix(), Skipped: skipped, Results: []blocklistResult{},
+		DQS: filterErr == nil && filter.DQSKey != "", DQSKeyGen: filter.DQSKeyGen}
 	for _, ip := range addrs {
 		for _, l := range blocklists {
 			if ip.Is4() || l.IPv6 {
@@ -235,14 +328,23 @@ func (s *Server) checkBlocklists(ctx context.Context, now time.Time) blocklistSt
 	}
 	ctx, cancel := context.WithTimeout(ctx, blocklistTimeout)
 	defer cancel()
+	zen := sync.OnceValues(func() (dnsbl, string) { return s.zenList(ctx, filter.DQSKey, filterErr) })
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, 8)
 	for i := range st.Results {
 		r := &st.Results[i]
 		wg.Go(func() {
+			l, _ := blocklistByID(r.List)
+			if l.ID == "spamhaus-zen" {
+				var skip string
+				if l, skip = zen(); skip != "" {
+					r.State, r.Reason = "unknown", skip
+					return
+				}
+			}
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			s.askBlocklist(ctx, r)
+			s.askBlocklist(ctx, l, r)
 		})
 	}
 	wg.Wait()
@@ -250,9 +352,9 @@ func (s *Server) checkBlocklists(ctx context.Context, now time.Time) blocklistSt
 }
 
 // askBlocklist looks one address up in one list. Only "no such name" means
-// not listed. The lookup's error text holds the query name and is never kept.
-func (s *Server) askBlocklist(ctx context.Context, r *blocklistResult) {
-	l, _ := blocklistByID(r.List)
+// not listed. The lookup's error text holds the query name (with DQS, the
+// key) and is never kept.
+func (s *Server) askBlocklist(ctx context.Context, l dnsbl, r *blocklistResult) {
 	ip, _ := netip.ParseAddr(r.Address)
 	answers, err := s.cfg.BlocklistDNS.LookupHost(ctx, dnsblName(ip, l.Zone))
 	var dnsErr *net.DNSError
@@ -265,6 +367,11 @@ func (s *Server) askBlocklist(ctx context.Context, r *blocklistResult) {
 		return
 	case err != nil:
 		r.State, r.Reason = "unknown", "The lookup failed: the spam filter's resolver (Unbound on "+SpamResolverAddr+") is down or could not reach the list."
+		if l.dqs {
+			// Spamhaus refuses every query with a key whose IP lists are
+			// off, and the resolver turns that into a failure.
+			r.Reason += " Spamhaus also refuses all queries with a DQS key that may not ask its IP lists. " + dqsKeyHint
+		}
 		return
 	}
 	var codes []netip.Addr
@@ -289,13 +396,16 @@ func (s *Server) askBlocklist(ctx context.Context, r *blocklistResult) {
 }
 
 // blocklistAlerts raises a critical alert for each listing and returns the
-// keys it could not check. The lists are asked at most once an hour; the
+// keys it could not check. The lists are asked at most once an hour, and
+// in the first round after the DQS key was added, changed or removed; the
 // rounds in between repeat the stored answers, so an alert stays open
 // until a check finds the address no longer listed.
 func (s *Server) blocklistAlerts(ctx context.Context, now time.Time, add func(key, sev, title, detail string)) []string {
+	filter, filterErr := s.cfg.Auth.GetSpamFilter(ctx)
 	st, err := s.blocklistStatus(ctx)
-	if age := now.Unix() - st.CheckedAt; err != nil || st.CheckedAt == 0 || age < 0 || age >= int64(blocklistEvery/time.Second) {
-		st = s.checkBlocklists(ctx, now)
+	age := now.Unix() - st.CheckedAt
+	if err != nil || st.CheckedAt == 0 || age < 0 || age >= int64(blocklistEvery/time.Second) || (filterErr == nil && st.dqsChanged(filter)) {
+		st = s.checkBlocklists(ctx, now, filter, filterErr)
 		if raw, err := json.Marshal(st); err == nil {
 			_ = s.cfg.Auth.SetMeta(ctx, blocklistMeta, string(raw))
 		}
@@ -307,7 +417,7 @@ func (s *Server) blocklistAlerts(ctx context.Context, now time.Time, add func(ke
 		switch {
 		case !ok:
 		case r.State == "listed":
-			add(key, "critical", r.Address+" is on the "+l.Name+" blocklist",
+			add(key, "critical", r.Address+" is on the "+st.listName(l)+" blocklist",
 				r.Reason+"\nMany providers refuse mail from listed addresses. Lookup and removal: "+l.Page+r.Address)
 		case r.State == "unknown":
 			unknown = append(unknown, key)
@@ -335,12 +445,16 @@ func (s *Server) handleBlocklistStatus(w http.ResponseWriter, r *http.Request, s
 	rows := []row{}
 	for _, res := range st.Results {
 		if l, ok := blocklistByID(res.List); ok {
-			rows = append(rows, row{res, l.Name, l.Page + res.Address})
+			rows = append(rows, row{res, st.listName(l), l.Page + res.Address})
 		}
 	}
-	out := map[string]any{"ok": true, "checked_at": st.CheckedAt, "skipped": st.Skipped, "results": rows}
+	out := map[string]any{"ok": true, "checked_at": st.CheckedAt, "skipped": st.Skipped, "dqs": st.DQS, "results": rows}
 	if st.CheckedAt > 0 {
-		out["next_at"] = st.CheckedAt + int64(blocklistEvery/time.Second)
+		next := st.CheckedAt + int64(blocklistEvery/time.Second)
+		if f, err := s.cfg.Auth.GetSpamFilter(r.Context()); err == nil && st.dqsChanged(f) {
+			next = min(next, time.Now().Unix()) // the next alert round checks again
+		}
+		out["next_at"] = next
 	}
 	writeJSON(w, http.StatusOK, out)
 }

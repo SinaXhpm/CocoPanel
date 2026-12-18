@@ -30,6 +30,7 @@ const testBotToken = "123456789:AAexampleexampleexampleexample123"
 type alertEnv struct {
 	srv  *Server
 	auth *panelauth.Store
+	dir  string // the panel's state directory
 	mu   sync.Mutex
 	// What the fake agent reports.
 	diskUsed    int
@@ -44,12 +45,13 @@ type alertEnv struct {
 }
 
 func newAlertEnv(t *testing.T) *alertEnv {
-	auth, err := panelauth.Open(filepath.Join(t.TempDir(), "state"))
+	dir := filepath.Join(t.TempDir(), "state")
+	auth, err := panelauth.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { auth.Close() })
-	e := &alertEnv{auth: auth, diskUsed: 91, failed: []string{"adios-offsite-backup.service"}, hookSecret: "hook-secret-1"}
+	e := &alertEnv{auth: auth, dir: dir, diskUsed: 91, failed: []string{"adios-offsite-backup.service"}, hookSecret: "hook-secret-1"}
 	ctx := context.Background()
 	e.rootSecret, _ = auth.CreateUser(ctx, "root", panelauth.RoleAdmin, "root", "Password-1234!", "")
 	now, _ := panelauth.ComputeTOTP(e.rootSecret, time.Now())
