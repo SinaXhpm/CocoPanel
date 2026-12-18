@@ -657,3 +657,22 @@ type ConfigureWebProtectionRequest struct {
 	Settings   WebSettings `json:"Settings"`
 	Generation int64       `json:"Generation"`
 }
+
+// AccountLogsRequest reads the last lines of an account's web log.
+type AccountLogsRequest struct {
+	Action     string `json:"Action"` // account-logs
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Kind       string `json:"Kind"` // access, error, php
+	Lines      uint32 `json:"Lines"`
+	Generation int64  `json:"Generation"`
+}
+
+// AccountStatsRequest reads visitor statistics from an account's access log.
+type AccountStatsRequest struct {
+	Action     string `json:"Action"` // account-stats
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Domain     string `json:"Domain,omitempty"`
+	Generation int64  `json:"Generation"`
+}

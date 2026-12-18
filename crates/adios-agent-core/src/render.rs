@@ -457,6 +457,9 @@ pub fn render_account_nginx_conf_with_cap(
             {try_files}\n\
             include /etc/nginx/fastcgi_params;\n\
             fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n\
+            fastcgi_param HTTPS $adios_https if_not_empty;\n\
+            fastcgi_param REQUEST_SCHEME $adios_scheme;\n\
+            fastcgi_param SERVER_PORT $adios_port;\n\
             fastcgi_pass unix:{sock};\n\
         }}\n",
                 try_files = ht.php_try_files,
@@ -498,7 +501,13 @@ events {{\n\
 http {{\n\
     include /etc/nginx/mime.types;\n\
     default_type application/octet-stream;\n\
-    access_log {logs_dir}/nginx-access.log;\n\
+    set_real_ip_from unix:;\n\
+    real_ip_header X-Real-IP;\n\
+    map $http_x_forwarded_proto $adios_scheme {{ https https; default http; }}\n\
+    map $http_x_forwarded_proto $adios_https {{ https on; default \"\"; }}\n\
+    map $http_x_forwarded_proto $adios_port {{ https 443; default 80; }}\n\
+    log_format adios_site '$host $remote_addr - $remote_user [$time_local] \"$request\" $status $body_bytes_sent \"$http_referer\" \"$http_user_agent\"';\n\
+    access_log {logs_dir}/nginx-access.log adios_site;\n\
     client_body_temp_path {tmp_dir}/nginx-body;\n\
     proxy_temp_path {tmp_dir}/nginx-proxy;\n\
     fastcgi_temp_path {tmp_dir}/nginx-fastcgi;\n\
@@ -881,6 +890,13 @@ mod tests {
         assert!(!acct_nginx.contains("old.example.test"));
         // One counter per account, not per domain, and a readable limit page.
         assert!(acct_nginx.contains("map $host $adios_account { default \"alice\"; }"));
+        // Behind the front server: the visitor's address and HTTPS reach
+        // the logs and PHP; the log names the domain.
+        assert!(acct_nginx.contains("set_real_ip_from unix:;\nreal_ip_header X-Real-IP;"));
+        assert!(acct_nginx.contains("fastcgi_param HTTPS $adios_https if_not_empty;"));
+        assert!(acct_nginx
+            .contains("map $http_x_forwarded_proto $adios_https { https on; default \"\"; }"));
+        assert!(acct_nginx.contains("access_log /home/alice/logs/nginx-access.log adios_site;"));
         assert!(acct_nginx.contains("limit_conn_zone $adios_account zone=acct_entry:1m;"));
         assert!(!acct_nginx.contains("$server_name zone"));
         assert!(acct_nginx.contains("limit_conn acct_entry 8;"));
@@ -981,6 +997,10 @@ mod tests {
             println!(
                 "BEGIN-VHOST\n{}END-VHOST",
                 render_customer_vhost(&paths, &plain, 8)
+            );
+            println!(
+                "BEGIN-ACCT\n{}END-ACCT",
+                render_account_nginx_conf_with_cap(&paths, &plain, 8).unwrap()
             );
         }
         assert_eq!(gv.matches("deny 198.51.100.7;").count(), 2);

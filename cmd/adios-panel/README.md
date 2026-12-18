@@ -168,6 +168,13 @@ Recent mail comes from the agent's read-only `trace-mail` action. Without the ag
 
 A sender is an address, `@domain` or `domain`; a domain also covers its subdomains. `POST /api/v1/email/policy` keeps the lists when they are left out.
 
+## Logs and visitor statistics
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/logs?account=&kind=&lines=` | account in scope | The last lines (at most 1000) of the `access`, `error` or `php` log |
+| `GET /api/v1/stats?account=&domain=` | account in scope | `days` (requests, visitors, bytes), `top_pages`, `top_referrers`, `statuses`, from the last two access logs |
+
 ## Web settings per domain
 
 `GET /api/v1/web/settings?account=&domain=` and `POST /api/v1/web/settings` (replaces them):

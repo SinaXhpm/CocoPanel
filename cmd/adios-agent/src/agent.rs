@@ -3075,6 +3075,7 @@ pub fn run() -> Result<RunOutput> {
         | CliMode::Snapshot { .. }
         | CliMode::Job { .. }
         | CliMode::ApplyPlan { .. }
+        | CliMode::RotateLogs
         | CliMode::OffsiteRun => None,
         CliMode::Scan { .. } => unreachable!(),
     };
@@ -3087,6 +3088,24 @@ pub fn run() -> Result<RunOutput> {
         Ok(bytes) => policy.apply_plans_file(&bytes)?,
         Err(_) if !Path::new(&policy.plans_file).exists() => {}
         Err(e) => return Err(format!("plans file: {e}").into()),
+    }
+
+    if matches!(cfg.mode, CliMode::RotateLogs) {
+        let accounts: Vec<AccountRecord> = load_snapshot(&db)?
+            .accounts
+            .values()
+            .filter(|r| r.status != AccountStatus::Terminated)
+            .cloned()
+            .collect();
+        drop(db);
+        drop(_lock);
+        let failed = crate::weblogs::rotate_all(&policy, &accounts);
+        return Ok(RunOutput {
+            exit_code: i32::from(!failed.is_empty()),
+            json: serde_json::to_string(&serde_json::json!({
+                "accounts": accounts.len(), "failed": failed
+            }))?,
+        });
     }
 
     if let CliMode::ApplyPlan { ref plan } = cfg.mode {
@@ -3309,6 +3328,23 @@ pub fn run() -> Result<RunOutput> {
             AgentRequest::ServiceLogs { unit, lines, .. } => {
                 Some(crate::system::logs(&policy, unit, *lines))
             }
+            AgentRequest::AccountLogs {
+                account,
+                owner,
+                kind,
+                lines,
+                ..
+            } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
+                crate::weblogs::logs(&policy, a.ok_or("unknown account")?, kind, *lines)
+            })),
+            AgentRequest::AccountStats {
+                account,
+                owner,
+                domain,
+                ..
+            } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
+                crate::weblogs::stats(&policy, a.ok_or("unknown account")?, domain.as_deref())
+            })),
             AgentRequest::ProcessList { account, owner, .. } => Some(
                 host_scope(account, owner).and_then(|a| crate::system::processes(&snapshot, a)),
             ),

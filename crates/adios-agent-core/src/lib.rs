@@ -33,6 +33,7 @@ pub mod state;
 pub mod tuning;
 pub mod usage;
 pub mod validate;
+pub mod weblogs;
 pub mod webprotect;
 pub mod zonetemplate;
 

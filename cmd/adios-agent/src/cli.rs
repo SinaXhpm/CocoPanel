@@ -27,6 +27,8 @@ pub enum CliMode {
     ApplyPlan {
         plan: String,
     },
+    /// Rotates every account's web logs, as each account's user (daily).
+    RotateLogs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +115,7 @@ where
             "-usage" | "--usage" | "usage" => cfg.mode = CliMode::Usage,
             "-db-watchdog" | "--db-watchdog" => cfg.mode = CliMode::DbWatchdog,
             "-offsite-run" | "--offsite-run" => cfg.mode = CliMode::OffsiteRun,
+            "-rotate-logs" | "--rotate-logs" => cfg.mode = CliMode::RotateLogs,
             "-scan" | "--scan" | "scan" => {
                 let val = iter.next().ok_or("missing scan document root path")?;
                 cfg.mode = CliMode::Scan {
@@ -185,6 +188,10 @@ mod tests {
             }
         );
         assert!(parse_args(["-apply-plan=bad name"]).is_err());
+        assert_eq!(
+            parse_args(["-rotate-logs"]).unwrap().mode,
+            CliMode::RotateLogs
+        );
         assert!(parse_args(["-apply-plan="]).is_err());
 
         let usage = parse_args(["-usage"]).unwrap();

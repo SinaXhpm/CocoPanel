@@ -169,7 +169,7 @@ func TestHostCertWithPebble(t *testing.T) {
 	}
 
 	// Renewal when due: a new certificate with a newer generation.
-	e.srv.renewDue(ctx, time.Unix(h.RenewAt+1, 0))
+	e.srv.renewDue(ctx, time.Unix(h.NotAfter-60, 0)) // due whatever the CA's window says
 	renewed, _ := e.auth.GetHostCert(ctx)
 	if installs = e.actions("install-host-certificate"); len(installs) != 2 || renewed.Gen <= h.Gen || renewed.CertID == h.CertID {
 		t.Fatalf("renewal: %d installs, %+v", len(installs), renewed)
@@ -256,10 +256,12 @@ func TestWildcardWithPebble(t *testing.T) {
 	}
 
 	// Renewals stay wildcard.
-	e.srv.renewDue(ctx, time.Unix(rec.RenewAt+1, 0))
+	e.srv.renewDue(ctx, time.Unix(rec.NotAfter-60, 0)) // due whatever the CA's window says
 	renewed, _, _ := e.auth.GetTLSCert(ctx, "alice.example.test")
-	if !renewed.Wildcard || renewed.CertID == rec.CertID || len(e.actions("set-acme-challenge")) != 4 {
-		t.Fatalf("renewal: %+v", renewed)
+	// A CA may reuse the authorizations it checked an hour ago (Pebble does
+	// half of the time): then the renewal needs no new DNS record.
+	if n := len(e.actions("set-acme-challenge")); !renewed.Wildcard || renewed.CertID == rec.CertID || (n != 2 && n != 4) {
+		t.Fatalf("renewal: same id %v, DNS calls %d: %+v", renewed.CertID == rec.CertID, n, renewed)
 	}
 
 	// A domain whose zone is not hosted here fails with the agent's reason.

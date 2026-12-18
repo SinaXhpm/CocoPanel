@@ -538,6 +538,25 @@ pub enum AgentRequest {
         domain: String,
         generation: i64,
     },
+    /// The last lines of one of the account's web logs. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    AccountLogs {
+        account: String,
+        owner: String,
+        /// access, error or php
+        kind: String,
+        lines: u32,
+        generation: i64,
+    },
+    /// Visitor statistics from the account's access log. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    AccountStats {
+        account: String,
+        owner: String,
+        #[serde(default)]
+        domain: Option<String>,
+        generation: i64,
+    },
     /// The state of the services the panel manages. Read-only.
     #[serde(rename_all = "PascalCase")]
     ServiceStatus { owner: String, generation: i64 },
@@ -683,6 +702,8 @@ impl AgentRequest {
             | AgentRequest::SetAcmeChallenge { account, .. }
             | AgentRequest::ConfigureMailRouting { account, .. }
             | AgentRequest::ConfigureWebProtection { account, .. }
+            | AgentRequest::AccountLogs { account, .. }
+            | AgentRequest::AccountStats { account, .. }
             | AgentRequest::CreateDefaultZone { account, .. }
             | AgentRequest::ConfigureDnssec { account, .. }
             | AgentRequest::DnssecDs { account, .. }
@@ -768,6 +789,8 @@ impl AgentRequest {
             | AgentRequest::DeletePlan { owner, .. }
             | AgentRequest::ConfigureMailRouting { owner, .. }
             | AgentRequest::ConfigureWebProtection { owner, .. }
+            | AgentRequest::AccountLogs { owner, .. }
+            | AgentRequest::AccountStats { owner, .. }
             | AgentRequest::AccountUsage { owner, .. }
             | AgentRequest::ServiceStatus { owner, .. }
             | AgentRequest::ServiceAction { owner, .. }
@@ -834,6 +857,8 @@ impl AgentRequest {
             | AgentRequest::DeletePlan { generation, .. }
             | AgentRequest::ConfigureMailRouting { generation, .. }
             | AgentRequest::ConfigureWebProtection { generation, .. }
+            | AgentRequest::AccountLogs { generation, .. }
+            | AgentRequest::AccountStats { generation, .. }
             | AgentRequest::AccountUsage { generation, .. }
             | AgentRequest::ServiceStatus { generation, .. }
             | AgentRequest::ServiceAction { generation, .. }
@@ -900,6 +925,8 @@ impl AgentRequest {
             AgentRequest::DeletePlan { .. } => "delete-plan",
             AgentRequest::ConfigureMailRouting { .. } => "configure-mail-routing",
             AgentRequest::ConfigureWebProtection { .. } => "configure-web-protection",
+            AgentRequest::AccountLogs { .. } => "account-logs",
+            AgentRequest::AccountStats { .. } => "account-stats",
             AgentRequest::AccountUsage { .. } => "account-usage",
             AgentRequest::ServiceStatus { .. } => "service-status",
             AgentRequest::ServiceAction { .. } => "service-action",

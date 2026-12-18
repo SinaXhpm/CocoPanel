@@ -32,6 +32,8 @@ mod system;
 mod training;
 #[cfg(unix)]
 mod tx;
+#[cfg(unix)]
+mod weblogs;
 
 #[cfg(unix)]
 fn main() {

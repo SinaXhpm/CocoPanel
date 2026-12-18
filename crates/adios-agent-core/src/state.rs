@@ -981,7 +981,9 @@ pub fn plan_mutation(
     | AgentRequest::ServiceAction { .. }
     | AgentRequest::ServiceLogs { .. }
     | AgentRequest::ProcessList { .. }
-    | AgentRequest::KillProcess { .. } = req
+    | AgentRequest::KillProcess { .. }
+    | AgentRequest::AccountLogs { .. }
+    | AgentRequest::AccountStats { .. } = req
     {
         return Err("plans and usage are answered without planning".into());
     }
@@ -2240,6 +2242,8 @@ pub fn plan_mutation(
         | AgentRequest::ServiceLogs { .. }
         | AgentRequest::ProcessList { .. }
         | AgentRequest::KillProcess { .. }
+        | AgentRequest::AccountLogs { .. }
+        | AgentRequest::AccountStats { .. }
         | AgentRequest::TraceMail { .. }
         | AgentRequest::CreateSnapshot { .. } => unreachable!(),
         AgentRequest::ConfigureFtp {

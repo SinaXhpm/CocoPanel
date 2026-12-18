@@ -318,7 +318,7 @@ func TestCertIssueWithPebble(t *testing.T) {
 	key1, _ := e.auth.GetACMEAccountKey(ctx, "pebble")
 
 	// Renewal: when due, a new certificate replaces the old one.
-	e.srv.renewDue(ctx, time.Unix(rec.RenewAt+1, 0))
+	e.srv.renewDue(ctx, time.Unix(rec.NotAfter-60, 0)) // due whatever the CA's window says
 	renewed, _, _ := e.auth.GetTLSCert(ctx, "alice.example.test")
 	if installs := e.actions("install-tls-certificate"); len(installs) != 2 || installs[1]["Generation"] != float64(6) || renewed.CertID == rec.CertID {
 		t.Fatalf("renewal: %d calls, %+v", len(installs), renewed)
