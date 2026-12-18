@@ -132,6 +132,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/totp/enable", s.withSession(true, s.handleEnableTOTP))
 	s.mux.HandleFunc("GET /api/v1/auth/link", s.handleUseLoginLink)
 
+	s.mux.HandleFunc("GET /api/v1/plans", s.withSession(false, s.handleListPlans))
+	s.mux.HandleFunc("POST /api/v1/plans", s.withSession(true, s.handleSavePlan))
+	s.mux.HandleFunc("POST /api/v1/plans/delete", s.withSession(true, s.handleDeletePlan))
+	s.mux.HandleFunc("GET /api/v1/resellers/limits", s.withSession(false, s.handleGetResellerLimits))
+	s.mux.HandleFunc("POST /api/v1/resellers/limits", s.withSession(true, s.handleSetResellerLimits))
 	s.mux.HandleFunc("GET /api/v1/system/services", s.withSession(false, s.handleServiceStatus))
 	s.mux.HandleFunc("POST /api/v1/system/services", s.withSession(true, s.handleServiceAction))
 	s.mux.HandleFunc("GET /api/v1/system/services/logs", s.withSession(false, s.handleServiceLogs))

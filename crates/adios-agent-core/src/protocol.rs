@@ -568,6 +568,22 @@ pub enum AgentRequest {
     /// billing systems. Brings the traffic counters up to date.
     #[serde(rename_all = "PascalCase")]
     AccountUsage { owner: String, generation: i64 },
+    /// Adds or changes a hosting plan (cPanel's package). Accounts on it get
+    /// the new limits from a background job.
+    #[serde(rename_all = "PascalCase")]
+    SavePlan {
+        owner: String,
+        name: String,
+        plan: crate::policy::PlanPolicy,
+        generation: i64,
+    },
+    /// Deletes a plan no account uses.
+    #[serde(rename_all = "PascalCase")]
+    DeletePlan {
+        owner: String,
+        name: String,
+        generation: i64,
+    },
     /// The hosting plans and their limits, for billing systems. Read-only.
     #[serde(rename_all = "PascalCase")]
     ListPlans { owner: String, generation: i64 },
@@ -672,7 +688,9 @@ impl AgentRequest {
             }
             AgentRequest::ApplyHostTuning { .. } => "__host_tuning__",
             AgentRequest::InstallHostCertificate { .. } => "__host_tls__",
-            AgentRequest::ListPlans { .. } => "__host_plans__",
+            AgentRequest::ListPlans { .. }
+            | AgentRequest::SavePlan { .. }
+            | AgentRequest::DeletePlan { .. } => "__host_plans__",
             AgentRequest::AccountUsage { .. } => "__host_usage__",
             AgentRequest::ServiceStatus { .. }
             | AgentRequest::ServiceAction { .. }
@@ -735,6 +753,8 @@ impl AgentRequest {
             | AgentRequest::SetAcmeChallenge { owner, .. }
             | AgentRequest::InstallHostCertificate { owner, .. }
             | AgentRequest::ListPlans { owner, .. }
+            | AgentRequest::SavePlan { owner, .. }
+            | AgentRequest::DeletePlan { owner, .. }
             | AgentRequest::ConfigureMailRouting { owner, .. }
             | AgentRequest::AccountUsage { owner, .. }
             | AgentRequest::ServiceStatus { owner, .. }
@@ -798,6 +818,8 @@ impl AgentRequest {
             | AgentRequest::SetAcmeChallenge { generation, .. }
             | AgentRequest::InstallHostCertificate { generation, .. }
             | AgentRequest::ListPlans { generation, .. }
+            | AgentRequest::SavePlan { generation, .. }
+            | AgentRequest::DeletePlan { generation, .. }
             | AgentRequest::ConfigureMailRouting { generation, .. }
             | AgentRequest::AccountUsage { generation, .. }
             | AgentRequest::ServiceStatus { generation, .. }
@@ -861,6 +883,8 @@ impl AgentRequest {
             AgentRequest::SetAcmeChallenge { .. } => "set-acme-challenge",
             AgentRequest::InstallHostCertificate { .. } => "install-host-certificate",
             AgentRequest::ListPlans { .. } => "list-plans",
+            AgentRequest::SavePlan { .. } => "save-plan",
+            AgentRequest::DeletePlan { .. } => "delete-plan",
             AgentRequest::ConfigureMailRouting { .. } => "configure-mail-routing",
             AgentRequest::AccountUsage { .. } => "account-usage",
             AgentRequest::ServiceStatus { .. } => "service-status",

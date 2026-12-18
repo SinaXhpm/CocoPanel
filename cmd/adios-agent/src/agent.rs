@@ -22,7 +22,7 @@ use adios_agent_core::mail::{
     diagnose_mail_deliverability, parse_postqueue_json_lines, render_combined_postfix_maps,
     render_sender_maps, AccountMailMaps, DeliverabilityInput, MailSecurityPolicy,
 };
-use adios_agent_core::policy::{AgentPolicy, TrafficOver};
+use adios_agent_core::policy::{AgentPolicy, PlanPolicy, TrafficOver};
 use adios_agent_core::protocol::{
     AgentRequest, AgentResponse, DomainKind, MailControlAction, MalwareFileOp, MAX_REQUEST_BYTES,
 };
@@ -431,6 +431,47 @@ fn php_guard_status(deadline: Instant, cfg: &RenderedConfigs) -> serde_json::Val
         "rules_written": cfg.php_guard_rules.is_some(),
         "extension_loaded": loaded,
     })
+}
+
+/// Writes the panel's plans file (root-only).
+fn write_plans_file(policy: &AgentPolicy, plans: &BTreeMap<String, PlanPolicy>) -> Result<()> {
+    let text = serde_json::to_string_pretty(plans)?;
+    ConfigTransaction::default().write_atomic(&policy.plans_file, text.as_bytes(), 0o600)
+}
+
+/// Re-applies a changed plan to its accounts in the background
+/// (`-apply-plan`), one account at a time.
+fn start_apply_plan(policy: &AgentPolicy, plan: &str) -> Result<()> {
+    if !policy.manage_services {
+        return Ok(());
+    }
+    let (policy_path, state_dir) = crate::backupjob::JOB_CONTEXT
+        .get()
+        .ok_or("job context not set")?;
+    let exe = std::env::current_exe()?;
+    let exe = exe.to_str().ok_or("non-UTF-8 agent path")?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    run_timeout(
+        Instant::now() + Duration::from_secs(20),
+        "/usr/bin/systemd-run",
+        &[
+            "--no-block",
+            "--collect",
+            "--quiet",
+            &format!("--unit=adios-apply-plan-{plan}-{stamp}"),
+            "--property=RuntimeMaxSec=86400",
+            "--property=Slice=adios-system.slice",
+            "--",
+            exe,
+            &format!("-policy={}", policy_path.display()),
+            &format!("-state={}", state_dir.display()),
+            &format!("-apply-plan={plan}"),
+        ],
+        None,
+    )?;
+    Ok(())
 }
 
 /// Copies the skeleton directory into a new home as the account's own user,
@@ -2241,6 +2282,30 @@ fn execute_mutation(
         // The mail maps are rebuilt from the records after every mutation.
         MutationKind::ConfigureMailRouting => {}
 
+        MutationKind::SavePlan { name, plan } => {
+            let mut plans: BTreeMap<String, PlanPolicy> =
+                policy.plans.clone().into_iter().collect();
+            plans.insert(name.clone(), plan.clone());
+            write_plans_file(policy, &plans)?;
+            let in_use = snapshot
+                .accounts
+                .values()
+                .any(|r| &r.plan == name && r.status != AccountStatus::Terminated);
+            if in_use {
+                start_apply_plan(policy, name)?;
+            }
+            return Ok(Some(
+                serde_json::json!({ "plan": name, "applying": in_use }),
+            ));
+        }
+
+        MutationKind::DeletePlan { name } => {
+            let mut plans: BTreeMap<String, PlanPolicy> =
+                policy.plans.clone().into_iter().collect();
+            plans.remove(name);
+            write_plans_file(policy, &plans)?;
+        }
+
         MutationKind::CreateDefaultZone { domain, template } => {
             if !policy.manage_dns {
                 return Err("this server does not host DNS".into());
@@ -2926,13 +2991,55 @@ pub fn run() -> Result<RunOutput> {
         | CliMode::DbWatchdog
         | CliMode::Snapshot { .. }
         | CliMode::Job { .. }
+        | CliMode::ApplyPlan { .. }
         | CliMode::OffsiteRun => None,
         CliMode::Scan { .. } => unreachable!(),
     };
 
     let (_lock, mut db) = open_state(&cfg.state_dir)?;
     let policy_bytes = load_root_file(&cfg.policy_path, 1 << 20)?;
-    let policy = AgentPolicy::from_json_bytes(&policy_bytes)?;
+    let mut policy = AgentPolicy::from_json_bytes(&policy_bytes)?;
+    // Plans managed from the panel replace the policy's own.
+    match load_root_file(Path::new(&policy.plans_file), 1 << 20) {
+        Ok(bytes) => policy.apply_plans_file(&bytes)?,
+        Err(_) if !Path::new(&policy.plans_file).exists() => {}
+        Err(e) => return Err(format!("plans file: {e}").into()),
+    }
+
+    if let CliMode::ApplyPlan { ref plan } = cfg.mode {
+        let names: Vec<String> = load_snapshot(&db)?
+            .accounts
+            .values()
+            .filter(|r| &r.plan == plan && r.status != AccountStatus::Terminated)
+            .map(|r| r.account.clone())
+            .collect();
+        // One account at a time, so panel requests are not held up.
+        drop(db);
+        drop(_lock);
+        let mut failed = Vec::new();
+        for name in &names {
+            let (lock, db) = open_state(&cfg.state_dir)?;
+            let snapshot = load_snapshot(&db)?;
+            if let Some(rec) = snapshot
+                .accounts
+                .get(name)
+                .filter(|r| &r.plan == plan && r.status != AccountStatus::Terminated)
+            {
+                if let Err(e) = reconcile_one(&policy, rec) {
+                    eprintln!("{name}: {e}");
+                    failed.push(name.clone());
+                }
+            }
+            drop(db);
+            drop(lock);
+        }
+        return Ok(RunOutput {
+            exit_code: i32::from(!failed.is_empty()),
+            json: serde_json::to_string(&serde_json::json!({
+                "plan": plan, "accounts": names.len(), "failed": failed
+            }))?,
+        });
+    }
 
     if let CliMode::Job { ref spec } = cfg.mode {
         let (kind, account, id) = crate::backupjob::parse_job(spec)?;

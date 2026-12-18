@@ -413,6 +413,13 @@ pub enum MutationKind {
     InstallHostTls,
     /// Only the record changes; the mail maps follow after the mutation.
     ConfigureMailRouting,
+    SavePlan {
+        name: String,
+        plan: crate::policy::PlanPolicy,
+    },
+    DeletePlan {
+        name: String,
+    },
     /// The executor adds the domain's DKIM key, which only it can read.
     CreateDefaultZone {
         domain: String,
@@ -870,6 +877,61 @@ pub fn plan_mutation(
             fingerprint: fp,
             is_idempotent_noop: completed,
             next_record: dummy_host_record("__host_offsite__", owner, generation),
+            disk_mib: 0,
+            inodes: 0,
+            configs: None,
+            web_enabled: false,
+        });
+    }
+
+    if let AgentRequest::SavePlan {
+        owner, name, plan, ..
+    } = req
+    {
+        if !is_valid_name(name) {
+            return Err("invalid plan name".into());
+        }
+        plan.validate()?;
+        let fp = build_fingerprint(&[owner, name, &serde_json::to_string(plan)?]);
+        let completed = check_generation(store, "__host_plans__", generation, op_name, &fp)?;
+        return Ok(PlannedMutation {
+            kind: MutationKind::SavePlan {
+                name: name.clone(),
+                plan: plan.clone(),
+            },
+            op_name,
+            fingerprint: fp,
+            is_idempotent_noop: completed,
+            next_record: dummy_host_record("__host_plans__", owner, generation),
+            disk_mib: 0,
+            inodes: 0,
+            configs: None,
+            web_enabled: false,
+        });
+    }
+
+    if let AgentRequest::DeletePlan { owner, name, .. } = req {
+        if !policy.plans.contains_key(name) {
+            return Err("no such plan".into());
+        }
+        if policy.plans.len() == 1 {
+            return Err("the last plan cannot be deleted".into());
+        }
+        if store
+            .accounts
+            .values()
+            .any(|r| &r.plan == name && r.status != AccountStatus::Terminated)
+        {
+            return Err("accounts still use this plan; move them to another first".into());
+        }
+        let fp = build_fingerprint(&[owner, name]);
+        let completed = check_generation(store, "__host_plans__", generation, op_name, &fp)?;
+        return Ok(PlannedMutation {
+            kind: MutationKind::DeletePlan { name: name.clone() },
+            op_name,
+            fingerprint: fp,
+            is_idempotent_noop: completed,
+            next_record: dummy_host_record("__host_plans__", owner, generation),
             disk_mib: 0,
             inodes: 0,
             configs: None,
@@ -2105,6 +2167,8 @@ pub fn plan_mutation(
         | AgentRequest::SetAcmeChallenge { .. }
         | AgentRequest::InstallHostCertificate { .. }
         | AgentRequest::ListPlans { .. }
+        | AgentRequest::SavePlan { .. }
+        | AgentRequest::DeletePlan { .. }
         | AgentRequest::AccountUsage { .. }
         | AgentRequest::DnssecDs { .. }
         | AgentRequest::ServiceStatus { .. }
@@ -2978,6 +3042,34 @@ mod tests {
         assert_eq!(host_plan.next_record.account, "__host_tls__");
         assert!(!host_plan.fingerprint.contains("PRIVATE KEY"));
         assert!(plan_mutation(&policy, &store, &host_tls("not a key")).is_err());
+        // Plans: a plan in use or unknown cannot be deleted; saving checks it.
+        let req =
+            |json: serde_json::Value| AgentRequest::parse(json.to_string().as_bytes()).unwrap();
+        let in_use = req(
+            serde_json::json!({"Action": "delete-plan", "Owner": "root", "Name": "starter", "Generation": 1}),
+        );
+        assert!(plan_mutation(&policy, &store, &in_use).is_err());
+        let unknown = req(
+            serde_json::json!({"Action": "delete-plan", "Owner": "root", "Name": "nope", "Generation": 1}),
+        );
+        assert!(plan_mutation(&policy, &store, &unknown).is_err());
+        let mut gold = serde_json::to_value(&policy.plans["starter"]).unwrap();
+        let save = req(
+            serde_json::json!({"Action": "save-plan", "Owner": "root", "Name": "gold", "Plan": gold.clone(), "Generation": 1}),
+        );
+        assert!(matches!(
+            plan_mutation(&policy, &store, &save).unwrap().kind,
+            MutationKind::SavePlan { .. }
+        ));
+        let bad_name = req(
+            serde_json::json!({"Action": "save-plan", "Owner": "root", "Name": "bad name", "Plan": gold.clone(), "Generation": 1}),
+        );
+        assert!(plan_mutation(&policy, &store, &bad_name).is_err());
+        gold["MemoryMaxMiB"] = serde_json::json!(1);
+        let bad_plan = req(
+            serde_json::json!({"Action": "save-plan", "Owner": "root", "Name": "gold", "Plan": gold, "Generation": 1}),
+        );
+        assert!(plan_mutation(&policy, &store, &bad_plan).is_err());
         // DNS-01 records are answered without planning.
         let acme = AgentRequest::parse(
             br#"{"Action":"set-acme-challenge","Account":"alice","Owner":"seller","Domain":"shop.example.test","Generation":4}"#,

@@ -174,6 +174,9 @@ func (s *Server) createAccount(ctx context.Context, sess panelauth.Session, in c
 	if u, err := s.cfg.Auth.GetUser(ctx, in.Account); err == nil && u.Role != panelauth.RoleUser {
 		return nil, false, errCode(http.StatusConflict, "a reseller or admin login has this name")
 	}
+	if err := s.checkResellerLimits(ctx, sess, in.Plan, ""); err != nil {
+		return nil, false, err
+	}
 	uid, proj, err := s.cfg.ReserveID(ctx, s.cfg.IdentityDir, owner, in.Account)
 	if err != nil {
 		return nil, false, errCode(http.StatusBadRequest, "failed to allocate tenant identity")
@@ -298,6 +301,9 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 	case "change-plan":
 		if sess.Role == panelauth.RoleUser || in.Plan == "" {
 			return 0, errCode(http.StatusForbidden, "valid plan and reseller/admin role required")
+		}
+		if err := s.checkResellerLimits(ctx, sess, in.Plan, acct.Account); err != nil {
+			return 0, err
 		}
 		req = agentclient.ChangePlanRequest{Action: "change-plan", Account: acct.Account, Owner: acct.Owner, Plan: in.Plan, Generation: nextGen}
 		acct.Plan = in.Plan

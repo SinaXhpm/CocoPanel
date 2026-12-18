@@ -327,6 +327,9 @@ fn default_sysctl_tuning_path() -> String {
 fn default_host_slice_dropin_path() -> String {
     "/etc/systemd/system/adios-system.slice.d/50-adios.conf".to_string()
 }
+fn default_plans_file() -> String {
+    "/etc/adios/plans.json".to_string()
+}
 fn default_skel_dir() -> String {
     "/etc/adios/skel".to_string()
 }
@@ -473,6 +476,10 @@ pub struct AgentPolicy {
     /// copied as the account's own user; missing means none.
     #[serde(default = "default_skel_dir")]
     pub skel_dir: String,
+    /// Plans managed from the panel, written by the agent. Once it exists it
+    /// replaces this file's `Plans`.
+    #[serde(default = "default_plans_file")]
+    pub plans_file: String,
     /// udev rule that puts BFQ on rotational disks, where `IOWeight` applies.
     #[serde(default = "default_io_scheduler_rule_path")]
     pub io_scheduler_rule_path: String,
@@ -593,6 +600,22 @@ fn validate_unit_name(unit: &str) -> Result<()> {
 }
 
 impl AgentPolicy {
+    /// Replaces the plans with those of the panel's plans file.
+    pub fn apply_plans_file(&mut self, data: &[u8]) -> Result<()> {
+        let plans: HashMap<String, PlanPolicy> = serde_json::from_slice(data)?;
+        if plans.is_empty() {
+            return Err("the plans file holds no plans".into());
+        }
+        for (name, plan) in &plans {
+            if !is_valid_name(name) {
+                return Err("invalid plan name in the plans file".into());
+            }
+            plan.validate()?;
+        }
+        self.plans = plans;
+        Ok(())
+    }
+
     pub fn from_json_bytes(data: &[u8]) -> Result<Self> {
         let policy: Self = serde_json::from_slice(data)?;
         if policy.panel_uid == 0 {
@@ -662,6 +685,7 @@ impl AgentPolicy {
             (&policy.web_log_dir, "web traffic log directory"),
             (&policy.traffic_dir, "traffic limit directory"),
             (&policy.skel_dir, "skeleton directory"),
+            (&policy.plans_file, "plans file"),
             (&policy.io_scheduler_rule_path, "I/O scheduler udev rule"),
         ] {
             validate_abs_clean_path(p).map_err(|e| format!("{what}: {e}"))?;
@@ -761,6 +785,34 @@ pub(crate) mod tests {
         assert_eq!(starter.io_write_iops, 1000);
         assert_eq!(starter.entry_processes(), 8);
         assert_eq!(p.web_log_dir, "/var/log/adios-web");
+    }
+
+    #[test]
+    fn plans_file_replaces_the_policy_plans() {
+        let mut p =
+            AgentPolicy::from_json_bytes(include_bytes!("../../../deploy/agent.json.example"))
+                .unwrap();
+        let mut plans = p.plans.clone();
+        let mut gold = plans["pro"].clone();
+        gold.disk_mib = 51200;
+        plans.insert("gold".into(), gold);
+        plans.remove("starter");
+        p.apply_plans_file(&serde_json::to_vec(&plans).unwrap())
+            .unwrap();
+        assert_eq!(p.plans["gold"].disk_mib, 51200);
+        assert!(!p.plans.contains_key("starter"));
+        assert!(p.apply_plans_file(b"{}").is_err());
+        let mut bad = plans.clone();
+        bad.get_mut("gold").unwrap().memory_max_mib = 1;
+        assert!(p
+            .apply_plans_file(&serde_json::to_vec(&bad).unwrap())
+            .is_err());
+        let mut bad_name = plans;
+        let g = bad_name.remove("gold").unwrap();
+        bad_name.insert("bad name".into(), g);
+        assert!(p
+            .apply_plans_file(&serde_json::to_vec(&bad_name).unwrap())
+            .is_err());
     }
 
     #[test]

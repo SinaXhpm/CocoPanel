@@ -22,6 +22,11 @@ pub enum CliMode {
     },
     /// The nightly off-server backup of every account (from its timer).
     OffsiteRun,
+    /// Re-applies a changed plan to its accounts, one at a time:
+    /// `-apply-plan=<name>`, started by the agent after a plan change.
+    ApplyPlan {
+        plan: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +78,14 @@ where
                 "-usage" | "--usage" => {
                     if value.parse::<bool>()? {
                         cfg.mode = CliMode::Usage;
+                    }
+                }
+                "-apply-plan" | "--apply-plan" => {
+                    if !adios_agent_core::validate::is_valid_name(value) {
+                        return Err("invalid plan name".into());
+                    }
+                    cfg.mode = CliMode::ApplyPlan {
+                        plan: value.to_string(),
                     }
                 }
                 "-job" | "--job" => {
@@ -164,6 +177,15 @@ mod tests {
             parse_args(["-offsite-run"]).unwrap().mode,
             CliMode::OffsiteRun
         );
+
+        assert_eq!(
+            parse_args(["-apply-plan=gold"]).unwrap().mode,
+            CliMode::ApplyPlan {
+                plan: "gold".to_string()
+            }
+        );
+        assert!(parse_args(["-apply-plan=bad name"]).is_err());
+        assert!(parse_args(["-apply-plan="]).is_err());
 
         let usage = parse_args(["-usage"]).unwrap();
         assert_eq!(usage.mode, CliMode::Usage);

@@ -168,6 +168,16 @@ Recent mail comes from the agent's read-only `trace-mail` action. Without the ag
 
 A sender is an address, `@domain` or `domain`; a domain also covers its subdomains. `POST /api/v1/email/policy` keeps the lists when they are left out.
 
+## Plans and reseller limits
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/plans` | admin, reseller | Every plan with all its fields (resellers: the plans they may use) |
+| `POST /api/v1/plans` | admin | `{name, plan}`: adds or changes a plan; `plan` holds the agent's field names (`DiskMiB`, `MemoryMaxMiB`, `MaxMailboxes`, `MonthlyTrafficMiB`, `TrafficOver`, ...). Accounts on it get the change in the background (`applying`) |
+| `POST /api/v1/plans/delete` | admin | `{name}`: only a plan no account uses, never the last |
+| `GET /api/v1/resellers/limits?reseller=` | admin, reseller | `{limits: {max_accounts, max_disk_mib, plans}, used: {accounts, disk_mib}}` |
+| `POST /api/v1/resellers/limits` | admin | `{reseller, max_accounts, max_disk_mib, plans}`; 0 or an empty list means no limit. Checked when the reseller (or its billing system) creates an account or changes a plan |
+
 ## Services and processes
 
 | Endpoint | Who | What |

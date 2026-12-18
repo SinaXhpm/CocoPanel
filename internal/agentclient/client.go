@@ -597,3 +597,21 @@ type KillProcessRequest struct {
 	Pid        uint32 `json:"Pid"`
 	Generation int64  `json:"Generation"`
 }
+
+// SavePlanRequest adds or changes a hosting plan; Plan holds its fields as
+// the agent's policy names them (DiskMiB, MaxMailboxes, ...).
+type SavePlanRequest struct {
+	Action     string          `json:"Action"` // save-plan
+	Owner      string          `json:"Owner"`
+	Name       string          `json:"Name"`
+	Plan       json.RawMessage `json:"Plan"`
+	Generation int64           `json:"Generation"`
+}
+
+// DeletePlanRequest deletes a plan no account uses.
+type DeletePlanRequest struct {
+	Action     string `json:"Action"` // delete-plan
+	Owner      string `json:"Owner"`
+	Name       string `json:"Name"`
+	Generation int64  `json:"Generation"`
+}
