@@ -2,7 +2,7 @@
 
 use crate::fs_ops::read_optional_regular_bounded;
 use adios_agent_core::health::{
-    count_queue, parse_failed_units, percent, render_alert_mail, validate_alert_mail,
+    count_queue, parse_failed_units, percent, render_alert_mail, validate_alert_mail, HostStats,
 };
 use adios_agent_core::policy::AgentPolicy;
 use adios_agent_core::Result;
@@ -153,7 +153,23 @@ pub fn host_health(policy: &AgentPolicy) -> Result<Value> {
         "disks": disks(policy),
         "failed_units": failed,
         "mail_queue": mail_queue(),
+        "stats": host_stats(),
     }))
+}
+
+/// Load, CPU, memory and network from /proc.
+fn host_stats() -> HostStats {
+    let read = |p: &str| {
+        read_optional_regular_bounded(Path::new(p), 1 << 20)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    };
+    let mut st = HostStats::default();
+    st.read_loadavg(&read("/proc/loadavg"));
+    st.read_stat(&read("/proc/stat"));
+    st.read_meminfo(&read("/proc/meminfo"));
+    st.read_net_dev(&read("/proc/net/dev"));
+    st
 }
 
 /// Hands one alert message to the local mail system.
@@ -221,6 +237,16 @@ mod tests {
         assert!(root["total_bytes"].as_u64().unwrap() > 0);
         assert!(root["used_percent"].as_u64().unwrap() <= 100);
         assert!(h["hostname"].as_str().is_some_and(|s| !s.is_empty()));
+        // The server history's numbers come from this machine's /proc.
+        let st = &h["stats"];
+        assert!(st["cpus"].as_u64().unwrap() > 0, "{st}");
+        assert!(st["cpu_total_ticks"].as_u64().unwrap() > st["cpu_busy_ticks"].as_u64().unwrap());
+        assert!(
+            st["mem_total_bytes"].as_u64().unwrap() >= st["mem_available_bytes"].as_u64().unwrap()
+        );
+        assert!(
+            st["mem_available_bytes"].as_u64().unwrap() > 0 && st["tasks"].as_u64().unwrap() > 0
+        );
         // A message that could add headers is refused before sendmail runs.
         assert!(send_alert_mail(&["a@b.example".into()], "x\nBcc: c@d.example", "y").is_err());
     }

@@ -211,6 +211,8 @@ The webhook address (`POST /api/v1/git/hook/<account>/<id>/<key>`) answers at on
 
 `GET /api/v1/stats/resources?account=&range=day|week|month` gives the account's history in 5-minute, 1-hour or 6-hour points: `cpu_percent` (of one core), `mem_bytes`, `io_read_bps`, `io_write_bps`, `pids`, `disk_bytes`, `traffic_bytes`.
 
+`GET /api/v1/stats/server?range=day|week|month` (admin) gives the server's own: `load1`, `cpu_percent` (of all `cpus`), `mem_used_bytes` and `mem_total_bytes`, `swap_used_bytes`, `net_rx_bps` and `net_tx_bps` (real interfaces only), `tasks`, `mail_queue` and `disk_percent` (the fullest filesystem). Both are kept for a month.
+
 ## Web settings per domain
 
 `GET /api/v1/web/settings?account=&domain=` and `POST /api/v1/web/settings` (replaces them):

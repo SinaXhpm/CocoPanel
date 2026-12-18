@@ -36,6 +36,110 @@ pub fn parse_failed_units(out: &str) -> Vec<String> {
     units
 }
 
+/// The server's load, CPU, memory and network, for its history. CPU time
+/// is in clock ticks and the network in bytes since boot; the panel turns
+/// them into rates between samples.
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+pub struct HostStats {
+    pub load1: f64,
+    pub load5: f64,
+    pub load15: f64,
+    /// Processes and threads.
+    pub tasks: u64,
+    pub cpus: u64,
+    pub cpu_busy_ticks: u64,
+    pub cpu_total_ticks: u64,
+    pub mem_total_bytes: u64,
+    pub mem_available_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub swap_free_bytes: u64,
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+}
+
+impl HostStats {
+    /// `/proc/loadavg`: `0.52 0.58 0.59 2/1203 12345`.
+    pub fn read_loadavg(&mut self, text: &str) {
+        let mut f = text.split_whitespace();
+        let mut next = || f.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        (self.load1, self.load5, self.load15) = (next(), next(), next());
+        self.tasks = text
+            .split_whitespace()
+            .nth(3)
+            .and_then(|v| v.split_once('/'))
+            .and_then(|(_, total)| total.parse().ok())
+            .unwrap_or(0);
+    }
+
+    /// `/proc/stat`: the `cpu` line (user nice system idle iowait irq
+    /// softirq steal ...) and one `cpuN` line per core.
+    pub fn read_stat(&mut self, text: &str) {
+        for line in text.lines() {
+            let mut f = line.split_whitespace();
+            match f.next() {
+                Some("cpu") => {
+                    let v: Vec<u64> = f.take(8).map(|x| x.parse().unwrap_or(0)).collect();
+                    if v.len() == 8 {
+                        let idle = v[3] + v[4];
+                        let busy = v[0] + v[1] + v[2] + v[5] + v[6] + v[7];
+                        (self.cpu_busy_ticks, self.cpu_total_ticks) = (busy, busy + idle);
+                    }
+                }
+                Some(c) if c.len() > 3 && c.starts_with("cpu") => self.cpus += 1,
+                _ => {}
+            }
+        }
+    }
+
+    /// `/proc/meminfo`: `MemTotal:  16314424 kB`.
+    pub fn read_meminfo(&mut self, text: &str) {
+        for line in text.lines() {
+            let Some((key, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let kib: u64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let bytes = kib.saturating_mul(1024);
+            match key {
+                "MemTotal" => self.mem_total_bytes = bytes,
+                "MemAvailable" => self.mem_available_bytes = bytes,
+                "SwapTotal" => self.swap_total_bytes = bytes,
+                "SwapFree" => self.swap_free_bytes = bytes,
+                _ => {}
+            }
+        }
+    }
+
+    /// `/proc/net/dev`: bytes in and out of the real interfaces. Loopback,
+    /// bridges and container links are left out, or traffic would count twice.
+    pub fn read_net_dev(&mut self, text: &str) {
+        for line in text.lines() {
+            let Some((name, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let name = name.trim();
+            if name == "lo"
+                || ["veth", "br-", "docker", "podman", "cni", "virbr", "vnet"]
+                    .iter()
+                    .any(|p| name.starts_with(p))
+            {
+                continue;
+            }
+            let v: Vec<u64> = rest
+                .split_whitespace()
+                .map(|x| x.parse().unwrap_or(0))
+                .collect();
+            if v.len() >= 9 {
+                self.net_rx_bytes += v[0];
+                self.net_tx_bytes += v[8];
+            }
+        }
+    }
+}
+
 /// Messages in the mail queue from `postqueue -j` (one JSON object per
 /// message): all of them, and those waiting to be retried.
 pub fn count_queue(out: &str) -> (u64, u64) {
@@ -147,6 +251,42 @@ Auto-Submitted: auto-generated\nX-Auto-Response-Suppress: All\n\n",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_host_stats() {
+        let mut st = HostStats::default();
+        st.read_loadavg("0.52 0.58 1.25 2/1203 12345\n");
+        st.read_stat(
+            "cpu  100 5 50 800 20 3 2 1 0 0\n\
+             cpu0 50 2 25 400 10 1 1 0 0 0\n\
+             cpu1 50 3 25 400 10 2 1 1 0 0\n\
+             intr 12345\n",
+        );
+        st.read_meminfo(
+            "MemTotal:       16000000 kB\nMemFree:  100 kB\n\
+             MemAvailable:    4000000 kB\nSwapTotal: 2000 kB\nSwapFree: 1000 kB\n",
+        );
+        st.read_net_dev(
+            "Inter-|   Receive |  Transmit\n \
+             face |bytes    packets errs drop fifo frame compressed multicast|bytes\n    \
+             lo: 999 1 0 0 0 0 0 0 999 1 0 0 0 0 0 0\n  \
+             eth0: 1000 10 0 0 0 0 0 0 2000 20 0 0 0 0 0 0\n\
+             vethab12: 500 5 0 0 0 0 0 0 500 5 0 0 0 0 0 0\n  \
+             eth1: 1 1 0 0 0 0 0 0 2 1 0 0 0 0 0 0\n",
+        );
+        assert_eq!((st.load1, st.load15, st.tasks), (0.52, 1.25, 1203));
+        assert_eq!(
+            (st.cpus, st.cpu_busy_ticks, st.cpu_total_ticks),
+            (2, 161, 981)
+        );
+        assert_eq!(st.mem_total_bytes, 16_000_000 * 1024);
+        assert_eq!(st.mem_available_bytes, 4_000_000 * 1024);
+        assert_eq!(
+            (st.swap_total_bytes, st.swap_free_bytes),
+            (2000 * 1024, 1000 * 1024)
+        );
+        assert_eq!((st.net_rx_bytes, st.net_tx_bytes), (1001, 2002));
+    }
 
     #[test]
     fn parses_tool_output() {

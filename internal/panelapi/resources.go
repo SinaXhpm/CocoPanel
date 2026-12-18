@@ -109,14 +109,8 @@ func (s *Server) handleResourceHistory(w http.ResponseWriter, r *http.Request, s
 	if !ok {
 		return
 	}
-	span, step := 24*time.Hour, 5*time.Minute
-	switch r.URL.Query().Get("range") {
-	case "", "day":
-	case "week":
-		span, step = 7*24*time.Hour, time.Hour
-	case "month":
-		span, step = 30*24*time.Hour, 6*time.Hour
-	default:
+	span, step, ok := historyRange(r.URL.Query().Get("range"))
+	if !ok {
 		writeErr(w, http.StatusBadRequest, "range must be day, week or month")
 		return
 	}
@@ -127,4 +121,148 @@ func (s *Server) handleResourceHistory(w http.ResponseWriter, r *http.Request, s
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": acct.Account,
 		"step_seconds": int(step.Seconds()), "points": resourceHistory(samples, step)})
+}
+
+// hostReport is the part of the agent's host health the server history keeps.
+type hostReport struct {
+	Disks []struct {
+		UsedPercent int64 `json:"used_percent"`
+	} `json:"disks"`
+	MailQueue *struct {
+		Total int64 `json:"total"`
+	} `json:"mail_queue"`
+	Stats *struct {
+		Load1        float64 `json:"load1"`
+		Tasks        int64   `json:"tasks"`
+		CPUs         int64   `json:"cpus"`
+		CPUBusy      int64   `json:"cpu_busy_ticks"`
+		CPUTotal     int64   `json:"cpu_total_ticks"`
+		MemTotal     int64   `json:"mem_total_bytes"`
+		MemAvailable int64   `json:"mem_available_bytes"`
+		SwapTotal    int64   `json:"swap_total_bytes"`
+		SwapFree     int64   `json:"swap_free_bytes"`
+		NetRx        int64   `json:"net_rx_bytes"`
+		NetTx        int64   `json:"net_tx_bytes"`
+	} `json:"stats"`
+}
+
+// recordHost stores one sample of the server from the agent's host health.
+func (s *Server) recordHost(ctx context.Context, raw []byte, now time.Time) error {
+	var h hostReport
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return err
+	}
+	if h.Stats == nil {
+		return nil // an agent from before the server history
+	}
+	st := h.Stats
+	sample := panelauth.HostSample{TS: now.Unix(), Load1: st.Load1, Tasks: st.Tasks, CPUs: st.CPUs,
+		CPUBusy: st.CPUBusy, CPUTotal: st.CPUTotal, MemUsed: st.MemTotal - st.MemAvailable, MemTotal: st.MemTotal,
+		SwapUsed: st.SwapTotal - st.SwapFree, NetRx: st.NetRx, NetTx: st.NetTx}
+	if h.MailQueue != nil {
+		sample.MailQueue = h.MailQueue.Total
+	}
+	for _, d := range h.Disks {
+		sample.DiskPercent = max(sample.DiskPercent, d.UsedPercent)
+	}
+	return s.cfg.Auth.AddHostSample(ctx, sample, now)
+}
+
+// hostPoint is one bucket of the server's history.
+type hostPoint struct {
+	TS          int64   `json:"ts"`
+	Load1       float64 `json:"load1"`       // highest
+	CPUPercent  float64 `json:"cpu_percent"` // of all cores, averaged
+	CPUs        int64   `json:"cpus"`
+	MemUsed     int64   `json:"mem_used_bytes"` // highest
+	MemTotal    int64   `json:"mem_total_bytes"`
+	SwapUsed    int64   `json:"swap_used_bytes"` // highest
+	NetRxBps    float64 `json:"net_rx_bps"`
+	NetTxBps    float64 `json:"net_tx_bps"`
+	Tasks       int64   `json:"tasks"`        // highest
+	MailQueue   int64   `json:"mail_queue"`   // highest
+	DiskPercent int64   `json:"disk_percent"` // highest
+}
+
+// hostHistory turns samples into buckets of `step`, like resourceHistory:
+// rates between samples (counters that went down, after a reboot, are
+// skipped), levels at their highest.
+func hostHistory(samples []panelauth.HostSample, step time.Duration) []hostPoint {
+	out := []hostPoint{}
+	type acc struct {
+		p                         hostPoint
+		busy, total, rx, tx, secs float64
+	}
+	var cur *acc
+	flush := func() {
+		if cur == nil {
+			return
+		}
+		if cur.total > 0 {
+			cur.p.CPUPercent = cur.busy / cur.total * 100
+		}
+		if cur.secs > 0 {
+			cur.p.NetRxBps, cur.p.NetTxBps = cur.rx/cur.secs, cur.tx/cur.secs
+		}
+		out = append(out, cur.p)
+	}
+	for i, h := range samples {
+		bucket := h.TS - h.TS%int64(step.Seconds())
+		if cur == nil || cur.p.TS != bucket {
+			flush()
+			cur = &acc{p: hostPoint{TS: bucket}}
+		}
+		p := &cur.p
+		p.Load1, p.MemUsed, p.SwapUsed = max(p.Load1, h.Load1), max(p.MemUsed, h.MemUsed), max(p.SwapUsed, h.SwapUsed)
+		p.Tasks, p.MailQueue, p.DiskPercent = max(p.Tasks, h.Tasks), max(p.MailQueue, h.MailQueue), max(p.DiskPercent, h.DiskPercent)
+		p.MemTotal, p.CPUs = h.MemTotal, h.CPUs
+		if i == 0 {
+			continue
+		}
+		prev := samples[i-1]
+		dt := float64(h.TS - prev.TS)
+		if dt <= 0 || h.CPUBusy < prev.CPUBusy || h.CPUTotal < prev.CPUTotal || h.NetRx < prev.NetRx || h.NetTx < prev.NetTx {
+			continue
+		}
+		cur.busy += float64(h.CPUBusy - prev.CPUBusy)
+		cur.total += float64(h.CPUTotal - prev.CPUTotal)
+		cur.rx += float64(h.NetRx - prev.NetRx)
+		cur.tx += float64(h.NetTx - prev.NetTx)
+		cur.secs += dt
+	}
+	flush()
+	return out
+}
+
+// GET /api/v1/stats/server?range=day|week|month (admin): the server's load,
+// CPU, memory, swap, network, processes, mail queue and fullest disk.
+func (s *Server) handleServerHistory(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	if !requireAdmin(w, sess) {
+		return
+	}
+	span, step, ok := historyRange(r.URL.Query().Get("range"))
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "range must be day, week or month")
+		return
+	}
+	samples, err := s.cfg.Auth.HostSamplesSince(r.Context(), time.Now().Add(-span))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not read the history")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "step_seconds": int(step.Seconds()),
+		"points": hostHistory(samples, step)})
+}
+
+// historyRange is the span and bucket size of day, week and month.
+func historyRange(v string) (span, step time.Duration, ok bool) {
+	switch v {
+	case "", "day":
+		return 24 * time.Hour, 5 * time.Minute, true
+	case "week":
+		return 7 * 24 * time.Hour, time.Hour, true
+	case "month":
+		return 30 * 24 * time.Hour, 6 * time.Hour, true
+	}
+	return 0, 0, false
 }

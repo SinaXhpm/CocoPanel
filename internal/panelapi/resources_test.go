@@ -68,3 +68,47 @@ func TestResourceHistoryAPI(t *testing.T) {
 		t.Fatalf("pruning: %d samples left", len(old))
 	}
 }
+
+func TestServerHistory(t *testing.T) {
+	e := newCertEnv(t, Config{})
+	ctx := context.Background()
+	now := time.Now().Truncate(5 * time.Minute)
+	health := func(busy, total, rx int64, load float64) []byte {
+		return []byte(fmt.Sprintf(`{"hostname":"web1","disks":[{"path":"/","used_percent":40},{"path":"/home","used_percent":71}],
+			"mail_queue":{"total":12,"deferred":3},
+			"stats":{"load1":%g,"load5":1,"load15":1,"tasks":900,"cpus":4,"cpu_busy_ticks":%d,"cpu_total_ticks":%d,
+			"mem_total_bytes":8000,"mem_available_bytes":2000,"swap_total_bytes":100,"swap_free_bytes":100,
+			"net_rx_bytes":%d,"net_tx_bytes":0}}`, load, busy, total, rx))
+	}
+	if err := e.srv.recordHost(ctx, health(1000, 10000, 0, 0.5), now.Add(-10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// 3000 of 12000 ticks busy: 25% of all cores; 300 kB in 300 s.
+	if err := e.srv.recordHost(ctx, health(4000, 22000, 300_000, 2.5), now.Add(-5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// An agent from before the server history sends no stats: nothing is kept.
+	if err := e.srv.recordHost(ctx, []byte(`{"hostname":"web1","disks":[]}`), now); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := e.alice.do("GET", "/api/v1/stats/server", nil); code != 403 {
+		t.Fatal("an account login reading the server's history")
+	}
+	code, out := e.root(t).do("GET", "/api/v1/stats/server?range=day", nil)
+	if code != 200 {
+		t.Fatalf("history: %d %v", code, out)
+	}
+	points := out["points"].([]any)
+	last := points[len(points)-1].(map[string]any)
+	if len(points) != 2 || math.Abs(last["cpu_percent"].(float64)-25) > 0.001 || math.Abs(last["net_rx_bps"].(float64)-1000) > 0.001 {
+		t.Fatalf("points: %v", points)
+	}
+	if last["load1"] != 2.5 || last["mem_used_bytes"] != float64(6000) || last["disk_percent"] != float64(71) || last["mail_queue"] != float64(12) || last["cpus"] != float64(4) {
+		t.Fatalf("levels: %v", last)
+	}
+	// A reboot (counters back near zero) is skipped, not a huge negative rate.
+	h := hostHistory([]panelauth.HostSample{{TS: 0, CPUBusy: 100, CPUTotal: 1000, NetRx: 50}, {TS: 300, CPUBusy: 5, CPUTotal: 10, NetRx: 1}}, 5*time.Minute)
+	if len(h) != 2 || h[1].CPUPercent != 0 || h[1].NetRxBps != 0 {
+		t.Fatalf("after a reboot: %+v", h)
+	}
+}

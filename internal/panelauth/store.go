@@ -167,6 +167,13 @@ func Open(dir string) (*Store, error) {
 	  pids INTEGER NOT NULL, disk_bytes INTEGER NOT NULL, traffic_bytes INTEGER NOT NULL,
 	  PRIMARY KEY(account, ts)
 	);
+	CREATE TABLE IF NOT EXISTS host_samples (
+	  ts INTEGER PRIMARY KEY, load1 REAL NOT NULL, tasks INTEGER NOT NULL,
+	  cpus INTEGER NOT NULL, cpu_busy INTEGER NOT NULL, cpu_total INTEGER NOT NULL,
+	  mem_used INTEGER NOT NULL, mem_total INTEGER NOT NULL, swap_used INTEGER NOT NULL,
+	  net_rx INTEGER NOT NULL, net_tx INTEGER NOT NULL, mail_queue INTEGER NOT NULL,
+	  disk_percent INTEGER NOT NULL
+	);
 	CREATE TABLE IF NOT EXISTS mail_routes (
 	  domain TEXT PRIMARY KEY, account TEXT NOT NULL, mode TEXT NOT NULL,
 	  effective TEXT NOT NULL, checked_at INTEGER NOT NULL, note TEXT NOT NULL

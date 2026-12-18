@@ -60,3 +60,53 @@ func (s *Store) UsageSamplesSince(ctx context.Context, account string, since tim
 	}
 	return out, rows.Err()
 }
+
+// HostSample is the server's state at one moment. CPU ticks and network
+// bytes are running totals; the rest are levels.
+type HostSample struct {
+	TS          int64
+	Load1       float64
+	Tasks       int64
+	CPUs        int64
+	CPUBusy     int64
+	CPUTotal    int64
+	MemUsed     int64
+	MemTotal    int64
+	SwapUsed    int64
+	NetRx       int64
+	NetTx       int64
+	MailQueue   int64
+	DiskPercent int64 // the fullest filesystem
+}
+
+// AddHostSample stores a sample and forgets those older than a month.
+func (s *Store) AddHostSample(ctx context.Context, h HostSample, now time.Time) error {
+	if _, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO host_samples
+		(ts, load1, tasks, cpus, cpu_busy, cpu_total, mem_used, mem_total, swap_used, net_rx, net_tx, mail_queue, disk_percent)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		h.TS, h.Load1, h.Tasks, h.CPUs, h.CPUBusy, h.CPUTotal, h.MemUsed, h.MemTotal, h.SwapUsed, h.NetRx, h.NetTx, h.MailQueue, h.DiskPercent); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, "DELETE FROM host_samples WHERE ts < ?", now.Add(-usageKeep).Unix())
+	return err
+}
+
+// HostSamplesSince returns the server's samples from a moment on, oldest first.
+func (s *Store) HostSamplesSince(ctx context.Context, since time.Time) ([]HostSample, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT ts, load1, tasks, cpus, cpu_busy, cpu_total, mem_used, mem_total,
+		swap_used, net_rx, net_tx, mail_queue, disk_percent FROM host_samples WHERE ts>=? ORDER BY ts`, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []HostSample
+	for rows.Next() {
+		var h HostSample
+		if err := rows.Scan(&h.TS, &h.Load1, &h.Tasks, &h.CPUs, &h.CPUBusy, &h.CPUTotal, &h.MemUsed, &h.MemTotal,
+			&h.SwapUsed, &h.NetRx, &h.NetTx, &h.MailQueue, &h.DiskPercent); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}

@@ -103,6 +103,7 @@ func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, 
 			unknown = append(unknown, "disk:", "inodes:", "service:", "mail-queue")
 		} else {
 			s.healthAlerts(resp.Details, st, add)
+			_ = s.recordHost(ctx, resp.Details, now)
 		}
 		if resp, err := apply(ctx, agentclient.HostRequest{Action: "offsite-status", Owner: "root", Generation: 1}); err == nil {
 			s.backupAlerts(ctx, resp.Details, now, add)
