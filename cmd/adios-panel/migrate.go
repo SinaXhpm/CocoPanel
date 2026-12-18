@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -67,6 +68,8 @@ func runMigrate(args []string, out, logw io.Writer, stdin io.Reader) error {
 	php := f.String("php", "", "PHP version when the old server does not say")
 	ipv4 := f.String("new-ipv4", "", "this server's IPv4: rewrites the old IP in copied DNS zones")
 	ipv6 := f.String("new-ipv6", "", "this server's IPv6: rewrites the old IP in copied DNS zones")
+	sourceIP := f.String("source-ip", "", "old web server IP for fallback HTTPS checks without DNS changes")
+	previewIP := f.String("preview-ip", "", "destination web server IP for HTTPS checks without DNS changes")
 	runID := f.String("run", "", "run name; use the same one for the dry run, -execute and -resync (default: from the host)")
 	asJSON := f.Bool("json", false, "print the report as JSON")
 	stateDir := f.String("state", "/var/lib/adios-panel", "private panel state directory")
@@ -78,6 +81,14 @@ func runMigrate(args []string, out, logw io.Writer, stdin io.Reader) error {
 	}
 	if f.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
+	}
+	for _, addr := range []string{*sourceIP, *previewIP} {
+		if addr != "" {
+			ip, err := netip.ParseAddr(addr)
+			if err != nil || ip.Zone() != "" || ip.IsUnspecified() || ip.IsMulticast() {
+				return errors.New("source-ip and preview-ip require individual IPv4 or IPv6 addresses")
+			}
+		}
 	}
 	if *from != "cpanel" && *from != "directadmin" && *from != "local" {
 		f.Usage()
@@ -136,6 +147,7 @@ func runMigrate(args []string, out, logw io.Writer, stdin io.Reader) error {
 		Incoming: *incoming, StateDir: filepath.Join(*stateDir, "migrate"), RunID: *runID,
 		Execute: *execute, Resync: *resync, Owner: *owner, TargetPlan: *plan, DefaultPHP: *php,
 		NewIPv4: *ipv4, NewIPv6: *ipv6, Registry: store, Log: logf,
+		SourceIP: *sourceIP, PreviewIP: *previewIP,
 		Agent: func(ctx context.Context, req any) (agentclient.Response, error) {
 			return agentclient.Apply(ctx, *agentSocket, req)
 		},
@@ -224,6 +236,10 @@ func printReports(out io.Writer, reports []remotemig.AccountReport, executed boo
 	_ = tw.Flush()
 	for _, r := range reports {
 		var notes []string
+		if r.DomainBackup != "" {
+			notes = append(notes, "Original domains and DNS saved in "+r.DomainBackup)
+		}
+		notes = append(notes, r.SiteChecks...)
 		notes = append(notes, r.Notes...)
 		if r.Report != nil {
 			notes = append(notes, r.Report.Warnings...)
