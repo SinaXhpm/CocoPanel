@@ -1445,10 +1445,61 @@
     loadCerts();
   }
 
-  $("sslLoadBtn").addEventListener("click", loadCerts);
+  // The account the Cloudflare box shows; saving acts on it, not on
+  // whatever is typed in the field since.
+  let cfAccount = "";
+
+  async function loadCloudflare(account) {
+    try {
+      const res = await api("GET", "/api/v1/ssl/cloudflare?account=" + encodeURIComponent(account));
+      $("cfState").textContent = res.set
+        ? `${account} has a token. It reaches ${res.domains.join(", ")} (Cloudflare zones: ${res.zones.join(", ")}).`
+        : `${account} has no Cloudflare token.`;
+      $("cfToken").placeholder = res.set ? "Paste a new token to replace it" : "Cloudflare API token";
+      $("cfRemoveBtn").classList.toggle("hidden", !res.set);
+      $("cfBox").classList.remove("hidden");
+      cfAccount = account;
+    } catch (e) {
+      $("cfBox").classList.add("hidden");
+      cfAccount = "";
+      setStatus("Cloudflare: " + e.message);
+    }
+  }
+
+  async function saveCloudflare(remove) {
+    const account = cfAccount;
+    const token = $("cfToken").value.trim();
+    if (!account) return;
+    if (!remove && !token) {
+      setStatus("Paste the Cloudflare API token first.");
+      return;
+    }
+    if (remove && !confirm(`Remove the Cloudflare token of ${account}?`)) return;
+    try {
+      const res = await api("POST", "/api/v1/ssl/cloudflare", remove ? { account, remove: true } : { account, token });
+      $("cfToken").value = "";
+      let msg = remove ? "Cloudflare token removed." : `Cloudflare token saved. It reaches ${res.domains.join(", ")}.`;
+      if (res.left_behind.length) msg += ` Remove these check records in Cloudflare if they stay: ${res.left_behind.join(", ")}.`;
+      setStatus(msg);
+    } catch (e) {
+      setStatus("Cloudflare: " + e.message);
+    }
+    loadCloudflare(account);
+  }
+
+  function showSSL() {
+    loadCerts();
+    const account = $("sslAccount").value.trim();
+    $("cfToken").value = "";
+    if (account) loadCloudflare(account);
+  }
+
+  $("sslLoadBtn").addEventListener("click", showSSL);
   $("sslAccount").addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") loadCerts();
+    if (ev.key === "Enter") showSSL();
   });
+  $("cfSaveBtn").addEventListener("click", () => saveCloudflare(false));
+  $("cfRemoveBtn").addEventListener("click", () => saveCloudflare(true));
 
   function caRow(ca, used) {
     const row = el("div", "card ca-row");

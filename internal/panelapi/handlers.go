@@ -336,6 +336,9 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 		return 0, errCode(http.StatusBadRequest, "agent rejected operation")
 	}
 	if in.Action == "terminate" {
+		// Before the account itself: a later account of the same name must
+		// never find this token.
+		_, _ = s.forgetCloudflare(ctx, acct.Account)
 		_ = s.cfg.Auth.DeleteManagedAccount(ctx, acct.Account)
 		// A later account of the same name starts without its repositories
 		// and webhooks.

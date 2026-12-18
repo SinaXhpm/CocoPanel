@@ -52,6 +52,8 @@ type Config struct {
 	// ACMEDNSWait is how long a DNS-01 record may take to show in public
 	// DNS; 0 means two minutes.
 	ACMEDNSWait time.Duration
+	// CloudflareAPI replaces https://api.cloudflare.com/client/v4 (tests).
+	CloudflareAPI string
 	// IncomingDir is the agent's incoming backup folder, owned by the panel's
 	// user; uploads grow there. Empty turns uploads off.
 	IncomingDir string
@@ -82,6 +84,8 @@ type Server struct {
 	git     gitState
 	ds      dsState
 	term    terminalState
+	// cloudflare tracks DNS-01 records added at Cloudflare.
+	cloudflare cloudflareState
 	// whm and da serve the billing APIs (WHM API 1 and DirectAdmin).
 	whm, da http.Handler
 }
@@ -219,6 +223,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/ssl/issue", s.withSession(true, s.handleIssueCert))
 	s.mux.HandleFunc("GET /api/v1/ssl/settings", s.withSession(false, s.handleGetACMESettings))
 	s.mux.HandleFunc("POST /api/v1/ssl/settings", s.withSession(true, s.handleSetACMESettings))
+	s.mux.HandleFunc("GET /api/v1/ssl/cloudflare", s.withSession(false, s.handleGetCloudflare))
+	s.mux.HandleFunc("POST /api/v1/ssl/cloudflare", s.withSession(true, s.handleSetCloudflare))
 	s.mux.HandleFunc("GET /api/v1/ssl/host", s.withSession(false, s.handleGetHostCert))
 	s.mux.HandleFunc("POST /api/v1/ssl/host", s.withSession(true, s.handleSetHostCert))
 	s.mux.HandleFunc("POST /api/v1/ssl/host/issue", s.withSession(true, s.handleIssueHostCert))

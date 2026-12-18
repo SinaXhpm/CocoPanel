@@ -251,6 +251,11 @@ func Open(dir string) (*Store, error) {
 	  total_count INTEGER NOT NULL, pass_count INTEGER NOT NULL, fail_count INTEGER NOT NULL,
 	  summary_json TEXT NOT NULL,
 	  UNIQUE(domain, report_kind, report_id)
+	);
+	CREATE TABLE IF NOT EXISTS acme_dns_records (
+	  id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, provider TEXT NOT NULL,
+	  zone_id TEXT NOT NULL, record_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL,
+	  content TEXT NOT NULL, created_at INTEGER NOT NULL
 	);`)
 	if err != nil {
 		db.Close()
@@ -696,6 +701,16 @@ func (s *Store) CountRecentDenied(ctx context.Context, actor, action string, sin
 	var n int
 	err := s.db.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM audit_log WHERE actor=? AND action=? AND status='denied' AND ts>=?",
+		actor, action, since.Unix()).Scan(&n)
+	return n, err
+}
+
+// CountRecentAttempts counts an actor's audit entries for action since a
+// time, whatever their status.
+func (s *Store) CountRecentAttempts(ctx context.Context, actor, action string, since time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM audit_log WHERE actor=? AND action=? AND ts>=?",
 		actor, action, since.Unix()).Scan(&n)
 	return n, err
 }

@@ -102,6 +102,16 @@
             <button type="button" id="sslLoadBtn" class="secondary">Show certificates</button>
           </div>
           <div id="sslList" class="card-stack"></div>
+          <div id="cfBox" class="grid hidden">
+            <h4>DNS at Cloudflare</h4>
+            <p class="msg">If a domain's DNS is at Cloudflare, for example behind its proxy, the panel can check the domain there. In Cloudflare, create an API token with the permission Zone &gt; DNS &gt; Edit for those zones (not the Global API Key) and paste it here. It is stored encrypted and never shown again.</p>
+            <p class="msg" id="cfState"></p>
+            <div class="row">
+              <input id="cfToken" type="password" autocomplete="off" placeholder="Cloudflare API token">
+              <button type="button" id="cfSaveBtn" class="secondary">Save token</button>
+              <button type="button" id="cfRemoveBtn" class="secondary hidden">Remove token</button>
+            </div>
+          </div>
         </div>
         <form id="acmeSettingsForm" class="card grid admin-only hidden">
           <h3>Automatic SSL settings</h3>
