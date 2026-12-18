@@ -158,6 +158,12 @@ func Open(dir string) (*Store, error) {
 	  digest BLOB PRIMARY KEY, username TEXT NOT NULL, created_by TEXT NOT NULL,
 	  expires_at INTEGER NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS usage_samples (
+	  account TEXT NOT NULL, ts INTEGER NOT NULL, cpu_usec INTEGER NOT NULL,
+	  mem_bytes INTEGER NOT NULL, io_read INTEGER NOT NULL, io_write INTEGER NOT NULL,
+	  pids INTEGER NOT NULL, disk_bytes INTEGER NOT NULL, traffic_bytes INTEGER NOT NULL,
+	  PRIMARY KEY(account, ts)
+	);
 	CREATE TABLE IF NOT EXISTS mail_routes (
 	  domain TEXT PRIMARY KEY, account TEXT NOT NULL, mode TEXT NOT NULL,
 	  effective TEXT NOT NULL, checked_at INTEGER NOT NULL, note TEXT NOT NULL

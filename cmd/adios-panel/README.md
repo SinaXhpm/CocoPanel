@@ -187,6 +187,8 @@ Paths are relative to the account's home. Every step runs as the account's own u
 | `GET /api/v1/logs?account=&kind=&lines=` | account in scope | The last lines (at most 1000) of the `access`, `error` or `php` log |
 | `GET /api/v1/stats?account=&domain=` | account in scope | `days` (requests, visitors, bytes), `top_pages`, `top_referrers`, `statuses`, from the last two access logs |
 
+`GET /api/v1/stats/resources?account=&range=day|week|month` gives the account's history in 5-minute, 1-hour or 6-hour points: `cpu_percent` (of one core), `mem_bytes`, `io_read_bps`, `io_write_bps`, `pids`, `disk_bytes`, `traffic_bytes`.
+
 ## Web settings per domain
 
 `GET /api/v1/web/settings?account=&domain=` and `POST /api/v1/web/settings` (replaces them):

@@ -114,6 +114,7 @@ func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, 
 	}
 	if raw, err := s.cfg.ReadUsage(ctx); err == nil {
 		s.usageAlerts(raw, add)
+		_ = s.recordUsage(ctx, raw, now)
 	} else {
 		unknown = append(unknown, "traffic:", "quota:")
 	}
