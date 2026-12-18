@@ -44,6 +44,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.logAuthEvent(true, ip, body.Username)
+	s.noteSignIn(r.Context(), sess.Username, ip, time.Now())
 	setSessionCookie(w, tok)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                 true,

@@ -130,7 +130,8 @@ func (s *Store) RevokeSessions(ctx context.Context, username, keepToken string) 
 	return err
 }
 
-// DeleteUser removes a login with its sessions, API tokens and login links.
+// DeleteUser removes a login with its sessions, API tokens, login links and
+// the networks it signed in from.
 func (s *Store) DeleteUser(ctx context.Context, username string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -148,6 +149,7 @@ func (s *Store) DeleteUser(ctx context.Context, username string) error {
 		"DELETE FROM sessions WHERE username=?",
 		"DELETE FROM api_tokens WHERE username=?",
 		"DELETE FROM login_links WHERE username=?",
+		"DELETE FROM login_networks WHERE username=?",
 	} {
 		if _, err := tx.ExecContext(ctx, q, username); err != nil {
 			return err

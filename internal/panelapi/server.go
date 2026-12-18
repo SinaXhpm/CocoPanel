@@ -81,6 +81,7 @@ type Server struct {
 	plans   planCache
 	usage   usageCache
 	resets  resetLimiter
+	notices noticeJobs
 	git     gitState
 	ds      dsState
 	term    terminalState

@@ -256,6 +256,11 @@ func Open(dir string) (*Store, error) {
 	  id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, provider TEXT NOT NULL,
 	  zone_id TEXT NOT NULL, record_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL,
 	  content TEXT NOT NULL, created_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS login_networks (
+	  username TEXT NOT NULL, network TEXT NOT NULL, last_seen INTEGER NOT NULL,
+	  noticed_at INTEGER NOT NULL DEFAULT 0,
+	  PRIMARY KEY(username, network)
 	);`)
 	if err != nil {
 		db.Close()
