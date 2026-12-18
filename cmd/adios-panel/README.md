@@ -372,6 +372,19 @@ Webhooks receive `{"server", "kind": "alerts"/"summary"/"test", "opened", "worse
 
 Blocklists: in the first alert round after an hour has passed ("Check now" does not hurry it), the panel asks Spamhaus ZEN (IPv4 and IPv6) and SpamCop (IPv4 only) about each public address of the server, both those on its interfaces and those in `ADIOS_PUBLIC_IPS`. It checks at most 32 addresses and skips private, shared, loopback, link-local, documentation and other reserved ranges. The lookups go through the spam filter's Unbound on 127.0.0.1:5335, because the free lists refuse public resolvers; no Spamhaus DQS key is used. A listing opens a critical alert (`blocklist:<list>:<address>`) that says what the list's code means and links the list's lookup and removal page. Such alerts go to the admin channels, not to account owners. "No such name" means not listed. A Spamhaus error answer (127.255.255.252, .254 or .255), any other unexpected answer, a timeout or a failed lookup means "not checked": it neither opens an alert nor solves one.
 
+**Security guard.** Each round also reads the guard's incidents since the last round. The cursor is kept in the panel's database, so a restart reports nothing twice; after more than an hour without a round it starts an hour back. Only the guard's newest 2000 incidents per round are read. Serious incidents become alerts, each lasting until an hour after its last incident:
+
+| Key | Severity | When |
+|---|---|---|
+| `guard:attack:panel` | critical | A distributed attack on panel logins |
+| `guard:attack:accounts` | high | A distributed attack on accounts' logins or sites (one alert for all accounts) |
+| `guard:attack:other` | warning | A distributed attack on names that belong to no account |
+| `guard:stuffing` | warning, high when panel logins were tried | Addresses trying many login names |
+| `guard:panel-bans` | warning, high when a tried login exists here | Addresses blocked from the panel and every other port |
+| `guard` | high | The guard did not answer twice in a row |
+
+While the guard cannot be asked, or no socket is set, none of its alerts counts as solved. Account owners get a mail about brute force, credential stuffing and distributed attacks on their own account (what was attacked, from which addresses, and advice), at most once a day per account and kind and 20 mails a round. Alerts and owner mails show a name an attacker chose only when it belongs to the account or is a plain name of letters, digits, `_` and `-`, because mail apps turn text that looks like a web address into a link. With alerts off, the guard is not read and owners get no such mail.
+
 ## Prometheus metrics
 
 | Endpoint | Who | What |

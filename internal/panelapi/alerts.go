@@ -17,11 +17,11 @@ import (
 )
 
 // Alerts. Every few minutes the panel checks the server: disks, failed
-// services, the mail queue, the nightly backup and certificates. Each
-// problem has a key and is reported when it starts, when it gets worse,
-// once a day while it lasts, and when it ends; the same problem is never
-// reported twice in a row. Reports go by email, Telegram or webhook, and
-// the panel lists them.
+// services, the mail queue, the nightly backup, certificates, and the
+// attacks the security guard saw. Each problem has a key and is reported
+// when it starts, when it gets worse, once a day while it lasts, and when
+// it ends; the same problem is never reported twice in a row. Reports go by
+// email, Telegram or webhook, and the panel lists them.
 
 const (
 	alertInterval = 5 * time.Minute
@@ -118,6 +118,9 @@ func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, 
 		unknown = append(unknown, "dnssec:")
 	}
 	unknown = append(unknown, s.blocklistAlerts(ctx, now, add)...)
+	if s.cfg.GuardSocket == "" || !s.guardAlerts(ctx, now, add) {
+		unknown = append(unknown, "guard", "guard:")
+	}
 	if raw, err := s.cfg.ReadUsage(ctx); err == nil {
 		s.usageAlerts(raw, add)
 		_ = s.recordUsage(ctx, raw, now)
@@ -456,6 +459,7 @@ func (s *Server) checkAlerts(ctx context.Context, now time.Time) (alertReport, e
 		s.deliver(ctx, st, subject, text, alertPayload(server, "alerts", rep))
 		s.notifyOwners(ctx, rep)
 	}
+	s.sendGuardNotices(ctx, now)
 	if st.DailySummary && now.Hour() == st.SummaryHour {
 		day := now.Format("2006-01-02")
 		if last, _ := s.cfg.Auth.GetMeta(ctx, "alert_summary_day"); last != day {
