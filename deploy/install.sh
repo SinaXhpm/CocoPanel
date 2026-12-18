@@ -228,6 +228,17 @@ PY
 fi
 
 if [[ "$ADIOS_PROFILE" == "full" ]]; then
+  echo "==> Configuring DNS: PowerDNS with its embedded SQLite backend and DNSSEC..."
+  # Debian's default backend reads BIND files, which pdnsutil cannot change.
+  rm -f /etc/powerdns/pdns.d/bind.conf
+  install -m 0640 -o root -g pdns deploy/dns/adios-pdns.conf /etc/powerdns/pdns.d/adios.conf
+  install -d -m 0750 -o pdns -g pdns /var/lib/powerdns
+  if [[ ! -s /var/lib/powerdns/adios.sqlite3 ]]; then
+    runuser -u pdns -- python3 -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript(open(sys.argv[2]).read()); c.commit()' \
+      /var/lib/powerdns/adios.sqlite3 /usr/share/doc/pdns-backend-sqlite3/schema.sqlite3.sql
+  fi
+  systemctl restart pdns.service
+
   echo "==> Configuring mail: Dovecot folders, Rspamd spam filter and its resolver..."
   install -d -m 0755 /etc/dovecot/sieve /etc/rspamd/adios /etc/rspamd/local.d /etc/rspamd/lua.local.d
   install -m 0644 deploy/mail/dovecot/99-adios.conf /etc/dovecot/conf.d/99-adios.conf

@@ -525,3 +525,40 @@ type ConfigureMailRoutingRequest struct {
 	Remote     bool   `json:"Remote"`
 	Generation int64  `json:"Generation"`
 }
+
+// ZoneTemplate is what a new DNS zone is made from.
+type ZoneTemplate struct {
+	Nameservers []string `json:"Nameservers"`
+	Ipv4        string   `json:"Ipv4,omitempty"`
+	Ipv6        string   `json:"Ipv6,omitempty"`
+	CaaIssuers  []string `json:"CaaIssuers,omitempty"`
+}
+
+// CreateDefaultZoneRequest creates a domain's zone from the template.
+type CreateDefaultZoneRequest struct {
+	Action     string       `json:"Action"` // create-default-zone
+	Account    string       `json:"Account"`
+	Owner      string       `json:"Owner"`
+	Domain     string       `json:"Domain"`
+	Template   ZoneTemplate `json:"Template"`
+	Generation int64        `json:"Generation"`
+}
+
+// ConfigureDnssecRequest signs a hosted zone or stops signing it.
+type ConfigureDnssecRequest struct {
+	Action     string `json:"Action"` // configure-dnssec
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Domain     string `json:"Domain"`
+	Enabled    bool   `json:"Enabled"`
+	Generation int64  `json:"Generation"`
+}
+
+// DnssecDsRequest reads a signed zone's DS records.
+type DnssecDsRequest struct {
+	Action     string `json:"Action"` // dnssec-ds
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Domain     string `json:"Domain"`
+	Generation int64  `json:"Generation"`
+}

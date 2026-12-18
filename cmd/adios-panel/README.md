@@ -168,6 +168,17 @@ Recent mail comes from the agent's read-only `trace-mail` action. Without the ag
 
 A sender is an address, `@domain` or `domain`; a domain also covers its subdomains. `POST /api/v1/email/policy` keeps the lists when they are left out.
 
+## DNS
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET/POST /api/v1/dns/settings` | admin, reseller | `{nameservers}`: the server's (admin) or a reseller's own (an empty list removes them); at least two |
+| `POST /api/v1/dns/zone/default` | account in scope | `{account, domain}` makes the domain's zone from the template when it has none |
+| `GET /api/v1/dns/dnssec?account=&domain=` | account in scope | The DS records to give the registrar |
+| `POST /api/v1/dns/dnssec` | account in scope | `{account, domain, enabled}` signs the zone or stops; answers the DS records |
+
+New accounts and addon domains get their zone automatically once name servers are set: SOA, NS, CAA (the authorities the panel uses), A/AAAA, MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, `www` and the mail service names.
+
 ## Email routing
 
 `GET /api/v1/email/routing?account=` lists each domain's route; `POST /api/v1/email/routing {account, domain, mode}` sets it. `mode` is `auto` (the default: follow the domain's MX, checked every 6 hours), `local` or `remote`. A remote domain (for example on Google Workspace) is not a local mail domain, so mail sent from this server follows its MX instead of landing in an unused local mailbox. `auto` picks local when the domain's best MX points to this server or it has no MX, remote when it points elsewhere or is a null MX, and changes nothing while DNS cannot answer.

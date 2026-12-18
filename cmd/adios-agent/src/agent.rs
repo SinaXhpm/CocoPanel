@@ -869,12 +869,7 @@ fn cleanup_terminated_account(
         if !rec.keep_dns && policy.manage_dns {
             let zone_path = Path::new(&policy.dns_zone_dir).join(format!("{}.zone", dom.domain));
             let _ = fs::remove_file(zone_path);
-            let _ = run_timeout(
-                deadline,
-                "/usr/bin/pdnsutil",
-                &["delete-zone", &dom.domain],
-                None,
-            );
+            let _ = crate::pdns::delete_zone(&dom.domain);
         }
     }
     if policy.manage_ftp {
@@ -1468,7 +1463,7 @@ fn apply_mail_entry_tx(
 }
 
 fn apply_dns_zone_tx(
-    deadline: Instant,
+    _deadline: Instant,
     policy: &AgentPolicy,
     domain: &str,
     rendered_zone: &str,
@@ -1478,14 +1473,7 @@ fn apply_dns_zone_tx(
     let res = (|| -> Result<()> {
         tx.write_atomic(&zone_path, rendered_zone.as_bytes(), 0o644)?;
         let zp = zone_path.to_str().ok_or("non-UTF8 DNS zone path")?;
-        run_timeout(
-            deadline,
-            "/usr/bin/pdnsutil",
-            &["load-zone", domain, zp],
-            None,
-        )?;
-        run_timeout(deadline, "/usr/bin/pdnsutil", &["check-zone", domain], None)?;
-        Ok(())
+        crate::pdns::load_zone(domain, zp)
     })();
     if let Err(e) = res {
         let _ = tx.rollback();
@@ -2214,6 +2202,41 @@ fn execute_mutation(
 
         // The mail maps are rebuilt from the records after every mutation.
         MutationKind::ConfigureMailRouting => {}
+
+        MutationKind::CreateDefaultZone { domain, template } => {
+            if !policy.manage_dns {
+                return Err("this server does not host DNS".into());
+            }
+            // The domain's DKIM key goes into the zone at once; a missing
+            // key is made when mail is managed here.
+            let selector = rec.mail_policy.dkim_selector.clone();
+            let dkim = if policy.manage_mail {
+                ensure_domain_dkim_key(deadline, domain, &selector).ok()
+            } else {
+                None
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            let zone = adios_agent_core::zonetemplate::render_default_zone(
+                domain,
+                template,
+                adios_agent_core::zonetemplate::zone_serial(now),
+                dkim.as_deref().map(|t| (selector.as_str(), t)),
+            )?;
+            apply_dns_zone_tx(deadline, policy, domain, &zone)?;
+        }
+
+        MutationKind::ConfigureDnssec { domain, enabled } => {
+            if !policy.manage_dns {
+                return Err("this server does not host DNS".into());
+            }
+            if *enabled {
+                let ds = crate::pdns::secure(domain)?;
+                return Ok(Some(serde_json::json!({ "domain": domain, "ds": ds })));
+            }
+            crate::pdns::unsecure(domain)?;
+        }
 
         MutationKind::InstallHostTls => {
             let AgentRequest::InstallHostCertificate {
@@ -3030,6 +3053,33 @@ pub fn run() -> Result<RunOutput> {
                 .ok_or("unknown account")?;
             let details = crate::offsite::list(&policy, rec)?;
             let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
+        // A signed zone's DS records only read PowerDNS.
+        if let AgentRequest::DnssecDs {
+            account,
+            owner,
+            domain,
+            ..
+        } = &req
+        {
+            let rec = snapshot
+                .accounts
+                .get(account)
+                .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
+                .ok_or("unknown account")?;
+            let domain = adios_agent_core::validate::normalize_domain(domain)?;
+            if !rec.dnssec_zones.contains(&domain) {
+                return Err("DNSSEC is off for this domain".into());
+            }
+            let ds = crate::pdns::ds_records(&domain)?;
+            let resp = AgentResponse::ok_with_details(
+                Some(rec.summary()),
+                serde_json::json!({ "domain": domain, "ds": ds }),
+            );
             return Ok(RunOutput {
                 exit_code: 0,
                 json: serde_json::to_string(&resp)?,

@@ -820,11 +820,9 @@ pub fn build_deliverability_autofix_zone(
                 return Err("DKIM TXT contains control characters".into());
             }
             let dkim_name = format!("{selector}._domainkey.{dom}.");
-            let quoted = if dkim_trim.starts_with('"') {
-                dkim_trim.to_string()
-            } else {
-                format!("\"{dkim_trim}\"")
-            };
+            // rspamadm prints a whole BIND line; a 2048-bit key is longer
+            // than one 255-byte TXT string.
+            let quoted = crate::dns::quote_txt(&crate::dns::txt_content(dkim_trim))?;
             if let Some(existing) = migrated
                 .zone
                 .records
@@ -1031,7 +1029,8 @@ pub fn diagnose_mail_deliverability(input: &DeliverabilityInput) -> Result<Deliv
                 ),
                 recommended_record: input
                     .dkim_public_txt
-                    .as_ref()
+                    .as_deref()
+                    .and_then(|k| crate::dns::quote_txt(&crate::dns::txt_content(k)).ok())
                     .map(|k| format!("{dkim_name} 3600 IN TXT {k}")),
             });
         }

@@ -139,6 +139,9 @@ pub struct AccountRecord {
     /// this server follows their MX.
     #[serde(default)]
     pub remote_mail_domains: Vec<String>,
+    /// Hosted zones signed with DNSSEC.
+    #[serde(default)]
+    pub dnssec_zones: Vec<String>,
     #[serde(default)]
     pub db_read_only: bool,
     #[serde(default)]
@@ -410,6 +413,15 @@ pub enum MutationKind {
     InstallHostTls,
     /// Only the record changes; the mail maps follow after the mutation.
     ConfigureMailRouting,
+    /// The executor adds the domain's DKIM key, which only it can read.
+    CreateDefaultZone {
+        domain: String,
+        template: crate::zonetemplate::ZoneTemplate,
+    },
+    ConfigureDnssec {
+        domain: String,
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -601,6 +613,7 @@ fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
         dns_zones: Vec::new(),
         container_names: Vec::new(),
         remote_mail_domains: Vec::new(),
+        dnssec_zones: Vec::new(),
         db_read_only: false,
         mail_policy: MailSecurityPolicy::default(),
         php_guard: None,
@@ -889,7 +902,10 @@ pub fn plan_mutation(
         });
     }
 
-    if let AgentRequest::ListPlans { .. } | AgentRequest::AccountUsage { .. } = req {
+    if let AgentRequest::ListPlans { .. }
+    | AgentRequest::AccountUsage { .. }
+    | AgentRequest::DnssecDs { .. } = req
+    {
         return Err("plans and usage are answered without planning".into());
     }
 
@@ -1071,6 +1087,7 @@ pub fn plan_mutation(
                 dns_zones: Vec::new(),
                 container_names: Vec::new(),
                 remote_mail_domains: Vec::new(),
+                dnssec_zones: Vec::new(),
                 db_read_only: false,
                 mail_policy: MailSecurityPolicy::default(),
                 php_guard: None,
@@ -1450,6 +1467,97 @@ pub fn plan_mutation(
                 web_enabled: existing.status == AccountStatus::Active,
                 next_record,
                 configs: Some(configs),
+            })
+        }
+
+        AgentRequest::CreateDefaultZone {
+            account,
+            owner,
+            domain,
+            template,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let normalized = normalize_domain(domain)?;
+            if !existing
+                .all_domains()
+                .iter()
+                .any(|d| d.domain == normalized)
+            {
+                return Err("domain does not belong to account".into());
+            }
+            if existing.dns_zones.contains(&normalized) {
+                return Err("the domain already has a DNS zone here".into());
+            }
+            // Checked now; the executor renders it again with the DKIM key.
+            crate::zonetemplate::render_default_zone(&normalized, template, 1, None)?;
+            let fp = build_fingerprint(&[
+                owner,
+                &normalized,
+                &serde_json::to_string(template).unwrap_or_default(),
+            ]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.dns_zones.push(normalized.clone());
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::CreateDefaultZone {
+                    domain: normalized,
+                    template: template.clone(),
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+
+        AgentRequest::ConfigureDnssec {
+            account,
+            owner,
+            domain,
+            enabled,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let normalized = normalize_domain(domain)?;
+            if !existing.dns_zones.contains(&normalized) {
+                return Err("the domain's DNS zone is not hosted here".into());
+            }
+            let fp = build_fingerprint(&[owner, &normalized, if *enabled { "on" } else { "off" }]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.dnssec_zones.retain(|d| d != &normalized);
+            if *enabled {
+                next_record.dnssec_zones.push(normalized.clone());
+                next_record.dnssec_zones.sort();
+            }
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureDnssec {
+                    domain: normalized,
+                    enabled: *enabled,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
             })
         }
 
@@ -1993,6 +2101,7 @@ pub fn plan_mutation(
         | AgentRequest::InstallHostCertificate { .. }
         | AgentRequest::ListPlans { .. }
         | AgentRequest::AccountUsage { .. }
+        | AgentRequest::DnssecDs { .. }
         | AgentRequest::TraceMail { .. }
         | AgentRequest::CreateSnapshot { .. } => unreachable!(),
         AgentRequest::ConfigureFtp {

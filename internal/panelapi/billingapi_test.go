@@ -3,6 +3,7 @@ package panelapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -60,6 +61,12 @@ func newBillingEnv(t *testing.T) *billingEnv {
 				return agentclient.Response{OK: true, Details: json.RawMessage(`{"plans":{"starter":{"DiskMiB":2048,"MaxDomains":3,"MaxDatabases":5,"MaxFtpAccounts":2,"MaxMailboxes":10},"pro":{"DiskMiB":0,"MaxDomains":20,"MaxDatabases":50,"MaxFtpAccounts":20,"MaxMailboxes":100}}}`)}, nil
 			case "host-health":
 				return agentclient.Response{OK: true, Details: json.RawMessage(`{"fqdn":"web1.example.test","hostname":"web1"}`)}, nil
+			case "configure-dnssec", "dnssec-ds":
+				return agentclient.Response{OK: true, Details: json.RawMessage(`{"ds":["erin.example.test. IN DS 49900 13 2 4bf0ff32"]}`)}, nil
+			case "create-default-zone":
+				if m["Domain"] == "taken.example.test" {
+					return agentclient.Response{}, errors.New("the domain already has a DNS zone here")
+				}
 			}
 			return agentclient.Response{OK: true, Account: &agentclient.AccountSummary{Account: "x", Status: "active"}}, nil
 		},

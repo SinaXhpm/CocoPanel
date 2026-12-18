@@ -21,6 +21,8 @@ mod mailtrace;
 #[cfg(unix)]
 mod offsite;
 #[cfg(unix)]
+mod pdns;
+#[cfg(unix)]
 mod scanner;
 #[cfg(unix)]
 mod store;

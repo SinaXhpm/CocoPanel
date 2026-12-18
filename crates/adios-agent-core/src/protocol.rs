@@ -499,6 +499,35 @@ pub enum AgentRequest {
         remote: bool,
         generation: i64,
     },
+    /// Creates a domain's DNS zone from the server's template (SOA, NS, CAA,
+    /// and every record mail needs). Refused when the domain already has a
+    /// zone here.
+    #[serde(rename_all = "PascalCase")]
+    CreateDefaultZone {
+        account: String,
+        owner: String,
+        domain: String,
+        template: crate::zonetemplate::ZoneTemplate,
+        generation: i64,
+    },
+    /// Signs a hosted zone with DNSSEC, or stops signing it. Answers the DS
+    /// records to give the registrar.
+    #[serde(rename_all = "PascalCase")]
+    ConfigureDnssec {
+        account: String,
+        owner: String,
+        domain: String,
+        enabled: bool,
+        generation: i64,
+    },
+    /// A signed zone's DS records. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    DnssecDs {
+        account: String,
+        owner: String,
+        domain: String,
+        generation: i64,
+    },
     /// Each account's disk, database and traffic use, for the panel and
     /// billing systems. Brings the traffic counters up to date.
     #[serde(rename_all = "PascalCase")]
@@ -582,6 +611,9 @@ impl AgentRequest {
             | AgentRequest::FetchOffsiteSnapshot { account, .. }
             | AgentRequest::SetAcmeChallenge { account, .. }
             | AgentRequest::ConfigureMailRouting { account, .. }
+            | AgentRequest::CreateDefaultZone { account, .. }
+            | AgentRequest::ConfigureDnssec { account, .. }
+            | AgentRequest::DnssecDs { account, .. }
             | AgentRequest::TraceMail { account, .. }
             | AgentRequest::ConfigureMailFilters { account, .. } => account,
             AgentRequest::ApplyFirewall { .. } => "__host_firewall__",
@@ -653,6 +685,9 @@ impl AgentRequest {
             | AgentRequest::ListPlans { owner, .. }
             | AgentRequest::ConfigureMailRouting { owner, .. }
             | AgentRequest::AccountUsage { owner, .. }
+            | AgentRequest::CreateDefaultZone { owner, .. }
+            | AgentRequest::ConfigureDnssec { owner, .. }
+            | AgentRequest::DnssecDs { owner, .. }
             | AgentRequest::TraceMail { owner, .. }
             | AgentRequest::ConfigureMailFilters { owner, .. } => owner,
         }
@@ -708,6 +743,9 @@ impl AgentRequest {
             | AgentRequest::ListPlans { generation, .. }
             | AgentRequest::ConfigureMailRouting { generation, .. }
             | AgentRequest::AccountUsage { generation, .. }
+            | AgentRequest::CreateDefaultZone { generation, .. }
+            | AgentRequest::ConfigureDnssec { generation, .. }
+            | AgentRequest::DnssecDs { generation, .. }
             | AgentRequest::TraceMail { generation, .. }
             | AgentRequest::ConfigureMailFilters { generation, .. } => *generation,
         }
@@ -763,6 +801,9 @@ impl AgentRequest {
             AgentRequest::ListPlans { .. } => "list-plans",
             AgentRequest::ConfigureMailRouting { .. } => "configure-mail-routing",
             AgentRequest::AccountUsage { .. } => "account-usage",
+            AgentRequest::CreateDefaultZone { .. } => "create-default-zone",
+            AgentRequest::ConfigureDnssec { .. } => "configure-dnssec",
+            AgentRequest::DnssecDs { .. } => "dnssec-ds",
             AgentRequest::TraceMail { .. } => "trace-mail",
             AgentRequest::ConfigureMailFilters { .. } => "configure-mail-filters",
         }
@@ -1028,6 +1069,21 @@ mod tests {
             (
                 r#"{"Action":"configure-mail-routing","Account":"alice","Owner":"seller1","Domain":"alice.example","Remote":true,"Generation":9}"#,
                 "configure-mail-routing",
+                "alice",
+            ),
+            (
+                r#"{"Action":"create-default-zone","Account":"alice","Owner":"seller1","Domain":"alice.example","Template":{"Nameservers":["ns1.host.example","ns2.host.example"],"Ipv4":"203.0.113.10","CaaIssuers":["letsencrypt.org"]},"Generation":9}"#,
+                "create-default-zone",
+                "alice",
+            ),
+            (
+                r#"{"Action":"configure-dnssec","Account":"alice","Owner":"seller1","Domain":"alice.example","Enabled":true,"Generation":9}"#,
+                "configure-dnssec",
+                "alice",
+            ),
+            (
+                r#"{"Action":"dnssec-ds","Account":"alice","Owner":"seller1","Domain":"alice.example","Generation":9}"#,
+                "dnssec-ds",
                 "alice",
             ),
             (

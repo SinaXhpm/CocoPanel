@@ -83,15 +83,10 @@ pub fn set_challenge(
         .ok_or_else(|| format!("the DNS zone of {domain} is not hosted on this server"))?;
     let args = acme_challenge_args(zone, &domain, values)?;
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_with_error("/usr/bin/pdnsutil", &argv, LIMIT)?;
+    crate::pdns::pdnsutil(&argv)?;
     // PowerDNS may still hold the old answer, or "no such name", in its
     // caches; drop them so the CA sees the new record at once.
     let name = format!("_acme-challenge.{domain}");
-    let purged = run_with_error(
-        "/usr/bin/pdns_control",
-        &["purge", &format!("{name}$")],
-        LIMIT,
-    )
-    .is_ok();
+    let purged = crate::pdns::purge(&name, true);
     Ok(json!({ "name": name, "zone": zone, "values": values.len(), "purged": purged }))
 }

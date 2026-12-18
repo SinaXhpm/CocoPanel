@@ -226,6 +226,10 @@ func (s *Server) createAccount(ctx context.Context, sess panelauth.Session, in c
 			_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, "create-login", in.Account, ip, "failed")
 		}
 	}
+	// The domain's DNS zone, from the template, when name servers are set.
+	if _, err := s.ensureZone(ctx, in.Account, in.Domain); err != nil {
+		_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, "dns-default-zone", in.Domain, ip, "failed")
+	}
 	if s.acmeOn(ctx) {
 		_ = s.requestIssue(ctx, sess, ip, in.Account, in.Domain, false)
 	}
@@ -450,6 +454,12 @@ func (s *Server) handleDomainAction(w http.ResponseWriter, r *http.Request, sess
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "domain-"+body.Action, body.Domain, ip, "ok")
 	switch body.Action {
 	case "add":
+		// Subdomains live in their parent's zone; other domains get their own.
+		if body.Kind != "subdomain" && body.Kind != "redirect" {
+			if _, err := s.ensureZone(r.Context(), acct.Account, strings.ToLower(body.Domain)); err != nil {
+				_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "dns-default-zone", body.Domain, ip, "failed")
+			}
+		}
 		if s.acmeOn(r.Context()) {
 			_ = s.requestIssue(r.Context(), sess, ip, acct.Account, body.Domain, false)
 		}

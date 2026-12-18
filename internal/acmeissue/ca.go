@@ -19,6 +19,8 @@ type CA struct {
 	WWWOnly bool `json:"www_only"`
 	// Steps tell the admin where to get the EAB key.
 	Steps string `json:"steps,omitempty"`
+	// CAA is the CA's identifier in DNS CAA records (RFC 8659).
+	CAA string `json:"caa,omitempty"`
 }
 
 // Catalog lists the free ACME authorities, checked in December 2026. Buypass
@@ -28,11 +30,13 @@ var Catalog = []CA{
 		ID:        "letsencrypt",
 		Name:      "Let's Encrypt",
 		Directory: "https://acme-v02.api.letsencrypt.org/directory",
+		CAA:       "letsencrypt.org",
 	},
 	{
 		ID:        "google",
 		Name:      "Google Trust Services",
 		Directory: "https://dv.acme-v02.api.pki.goog/directory",
+		CAA:       "pki.goog",
 		NeedsEAB:  true,
 		Steps: "In Google Cloud, open a project and turn on the Public Certificate Authority API. " +
 			"Then run: gcloud publicca external-account-keys create. Paste the keyId and b64MacKey here.",
@@ -41,6 +45,7 @@ var Catalog = []CA{
 		ID:        "zerossl",
 		Name:      "ZeroSSL",
 		Directory: "https://acme.zerossl.com/v2/DV90",
+		CAA:       "sectigo.com", // ZeroSSL's certificates come from Sectigo
 		NeedsEAB:  true,
 		Steps:     "Sign in at app.zerossl.com, open Developer, and press Generate under EAB Credentials. Paste the EAB KID and EAB HMAC key here.",
 	},
@@ -48,6 +53,7 @@ var Catalog = []CA{
 		ID:        "sslcom",
 		Name:      "SSL.com",
 		Directory: "https://acme.ssl.com/sslcom-dv-ecc",
+		CAA:       "ssl.com",
 		NeedsEAB:  true,
 		WWWOnly:   true,
 		Steps:     "Sign in at ssl.com and open your account's ACME credentials. Copy the account key (KID) and HMAC key here.",
@@ -56,6 +62,7 @@ var Catalog = []CA{
 		ID:        "actalis",
 		Name:      "Actalis",
 		Directory: "https://acme-api.actalis.com/acme/directory",
+		CAA:       "actalis.it",
 		NeedsEAB:  true,
 		WWWOnly:   true,
 		Steps:     "Create a free account at actalis.com and ask for ACME credentials. Paste the KID and HMAC key they give you here.",

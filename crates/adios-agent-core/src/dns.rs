@@ -638,6 +638,37 @@ pub fn render_bind_zone(zone: &DnsZone) -> String {
     out
 }
 
+/// The value of a TXT record given as a bare value, one quoted string, or
+/// `rspamadm dkim_keygen`'s BIND line (`sel._domainkey IN TXT ( "v=DKIM1;
+/// k=rsa; " "p=..." ) ;`): every quoted piece joined.
+pub fn txt_content(raw: &str) -> String {
+    let raw = raw.trim();
+    if !raw.contains('"') {
+        return raw.to_string();
+    }
+    raw.split('"').skip(1).step_by(2).collect()
+}
+
+/// A TXT value as quoted strings of at most 255 bytes each (RFC 1035
+/// character-strings), as a 2048-bit DKIM key needs. The value must be
+/// printable ASCII without quotes or backslashes.
+pub fn quote_txt(value: &str) -> Result<String> {
+    if value.is_empty()
+        || value.len() > 4096
+        || value
+            .bytes()
+            .any(|b| !(0x20..0x7f).contains(&b) || b == b'"' || b == b'\\')
+    {
+        return Err("TXT value must be printable ASCII without quotes".into());
+    }
+    let chunks: Vec<String> = value
+        .as_bytes()
+        .chunks(255)
+        .map(|c| format!("\"{}\"", String::from_utf8_lossy(c)))
+        .collect();
+    Ok(chunks.join(" "))
+}
+
 /// TTL of DNS-01 answers: short, so a retry is seen quickly.
 pub const ACME_CHALLENGE_TTL: u32 = 60;
 
@@ -697,6 +728,43 @@ pub fn acme_challenge_args(zone: &str, domain: &str, values: &[String]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_dkim_keys_become_valid_txt() {
+        let key = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA".repeat(9);
+        let rspamadm = format!(
+            "s2026._domainkey IN TXT ( \"v=DKIM1; k=rsa; \"\n\t\"p={}\"\n\t\"{}\" ) ;",
+            &key[..200],
+            &key[200..]
+        );
+        let value = txt_content(&rspamadm);
+        assert_eq!(value, format!("v=DKIM1; k=rsa; p={key}"));
+        assert_eq!(txt_content("v=DKIM1; p=abc"), "v=DKIM1; p=abc");
+        assert_eq!(txt_content("\"v=DKIM1; p=abc\""), "v=DKIM1; p=abc");
+        let quoted = quote_txt(&value).unwrap();
+        let pieces: Vec<&str> = quoted.split("\" \"").collect();
+        assert_eq!(pieces.len(), value.len().div_ceil(255));
+        assert!(quoted.starts_with("\"v=DKIM1;") && quoted.ends_with('"'));
+        assert!(pieces.iter().all(|p| p.trim_matches('"').len() <= 255));
+        assert_eq!(txt_content(&quoted), value);
+        // It survives a zone file round trip.
+        let zone = DnsZone {
+            origin: "shop.example".into(),
+            default_ttl: 3600,
+            records: vec![DnsRecord {
+                name: "s2026._domainkey.shop.example.".into(),
+                ttl: 3600,
+                kind: DnsRecordKind::Txt,
+                value: quoted.clone(),
+                priority: None,
+            }],
+        };
+        let back = parse_bind_zone("shop.example", &render_bind_zone(&zone)).unwrap();
+        assert_eq!(txt_content(&back.records[0].value), value);
+        for bad in ["", "a\"b", "a\\b", "caf\u{e9}"] {
+            assert!(quote_txt(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn acme_challenge_records() {

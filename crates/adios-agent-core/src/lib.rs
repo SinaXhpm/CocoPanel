@@ -32,5 +32,6 @@ pub mod state;
 pub mod tuning;
 pub mod usage;
 pub mod validate;
+pub mod zonetemplate;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
