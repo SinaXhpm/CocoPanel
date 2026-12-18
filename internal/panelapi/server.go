@@ -71,6 +71,7 @@ type Server struct {
 	plans   planCache
 	usage   usageCache
 	resets  resetLimiter
+	git     gitState
 	// whm and da serve the billing APIs (WHM API 1 and DirectAdmin).
 	whm, da http.Handler
 }
@@ -136,6 +137,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/reset", s.handleResetPassword)
 	s.mux.HandleFunc("POST /api/v1/users/email", s.withSession(true, s.handleSetUserEmail))
 
+	s.mux.HandleFunc("GET /api/v1/git", s.withSession(false, s.handleListGit))
+	s.mux.HandleFunc("POST /api/v1/git", s.withSession(true, s.handleGitAction))
+	s.mux.HandleFunc("POST /api/v1/git/hook/{account}/{id}/{key}", s.handleGitHook)
 	s.mux.HandleFunc("GET /api/v1/files", s.withSession(false, s.handleListFiles))
 	s.mux.HandleFunc("GET /api/v1/files/read", s.withSession(false, s.handleReadFile))
 	s.mux.HandleFunc("GET /api/v1/files/download", s.withSession(false, s.handleDownloadFile))

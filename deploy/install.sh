@@ -113,7 +113,7 @@ fi
 echo "==> Installing base Debian packages..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=2 update
-base_pkgs=(nginx php8.4-fpm openssl acl quota e2fsprogs libsqlite3-0 nftables openssh-server openssh-sftp-server openssh-client bubblewrap logrotate cron ca-certificates curl restic)
+base_pkgs=(nginx php8.4-fpm openssl acl quota e2fsprogs libsqlite3-0 nftables openssh-server openssh-sftp-server openssh-client bubblewrap logrotate cron ca-certificates curl restic git)
 if [[ "$ADIOS_PROFILE" == "full" ]]; then
   base_pkgs+=(mariadb-server postgresql pdns-server pdns-backend-sqlite3 postfix postfix-pcre postsrsd dovecot-imapd dovecot-pop3d pure-ftpd unbound dns-root-data podman)
 fi

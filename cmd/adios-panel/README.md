@@ -183,6 +183,25 @@ A sender is an address, `@domain` or `domain`; a domain also covers its subdomai
 
 Paths are relative to the account's home. Every step runs as the account's own user.
 
+## Git deployment
+
+`GET /api/v1/git?account=` lists an account's repositories (at most 20): `id`, `path`, `url`, `branch`, `target`, `auto_deploy`, `webhook`, `commit`, `subject`, `date`, `deployed`, `last_error`.
+
+`POST /api/v1/git` takes `{account, op, ...}`:
+
+| `op` | Fields | What |
+|---|---|---|
+| `key` | | The account's SSH deploy key (made once). Add it to the repository as a read-only deploy key. |
+| `clone` | `url`, `path`, `branch` | Clones into a folder of the home. `https://...`, `ssh://...` or `git@host:path` only; no password in the address. |
+| `pull` | `id` | Fetches and fast-forwards; then deploys when `auto_deploy` is on. |
+| `deploy` | `id` | Puts the files of `branch` (or the checked-out one) into `target`. Files gone from the branch stay. |
+| `status` | `id` | Reads the current commit again. |
+| `settings` | `id`, `branch`, `target`, `auto_deploy` | `target` is a folder outside the repository, such as `public_html`. |
+| `webhook` | `id`, `off` | A new webhook address, shown only once; `off: true` removes it. |
+| `remove` | `id` | Forgets the repository; its files stay. |
+
+The webhook address (`POST /api/v1/git/hook/<account>/<id>/<key>`) answers at once and pulls (and deploys) in the background. Every step runs as the account's user and must finish within 50 seconds.
+
 ## Logs and visitor statistics
 
 | Endpoint | Who | What |

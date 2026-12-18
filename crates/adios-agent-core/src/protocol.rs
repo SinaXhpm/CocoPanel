@@ -538,6 +538,24 @@ pub enum AgentRequest {
         domain: String,
         generation: i64,
     },
+    /// One Git deployment step in the account's home, run as the account's
+    /// user: key (its deploy key), clone, pull, deploy (a branch's files
+    /// into a folder) or status.
+    #[serde(rename_all = "PascalCase")]
+    GitOp {
+        account: String,
+        owner: String,
+        op: String,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        branch: Option<String>,
+        #[serde(default)]
+        target: Option<String>,
+        generation: i64,
+    },
     /// One file manager operation in the account's home, run as the
     /// account's user: list, read, write, mkdir, rename, delete, chmod,
     /// extract or compress. Changes only the customer's own files.
@@ -726,6 +744,7 @@ impl AgentRequest {
             | AgentRequest::ConfigureWebProtection { account, .. }
             | AgentRequest::AccountLogs { account, .. }
             | AgentRequest::FileOp { account, .. }
+            | AgentRequest::GitOp { account, .. }
             | AgentRequest::AccountStats { account, .. }
             | AgentRequest::CreateDefaultZone { account, .. }
             | AgentRequest::ConfigureDnssec { account, .. }
@@ -814,6 +833,7 @@ impl AgentRequest {
             | AgentRequest::ConfigureWebProtection { owner, .. }
             | AgentRequest::AccountLogs { owner, .. }
             | AgentRequest::FileOp { owner, .. }
+            | AgentRequest::GitOp { owner, .. }
             | AgentRequest::AccountStats { owner, .. }
             | AgentRequest::AccountUsage { owner, .. }
             | AgentRequest::ServiceStatus { owner, .. }
@@ -883,6 +903,7 @@ impl AgentRequest {
             | AgentRequest::ConfigureWebProtection { generation, .. }
             | AgentRequest::AccountLogs { generation, .. }
             | AgentRequest::FileOp { generation, .. }
+            | AgentRequest::GitOp { generation, .. }
             | AgentRequest::AccountStats { generation, .. }
             | AgentRequest::AccountUsage { generation, .. }
             | AgentRequest::ServiceStatus { generation, .. }
@@ -952,6 +973,7 @@ impl AgentRequest {
             AgentRequest::ConfigureWebProtection { .. } => "configure-web-protection",
             AgentRequest::AccountLogs { .. } => "account-logs",
             AgentRequest::FileOp { .. } => "file-op",
+            AgentRequest::GitOp { .. } => "git-op",
             AgentRequest::AccountStats { .. } => "account-stats",
             AgentRequest::AccountUsage { .. } => "account-usage",
             AgentRequest::ServiceStatus { .. } => "service-status",
@@ -1155,6 +1177,34 @@ mod tests {
             let req = AgentRequest::parse(json.as_bytes()).unwrap();
             assert_eq!((req.op_name(), req.account()), (op, "alice"));
         }
+    }
+
+    /// The exact JSON the Go panel sends (internal/panelapi/gitdeploy.go).
+    #[test]
+    fn parses_go_client_git_requests() {
+        let clone = r#"{"Action":"git-op","Account":"alice","Owner":"seller1","Op":"clone","Path":"repositories/site","Url":"https://git.example/site.git","Generation":4}"#;
+        let req = AgentRequest::parse(clone.as_bytes()).unwrap();
+        assert_eq!(
+            (req.op_name(), req.account(), req.owner()),
+            ("git-op", "alice", "seller1")
+        );
+        let deploy = r#"{"Action":"git-op","Account":"alice","Owner":"seller1","Op":"deploy","Path":"repositories/site","Branch":"origin/production","Target":"public_html","Generation":4}"#;
+        match AgentRequest::parse(deploy.as_bytes()).unwrap() {
+            AgentRequest::GitOp {
+                branch,
+                target,
+                url,
+                ..
+            } => {
+                assert_eq!(branch.as_deref(), Some("origin/production"));
+                assert_eq!(target.as_deref(), Some("public_html"));
+                assert!(url.is_none());
+            }
+            _ => panic!("wrong variant"),
+        }
+        let key =
+            r#"{"Action":"git-op","Account":"alice","Owner":"seller1","Op":"key","Generation":4}"#;
+        assert!(AgentRequest::parse(key.as_bytes()).is_ok());
     }
 
     /// The exact JSON the Go panel sends (internal/panelapi/senders_test.go).

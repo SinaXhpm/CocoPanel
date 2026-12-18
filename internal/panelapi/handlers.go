@@ -330,6 +330,9 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 	}
 	if in.Action == "terminate" {
 		_ = s.cfg.Auth.DeleteManagedAccount(ctx, acct.Account)
+		// A later account of the same name starts without its repositories
+		// and webhooks.
+		_ = s.cfg.Auth.DeleteMeta(ctx, gitMetaKey(acct.Account))
 	} else {
 		acct.Gen = nextGen
 		_ = s.cfg.Auth.UpsertManagedAccount(ctx, acct)

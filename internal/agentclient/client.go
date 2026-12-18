@@ -691,3 +691,17 @@ type FileOpRequest struct {
 	ContentB64 string `json:"ContentB64,omitempty"`
 	Generation int64  `json:"Generation"`
 }
+
+// GitOpRequest is one Git deployment step in an account's home: key,
+// clone, pull, deploy or status.
+type GitOpRequest struct {
+	Action     string `json:"Action"` // git-op
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Op         string `json:"Op"`
+	Path       string `json:"Path,omitempty"`
+	URL        string `json:"Url,omitempty"`
+	Branch     string `json:"Branch,omitempty"`
+	Target     string `json:"Target,omitempty"`
+	Generation int64  `json:"Generation"`
+}

@@ -3305,6 +3305,66 @@ pub fn run() -> Result<RunOutput> {
                 json: serde_json::to_string(&resp)?,
             });
         }
+        // File and Git operations run as the account's user for up to 50
+        // seconds and touch no agent state, so other requests need not wait
+        // on the state lock meanwhile.
+        if let AgentRequest::FileOp { account, owner, .. }
+        | AgentRequest::GitOp { account, owner, .. } = &req
+        {
+            let rec = snapshot
+                .accounts
+                .get(account)
+                .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
+                .cloned()
+                .ok_or("unknown account")?;
+            drop(snapshot);
+            drop(db);
+            drop(_lock);
+            let details = match &req {
+                AgentRequest::FileOp {
+                    op,
+                    path,
+                    to,
+                    mode,
+                    offset,
+                    append,
+                    content_b64,
+                    ..
+                } => crate::files::file_op(
+                    &policy,
+                    &rec,
+                    op,
+                    path,
+                    to.as_deref(),
+                    mode.as_deref(),
+                    *offset,
+                    *append,
+                    content_b64.as_deref(),
+                )?,
+                AgentRequest::GitOp {
+                    op,
+                    path,
+                    url,
+                    branch,
+                    target,
+                    ..
+                } => crate::git::git_op(
+                    &policy,
+                    &rec,
+                    op,
+                    path,
+                    url.as_deref(),
+                    branch.as_deref(),
+                    target.as_deref(),
+                )?,
+                _ => unreachable!(),
+            };
+            let resp = AgentResponse::ok_with_details(None, details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
         // The service manager and process list act on the running system,
         // not on account records, so they bypass generations too; the panel
         // records who did what.
@@ -3328,30 +3388,6 @@ pub fn run() -> Result<RunOutput> {
             AgentRequest::ServiceLogs { unit, lines, .. } => {
                 Some(crate::system::logs(&policy, unit, *lines))
             }
-            AgentRequest::FileOp {
-                account,
-                owner,
-                op,
-                path,
-                to,
-                mode,
-                offset,
-                append,
-                content_b64,
-                ..
-            } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
-                crate::files::file_op(
-                    &policy,
-                    a.ok_or("unknown account")?,
-                    op,
-                    path,
-                    to.as_deref(),
-                    mode.as_deref(),
-                    *offset,
-                    *append,
-                    content_b64.as_deref(),
-                )
-            })),
             AgentRequest::AccountLogs {
                 account,
                 owner,
