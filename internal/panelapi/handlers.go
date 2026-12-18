@@ -153,6 +153,8 @@ type createAccountInput struct {
 	PhpVersion string   `json:"php_version"`
 	Password   string   `json:"password"`
 	SSHKeys    []string `json:"ssh_keys"`
+	// Email is the owner's contact address, for password resets and notices.
+	Email string `json:"email"`
 }
 
 // createAccount makes an account through the agent, records it, and gives
@@ -225,6 +227,9 @@ func (s *Server) createAccount(ctx context.Context, sess panelauth.Session, in c
 	if in.Password != "" {
 		if err := s.cfg.Auth.UpsertAccountLogin(ctx, in.Account, owner, in.Password); err == nil {
 			login = true
+			if e := strings.TrimSpace(in.Email); validEmail(e) {
+				_ = s.cfg.Auth.SetUserEmail(ctx, in.Account, e)
+			}
 		} else {
 			_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, "create-login", in.Account, ip, "failed")
 		}

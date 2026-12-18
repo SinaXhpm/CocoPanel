@@ -158,6 +158,9 @@ func Open(dir string) (*Store, error) {
 	  digest BLOB PRIMARY KEY, username TEXT NOT NULL, created_by TEXT NOT NULL,
 	  expires_at INTEGER NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS password_resets (
+	  digest BLOB PRIMARY KEY, username TEXT NOT NULL, expires_at INTEGER NOT NULL
+	);
 	CREATE TABLE IF NOT EXISTS usage_samples (
 	  account TEXT NOT NULL, ts INTEGER NOT NULL, cpu_usec INTEGER NOT NULL,
 	  mem_bytes INTEGER NOT NULL, io_read INTEGER NOT NULL, io_write INTEGER NOT NULL,
@@ -243,6 +246,10 @@ func Open(dir string) (*Store, error) {
 	  UNIQUE(domain, report_kind, report_id)
 	);`)
 	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = addColumnIfMissing(db, "users", "email", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		db.Close()
 		return nil, err
 	}

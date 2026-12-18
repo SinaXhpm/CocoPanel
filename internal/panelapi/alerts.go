@@ -422,6 +422,7 @@ func (s *Server) checkAlerts(ctx context.Context, now time.Time) (alertReport, e
 	if !rep.empty() {
 		subject, text := alertMessage(server, rep, false)
 		s.deliver(ctx, st, subject, text, alertPayload(server, "alerts", rep))
+		s.notifyOwners(ctx, rep)
 	}
 	if st.DailySummary && now.Hour() == st.SummaryHour {
 		day := now.Format("2006-01-02")

@@ -36,15 +36,17 @@ type UserInfo struct {
 	AllowCIDR string `json:"allow_cidr"`
 	Locked    bool   `json:"locked"`
 	CreatedAt int64  `json:"created_at"`
+	// Email receives password resets and notices about the login's accounts.
+	Email string `json:"email"`
 }
 
-const userColumns = "username, role, owner, totp_enabled, allow_cidr, locked_until, created_at"
+const userColumns = "username, role, owner, totp_enabled, allow_cidr, locked_until, created_at, email"
 
 func scanUser(row interface{ Scan(...any) error }, now time.Time) (UserInfo, error) {
 	var u UserInfo
 	var totp int
 	var lockedUntil int64
-	if err := row.Scan(&u.Username, &u.Role, &u.Owner, &totp, &u.AllowCIDR, &lockedUntil, &u.CreatedAt); err != nil {
+	if err := row.Scan(&u.Username, &u.Role, &u.Owner, &totp, &u.AllowCIDR, &lockedUntil, &u.CreatedAt, &u.Email); err != nil {
 		return u, err
 	}
 	u.TwoFactor, u.Locked = totp == 1, lockedUntil > now.Unix()
@@ -447,4 +449,52 @@ func (s *Store) ValidateAPIToken(ctx context.Context, raw string, peer netip.Add
 		SourceIP: peer.Unmap().String(), ExpiresAt: exp,
 		APIToken: true, ReadOnly: scopes == "read",
 	}, nil
+}
+
+// SetUserEmail sets a login's contact address ("" removes it).
+func (s *Store) SetUserEmail(ctx context.Context, username, email string) error {
+	res, err := s.db.ExecContext(ctx, "UPDATE users SET email=? WHERE username=?", email, username)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrUnknownUser
+	}
+	return nil
+}
+
+// Password resets: a token mailed to the login's address, valid half an
+// hour, usable once.
+
+const resetTTL = 30 * time.Minute
+
+// CreatePasswordReset returns a reset token for a login.
+func (s *Store) CreatePasswordReset(ctx context.Context, username string, now time.Time) (string, error) {
+	raw, err := RandomToken(32)
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM password_resets WHERE expires_at<=? OR username=?", now.Unix(), username); err != nil {
+		return "", err
+	}
+	_, err = s.db.ExecContext(ctx, "INSERT INTO password_resets(digest, username, expires_at) VALUES(?,?,?)",
+		DigestToken(raw), username, now.Add(resetTTL).Unix())
+	return raw, err
+}
+
+// UsePasswordReset spends a reset token and returns its login.
+func (s *Store) UsePasswordReset(ctx context.Context, raw string, now time.Time) (string, error) {
+	digest := DigestToken(raw)
+	var username string
+	var exp int64
+	if err := s.db.QueryRowContext(ctx, "SELECT username, expires_at FROM password_resets WHERE digest=?", digest).Scan(&username, &exp); err != nil {
+		return "", ErrUnauthorized
+	}
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM password_resets WHERE digest=?", digest); err != nil {
+		return "", err
+	}
+	if exp <= now.Unix() {
+		return "", ErrUnauthorized
+	}
+	return username, nil
 }

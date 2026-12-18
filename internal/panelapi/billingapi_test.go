@@ -151,6 +151,9 @@ func TestWHMAPIForBilling(t *testing.T) {
 	if code, _ := e.tryLogin("frank", "Frank-pass-1", here); code != 200 {
 		t.Fatalf("the new account cannot sign in: %d", code)
 	}
+	if u, _ := e.auth.GetUser(ctx, "frank"); u.Email != "owner@example.test" {
+		t.Fatalf("contactemail must become the login's address: %+v", u)
+	}
 
 	// listaccts shows the reseller's accounts only.
 	_, out = e.whm("seller1", tok, "listaccts", nil)

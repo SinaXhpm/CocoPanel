@@ -121,7 +121,7 @@ func (b *panelBilling) Apply(ctx context.Context, c billing.Change) (billing.Acc
 	switch c.Operation {
 	case "create":
 		_, _, err = b.s.createAccount(ctx, b.sess, createAccountInput{
-			Account: user, Domain: strings.ToLower(strings.TrimSpace(c.Domain)), Plan: c.Plan, Password: c.Password,
+			Account: user, Domain: strings.ToLower(strings.TrimSpace(c.Domain)), Plan: c.Plan, Password: c.Password, Email: c.Email,
 		}, b.ip)
 	case "suspend", "resume", "terminate", "change-plan":
 		_, err = b.s.accountAction(ctx, b.sess, accountActionInput{

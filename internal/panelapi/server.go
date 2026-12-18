@@ -70,6 +70,7 @@ type Server struct {
 	alerts  alertState
 	plans   planCache
 	usage   usageCache
+	resets  resetLimiter
 	// whm and da serve the billing APIs (WHM API 1 and DirectAdmin).
 	whm, da http.Handler
 }
@@ -131,6 +132,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/totp/setup", s.withSession(true, s.handleSetupTOTP))
 	s.mux.HandleFunc("POST /api/v1/auth/totp/enable", s.withSession(true, s.handleEnableTOTP))
 	s.mux.HandleFunc("GET /api/v1/auth/link", s.handleUseLoginLink)
+	s.mux.HandleFunc("POST /api/v1/auth/reset/request", s.handleResetRequest)
+	s.mux.HandleFunc("POST /api/v1/auth/reset", s.handleResetPassword)
+	s.mux.HandleFunc("POST /api/v1/users/email", s.withSession(true, s.handleSetUserEmail))
 
 	s.mux.HandleFunc("GET /api/v1/files", s.withSession(false, s.handleListFiles))
 	s.mux.HandleFunc("GET /api/v1/files/read", s.withSession(false, s.handleReadFile))
