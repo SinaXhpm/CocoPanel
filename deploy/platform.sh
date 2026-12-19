@@ -205,7 +205,7 @@ EOF
     echo "WARN: ufw is active. Allow 80, 443, 2083, 2087 and 2222/tcp in it, or sites and the panel cannot be reached."
   fi
   if [[ -n "$adios_no_restic" ]]; then
-    echo "INFO: restic will not be installed: $adios_no_restic Off-site backups are unavailable on this server."
+    echo "INFO: restic will not be installed: $adios_no_restic Off-site backups are unavailable until restic 0.17 or later is installed as /usr/bin/restic (or ResticBin in /etc/adios/agent.json points to it)."
   fi
 }
 

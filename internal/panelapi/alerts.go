@@ -319,7 +319,8 @@ func (s *Server) healthAlerts(raw json.RawMessage, st panelauth.AlertSettings, a
 
 func (s *Server) backupAlerts(ctx context.Context, raw json.RawMessage, now time.Time, add func(key, sev, title, detail string)) {
 	var o struct {
-		Settings *struct {
+		Unavailable string `json:"unavailable"`
+		Settings    *struct {
 			Enabled bool `json:"enabled"`
 		} `json:"settings"`
 		LastRun *struct {
@@ -339,6 +340,9 @@ func (s *Server) backupAlerts(ctx context.Context, raw json.RawMessage, now time
 	}
 	if json.Unmarshal(raw, &o) != nil || o.Settings == nil || !o.Settings.Enabled {
 		return
+	}
+	if o.Unavailable != "" {
+		add("backup:restic", "critical", "Nightly backups cannot run", o.Unavailable+" Until it is installed, no account is copied off this server.")
 	}
 	lr := o.LastRun
 	since := int64(0)

@@ -1114,6 +1114,10 @@
         box.replaceChildren(el("span", "msg", "Off-server backups are not set up on this server."));
         return;
       }
+      if (res.unavailable) {
+        box.replaceChildren(el("span", "msg", "Off-server copies are unavailable on this server: " + res.unavailable));
+        return;
+      }
       const rows = (res.snapshots || []).map((s) => [
         new Date(s.time).toLocaleString(),
         fmtBytes(s.bytes),
@@ -1173,6 +1177,15 @@
       f.password.placeholder = st.password_set ? "Repository password: saved (type to replace)" : "Repository password (leave empty to make one)";
       f.server_name.value = st.server_name || "";
       const status = res.status || {};
+      // Without a usable restic: why, and nothing to turn on or run. Backups
+      // that are on can still be turned off.
+      const why = status.unavailable || "";
+      $("offsiteUnavailable").textContent = why && why + (st.enabled
+        ? " Nightly backups are on, but cannot run until it is installed."
+        : " Nightly backups can be turned on once it is installed.");
+      $("offsiteUnavailable").classList.toggle("hidden", !why);
+      f.enabled.disabled = !!why && !st.enabled;
+      $("offsiteRunBtn").disabled = !!why;
       offsiteServer = (status.settings && status.settings.server_name) || st.server_name || status.server_name || "";
       $("offsiteKey").textContent = status.ssh_public_key || "(made when you save an SFTP target)";
       $("offsiteStatus").textContent = res.status_error ? "The agent did not answer: " + res.status_error : describeRun(status.last_run);

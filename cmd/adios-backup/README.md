@@ -157,6 +157,8 @@ After the accounts, one more snapshot (tag `adios-server`) holds the server's ow
 
 Snapshots carry the tag `adios-account:<account>` and the server's name as the restic host. Retention (`restic forget --prune`) keeps the admin's daily, weekly and monthly counts per account, for this server's snapshots only; `restic check` runs on Sundays. Results are in `<backup_dir>/offsite-run.json` and `<backup_dir>/<account>/offsite.json`.
 
+Off-server backups need restic 0.17 or later: `--stdin-from-command` and exit code 10 (no repository yet) came with 0.17.0. The installer leaves restic out where the distribution's is older or missing (Ubuntu 22.04 and 24.04, AlmaLinux and Rocky Linux without EPEL). The agent runs `restic version` each time off-server backups are shown or used. Without a usable restic, the settings say why, nightly backups cannot be turned on or started (turning them off still works), an owner's list of copies says why, the nightly run stops before the first account, and with nightly backups on the admin gets an alert. To use them there, install restic 0.17 or later as `/usr/bin/restic`, or put it elsewhere and set `ResticBin` in `/etc/adios/agent.json`; the panel sees it at once.
+
 ## Commands
 
 ```sh

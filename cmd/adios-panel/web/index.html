@@ -755,6 +755,7 @@
         <form id="offsiteForm" class="card grid admin-only hidden">
           <h3>Nightly off-server backups</h3>
           <p class="msg">Every account is backed up each night with restic: encrypted, and only changes are stored after the first night. Each account is packed as its own user; restic never reads account files.</p>
+          <p id="offsiteUnavailable" class="notice hidden"></p>
           <label class="row"><input type="checkbox" name="enabled"> Back up every night</label>
           <label>Where backups go
             <select name="kind">

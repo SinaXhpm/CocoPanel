@@ -198,11 +198,11 @@ Backups run in the background on the server; see [adios-backup](../adios-backup/
 
 | Endpoint | Who | What |
 |---|---|---|
-| `GET /api/v1/backups/offsite` | admin | Settings (no secrets: `secret_key_set`, `password_set`), the server's SSH key for SFTP, and the last nightly run |
-| `POST /api/v1/backups/offsite` | admin | `{enabled, kind: "s3"/"sftp"/"local"/"", path, host, port, user, endpoint, bucket, region, access_key, secret_key, password, server_name, time, keep_daily, keep_weekly, keep_monthly, cpu_percent}`; the agent tests the target first. Empty `secret_key` and `password` keep the saved ones; without a password one is made |
-| `POST /api/v1/backups/offsite/run` | admin | Start the nightly run now |
+| `GET /api/v1/backups/offsite` | admin | Settings (no secrets: `secret_key_set`, `password_set`), the server's SSH key for SFTP, the last nightly run, and `status.unavailable`: why restic cannot run here (missing, broken or older than 0.17), or null |
+| `POST /api/v1/backups/offsite` | admin | `{enabled, kind: "s3"/"sftp"/"local"/"", path, host, port, user, endpoint, bucket, region, access_key, secret_key, password, server_name, time, keep_daily, keep_weekly, keep_monthly, cpu_percent}`; the agent tests the target first. Empty `secret_key` and `password` keep the saved ones; without a password one is made. `enabled: true` without a usable restic is 409 with the reason |
+| `POST /api/v1/backups/offsite/run` | admin | Start the nightly run now; 409 with the reason without a usable restic |
 | `POST /api/v1/backups/offsite/recovery` | admin | The repository password and location, for recovery (audited) |
-| `GET /api/v1/backups/offsite/snapshots?account=` | account in scope | The account's off-server copies and its last nightly result |
+| `GET /api/v1/backups/offsite/snapshots?account=` | account in scope | The account's off-server copies and its last nightly result; `unavailable` says why there are none to list when restic cannot run |
 | `POST /api/v1/backups/offsite/fetch` | account in scope | `{account, snapshot_id}` copies one back as a local backup (a `fetch` job) |
 
 To restore after losing the server: install AdiosPanel on the new one, enter the same target and password with the old server's name as the server name, and create the accounts again with the same names. Each account's copies then show up, ready to bring back and restore.
