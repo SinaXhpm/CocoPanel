@@ -54,7 +54,10 @@ type Options struct {
 	Registry               Registry
 	// SenderLists applies the spam filter lists carried over from the old
 	// server (SpamAssassin's whitelist_from and blacklist_from).
-	SenderLists               func(ctx context.Context, account string, allow, block []string) error
+	SenderLists func(ctx context.Context, account string, allow, block []string) error
+	// DNSSECSigned is told of a zone signed with the keys from its backup,
+	// whose key rollovers the panel then follows.
+	DNSSECSigned              func(ctx context.Context, account, domain string)
 	Audit                     func(action, target, status string)
 	Log                       func(format string, args ...any)
 	WaitRestore, PollInterval time.Duration
@@ -568,9 +571,11 @@ func (r *runner) create(ctx context.Context, user string, plan migration.PlanRes
 	}
 	opt.Log("%s: creating the account (%d steps)", user, len(plan.Operations))
 	var last int64
+	var signed []string
 	for i, raw := range plan.Operations {
 		var head struct {
 			Action     string `json:"Action"`
+			Domain     string `json:"Domain"`
 			Generation int64  `json:"Generation"`
 		}
 		if err := json.Unmarshal(raw, &head); err != nil {
@@ -585,9 +590,20 @@ func (r *runner) create(ctx context.Context, user string, plan migration.PlanRes
 			}
 			return fmt.Errorf("step %d of %d (%s) was refused by the agent: %v", i+1, len(plan.Operations), head.Action, err)
 		}
+		if head.Action == "import-dnssec-keys" {
+			signed = append(signed, head.Domain)
+		}
 		last = max(last, head.Generation)
 	}
-	return r.register(ctx, plan, last)
+	if err := r.register(ctx, plan, last); err != nil {
+		return err
+	}
+	for _, d := range signed {
+		if opt.DNSSECSigned != nil {
+			opt.DNSSECSigned(ctx, plan.Report.Account, d)
+		}
+	}
+	return nil
 }
 
 func (r *runner) register(ctx context.Context, plan migration.PlanResult, gen int64) error {

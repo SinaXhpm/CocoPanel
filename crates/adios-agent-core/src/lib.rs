@@ -11,6 +11,7 @@ pub mod cron;
 pub mod dav;
 pub mod db;
 pub mod dns;
+pub mod dnssec;
 pub mod dnstransfer;
 pub mod export;
 pub mod firewall;

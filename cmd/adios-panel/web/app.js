@@ -101,6 +101,8 @@
       refreshMonitoring();
     } else if (name === "security") {
       refreshGuard();
+    } else if (name === "dns") {
+      loadDNSSECRollovers();
     }
   }
 
@@ -274,6 +276,122 @@
       setStatus("DNS zone validated and applied.");
     } catch (e) {
       setStatus("Error: " + e.message);
+    }
+  });
+
+  // ---------- DNSSEC ----------
+  const dnssecTarget = () => {
+    const f = $("dnssecForm");
+    return { account: f.elements.account.value.trim(), domain: f.elements.domain.value.trim() };
+  };
+  const unixDate = (secs) => (secs ? new Date(secs * 1000).toLocaleDateString() : "");
+  const registrarText = {
+    published: "The registrar publishes a matching DS record.",
+    missing: "The registrar has no DS record yet: give it one of those above.",
+    mismatch: "The registrar's DS record does not match: validating resolvers cannot reach the domain.",
+    none: "",
+    unknown: "Whether the registrar has the DS record is not known right now."
+  };
+  function rolloverText(ro) {
+    if (ro.kind === "ksk") {
+      if (ro.phase === "active") {
+        return ro.new_ds_published
+          ? "A new KSK signs beside the old one; the registrar has its DS record, and the old key retires two days after it showed."
+          : "A new KSK signs beside the old one. Add its DS record at the registrar; the old one may stay.";
+      }
+      if (ro.phase === "retired") return "The old KSK stopped signing and leaves the zone soon.";
+      return "A new KSK is being published; it signs within a few hours.";
+    }
+    if (ro.kind === "zsk") return "The ZSK is being replaced; nothing to do at the registrar.";
+    if (ro.ksk_wanted) return "A KSK rollover starts within a few minutes.";
+    if (!ro.auto) return "Automatic ZSK rollovers are off on this server.";
+    return "The ZSK is replaced every " + ro.zsk_days + " days, next around " + unixDate(ro.zsk_due) + ".";
+  }
+  function renderDNSSEC(res) {
+    const view = $("dnssecView");
+    if (!res.enabled) {
+      view.replaceChildren(el("p", "", "DNSSEC is off for this domain."), el("p", "", registrarText[res.registrar.status] || ""));
+      return;
+    }
+    const parts = [el("p", "", "Signed. The DS records for the registrar:")];
+    res.ds.forEach((d) => parts.push(el("code", "", d), el("br")));
+    parts.push(el("p", "", registrarText[res.registrar.status] || ""));
+    const ro = res.rollover;
+    if (ro) {
+      parts.push(el("p", "", rolloverText(ro)));
+      if ((ro.new_ds || []).length && !ro.new_ds_published) {
+        parts.push(el("p", "", "The new DS record:"));
+        ro.new_ds.forEach((d) => parts.push(el("code", "", d), el("br")));
+      }
+      if (ro.last_error) parts.push(el("p", "", "Last problem: " + ro.last_error));
+      else if (ro.failing) parts.push(el("p", "", "The last step did not go through; the panel tries again."));
+    }
+    view.replaceChildren(...parts);
+  }
+  async function loadDNSSEC() {
+    const t = dnssecTarget();
+    if (!t.account || !t.domain) return;
+    try {
+      renderDNSSEC(await api("GET", "/api/v1/dns/dnssec?account=" + encodeURIComponent(t.account) + "&domain=" + encodeURIComponent(t.domain)));
+    } catch (e) {
+      setStatus("DNSSEC: " + e.message);
+    }
+  }
+  $("dnssecForm").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    loadDNSSEC();
+  });
+  [["dnssecOnBtn", true], ["dnssecOffBtn", false]].forEach(([id, enabled]) => {
+    $(id).addEventListener("click", async () => {
+      const t = dnssecTarget();
+      if (!enabled && !confirm("Stop signing " + t.domain + "? Remove its DS record at the registrar first, or validating resolvers cannot reach it.")) return;
+      try {
+        await api("POST", "/api/v1/dns/dnssec", { ...t, enabled });
+        setStatus(enabled ? "DNSSEC is on for " + t.domain + "." : "DNSSEC is off for " + t.domain + ".");
+        loadDNSSEC();
+      } catch (e) {
+        setStatus("DNSSEC: " + e.message);
+      }
+    });
+  });
+  $("dnssecKskBtn").addEventListener("click", async () => {
+    const t = dnssecTarget();
+    if (!confirm("Replace the KSK of " + t.domain + "? You will need to give the registrar a new DS record; until then both keys sign.")) return;
+    try {
+      const res = await api("POST", "/api/v1/dns/dnssec/ksk", t);
+      setStatus(res.queued ? "The KSK rollover starts after the one under way." : "The KSK rollover starts within a few minutes.");
+      loadDNSSEC();
+    } catch (e) {
+      setStatus("DNSSEC: " + e.message);
+    }
+  });
+  function renderRollovers(res) {
+    const f = $("dnssecRolloverForm");
+    f.elements.enabled.checked = res.settings.enabled;
+    f.elements.zsk_days.value = res.settings.zsk_days;
+    const rows = (res.zones || []).map((z) => {
+      const state = z.kind ? z.kind.toUpperCase() + " rollover, " + z.phase : (z.ksk_wanted ? "KSK rollover asked for" : "idle");
+      return el("li", "", z.domain + " (" + z.account + "): " + state + (z.last_error ? " \u2022 " + z.last_error : ""));
+    });
+    $("dnssecRollovers").replaceChildren(rows.length ? el("ul") : el("span", "", "No signed zones."));
+    if (rows.length) $("dnssecRollovers").firstChild.replaceChildren(...rows);
+  }
+  async function loadDNSSECRollovers() {
+    if (sessionRole !== "admin") return;
+    try {
+      renderRollovers(await api("GET", "/api/v1/dns/dnssec/rollover"));
+    } catch (e) {
+      setStatus("DNSSEC rollovers: " + e.message);
+    }
+  }
+  $("dnssecRolloverForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const f = ev.target;
+    try {
+      renderRollovers(await api("POST", "/api/v1/dns/dnssec/rollover", { enabled: f.elements.enabled.checked, zsk_days: Number(f.elements.zsk_days.value) }));
+      setStatus("Rollover settings saved.");
+    } catch (e) {
+      setStatus("DNSSEC rollovers: " + e.message);
     }
   });
 

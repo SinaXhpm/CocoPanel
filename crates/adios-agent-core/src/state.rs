@@ -454,6 +454,10 @@ pub enum MutationKind {
         domain: String,
         enabled: bool,
     },
+    /// The keys come from the request; the journal keeps only their digest.
+    ImportDnssecKeys {
+        domain: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1052,6 +1056,8 @@ pub fn plan_mutation(
     if let AgentRequest::ListPlans { .. }
     | AgentRequest::AccountUsage { .. }
     | AgentRequest::DnssecDs { .. }
+    | AgentRequest::DnssecKeys { .. }
+    | AgentRequest::DnssecKey { .. }
     | AgentRequest::ServiceStatus { .. }
     | AgentRequest::ServiceAction { .. }
     | AgentRequest::ServiceLogs { .. }
@@ -1808,6 +1814,46 @@ pub fn plan_mutation(
             })
         }
 
+        AgentRequest::ImportDnssecKeys {
+            account,
+            owner,
+            domain,
+            keys,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let normalized = normalize_domain(domain)?;
+            if !existing.dns_zones.contains(&normalized) {
+                return Err("the domain's DNS zone is not hosted here".into());
+            }
+            crate::dnssec::validate_import(keys)?;
+            let fp = build_fingerprint(&[owner, &normalized, &crate::dnssec::keys_digest(keys)]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            // Signed afterwards either way: with these keys, or with the
+            // keys the zone already has here.
+            let mut next_record = existing.clone();
+            if !next_record.dnssec_zones.contains(&normalized) {
+                next_record.dnssec_zones.push(normalized.clone());
+                next_record.dnssec_zones.sort();
+            }
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ImportDnssecKeys { domain: normalized },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+
         AgentRequest::ConfigureMailRouting {
             account,
             owner,
@@ -2359,6 +2405,8 @@ pub fn plan_mutation(
         | AgentRequest::ConfigureDnsTransfers { .. }
         | AgentRequest::AccountUsage { .. }
         | AgentRequest::DnssecDs { .. }
+        | AgentRequest::DnssecKeys { .. }
+        | AgentRequest::DnssecKey { .. }
         | AgentRequest::ServiceStatus { .. }
         | AgentRequest::ServiceAction { .. }
         | AgentRequest::ServiceLogs { .. }
@@ -3312,6 +3360,126 @@ mod tests {
         .unwrap();
         let planned = plan_mutation(&policy, &store, &remove).unwrap();
         assert!(planned.next_record.apps.is_empty());
+    }
+
+    #[test]
+    fn imports_dnssec_keys_only_into_the_accounts_own_zones() {
+        let policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+        for (name, uid, project) in [("alice", 40000, 100000), ("bob", 40001, 100001)] {
+            let create = format!(
+                r#"{{"Action":"create-account","Account":"{name}","Owner":"seller","UID":{uid},"Project":{project},"Domain":"{name}.example.test","Plan":"starter","Generation":1}}"#
+            );
+            let planned = plan_mutation(
+                &policy,
+                &store,
+                &AgentRequest::parse(create.as_bytes()).unwrap(),
+            )
+            .unwrap();
+            apply_to_snapshot(&mut store, &planned);
+            let rec = store.accounts.get_mut(name).unwrap();
+            rec.dns_zones.push(format!("{name}.example.test"));
+        }
+        let key = |fill: char| {
+            format!(
+                r#"{{"Flags":257,"Algorithm":13,"Active":true,"Published":true,"Private":"Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: {}=\n"}}"#,
+                fill.to_string().repeat(43)
+            )
+        };
+        let import = |account: &str, owner: &str, domain: &str, keys: &str, gen: i64| {
+            AgentRequest::parse(format!(
+                r#"{{"Action":"import-dnssec-keys","Account":"{account}","Owner":"{owner}","Domain":"{domain}","Keys":[{keys}],"Generation":{gen}}}"#
+            ).as_bytes())
+            .unwrap()
+        };
+
+        let planned = plan_mutation(
+            &policy,
+            &store,
+            &import("alice", "seller", "Alice.Example.Test", &key('A'), 2),
+        )
+        .unwrap();
+        assert_eq!(
+            planned.kind,
+            MutationKind::ImportDnssecKeys {
+                domain: "alice.example.test".into()
+            }
+        );
+        assert_eq!(planned.next_record.dnssec_zones, ["alice.example.test"]);
+        // The journal never holds the keys.
+        assert!(!planned.fingerprint.contains("AAAA") && !planned.fingerprint.contains("Private"));
+        apply_to_snapshot(&mut store, &planned);
+
+        // The same request again is done; other keys at its generation are not.
+        let again = plan_mutation(
+            &policy,
+            &store,
+            &import("alice", "seller", "alice.example.test", &key('A'), 2),
+        )
+        .unwrap();
+        assert!(again.is_idempotent_noop);
+        let other = plan_mutation(
+            &policy,
+            &store,
+            &import("alice", "seller", "alice.example.test", &key('B'), 2),
+        )
+        .unwrap_err();
+        assert!(other.to_string().contains("conflicting"), "{other}");
+
+        for (account, owner, domain, keys, why) in [
+            (
+                "alice",
+                "seller",
+                "bob.example.test",
+                key('A'),
+                "not hosted here",
+            ),
+            (
+                "alice",
+                "other",
+                "alice.example.test",
+                key('A'),
+                "owner mismatch",
+            ),
+            (
+                "bob",
+                "seller",
+                "alice.example.test",
+                key('A'),
+                "not hosted here",
+            ),
+            (
+                "alice",
+                "seller",
+                "alice.example.test",
+                key('A').replace("257", "256"),
+                "SEP",
+            ),
+            (
+                "alice",
+                "seller",
+                "alice.example.test",
+                key('A').replace("PrivateKey", "Engine"),
+                "Engine",
+            ),
+        ] {
+            let err = plan_mutation(&policy, &store, &import(account, owner, domain, &keys, 3))
+                .unwrap_err();
+            assert!(err.to_string().contains(why), "{account} {domain}: {err}");
+        }
+
+        // Key reads and steps are answered without planning.
+        for json in [
+            r#"{"Action":"dnssec-keys","Account":"alice","Owner":"seller","Domain":"alice.example.test","Generation":3}"#,
+            r#"{"Action":"dnssec-key","Account":"alice","Owner":"seller","Domain":"alice.example.test","KeyOp":"add-zsk","Generation":3}"#,
+        ] {
+            assert!(plan_mutation(
+                &policy,
+                &store,
+                &AgentRequest::parse(json.as_bytes()).unwrap()
+            )
+            .is_err());
+        }
     }
 
     #[test]

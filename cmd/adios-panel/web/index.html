@@ -151,6 +151,28 @@
           <textarea name="zone_text" rows="6" placeholder="Paste BIND / cPanel / DirectAdmin zone records"></textarea>
           <button type="submit">Apply Zone</button>
         </form>
+
+        <h3>DNSSEC</h3>
+        <form id="dnssecForm" class="grid">
+          <input name="account" placeholder="Account" required>
+          <input name="domain" placeholder="Domain" required>
+          <button type="submit" class="secondary">Show DNSSEC</button>
+          <button type="button" id="dnssecOnBtn">Sign the Zone</button>
+          <button type="button" id="dnssecOffBtn" class="secondary">Stop Signing</button>
+          <button type="button" id="dnssecKskBtn" class="secondary">Replace the KSK</button>
+        </form>
+        <div id="dnssecView" class="msg"></div>
+
+        <div class="admin-only hidden">
+          <h3>DNSSEC Key Rollovers</h3>
+          <p class="msg">Each signed zone's ZSK is replaced on its own; the KSK only when the domain's owner asks, since the registrar needs its new DS record.</p>
+          <form id="dnssecRolloverForm" class="grid">
+            <label><input type="checkbox" name="enabled"> Replace ZSKs automatically</label>
+            <input name="zsk_days" type="number" min="30" max="365" placeholder="Days between ZSK rollovers (30-365)">
+            <button type="submit">Save Rollover Settings</button>
+          </form>
+          <div id="dnssecRollovers" class="msg"></div>
+        </div>
       </section>
 
       <section id="tab-email" class="panel card hidden">

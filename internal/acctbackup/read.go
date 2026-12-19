@@ -286,6 +286,8 @@ type reader struct {
 	// siteFiles counts the home's files outside mail/.
 	siteFiles int
 	plesk     pleskState
+	// cpanelKeys names the zones whose DNSSEC keys a cPanel backup has.
+	cpanelKeys map[string]bool
 }
 
 type pendingEntry struct {
@@ -442,6 +444,15 @@ func (rd *reader) build() (*Bundle, error) {
 		b.warn("%s", rd.acctNote)
 	}
 	rd.attachDumps(b)
+	var unsigned []string
+	for _, z := range b.DNSZones {
+		if rd.cpanelKeys[z.Domain] {
+			unsigned = append(unsigned, z.Domain)
+		}
+	}
+	if len(unsigned) > 0 {
+		b.warn("the backup has cPanel's DNSSEC keys for %s, which are not read (their format is not documented): the zones are restored unsigned, so remove their DS records at the registrar, or turn DNSSEC on again and give the registrar the new ones", listSome(unsigned))
+	}
 	if prefs, ok := rd.meta[saPrefsKey]; ok {
 		parseSpamAssassinPrefs(prefs, b)
 	}
@@ -575,6 +586,17 @@ func (rd *reader) route(p string, hdr *tar.Header) route {
 			if name, ok := strings.CutSuffix(parts[1], ".tar"); ok {
 				return route{kind: rDump, rel: "postgresql/" + parts[1], eng: "postgresql", db: name}
 			}
+		}
+		// dnssec_keys/<domain>/<keytag>_<type>.key: cPanel documents
+		// neither the keys' format nor their state, so they are not read.
+		if top == "dnssec_keys" && len(parts) == 3 && isFile {
+			if dom, ok := normDomain(parts[1]); ok && len(rd.cpanelKeys) < 100 {
+				if rd.cpanelKeys == nil {
+					rd.cpanelKeys = map[string]bool{}
+				}
+				rd.cpanelKeys[dom] = true
+			}
+			return route{}
 		}
 		switch top {
 		case "cp", "userdata", "dnszones", "va", "vf", "vad", "sslkeys", "sslcerts", "ssl", "apache_tls", "cron":

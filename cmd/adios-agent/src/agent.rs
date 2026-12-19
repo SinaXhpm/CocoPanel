@@ -2657,6 +2657,16 @@ fn execute_mutation(
             crate::pdns::unsecure(policy, domain)?;
         }
 
+        MutationKind::ImportDnssecKeys { domain } => {
+            if !policy.manage_dns {
+                return Err("this server does not host DNS".into());
+            }
+            let AgentRequest::ImportDnssecKeys { keys, .. } = raw_req else {
+                return Err("mismatched DNSSEC key request".into());
+            };
+            return Ok(Some(crate::pdns::import_keys(policy, domain, keys)?));
+        }
+
         MutationKind::ConfigureDnsTransfers { spec } => {
             if !policy.manage_dns {
                 return Err("this server does not host DNS".into());
@@ -3769,6 +3779,52 @@ pub fn run() -> Result<RunOutput> {
                 Some(rec.summary()),
                 serde_json::json!({ "domain": domain, "ds": ds }),
             );
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
+        // A signed zone's keys, and single key rollover steps: the keys live
+        // only in PowerDNS and the record stays as it is, so these bypass
+        // generations too. Only the account's own signed zones.
+        if let AgentRequest::DnssecKeys {
+            account,
+            owner,
+            domain,
+            ..
+        }
+        | AgentRequest::DnssecKey {
+            account,
+            owner,
+            domain,
+            ..
+        } = &req
+        {
+            if !policy.manage_dns {
+                return Err("this server does not host DNS".into());
+            }
+            let rec = snapshot
+                .accounts
+                .get(account)
+                .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
+                .ok_or("unknown account")?;
+            let domain = adios_agent_core::validate::normalize_domain(domain)?;
+            if !rec.dns_zones.contains(&domain) {
+                return Err("the domain's DNS zone is not hosted here".into());
+            }
+            if !rec.dnssec_zones.contains(&domain) {
+                return Err("DNSSEC is off for this domain".into());
+            }
+            let details = match &req {
+                AgentRequest::DnssecKey {
+                    key_op,
+                    key_id,
+                    retire,
+                    ..
+                } => crate::pdns::key_step(&policy, &domain, *key_op, *key_id, *retire)?,
+                _ => crate::pdns::key_info(&policy, &domain)?,
+            };
+            let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
             return Ok(RunOutput {
                 exit_code: 0,
                 json: serde_json::to_string(&resp)?,

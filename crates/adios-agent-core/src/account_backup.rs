@@ -132,6 +132,11 @@ pub struct BackupInputs {
     pub zones: Vec<(String, String)>,
     /// (domain, fullchain PEM, key PEM)
     pub tls: Vec<(String, String, String)>,
+    /// A signed zone's DNSSEC keys, or why they could not be read.
+    pub dnssec: Vec<(
+        String,
+        std::result::Result<Vec<crate::dnssec::KeyMaterial>, String>,
+    )>,
     /// (engine, user, host) -> password hash, read from the database server.
     pub db_hashes: BTreeMap<(DbEngine, String, String), String>,
     /// Database names with a dump in the staging directory.
@@ -287,6 +292,27 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
         .iter()
         .map(|(d, c, k)| json!({"domain": d, "cert_pem": c, "key_pem": k}))
         .collect();
+    let mut dnssec = Vec::new();
+    for (domain, keys) in &inp.dnssec {
+        match keys {
+            Ok(keys) => dnssec.push(json!({
+                "domain": domain,
+                "keys": keys
+                    .iter()
+                    .map(|k| json!({
+                        "flags": k.flags,
+                        "algorithm": k.algorithm,
+                        "active": k.active,
+                        "published": k.published,
+                        "private": k.private,
+                    }))
+                    .collect::<Vec<_>>(),
+            })),
+            Err(e) => warnings.push(format!(
+                "the DNSSEC keys of {domain} are not in the backup ({e}): restored from it, the zone is unsigned until DNSSEC is turned on again, with new keys whose DS record the registrar needs"
+            )),
+        }
+    }
     let cron = cron_lines(rec, &mut warnings);
 
     Ok(json!({
@@ -306,6 +332,7 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
         "forwarders": forwarders,
         "databases": databases,
         "dns_zones": zones,
+        "dnssec": dnssec,
         "tls": tls,
         "cron": cron,
         "ftp": ftp,
@@ -617,7 +644,39 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("systemd schedule"));
+        assert_eq!(b["dnssec"].as_array().unwrap().len(), 0);
         let _ = AccountStatus::Active;
+
+        // Signed zones bring their keys; one whose keys could not be read
+        // says so.
+        let key = crate::dnssec::KeyMaterial {
+            flags: 257,
+            algorithm: 13,
+            active: true,
+            published: true,
+            private: "Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: x\n"
+                .into(),
+        };
+        inp.dnssec = vec![
+            ("example.com".into(), Ok(vec![key])),
+            (
+                "shop.example.com".into(),
+                Err("key 4 is missing or defunct".into()),
+            ),
+        ];
+        let b = render_bundle(&r, &inp, 1_797_199_738).unwrap();
+        assert_eq!(b["dnssec"].as_array().unwrap().len(), 1);
+        assert_eq!(b["dnssec"][0]["domain"], "example.com");
+        assert_eq!(b["dnssec"][0]["keys"][0]["flags"], 257);
+        assert_eq!(b["dnssec"][0]["keys"][0]["active"], true);
+        assert!(b["dnssec"][0]["keys"][0]["private"]
+            .as_str()
+            .unwrap()
+            .starts_with("Private-key-format: v1.2\n"));
+        assert!(b["warnings"].as_array().unwrap().iter().any(|w| w
+            .as_str()
+            .unwrap()
+            .contains("DNSSEC keys of shop.example.com")));
     }
 
     #[test]

@@ -326,15 +326,30 @@ A plan's `DisabledFeatures` (cPanel's feature lists) keep its accounts' own logi
 |---|---|---|
 | `GET/POST /api/v1/dns/settings` | admin, reseller | `{nameservers}`: the server's (admin) or a reseller's own (an empty list removes them); at least two |
 | `POST /api/v1/dns/zone/default` | account in scope | `{account, domain}` makes the domain's zone from the template when it has none |
-| `GET /api/v1/dns/dnssec?account=&domain=` | account in scope | The DS records to give the registrar, and `registrar`: `status` (`published`, `missing`, `mismatch`, `none` or `unknown`) and the `parent_ds` it publishes |
+| `GET /api/v1/dns/dnssec?account=&domain=` | account in scope | The DS records to give the registrar, and `registrar`: `status` (`published`, `missing`, `mismatch`, `none` or `unknown`) and the `parent_ds` it publishes. A signed zone also has `rollover` (see below) |
 | `POST /api/v1/dns/dnssec` | account in scope | `{account, domain, enabled}` signs the zone or stops; answers the DS records |
+| `POST /api/v1/dns/dnssec/ksk` | account in scope | `{account, domain}` replaces the zone's key with the SEP flag (KSK or CSK); `queued` when a ZSK rollover goes first |
+| `GET/POST /api/v1/dns/dnssec/rollover` | admin | `{enabled, zsk_days}` (30 to 365): whether ZSKs are replaced on their own, and how often; answers them and every signed zone's rollover (`zones`) |
 | `GET/POST /api/v1/dns/transfers` | admin | `{secondaries, catalog, tsig}`: zone transfers to secondary name servers (see below) |
 
 New accounts and addon domains get their zone automatically once name servers are set: SOA, NS, CAA (the authorities the panel uses), A/AAAA, MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, `www` and the mail service names.
 
 Every zone change gets a newer SOA serial than the one in use (RFC 1982 order, today's `YYYYMMDD01` at least), so secondaries never miss one.
 
-The alerts check signed zones, and zones whose DNSSEC was turned off, against the DS records their registrar publishes (with `dig`, through the server's resolver, each zone every six hours). Two cases make a domain unreachable for validating resolvers and raise a critical alert, which the account's owner and reseller also see and get by mail ([Alerts](#alerts)): a DS that matches none of the zone's keys (as after a restore, which makes new keys), and a DS left at the registrar after DNSSEC was turned off.
+The alerts check signed zones, and zones whose DNSSEC was turned off, against the DS records their registrar publishes (with `dig`, through the server's resolver, each zone every six hours). Two cases make a domain unreachable for validating resolvers and raise a critical alert, which the account's owner and reseller also see and get by mail ([Alerts](#alerts)): a DS that matches none of the zone's keys (as after a move to a server that made new keys), and a DS left at the registrar after DNSSEC was turned off.
+
+A zone signed here gets two keys: one with the SEP flag, whose DS the registrar publishes, and a ZSK that signs the rest. Zones signed before that have one key (a CSK); their first ZSK rollover adds a ZSK beside it. For a few hours that new ZSK also shows in the zone's CDS records, which registries reading them (RFC 8078) may take as a DS record; nothing breaks, as the DS of the key with the SEP flag stays.
+
+### DNSSEC key rollovers
+
+The panel replaces keys step by step (RFC 6781, section 4.1, with the waits of RFC 7583), every ten minutes looking at the zones that are due, at most 20 at a time. Each step is one key change, saved before and after it is made, so a restart or a failed step is picked up where it stopped; the agent refuses any single change that would break the zone, and each change gets a new serial and a NOTIFY when secondaries copy the zone.
+
+- **ZSK**, on its own every `zsk_days` (90 by default): the new key is published, signs once caches can have it (the SOA minimum, which PowerDNS gives DNSKEY records, plus the SOA refresh with secondaries, plus an hour), and the old one is removed once nothing it signed can be in a cache (the zone's longest TTL, but at least the two weeks PowerDNS's signatures last, plus the refresh with secondaries, plus an hour). With rollovers off, none starts; those under way finish.
+- **KSK**, only when the owner asks (`POST /api/v1/dns/dnssec/ksk`), since the registrar must publish the new key's DS: the new key is published, then signs beside the old one, and the owner gets a warning (`dnssec:<domain>:newds`, by mail too) with its DS record until the parent serves it. Two days after the parent first serves it (registries' DS records have a TTL of a day or less), and only while it still does, the old key stops signing; if the parent never gets it, both keys go on signing. Once nothing the old key signed can be cached, it leaves the DNSKEY records, and it is removed two days after the parent stopped serving its DS: a key whose DS the parent still has stays. Should the parent go back to the old DS alone, the old key signs again.
+
+Someone changing the keys by hand (with pdnsutil) stops a rollover, leaving the keys as they are, with the reason in `last_error`. `rollover` in `GET /api/v1/dns/dnssec` shows `kind` (`zsk`, `ksk` or none), `phase` (`publish`, `published`, `active`, `retired`), `ksk_wanted`, `zsk_since` and `zsk_due`, and during a KSK rollover `new_ds` and whether the parent serves it (`new_ds_published`); admins also see `last_error`, others `failing`.
+
+**Backups.** AdiosPanel backups carry a signed zone's private keys (`dns/<domain>.dnssec.json`, mode 0600 like `ssl/<domain>.key`; who can read them is in [THREAT-MODEL.md](../../THREAT-MODEL.md)), so a migration to another server signs the zone with the same keys and the registrar's DS stays valid; a zone already signed there keeps its own keys (the dry run says so). Restoring a backup into its own account leaves the zones as they are. Keys the agent would not take (an HSM's, an unknown field, a wrong size) are left out with a warning, and the zone is restored unsigned. The other panels' formats carry no keys: cPanel's backups list theirs (`dnssec_keys/<domain>/<keytag>_<keytype>.key`), but cPanel documents neither their format nor their state ([Backup Tarball Contents](https://docs.cpanel.net/knowledge-base/backup/backup-tarball-contents/)), so they are not read and the dry run names the zones that come back unsigned. Writing a cPanel, DirectAdmin or other panel's backup warns that the keys stay behind.
 
 ### Secondary name servers
 
@@ -404,7 +419,7 @@ Webhooks receive `{"server", "kind": "alerts"/"summary"/"test", "opened", "worse
 |---|---|
 | `quota:<account>`, `traffic:<account>` | The account exists (disk space at 90% and 100%, monthly traffic at 80% and 100%) |
 | `cert:<domain>` | The certificate's account exists and lists the domain, and no other account lists it |
-| `dnssec:<domain>` | The same, for the account the DNSSEC watch has for the zone |
+| `dnssec:<domain>`, `dnssec:<domain>:newds` | The same, for the account the DNSSEC watch has for the zone |
 | `token:<login>:<name>` | The token belongs to an account's own login (role user) |
 
 Everything else stays with the admins: the agent, disks, services, the mail queue, nightly backups, blocklists, the guard, the server's certificate, and resellers' and admins' API tokens. Who sees an account's problem is worked out every time from the accounts as they are then, so an account moved to another reseller is the new reseller's at once and the old one stops hearing of it. The database keeps an alert's account only while the account exists. Terminating an account takes its alerts, open and solved, back to the admins alone and forgets what was told about them, so a later account of the same name never sees them. The account's login reads its own words ("Your site example.com's certificate expires in 5 days"); a reseller reads the admins' words and the account's name.

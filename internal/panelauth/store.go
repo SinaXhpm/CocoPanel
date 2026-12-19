@@ -277,7 +277,12 @@ func Open(dir string) (*Store, error) {
 	  updated_at INTEGER NOT NULL,
 	  PRIMARY KEY(kind, name)
 	);
-	CREATE UNIQUE INDEX IF NOT EXISTS sub_logins_enabled ON sub_logins(name) WHERE enabled = 1;`)
+	CREATE UNIQUE INDEX IF NOT EXISTS sub_logins_enabled ON sub_logins(name) WHERE enabled = 1;
+	CREATE TABLE IF NOT EXISTS dnssec_rollovers (
+	  domain TEXT PRIMARY KEY, account TEXT NOT NULL, created INTEGER NOT NULL,
+	  ksk_wanted INTEGER NOT NULL DEFAULT 0, state_json TEXT NOT NULL DEFAULT '{}',
+	  updated_at INTEGER NOT NULL
+	);`)
 	if err != nil {
 		db.Close()
 		return nil, err

@@ -265,6 +265,7 @@ func run(args []string, out io.Writer) error {
 			go apiSrv.RunCertRenewals(ctx)
 		}
 		go apiSrv.RunAlerts(ctx)
+		go apiSrv.RunDNSSECRollovers(ctx)
 		srv := http.Server{
 			Addr:              listen,
 			Handler:           apiSrv.Handler(),

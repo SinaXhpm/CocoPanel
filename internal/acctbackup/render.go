@@ -1,6 +1,7 @@
 package acctbackup
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -190,6 +191,14 @@ func renderCPanelMeta(b *Bundle, d cpanelDialect) map[string]string {
 
 	for _, z := range b.DNSZones {
 		f["dnszones/"+z.Domain+".db"] = z.Zone
+	}
+	// cPanel backups hold no DNSSEC keys; the planner reads them here.
+	if d == cpanelPlanner {
+		for _, z := range b.DNSSEC {
+			if raw, err := json.Marshal(migration.DNSSECKeyFile{Keys: z.Keys}); err == nil {
+				f["dnssec/"+z.Domain+".json"] = string(raw)
+			}
+		}
 	}
 
 	// Databases and grants.

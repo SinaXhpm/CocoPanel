@@ -548,7 +548,7 @@ fn staging_for_tenant(staging: &Path, uid: u32) -> Result<()> {
     Ok(())
 }
 
-fn random_hex(n: usize) -> Result<String> {
+pub(crate) fn random_hex(n: usize) -> Result<String> {
     let mut b = vec![0u8; n];
     File::open("/dev/urandom")?.read_exact(&mut b)?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
@@ -847,6 +847,14 @@ pub(crate) fn prepare_staging(
             inputs
                 .zones
                 .push((zone.clone(), String::from_utf8_lossy(&z).into_owned()));
+            // A signed zone's keys, so a move to another server keeps the
+            // registrar's DS record valid.
+            if policy.manage_dns && rec.dnssec_zones.contains(zone) {
+                inputs.dnssec.push((
+                    zone.clone(),
+                    crate::pdns::export_keys(zone).map_err(|e| e.to_string()),
+                ));
+            }
         }
     }
     for d in rec.all_domains() {

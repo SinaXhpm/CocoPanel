@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -821,7 +822,7 @@ func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, 
 
 	// Validate the full plan before making changes. The server owns the
 	// snapshot flags and generation even when a planner supplied step one.
-	domains, zones := []string{}, []string{}
+	domains, zones, signed := []string{}, []string{}, []string{}
 	var gen int64
 	start := 0
 	for i, op := range body.Operations {
@@ -864,6 +865,13 @@ func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, 
 			domains = append(domains, step.Domain)
 		case "configure-dns-zone":
 			zones = append(zones, step.Domain)
+		case "import-dnssec-keys":
+			// Keys only for a zone the plan restored before.
+			if !slices.Contains(zones, step.Domain) || slices.Contains(signed, step.Domain) {
+				writeErr(w, http.StatusBadRequest, "DNSSEC keys must follow their zone")
+				return
+			}
+			signed = append(signed, step.Domain)
 		case "provision-database", "install-tls-certificate", "configure-ftp", "configure-mail", "configure-cron", "suspend-account":
 		default:
 			writeErr(w, http.StatusBadRequest, "unsupported migration step")
@@ -939,6 +947,11 @@ func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, 
 		_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "registration-failed", body.SnapshotID, "{}")
 		writeErr(w, http.StatusInternalServerError, "migration applied but account registration failed")
 		return
+	}
+	now := s.rollClock()
+	for _, d := range signed {
+		_ = s.cfg.Auth.EnsureDNSSECRollover(r.Context(), d, body.Account, now)
+		s.watchDNSSEC(r.Context(), body.Account, d, true, now)
 	}
 	_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "completed", body.SnapshotID, "{}")
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "migration-execute", body.Account, ip, "ok")

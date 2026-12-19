@@ -16,6 +16,8 @@ import (
 
 	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/adios-panel/adiospanel/internal/migration"
 )
 
 // WriteOptions controls Write.
@@ -398,6 +400,11 @@ func Write(w io.Writer, opt WriteOptions) (*WriteStats, error) {
 		opt.Now = time.Now()
 	}
 	stats := &WriteStats{}
+	if opt.Product != ProductNative {
+		for _, z := range b.DNSSEC {
+			stats.warn("the DNSSEC keys of %s are kept only in AdiosPanel backups: restored from this one, the zone needs new keys and their DS record at the registrar", z.Domain)
+		}
+	}
 	var home *os.Root
 	if opt.HomeDir != "" {
 		r, err := os.OpenRoot(opt.HomeDir)
@@ -480,7 +487,8 @@ home/          An exact copy of /home/%[1]s, the account's home folder.
                mailboxes in home/mail/<domain>/<user>/, where they live on
                the server too.
 databases/     One SQL dump per database: databases/<name>.sql
-dns/           DNS zones in BIND format: dns/<domain>.zone
+dns/           DNS zones in BIND format: dns/<domain>.zone, and the DNSSEC
+               keys of signed zones: dns/<domain>.dnssec.json
 ssl/           Certificates and keys: ssl/<domain>.crt and ssl/<domain>.key
 cron.txt       Scheduled jobs in crontab format.
 
@@ -502,7 +510,7 @@ func writeNative(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
 	b.FormatVersion = FormatVersion
 	b.SourceProduct = string(ProductNative)
 	b.CreatedAt = opt.Now.Unix()
-	b.DNSZones, b.TLS, b.Cron, b.Warnings = nil, nil, nil, nil
+	b.DNSZones, b.DNSSEC, b.TLS, b.Cron, b.Warnings = nil, nil, nil, nil, nil
 	b.Databases = append([]Database(nil), src.Databases...)
 	for i := range b.Databases {
 		b.Databases[i].Dump = ""
@@ -524,6 +532,21 @@ func writeNative(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
 	}
 	for _, z := range src.DNSZones {
 		if err := out.data(top+"dns/"+z.Domain+".zone", z.Zone, 0o644); err != nil {
+			return err
+		}
+	}
+	// Private keys, like ssl/<domain>.key: whoever reads them can sign
+	// answers for the zone.
+	for _, z := range src.DNSSEC {
+		if err := migration.CheckDNSSECKeys(z.Keys); err != nil {
+			out.stats.warn("the DNSSEC keys of %s are left out: %v", z.Domain, err)
+			continue
+		}
+		raw, err := json.MarshalIndent(migration.DNSSECKeyFile{Keys: z.Keys}, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := out.data(top+"dns/"+z.Domain+".dnssec.json", string(raw)+"\n", 0o600); err != nil {
 			return err
 		}
 	}

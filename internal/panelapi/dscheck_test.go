@@ -18,6 +18,8 @@ func TestNormalizeDS(t *testing.T) {
 		"12345 13 2 ABCD EF01":                            "12345 13 2 ABCDEF01",
 		"alice.example.test. IN DS 12345 13 2 abcdef01":   "12345 13 2 ABCDEF01",
 		"alice.example.test. 3600 IN DS 12345 13 4 ab cd": "12345 13 4 ABCD",
+		// pdnsutil's DS lines end in a comment.
+		"alice.example.test. IN DS 12345 13 2 abcdef01 ; ( SHA256 digest )": "12345 13 2 ABCDEF01",
 	} {
 		if got, ok := normalizeDS(in); !ok || got != want {
 			t.Errorf("%q: %q", in, got)

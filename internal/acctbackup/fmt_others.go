@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/adios-panel/adiospanel/internal/migration"
 )
 
 func publicOf(k any) any {
@@ -38,11 +40,20 @@ func buildNative(meta map[string]string) (*Bundle, error) {
 	for i := range b.Databases {
 		b.Databases[i].Dump = ""
 	}
-	b.DNSZones, b.TLS, b.Cron = nil, nil, nil
+	b.DNSZones, b.DNSSEC, b.TLS, b.Cron = nil, nil, nil, nil
 	for _, k := range sortedKeys(meta) {
 		if rest, ok := strings.CutPrefix(k, "dns/"); ok {
 			if dom, ok := normDomain(strings.TrimSuffix(rest, ".zone")); ok && strings.HasSuffix(rest, ".zone") {
 				b.DNSZones = append(b.DNSZones, DNSZone{Domain: dom, Zone: meta[k]})
+			}
+			if name, ok := strings.CutSuffix(rest, ".dnssec.json"); ok {
+				if dom, ok := normDomain(name); ok {
+					if keys, err := migration.ParseDNSSECKeyFile(meta[k]); err != nil {
+						b.warn("the DNSSEC keys of %s cannot be used (%v), so its zone is restored unsigned", dom, err)
+					} else {
+						b.DNSSEC = append(b.DNSSEC, DNSSECZone{Domain: dom, Keys: keys})
+					}
+				}
 			}
 		}
 		if rest, ok := strings.CutPrefix(k, "ssl/"); ok && strings.HasSuffix(rest, ".crt") && !strings.HasSuffix(rest, ".chain.crt") {

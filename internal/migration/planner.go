@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -94,6 +95,7 @@ type DryRunReport struct {
 	Settings             PreservedSettings              `json:"settings"`
 	Domains              []MigratedDomainSummary        `json:"domains"`
 	DNSZones             []string                       `json:"dns_zones"`
+	DNSSECZones          []string                       `json:"dnssec_zones"` // signed with the backup's keys
 	FTPAccountsPreserved int                            `json:"ftp_accounts_preserved"`
 	MailboxesPreserved   int                            `json:"mailboxes_preserved"`
 	ForwardersCount      int                            `json:"forwarders_count"`
@@ -1063,6 +1065,54 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 	if len(whmcs) > 0 {
 		warnings = append(warnings, fmt.Sprintf("detected WHMCS at %s; use Auto-Fill WHMCS Connect after migration cutover", whmcs[0].RelPath))
 	}
+	// DNSSEC keys (`dnssec/<dom>.json`, which only acctbackup.PlannerInputs
+	// writes, from AdiosPanel backups) sign the zones the plan restores, so
+	// the DS records at the registrars stay valid.
+	var dnssecReqs []agentclient.ImportDnssecKeysRequest
+	for k, content := range inputs.Files {
+		rest, ok := strings.CutPrefix(stripWrapperPrefix(k), "dnssec/")
+		if !ok || !strings.HasSuffix(rest, ".json") {
+			continue
+		}
+		dom, err := normalizeDomain(strings.TrimSuffix(rest, ".json"))
+		if err != nil {
+			continue
+		}
+		if !slices.Contains(dnsZones, dom) {
+			warnings = append(warnings, fmt.Sprintf("the backup has DNSSEC keys for %s but not its DNS zone, so they are left out", dom))
+			continue
+		}
+		keys, err := ParseDNSSECKeyFile(content)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("the DNSSEC keys of %s cannot be used (%v): its zone is restored unsigned, so validating resolvers fail while the registrar has a DS record for it; remove that DS record, or turn DNSSEC on again and give the registrar the new one", dom, err))
+			continue
+		}
+		dnssecReqs = append(dnssecReqs, agentclient.ImportDnssecKeysRequest{
+			Action: "import-dnssec-keys", Account: account, Owner: owner, Domain: dom, Keys: AgentKeys(keys),
+		})
+	}
+	sort.Slice(dnssecReqs, func(i, j int) bool { return dnssecReqs[i].Domain < dnssecReqs[j].Domain })
+	dnssecZones := []string{}
+	for _, d := range dnssecReqs {
+		dnssecZones = append(dnssecZones, d.Domain)
+	}
+	// cPanel's backups carry keys too (dnssec_keys/<domain>/), but cPanel
+	// documents neither their format nor their state, so they are not read.
+	var cpanelSigned []string
+	for _, p := range inputs.TreePaths {
+		rest, ok := strings.CutPrefix(stripWrapperPrefix(p), "dnssec_keys/")
+		dir, _, nested := strings.Cut(rest, "/")
+		if dom, err := normalizeDomain(dir); ok && nested && err == nil && slices.Contains(dnsZones, dom) && !slices.Contains(cpanelSigned, dom) {
+			cpanelSigned = append(cpanelSigned, dom)
+		}
+	}
+	if len(cpanelSigned) > 0 {
+		sort.Strings(cpanelSigned)
+		warnings = append(warnings, fmt.Sprintf("the backup has cPanel's DNSSEC keys for %s, which are not read (their format is not documented): the zones are restored unsigned, so remove their DS records at the registrar, or turn DNSSEC on again and give the registrar the new ones", strings.Join(cpanelSigned, ", ")))
+	}
+	if len(dnssecZones) > 0 {
+		warnings = append(warnings, fmt.Sprintf("DNSSEC: %s will be signed with the keys from the backup, so the DS records at the registrar stay valid; a zone already signed on this server keeps the keys it has here instead, and the registrar needs their DS records", strings.Join(dnssecZones, ", ")))
+	}
 
 	// Compile ordered, generation-monotonic agent requests starting with automated pre-migration backup snapshot.
 	baseGen := now.UnixMilli()
@@ -1144,6 +1194,13 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 		}
 		gen++
 	}
+	for _, d := range dnssecReqs {
+		d.Generation = gen
+		if err := appendOp(d); err != nil {
+			return res, err
+		}
+		gen++
+	}
 	if len(cronJobs) > 0 {
 		if err := appendOp(agentclient.ConfigureCronRequest{
 			Action: "configure-cron", Account: account, Owner: owner, Jobs: cronJobs, Generation: gen,
@@ -1170,7 +1227,7 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 	}
 	res.Report = DryRunReport{
 		RunID: runID, SnapshotID: snapID, Account: account, Owner: owner, PrimaryDomain: primaryDomain,
-		TargetPlan: targetPlan, Settings: settings, Domains: domains, DNSZones: dnsZones,
+		TargetPlan: targetPlan, Settings: settings, Domains: domains, DNSZones: dnsZones, DNSSECZones: dnssecZones,
 		FTPAccountsPreserved: len(ftpAccounts), MailboxesPreserved: len(mailboxes), ForwardersCount: len(forwarders),
 		TLSCertsCount: len(tlsReqs), CronJobsCount: len(cronJobs), SSHKeysCount: len(sshKeys),
 		Databases: dbSummaries, WHMCSCandidates: whmcs, Warnings: warnings, Holds: holds,

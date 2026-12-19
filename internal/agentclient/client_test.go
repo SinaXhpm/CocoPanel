@@ -42,6 +42,31 @@ func TestSHA512CryptFormatAndDeterministicRounds(t *testing.T) {
 	}
 }
 
+// The agent parses exactly these (parses_go_client_dnssec_key_requests in
+// crates/adios-agent-core/src/protocol.rs).
+func TestDnssecKeyRequestsWire(t *testing.T) {
+	const private = "Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+	for _, c := range []struct {
+		req  any
+		want string
+	}{
+		{DnssecKeysRequest{Action: "dnssec-keys", Account: "alice", Owner: "seller1", Domain: "alice.example.test", Generation: 4},
+			`{"Action":"dnssec-keys","Account":"alice","Owner":"seller1","Domain":"alice.example.test","Generation":4}`},
+		{DnssecKeyRequest{Action: "dnssec-key", Account: "alice", Owner: "seller1", Domain: "alice.example.test", KeyOp: "activate", KeyID: 3, Retire: 2, Generation: 4},
+			`{"Action":"dnssec-key","Account":"alice","Owner":"seller1","Domain":"alice.example.test","KeyOp":"activate","KeyId":3,"Retire":2,"Generation":4}`},
+		{DnssecKeyRequest{Action: "dnssec-key", Account: "alice", Owner: "seller1", Domain: "alice.example.test", KeyOp: "add-zsk", Generation: 4},
+			`{"Action":"dnssec-key","Account":"alice","Owner":"seller1","Domain":"alice.example.test","KeyOp":"add-zsk","Generation":4}`},
+		{ImportDnssecKeysRequest{Action: "import-dnssec-keys", Account: "alice", Owner: "seller1", Domain: "alice.example.test",
+			Keys: []DnssecKeyMaterial{{Flags: 257, Algorithm: 13, Active: true, Published: true, Private: private}}, Generation: 7},
+			`{"Action":"import-dnssec-keys","Account":"alice","Owner":"seller1","Domain":"alice.example.test","Keys":[{"Flags":257,"Algorithm":13,"Active":true,"Published":true,"Private":"Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"}],"Generation":7}`},
+	} {
+		got, err := json.Marshal(c.req)
+		if err != nil || string(got) != c.want {
+			t.Fatalf("got %s (%v)\nwant %s", got, err, c.want)
+		}
+	}
+}
+
 func TestApplyDialRoundTripAndRejection(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	done := make(chan struct{})

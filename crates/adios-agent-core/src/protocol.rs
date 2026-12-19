@@ -570,6 +570,42 @@ pub enum AgentRequest {
         domain: String,
         generation: i64,
     },
+    /// A signed zone's keys as PowerDNS has them, and the TTLs a key
+    /// rollover waits for. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    DnssecKeys {
+        account: String,
+        owner: String,
+        domain: String,
+        generation: i64,
+    },
+    /// One step of a key rollover in a signed zone: add a key (published,
+    /// not signing), activate one (retiring another), deactivate, unpublish
+    /// or remove one. Keys live only in PowerDNS and the record does not
+    /// change, so this bypasses generations; `dnssec::plan_key_op` keeps
+    /// each step safe.
+    #[serde(rename_all = "PascalCase")]
+    DnssecKey {
+        account: String,
+        owner: String,
+        domain: String,
+        key_op: crate::dnssec::KeyOp,
+        #[serde(default)]
+        key_id: Option<u32>,
+        #[serde(default)]
+        retire: Option<u32>,
+        generation: i64,
+    },
+    /// Signs a hosted zone with the keys a backup brought, when it has no
+    /// keys here yet. A zone already signed here keeps its own keys.
+    #[serde(rename_all = "PascalCase")]
+    ImportDnssecKeys {
+        account: String,
+        owner: String,
+        domain: String,
+        keys: Vec<crate::dnssec::KeyMaterial>,
+        generation: i64,
+    },
     /// Lets the panel's web terminal log in to the account over SSH once:
     /// a short-lived ed25519 key from localhost only.
     #[serde(rename_all = "PascalCase")]
@@ -828,6 +864,9 @@ impl AgentRequest {
             | AgentRequest::CreateDefaultZone { account, .. }
             | AgentRequest::ConfigureDnssec { account, .. }
             | AgentRequest::DnssecDs { account, .. }
+            | AgentRequest::DnssecKeys { account, .. }
+            | AgentRequest::DnssecKey { account, .. }
+            | AgentRequest::ImportDnssecKeys { account, .. }
             | AgentRequest::TraceMail { account, .. }
             | AgentRequest::ConfigureMailFilters { account, .. } => account,
             AgentRequest::ApplyFirewall { .. } => "__host_firewall__",
@@ -930,6 +969,9 @@ impl AgentRequest {
             | AgentRequest::CreateDefaultZone { owner, .. }
             | AgentRequest::ConfigureDnssec { owner, .. }
             | AgentRequest::DnssecDs { owner, .. }
+            | AgentRequest::DnssecKeys { owner, .. }
+            | AgentRequest::DnssecKey { owner, .. }
+            | AgentRequest::ImportDnssecKeys { owner, .. }
             | AgentRequest::TraceMail { owner, .. }
             | AgentRequest::ConfigureMailFilters { owner, .. } => owner,
         }
@@ -1006,6 +1048,9 @@ impl AgentRequest {
             | AgentRequest::CreateDefaultZone { generation, .. }
             | AgentRequest::ConfigureDnssec { generation, .. }
             | AgentRequest::DnssecDs { generation, .. }
+            | AgentRequest::DnssecKeys { generation, .. }
+            | AgentRequest::DnssecKey { generation, .. }
+            | AgentRequest::ImportDnssecKeys { generation, .. }
             | AgentRequest::TraceMail { generation, .. }
             | AgentRequest::ConfigureMailFilters { generation, .. } => *generation,
         }
@@ -1082,6 +1127,9 @@ impl AgentRequest {
             AgentRequest::CreateDefaultZone { .. } => "create-default-zone",
             AgentRequest::ConfigureDnssec { .. } => "configure-dnssec",
             AgentRequest::DnssecDs { .. } => "dnssec-ds",
+            AgentRequest::DnssecKeys { .. } => "dnssec-keys",
+            AgentRequest::DnssecKey { .. } => "dnssec-key",
+            AgentRequest::ImportDnssecKeys { .. } => "import-dnssec-keys",
             AgentRequest::TraceMail { .. } => "trace-mail",
             AgentRequest::ConfigureMailFilters { .. } => "configure-mail-filters",
         }
@@ -1524,6 +1572,68 @@ mod tests {
             let req = AgentRequest::parse(json.as_bytes()).unwrap();
             assert_eq!((req.op_name(), req.account()), (op, account), "{json}");
         }
+    }
+
+    /// The exact JSON the Go panel sends for DNSSEC keys
+    /// (internal/agentclient/client_test.go).
+    #[test]
+    fn parses_go_client_dnssec_key_requests() {
+        use crate::dnssec::KeyOp;
+        let keys = r#"{"Action":"dnssec-keys","Account":"alice","Owner":"seller1","Domain":"alice.example.test","Generation":4}"#;
+        let req = AgentRequest::parse(keys.as_bytes()).unwrap();
+        assert_eq!(
+            (req.op_name(), req.account(), req.owner(), req.generation()),
+            ("dnssec-keys", "alice", "seller1", 4)
+        );
+
+        let step = r#"{"Action":"dnssec-key","Account":"alice","Owner":"seller1","Domain":"alice.example.test","KeyOp":"activate","KeyId":3,"Retire":2,"Generation":4}"#;
+        let req = AgentRequest::parse(step.as_bytes()).unwrap();
+        assert_eq!(req.op_name(), "dnssec-key");
+        let AgentRequest::DnssecKey {
+            key_op,
+            key_id,
+            retire,
+            ..
+        } = req
+        else {
+            panic!("wrong variant")
+        };
+        assert_eq!(
+            (key_op, key_id, retire),
+            (KeyOp::Activate, Some(3), Some(2))
+        );
+
+        let add = r#"{"Action":"dnssec-key","Account":"alice","Owner":"seller1","Domain":"alice.example.test","KeyOp":"add-zsk","Generation":4}"#;
+        let AgentRequest::DnssecKey {
+            key_op,
+            key_id,
+            retire,
+            ..
+        } = AgentRequest::parse(add.as_bytes()).unwrap()
+        else {
+            panic!("wrong variant")
+        };
+        assert_eq!((key_op, key_id, retire), (KeyOp::AddZsk, None, None));
+        for op in ["add-ksk", "deactivate", "unpublish", "remove"] {
+            let json = add.replace("add-zsk", op);
+            assert!(AgentRequest::parse(json.as_bytes()).is_ok(), "{op}");
+        }
+        assert!(AgentRequest::parse(add.replace("add-zsk", "rollover").as_bytes()).is_err());
+
+        let import = r#"{"Action":"import-dnssec-keys","Account":"alice","Owner":"seller1","Domain":"alice.example.test","Keys":[{"Flags":257,"Algorithm":13,"Active":true,"Published":true,"Private":"Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"}],"Generation":7}"#;
+        let req = AgentRequest::parse(import.as_bytes()).unwrap();
+        assert_eq!(
+            (req.op_name(), req.account(), req.generation()),
+            ("import-dnssec-keys", "alice", 7)
+        );
+        let AgentRequest::ImportDnssecKeys { keys, .. } = req else {
+            panic!("wrong variant")
+        };
+        assert_eq!((keys[0].flags, keys[0].algorithm), (257, 13));
+        crate::dnssec::validate_import(&keys).unwrap();
+        // A key with a field the agent does not know is refused whole.
+        let extra = import.replace(r#""Published":true"#, r#""Published":true,"Engine":"x""#);
+        assert!(AgentRequest::parse(extra.as_bytes()).is_err());
     }
 
     #[test]

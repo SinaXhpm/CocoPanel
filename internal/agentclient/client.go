@@ -593,6 +593,52 @@ type DnssecDsRequest struct {
 	Generation int64  `json:"Generation"`
 }
 
+// DnssecKeysRequest reads a signed zone's keys and the TTLs a key
+// rollover waits for.
+type DnssecKeysRequest struct {
+	Action     string `json:"Action"` // dnssec-keys
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Domain     string `json:"Domain"`
+	Generation int64  `json:"Generation"`
+}
+
+// DnssecKeyRequest is one step of a key rollover. KeyOp is add-zsk,
+// add-ksk (a new key, published, not signing), activate (KeyID, retiring
+// Retire if set), deactivate, unpublish or remove (KeyID).
+type DnssecKeyRequest struct {
+	Action     string `json:"Action"` // dnssec-key
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Domain     string `json:"Domain"`
+	KeyOp      string `json:"KeyOp"`
+	KeyID      uint32 `json:"KeyId,omitempty"`
+	Retire     uint32 `json:"Retire,omitempty"`
+	Generation int64  `json:"Generation"`
+}
+
+// DnssecKeyMaterial is one DNSSEC key a backup brings: its flags (257
+// with the SEP bit, 256 without), algorithm, state, and the private key in
+// BIND's format as `pdnsutil export-zone-key` writes it.
+type DnssecKeyMaterial struct {
+	Flags     int    `json:"Flags"`
+	Algorithm int    `json:"Algorithm"`
+	Active    bool   `json:"Active"`
+	Published bool   `json:"Published"`
+	Private   string `json:"Private"`
+}
+
+// ImportDnssecKeysRequest signs a hosted zone with a backup's keys when
+// it has none here yet; a zone signed here keeps its own keys.
+type ImportDnssecKeysRequest struct {
+	Action     string              `json:"Action"` // import-dnssec-keys
+	Account    string              `json:"Account"`
+	Owner      string              `json:"Owner"`
+	Domain     string              `json:"Domain"`
+	Keys       []DnssecKeyMaterial `json:"Keys"`
+	Generation int64               `json:"Generation"`
+}
+
 // ServiceActionRequest starts, stops, restarts or reloads a managed service.
 type ServiceActionRequest struct {
 	Action     string `json:"Action"` // service-action

@@ -18,6 +18,7 @@ import (
 	"unicode"
 
 	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/adios-panel/adiospanel/internal/migration"
 )
 
 // Product names a backup format.
@@ -112,6 +113,13 @@ type DNSZone struct {
 	Zone   string `json:"zone"` // BIND master-file text
 }
 
+// DNSSECZone is a signed zone's keys. Only AdiosPanel backups carry them:
+// other panels document no format for theirs.
+type DNSSECZone struct {
+	Domain string                `json:"domain"`
+	Keys   []migration.DNSSECKey `json:"keys"`
+}
+
 type TLSCert struct {
 	Domain   string `json:"domain"`
 	CertPEM  string `json:"cert_pem"`
@@ -148,6 +156,7 @@ type Bundle struct {
 	Forwarders []Forwarder  `json:"forwarders,omitempty"`
 	Databases  []Database   `json:"databases,omitempty"`
 	DNSZones   []DNSZone    `json:"dns_zones,omitempty"`
+	DNSSEC     []DNSSECZone `json:"dnssec,omitempty"`
 	TLS        []TLSCert    `json:"tls,omitempty"`
 	Cron       []string     `json:"cron,omitempty"` // crontab lines
 	FTP        []FTPAccount `json:"ftp,omitempty"`
@@ -401,6 +410,11 @@ func (b *Bundle) Validate() error {
 	for _, db := range b.Databases {
 		if !dbNameRe.MatchString(db.Name) || (db.Engine != "mysql" && db.Engine != "postgresql") {
 			return fmt.Errorf("invalid database %q", db.Name)
+		}
+	}
+	for _, z := range b.DNSSEC {
+		if d, ok := normDomain(z.Domain); !ok || d != z.Domain {
+			return fmt.Errorf("invalid DNSSEC zone %q", z.Domain)
 		}
 	}
 	for _, list := range [][]string{b.MailAllow, b.MailBlock} {

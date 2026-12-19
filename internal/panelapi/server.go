@@ -70,6 +70,8 @@ type Config struct {
 	TelegramAPI string
 	// LookupDS replaces the DS lookup through dig (tests).
 	LookupDS func(ctx context.Context, domain string) ([]string, error)
+	// RolloverClock replaces the clock of DNSSEC key rollovers (tests).
+	RolloverClock func() time.Time
 	// TerminalSSHAddr and TerminalHostKey replace this server's sshd
 	// (127.0.0.1:22) and its ed25519 host key (tests).
 	TerminalSSHAddr string
@@ -212,6 +214,9 @@ func (s *Server) registerRoutes() {
 	s.route("POST /api/v1/dns/transfers", s.withSession(true, s.handleSetDNSTransfers))
 	s.route("GET /api/v1/dns/dnssec", s.withSession(false, s.handleGetDNSSEC))
 	s.route("POST /api/v1/dns/dnssec", s.withSession(true, s.handleSetDNSSEC))
+	s.route("POST /api/v1/dns/dnssec/ksk", s.withSession(true, s.handleRollDNSSECKSK))
+	s.route("GET /api/v1/dns/dnssec/rollover", s.withSession(false, s.handleGetDNSSECRollover))
+	s.route("POST /api/v1/dns/dnssec/rollover", s.withSession(true, s.handleSetDNSSECRollover))
 	s.route("GET /api/v1/email/routing", s.withSession(false, s.handleGetMailRouting))
 	s.route("POST /api/v1/email/routing", s.withSession(true, s.handleSetMailRouting))
 	s.route("GET /api/v1/users", s.withSession(false, s.handleListUsers))

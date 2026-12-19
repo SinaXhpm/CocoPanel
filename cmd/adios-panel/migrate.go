@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"github.com/adios-panel/adiospanel/internal/agentclient"
 	"github.com/adios-panel/adiospanel/internal/panelapi"
@@ -164,6 +165,12 @@ func runMigrate(args []string, out, logw io.Writer, stdin io.Reader) error {
 				return agentclient.Apply(ctx, *agentSocket, req)
 			}, &acct, allow, block)
 			return err
+		},
+		// The panel then watches the zone's DS and rolls its keys.
+		DNSSECSigned: func(ctx context.Context, account, domain string) {
+			if err := store.EnsureDNSSECRollover(ctx, domain, account, time.Now()); err != nil {
+				logf("%s: the panel does not follow the key rollovers of %s: %v", account, domain, err)
+			}
 		},
 		Audit: func(action, target, status string) {
 			_ = store.AppendAudit(context.Background(), "cli-migrate", panelauth.RoleAdmin, action, target, "local", status)
