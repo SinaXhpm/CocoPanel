@@ -1,6 +1,6 @@
 // adios-backup reads and writes whole-account backups: AdiosPanel's own
-// format, cPanel and DirectAdmin (read and write), HestiaCP/VestaCP,
-// CyberPanel, Plesk, aaPanel and CWP (read).
+// format, cPanel, DirectAdmin, HestiaCP and CyberPanel (read and write),
+// VestaCP, Plesk, aaPanel and CWP (read).
 //
 // The root agent runs it as the account's own user, inside the account's
 // slice, so it can only touch what the customer could:
@@ -118,7 +118,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	case "pack":
 		prod, err := acctbackup.ParseProduct(*format)
 		if err != nil || prod == acctbackup.ProductAuto {
-			return errors.New("pack needs --format adios, cpanel or directadmin")
+			return errors.New("pack needs --format adios, cpanel, directadmin, hestia or cyberpanel")
 		}
 		raw, err := os.ReadFile(*bundlePath)
 		if err != nil {
@@ -144,7 +144,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		}
 		dst, err := acctbackup.ParseProduct(*to)
 		if err != nil || dst == acctbackup.ProductAuto {
-			return errors.New("convert needs --to adios, cpanel or directadmin")
+			return errors.New("convert needs --to adios, cpanel, directadmin, hestia or cyberpanel")
 		}
 		return convert(stdin, stdout, src, dst, *account)
 	}

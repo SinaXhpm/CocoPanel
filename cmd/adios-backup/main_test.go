@@ -73,8 +73,28 @@ func TestPackUnpackConvertInspect(t *testing.T) {
 	if err := run([]string{"inspect", "--home", home2, "--input-in-home", "../bundle.json"}, nil, &out); err == nil {
 		t.Fatal("input outside the home was opened")
 	}
-	if err := run([]string{"pack", "--format", "hestia", "--bundle", bpath}, nil, &out); err == nil {
-		t.Fatal("writing Hestia backups is not supported and must fail")
+	if err := run([]string{"pack", "--format", "plesk", "--bundle", bpath}, nil, &out); err == nil {
+		t.Fatal("writing Plesk backups is not supported and must fail")
+	}
+
+	// Hestia and CyberPanel backups are written by pack and convert.
+	for _, f := range []string{"hestia", "cyberpanel"} {
+		var packed, converted bytes.Buffer
+		if err := run([]string{"pack", "--format", f, "--bundle", bpath, "--home", home, "--dumps", dumps}, nil, &packed); err != nil {
+			t.Fatalf("pack %s: %v", f, err)
+		}
+		if err := run([]string{"convert", "--to", f}, bytes.NewReader(native.Bytes()), &converted); err != nil {
+			t.Fatalf("convert to %s: %v", f, err)
+		}
+		for _, arc := range [][]byte{packed.Bytes(), converted.Bytes()} {
+			out.Reset()
+			if err := run([]string{"inspect"}, bytes.NewReader(arc), &out); err != nil {
+				t.Fatalf("inspect %s: %v", f, err)
+			}
+			if !strings.Contains(out.String(), `"product":"`+f+`"`) || !strings.Contains(out.String(), `"alice_db"`) || !strings.Contains(out.String(), `"info@example.com"`) {
+				t.Fatalf("inspect of the %s backup: %s", f, out.String())
+			}
+		}
 	}
 }
 

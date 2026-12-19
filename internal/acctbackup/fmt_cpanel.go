@@ -212,10 +212,14 @@ func collectTLS(b *Bundle, pemFiles []string) {
 		}
 		for _, k := range keys {
 			if keyMatchesCert(c, k) {
-				// Later certificates in the same set form the chain.
+				// Later certificates in the same set form the chain. A
+				// panel may keep the chain in two files, so each certificate
+				// is taken once.
 				var chain []byte
 				for j := i + 1; j < len(certs) && certDomain(certs[j], b.Domains) == ""; j++ {
-					chain = append(chain, certs[j]...)
+					if !bytes.Contains(chain, certs[j]) {
+						chain = append(chain, certs[j]...)
+					}
 				}
 				b.TLS = append(b.TLS, TLSCert{Domain: dom, CertPEM: string(c), KeyPEM: string(k), ChainPEM: string(chain)})
 				seen[dom] = true

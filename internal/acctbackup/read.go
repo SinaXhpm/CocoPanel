@@ -650,6 +650,9 @@ func (rd *reader) route(p string, hdr *tar.Header) route {
 		case len(parts) == 1 && isFile && strings.HasSuffix(p, ".sql"):
 			name := strings.TrimSuffix(p, ".sql")
 			return route{kind: rDump, rel: "mysql/" + p, eng: "mysql", db: name}
+		case len(parts) == 1 && isFile && strings.HasSuffix(p, ".pem") && hdr.Size <= rd.c.lim.MaxMetaBytes:
+			// <domain>.cert.pem, .fullchain.pem and .privkey.pem
+			return route{kind: rMeta, rel: p}
 		}
 	case ProductPlesk:
 		return rd.pleskRoute(parts, isFile)

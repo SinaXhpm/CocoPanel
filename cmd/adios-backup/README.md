@@ -7,13 +7,13 @@
 | AdiosPanel | yes | yes |
 | cPanel / WHM (`cpmove-<user>.tar.gz`, `backup-<date>_<user>.tar.gz`) | yes | yes |
 | DirectAdmin (`user.<reseller>.<user>.tar.gz` / `.tar.zst`) | yes | yes |
-| HestiaCP, VestaCP, myVesta (`<user>.<date>.tar`) | yes | — |
-| CyberPanel (`backup-<domain>-<date>.tar.gz`) | yes | — |
+| HestiaCP, VestaCP, myVesta (`<user>.<date>.tar`) | yes | HestiaCP, with `adios-backup` only |
+| CyberPanel (`backup-<domain>-<date>.tar.gz`) | yes | with `adios-backup` only |
 | Plesk for Linux 17 and later, one subscription (`backup_info_<ts>.xml` and `backup_*_<ts>.tzst` in a tar) | yes | — |
 | aaPanel (a tar of one `web_<site>_<date>_<time>.tar.gz` and that site's `db_<db>_<date>_<time>.sql.gz`) | yes | — |
 | CWP, Control Web Panel (`<user>.tar.gz`) | yes | — |
 
-Archives may be plain tar, gzip, zstd or bzip2. ZIP files and files encrypted with gpg are refused with a hint. Any readable format can be converted into any writable one. Plesk, aaPanel and CWP backups are [described below](#plesk-aapanel-and-cwp-backups).
+Archives may be plain tar, gzip, zstd or bzip2. ZIP files and files encrypted with gpg are refused with a hint. Any readable format can be converted into any writable one. Plesk, aaPanel and CWP backups are [described below](#plesk-aapanel-and-cwp-backups), and so are the [Hestia and CyberPanel backups](#writing-hestia-and-cyberpanel-backups) `adios-backup` writes.
 
 ## The AdiosPanel backup
 
@@ -120,6 +120,31 @@ Control Web Panel, formerly CentOS Web Panel. The reader takes `<user>.tar.gz` f
 - The file names and formats a public import script expects, [v-import-cwp](https://github.com/Skamasle/sk-import-cpanel-backup-to-vestacp/blob/master/v-import-cwp) (its code was not used)
 - PostfixAdmin's `mailbox` and `alias` columns: [Server Fault 797995](https://serverfault.com/questions/797995)
 
+## Writing Hestia and CyberPanel backups
+
+`adios-backup pack --format hestia|cyberpanel` and `convert --to hestia|cyberpanel` write a backup that the panel's own restore takes. The Backups tab does not offer these formats yet. The writers build the archives inside the backup in the temporary folder, and the job sandbox keeps that folder in memory (see `TASKS.md`).
+
+- **HestiaCP:** a plain tar, `<user>.<date>.tar`. Copy it to `/backup/` on the Hestia server and run `v-restore-user <user> <file>`.
+  - Carried over: web domains with their aliases, redirects and PHP versions, certificates (as fixed certificates, which Hestia does not renew), FTP accounts (renamed `<user>_<name>`), DNS zones, mailboxes with their aliases, forwarding and catch-all address, MySQL databases with one user each, cron jobs, SSH keys and the rest of the home.
+  - Hestia has no subdomains, so each subdomain becomes a web domain served from its folder.
+  - Not carried over, and named in the report: PostgreSQL databases, the owner, the plan's limits, SSH access and the spam filter's lists.
+- **Safety on Hestia:** Hestia up to 1.9.4 runs each record of these files through `eval` as root when it restores them. So:
+  - Nothing taken from the account may hold a backquote, a backslash or a control character. DNS records and cron jobs with them are left out, and the report names each cron job by its schedule and program only.
+  - Forwarding to a command or a file is refused.
+  - Every Hestia configuration file is checked again before it is written, and the backup fails if one does not pass.
+- **CyberPanel:** `backup-<domain>-<date>.tar.gz`, restored from `/home/backup/` with CyberPanel's Restore Website page.
+  - Layout: `meta.xml` describes the website, `public_html/` holds the whole home (the main site is in `public_html/public_html/`) and `vmail/` holds the main domain's mailboxes.
+  - Carried over: child domains, aliases, databases with their users, mailboxes, DNS records and certificates.
+  - CyberPanel's backups have no cron jobs, FTP accounts, forwarders, mailbox quotas, owner, plan or login password. The report lists what was left out.
+- **Tested:** each writer's backups have been read back by AdiosPanel's own readers. Neither has been restored on a real Hestia or CyberPanel server.
+
+### Sources for the Hestia and CyberPanel writers
+
+The writers follow what each panel's backup and restore code does. None of that code was copied.
+
+- [HestiaCP](https://github.com/hestiacp/hestiacp) 1.8.12, 1.9.4, 1.9.9 and 1.10.11: `bin/v-backup-user`, `bin/v-restore-user`, `func/main.sh`, `func/rebuild.sh`, `bin/v-add-cron-job`, `bin/v-add-web-domain-ftp`, `bin/v-change-web-domain-docroot` and the Exim configuration.
+- [CyberPanel](https://github.com/usmannasir/cyberpanel) 2.3.9, 2.4.9 and 3.0.22: `plogical/backupUtilities.py`, and `plogical/databaseAccounts.py` in 3.0.22.
+
 ## Nightly off-server backups
 
 The panel's admin sets a target (S3-compatible storage, an SFTP server or a local folder) and a time; the `adios-offsite-backup.timer` then runs every night. For each account, root dumps the databases and writes `account.json` as for a manual backup, and `adios-backup pack --compress none` runs as the account's user in the same sandbox. restic reads the plain tar from a pipe (`--stdin-from-command`) and stores it as one snapshot per account per night: encrypted, compressed and deduplicated. Unchanged files, folders and databases give the same bytes each night (`--skip-dump-date`, real folder times), so later nights store only what changed.
@@ -135,15 +160,16 @@ Snapshots carry the tag `adios-account:<account>` and the server's name as the r
 ```sh
 adios-backup inspect [--format F] [--account NAME] < archive     # JSON report and its check, nothing written
 adios-backup unpack  --home DIR --dumps DIR [--account NAME] < archive
-adios-backup pack    --format adios|cpanel|directadmin [--compress none] --bundle account.json --home DIR --dumps DIR > archive
-adios-backup convert --to adios|cpanel|directadmin [--from F] [--account NAME] < archive > archive
+adios-backup pack    --format adios|cpanel|directadmin|hestia|cyberpanel [--compress none] --bundle account.json --home DIR --dumps DIR > archive
+adios-backup convert --to adios|cpanel|directadmin|hestia|cyberpanel [--from F] [--account NAME] < archive > archive
 ```
 
 `F` is one of `adios`, `cpanel`, `directadmin`, `hestia`, `cyberpanel`, `plesk`, `aapanel` or `cwp`; without it the format is detected.
 
 ## Not done yet
 
-- **Tested:** synthetic archives built to each panel's documented layout, round trips through all three writers, and Debian runs as an unprivileged user inside the job sandbox. The tests of the Plesk, aaPanel and CWP readers have run on Windows only; for Linux the code was built but not run.
+- **Tested:** synthetic archives built to each panel's documented layout, round trips through all five writers, and Debian runs as an unprivileged user inside the job sandbox. The tests of the Plesk, aaPanel and CWP readers, and of the Hestia and CyberPanel writers, have run on Windows only; for Linux the code was built but not run.
 - **Not yet tested:** backups made by real cPanel, DirectAdmin, Hestia, CyberPanel, Plesk, aaPanel or CWP servers (see `TASKS.md`, licensed round trips), and the agent's job path end to end with MariaDB.
-- **Formats:** no Hestia or CyberPanel writers.
+- **Formats:** the Backups tab writes AdiosPanel, cPanel and DirectAdmin backups only; Hestia and CyberPanel backups are written with `adios-backup`.
+- **CyberPanel's own layout:** the reader takes `public_html/` as the main site and expects mail in `vmail/<domain>/<user>/`. Backups from CyberPanel 2.3.9 to 3.0.22 hold the whole home in `public_html/` and the main domain's mail in `vmail/<user>/`. From those backups the settings come across, but the files and mail land in the wrong folders (see `TASKS.md`).
 - **PostgreSQL:** dumps are backed up but not imported automatically.
