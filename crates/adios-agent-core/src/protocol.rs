@@ -22,6 +22,9 @@ pub const MAX_REQUEST_BYTES: usize = 512 * 1024;
 fn default_docroot() -> String {
     "public_html".to_string()
 }
+fn default_ftp_folder() -> String {
+    ".".to_string()
+}
 const fn default_redirect_status() -> u16 {
     301
 }
@@ -211,6 +214,31 @@ pub enum AgentRequest {
         account: String,
         owner: String,
         accounts: Vec<FtpAccountSpec>,
+        generation: i64,
+    },
+    /// Adds or deletes one of the account's FTP accounts, or gives it a new
+    /// password, leaving the others as they are.
+    #[serde(rename_all = "PascalCase")]
+    ManageFtpEntry {
+        account: String,
+        owner: String,
+        entry_action: FtpEntryAction,
+        login: String,
+        #[serde(default)]
+        password_hash: Option<String>,
+        /// The folder in the home it may use; "." for the whole home.
+        #[serde(default = "default_ftp_folder")]
+        rel_home: String,
+        #[serde(default, rename = "QuotaMiB")]
+        quota_mib: u32,
+        generation: i64,
+    },
+    /// The account's FTP accounts with their folders and quotas, never
+    /// their passwords. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    ListFtp {
+        account: String,
+        owner: String,
         generation: i64,
     },
     #[serde(rename_all = "PascalCase")]
@@ -607,6 +635,10 @@ pub enum AgentRequest {
         /// Base64 data for write (at most 256 KiB once decoded).
         #[serde(default)]
         content_b64: Option<String>,
+        /// Works only inside this FTP account's folder, for its own panel
+        /// login.
+        #[serde(default)]
+        ftp_login: Option<String>,
         generation: i64,
     },
     /// The last lines of one of the account's web logs. Read-only.
@@ -763,6 +795,8 @@ impl AgentRequest {
             | AgentRequest::ConfigureCron { account, .. }
             | AgentRequest::ConfigureSsh { account, .. }
             | AgentRequest::ConfigureFtp { account, .. }
+            | AgentRequest::ManageFtpEntry { account, .. }
+            | AgentRequest::ListFtp { account, .. }
             | AgentRequest::ConfigureMail { account, .. }
             | AgentRequest::ConfigureDnsZone { account, .. }
             | AgentRequest::ConfigureContainers { account, .. }
@@ -843,6 +877,8 @@ impl AgentRequest {
             | AgentRequest::ConfigureSsh { owner, .. }
             | AgentRequest::ApplyFirewall { owner, .. }
             | AgentRequest::ConfigureFtp { owner, .. }
+            | AgentRequest::ManageFtpEntry { owner, .. }
+            | AgentRequest::ListFtp { owner, .. }
             | AgentRequest::ConfigureMail { owner, .. }
             | AgentRequest::ConfigureDnsZone { owner, .. }
             | AgentRequest::CreateSnapshot { owner, .. }
@@ -917,6 +953,8 @@ impl AgentRequest {
             | AgentRequest::ConfigureSsh { generation, .. }
             | AgentRequest::ApplyFirewall { generation, .. }
             | AgentRequest::ConfigureFtp { generation, .. }
+            | AgentRequest::ManageFtpEntry { generation, .. }
+            | AgentRequest::ListFtp { generation, .. }
             | AgentRequest::ConfigureMail { generation, .. }
             | AgentRequest::ConfigureDnsZone { generation, .. }
             | AgentRequest::CreateSnapshot { generation, .. }
@@ -991,6 +1029,8 @@ impl AgentRequest {
             AgentRequest::ConfigureSsh { .. } => "configure-ssh",
             AgentRequest::ApplyFirewall { .. } => "apply-firewall",
             AgentRequest::ConfigureFtp { .. } => "configure-ftp",
+            AgentRequest::ManageFtpEntry { .. } => "manage-ftp-entry",
+            AgentRequest::ListFtp { .. } => "list-ftp",
             AgentRequest::ConfigureMail { .. } => "configure-mail",
             AgentRequest::ConfigureDnsZone { .. } => "configure-dns-zone",
             AgentRequest::CreateSnapshot { .. } => "create-snapshot",
@@ -1065,6 +1105,14 @@ pub enum MailEntryAction {
     UpsertMailbox,
     DeleteMailbox,
     SyncForwarders,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FtpEntryAction {
+    Add,
+    Delete,
+    SetPassword,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -1296,6 +1344,71 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    /// The exact JSON the Go panel sends (internal/panelapi/subusers_test.go).
+    #[test]
+    fn parses_go_client_ftp_requests() {
+        let add = r#"{"Action":"manage-ftp-entry","Account":"alice","Owner":"seller1","EntryAction":"add","Login":"deploy@alice.example","PasswordHash":"$6$rounds=10000$abcdefgh$hash","RelHome":"public_html/shop","QuotaMiB":500,"Generation":12}"#;
+        let req = AgentRequest::parse(add.as_bytes()).unwrap();
+        assert_eq!(
+            (req.op_name(), req.account(), req.owner(), req.generation()),
+            ("manage-ftp-entry", "alice", "seller1", 12)
+        );
+        let AgentRequest::ManageFtpEntry {
+            entry_action,
+            login,
+            password_hash,
+            rel_home,
+            quota_mib,
+            ..
+        } = req
+        else {
+            panic!("wrong variant")
+        };
+        assert_eq!(entry_action, FtpEntryAction::Add);
+        assert_eq!(login, "deploy@alice.example");
+        assert_eq!(
+            password_hash.as_deref(),
+            Some("$6$rounds=10000$abcdefgh$hash")
+        );
+        assert_eq!((rel_home.as_str(), quota_mib), ("public_html/shop", 500));
+
+        let del = r#"{"Action":"manage-ftp-entry","Account":"alice","Owner":"seller1","EntryAction":"delete","Login":"deploy@alice.example","Generation":13}"#;
+        let AgentRequest::ManageFtpEntry {
+            entry_action,
+            rel_home,
+            password_hash,
+            ..
+        } = AgentRequest::parse(del.as_bytes()).unwrap()
+        else {
+            panic!("wrong variant")
+        };
+        assert_eq!(entry_action, FtpEntryAction::Delete);
+        assert_eq!(rel_home, ".");
+        assert!(password_hash.is_none());
+        let pw = r#"{"Action":"manage-ftp-entry","Account":"alice","Owner":"seller1","EntryAction":"set-password","Login":"deploy@alice.example","PasswordHash":"$6$x$y","Generation":14}"#;
+        assert!(matches!(
+            AgentRequest::parse(pw.as_bytes()).unwrap(),
+            AgentRequest::ManageFtpEntry {
+                entry_action: FtpEntryAction::SetPassword,
+                ..
+            }
+        ));
+
+        let list = r#"{"Action":"list-ftp","Account":"alice","Owner":"seller1","Generation":12}"#;
+        let req = AgentRequest::parse(list.as_bytes()).unwrap();
+        assert_eq!(
+            (req.op_name(), req.account(), req.owner()),
+            ("list-ftp", "alice", "seller1")
+        );
+
+        let file = r#"{"Action":"file-op","Account":"alice","Owner":"seller1","Op":"list","Path":"site","FtpLogin":"deploy@alice.example","Generation":12}"#;
+        let AgentRequest::FileOp { ftp_login, .. } = AgentRequest::parse(file.as_bytes()).unwrap()
+        else {
+            panic!("wrong variant")
+        };
+        assert_eq!(ftp_login.as_deref(), Some("deploy@alice.example"));
     }
 
     /// The exact JSON the Go panel sends (internal/panelapi/offsite_test.go).

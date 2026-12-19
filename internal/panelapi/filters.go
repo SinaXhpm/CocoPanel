@@ -58,11 +58,14 @@ func (s *Server) handleSetFilters(w http.ResponseWriter, r *http.Request, sess p
 		writeErr(w, http.StatusBadRequest, "invalid filters")
 		return
 	}
-	acct, email, ok := s.mailboxAccount(w, r, sess, body.Email)
-	if !ok {
-		return
+	if acct, email, ok := s.mailboxAccount(w, r, sess, body.Email); ok {
+		s.saveMailFilters(w, r, sess, acct, email, body.Filters)
 	}
-	f := body.Filters
+}
+
+// saveMailFilters gives a mailbox these filters through the agent, keeps a
+// copy and answers the request.
+func (s *Server) saveMailFilters(w http.ResponseWriter, r *http.Request, sess panelauth.Session, acct panelauth.ManagedAccount, email string, f agentclient.MailFilters) {
 	if f.Rules == nil {
 		f.Rules = []agentclient.FilterRule{}
 	}

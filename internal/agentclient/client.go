@@ -245,6 +245,36 @@ type ConfigureFTPRequest struct {
 	Generation int64            `json:"Generation"`
 }
 
+// ManageFTPEntryRequest adds or deletes one FTP account, or sets its
+// password, leaving the account's others as they are.
+type ManageFTPEntryRequest struct {
+	Action       string `json:"Action"` // manage-ftp-entry
+	Account      string `json:"Account"`
+	Owner        string `json:"Owner"`
+	EntryAction  string `json:"EntryAction"` // add, delete, set-password
+	Login        string `json:"Login"`
+	PasswordHash string `json:"PasswordHash,omitempty"`
+	RelHome      string `json:"RelHome,omitempty"` // "." (the default) is the whole home
+	QuotaMiB     uint32 `json:"QuotaMiB,omitempty"`
+	Generation   int64  `json:"Generation"`
+}
+
+// ListFTPRequest reads an account's FTP accounts, without their passwords.
+type ListFTPRequest struct {
+	Action     string `json:"Action"` // list-ftp
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Generation int64  `json:"Generation"`
+}
+
+// FTPEntry is one FTP account as list-ftp gives it. Folder is "" when the
+// FTP server's own list lacks the account.
+type FTPEntry struct {
+	Login    string `json:"login"`
+	Folder   string `json:"folder"`
+	QuotaMiB uint64 `json:"quota_mib"`
+}
+
 type MailboxSpec struct {
 	Email        string `json:"Email"`
 	PasswordHash string `json:"PasswordHash"`
@@ -690,6 +720,8 @@ type FileOpRequest struct {
 	Offset     int64  `json:"Offset,omitempty"`
 	Append     bool   `json:"Append,omitempty"`
 	ContentB64 string `json:"ContentB64,omitempty"`
+	// FtpLogin keeps the operation inside that FTP account's folder.
+	FtpLogin   string `json:"FtpLogin,omitempty"`
 	Generation int64  `json:"Generation"`
 }
 

@@ -269,7 +269,15 @@ func Open(dir string) (*Store, error) {
 	);
 	CREATE TABLE IF NOT EXISTS alert_mails (
 	  username TEXT NOT NULL, sent_at INTEGER NOT NULL
-	);`)
+	);
+	CREATE TABLE IF NOT EXISTS sub_logins (
+	  kind TEXT NOT NULL, name TEXT NOT NULL, account TEXT NOT NULL,
+	  password_hash TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 0,
+	  failed_attempts INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0,
+	  updated_at INTEGER NOT NULL,
+	  PRIMARY KEY(kind, name)
+	);
+	CREATE UNIQUE INDEX IF NOT EXISTS sub_logins_enabled ON sub_logins(name) WHERE enabled = 1;`)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -434,6 +442,10 @@ func (s *Store) CreateUser(ctx context.Context, username, role, owner, password,
 	if username == "" || !validRole(role) || owner == "" {
 		return "", errors.New("username, role and owner required")
 	}
+	// Names with @ belong to mailbox and FTP logins.
+	if strings.ContainsRune(username, '@') {
+		return "", errors.New("a login name cannot contain @")
+	}
 	if allowCIDR != "" {
 		if _, err := netip.ParsePrefix(allowCIDR); err != nil {
 			return "", errors.New("invalid allow CIDR")
@@ -506,6 +518,15 @@ func (s *Store) SetupTOTP(ctx context.Context, username string) (string, error) 
 	return TOTPURI("AdiosPanel", username, secret), nil
 }
 
+// lockoutSeconds is how long a login stays locked after this many failed
+// passwords in a row: from the fifth, 30 seconds, doubling up to 8 minutes.
+func lockoutSeconds(fails int) int64 {
+	if fails < 5 {
+		return 0
+	}
+	return 30 << min(fails-5, 4)
+}
+
 func ipAllowed(cidrStr string, peer netip.Addr) bool {
 	if cidrStr == "" {
 		return true
@@ -548,14 +569,7 @@ func (s *Store) Login(ctx context.Context, username, password, totpCode string, 
 
 	if !VerifyPanelPassword(password, pwHash) {
 		nextFails := failedAttempts + 1
-		var lockSecs int64
-		if nextFails >= 5 {
-			shift := nextFails - 5
-			if shift > 4 {
-				shift = 4
-			}
-			lockSecs = 30 * (1 << shift)
-		}
+		lockSecs := lockoutSeconds(nextFails)
 		var nextLock int64
 		if lockSecs > 0 {
 			nextLock = now.Unix() + lockSecs
@@ -801,8 +815,11 @@ func (s *Store) ListManagedAccounts(ctx context.Context, role, ownerFilter strin
 		rows, err = s.db.QueryContext(ctx, "SELECT account,owner,domain,plan,shell,suspended,domains_json,databases_json,dns_zones_json,generation FROM managed_accounts ORDER BY account")
 	} else if role == RoleReseller {
 		rows, err = s.db.QueryContext(ctx, "SELECT account,owner,domain,plan,shell,suspended,domains_json,databases_json,dns_zones_json,generation FROM managed_accounts WHERE owner=? ORDER BY account", ownerFilter)
-	} else {
+	} else if role == RoleUser {
 		rows, err = s.db.QueryContext(ctx, "SELECT account,owner,domain,plan,shell,suspended,domains_json,databases_json,dns_zones_json,generation FROM managed_accounts WHERE account=? ORDER BY account", ownerFilter)
+	} else {
+		// Mailbox and FTP logins manage no account.
+		return nil, nil
 	}
 	if err != nil {
 		return nil, err

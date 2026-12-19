@@ -133,6 +133,54 @@ func TestFileOperations(t *testing.T) {
 	}
 }
 
+func TestRootFolderAndUsage(t *testing.T) {
+	home := t.TempDir()
+	os.WriteFile(filepath.Join(home, "secret.txt"), []byte("s"), 0o600)
+	// An FTP account's own login: its folder is made when missing, and
+	// nothing outside it can be reached.
+	m, err := call(t, home, "hello", "write", "--root", "public_html/shop", "--path", "/index.html")
+	if err != nil || m["size"] != float64(5) {
+		t.Fatalf("write in the folder: %v %v", m, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(home, "public_html/shop/index.html")); string(b) != "hello" {
+		t.Fatalf("written: %q", b)
+	}
+	m, err = call(t, home, "", "list", "--root", "public_html/shop", "--path", "/")
+	if entries, _ := m["entries"].([]any); err != nil || len(entries) != 1 {
+		t.Fatalf("list of the folder: %v %v", m, err)
+	}
+	for _, p := range []string{"../../secret.txt", "/../secret.txt", "../secret.txt"} {
+		if _, err := call(t, home, "", "read", "--root", "public_html/shop", "--path", p); err == nil {
+			t.Fatalf("read %s outside the folder", p)
+		}
+	}
+	if _, err := call(t, home, "", "delete", "--root", "public_html/shop", "--path", "/"); err == nil {
+		t.Fatal("deleted the folder itself")
+	}
+	if _, err := call(t, home, "", "list", "--root", "/", "--path", "."); err == nil {
+		t.Fatal("--root / gave the whole home")
+	}
+	if runtime.GOOS != "windows" {
+		// A link in the folder cannot lead back out to the home.
+		os.Symlink("..", filepath.Join(home, "public_html/shop/up"))
+		if _, err := call(t, home, "", "list", "--root", "public_html/shop", "--path", "up"); err == nil {
+			t.Fatal("listed the home through a link")
+		}
+	}
+
+	os.MkdirAll(filepath.Join(home, "mail/alice.example/info/cur"), 0o700)
+	os.WriteFile(filepath.Join(home, "mail/alice.example/info/cur/1"), []byte("12345"), 0o600)
+	os.WriteFile(filepath.Join(home, "mail/alice.example/info/cur/2"), []byte("123"), 0o600)
+	m, err = call(t, home, "", "usage", "--path", "mail/alice.example/info")
+	if err != nil || m["bytes"] != float64(8) || m["files"] != float64(2) || m["truncated"] != false {
+		t.Fatalf("usage: %v %v", m, err)
+	}
+	m, err = call(t, home, "", "usage", "--path", "mail/alice.example/new")
+	if err != nil || m["bytes"] != float64(0) || m["files"] != float64(0) {
+		t.Fatalf("usage of a mailbox without mail: %v %v", m, err)
+	}
+}
+
 func TestUpload(t *testing.T) {
 	home := t.TempDir()
 	big := strings.Repeat("x", 3<<20) // larger than one write call

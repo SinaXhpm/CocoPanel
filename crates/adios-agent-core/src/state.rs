@@ -11,7 +11,7 @@ use crate::db::{
 };
 use crate::dns::{parse_bind_zone, render_bind_zone, rewrite_zone_for_migration};
 use crate::firewall::validate_and_render;
-use crate::ftp::render_pureftpd_passwd;
+use crate::ftp::{render_pureftpd_passwd, validate_new_ftp_login, FtpAccountSpec, FtpEdit};
 use crate::htaccess::plan_htaccess;
 use crate::mail::{
     normalize_and_split_email, render_dovecot_passwd, render_dovecot_passwd_line,
@@ -23,7 +23,8 @@ use crate::offsite::{
 };
 use crate::policy::{AgentPolicy, PlanPolicy, ShellMode};
 use crate::protocol::{
-    AccountSummary, AgentRequest, DomainKind, MailControlAction, MailEntryAction, MalwareFileOp,
+    AccountSummary, AgentRequest, DomainKind, FtpEntryAction, MailControlAction, MailEntryAction,
+    MalwareFileOp,
 };
 use crate::render::{
     render_account_cron_units, render_account_nginx_conf_with_cap, render_account_nginx_service,
@@ -303,6 +304,11 @@ pub enum MutationKind {
     },
     ConfigureFtp {
         passwd_lines: String,
+    },
+    /// One FTP account's line in the shared passwd file; the others stay.
+    ManageFtpEntry {
+        login: String,
+        edit: FtpEdit,
     },
     ConfigureMail {
         dovecot_lines: String,
@@ -1054,6 +1060,7 @@ pub fn plan_mutation(
     | AgentRequest::AccountLogs { .. }
     | AgentRequest::AccountStats { .. }
     | AgentRequest::FileOp { .. }
+    | AgentRequest::ListFtp { .. }
     | AgentRequest::GitOp { .. }
     | AgentRequest::AppAction { .. }
     | AgentRequest::TerminalKey { .. } = req
@@ -2360,6 +2367,7 @@ pub fn plan_mutation(
         | AgentRequest::AccountLogs { .. }
         | AgentRequest::AccountStats { .. }
         | AgentRequest::FileOp { .. }
+        | AgentRequest::ListFtp { .. }
         | AgentRequest::GitOp { .. }
         | AgentRequest::AppAction { .. }
         | AgentRequest::TerminalKey { .. }
@@ -2394,6 +2402,98 @@ pub fn plan_mutation(
             next_record.generation = generation;
             Ok(PlannedMutation {
                 kind: MutationKind::ConfigureFtp { passwd_lines },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+        AgentRequest::ManageFtpEntry {
+            account,
+            owner,
+            entry_action,
+            login,
+            password_hash,
+            rel_home,
+            quota_mib,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let mut next_record = existing.clone();
+            let known = existing.ftp_logins.contains(login);
+            // The password hash stays out of the fingerprint and the journal.
+            let (edit, marker) = match entry_action {
+                FtpEntryAction::Add => {
+                    validate_new_ftp_login(login, &existing.mail_domains())?;
+                    if known {
+                        return Err("this FTP account already exists".into());
+                    }
+                    if store.accounts.values().any(|r| {
+                        r.account != *account
+                            && r.status != AccountStatus::Terminated
+                            && r.ftp_logins.contains(login)
+                    }) {
+                        return Err("this FTP login belongs to another account".into());
+                    }
+                    if existing.ftp_logins.len() >= plan_policy.max_ftp_accounts as usize {
+                        return Err("FTP account count exceeds plan MaxFtpAccounts".into());
+                    }
+                    let line = render_pureftpd_passwd(
+                        account,
+                        existing.uid,
+                        &policy.home_base,
+                        &[FtpAccountSpec {
+                            username: login.clone(),
+                            password_hash: password_hash
+                                .clone()
+                                .ok_or("a new FTP account needs a password hash")?,
+                            rel_home: rel_home.clone(),
+                            quota_mib: *quota_mib,
+                        }],
+                    )?;
+                    next_record.ftp_logins.push(login.clone());
+                    (
+                        FtpEdit::Add(line),
+                        format!("add:{login}:{rel_home}:{quota_mib}"),
+                    )
+                }
+                FtpEntryAction::Delete => {
+                    if !known {
+                        return Err("unknown FTP account".into());
+                    }
+                    next_record.ftp_logins.retain(|l| l != login);
+                    (FtpEdit::Delete, format!("delete:{login}"))
+                }
+                FtpEntryAction::SetPassword => {
+                    if !known {
+                        return Err("unknown FTP account".into());
+                    }
+                    let hash = password_hash
+                        .as_deref()
+                        .ok_or("a new password needs its hash")?;
+                    validate_password_hash(hash)?;
+                    (
+                        FtpEdit::SetHash(hash.to_string()),
+                        format!("password:{login}"),
+                    )
+                }
+            };
+            let fp = build_fingerprint(&[owner, &marker]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ManageFtpEntry {
+                    login: login.clone(),
+                    edit,
+                },
                 op_name,
                 fingerprint: fp,
                 is_idempotent_noop: completed,
@@ -3038,6 +3138,122 @@ mod tests {
         store.by_uid.insert(rec.uid, retired.clone());
         store.by_project.insert(rec.project, retired);
         store.accounts.insert(rec.account.clone(), rec);
+    }
+
+    #[test]
+    fn plans_single_ftp_accounts_on_own_domains() {
+        let mut policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        policy.plans.get_mut("starter").unwrap().max_ftp_accounts = 2;
+        let mut store = StoreSnapshot::default();
+        for (name, uid, project) in [("alice", 40000, 100000), ("bob", 40001, 100001)] {
+            let create = format!(
+                r#"{{"Action":"create-account","Account":"{name}","Owner":"seller","UID":{uid},"Project":{project},"Domain":"{name}.example.test","Plan":"starter","PhpVersion":"8.4","Generation":1}}"#
+            );
+            let planned = plan_mutation(
+                &policy,
+                &store,
+                &AgentRequest::parse(create.as_bytes()).unwrap(),
+            )
+            .unwrap();
+            apply_to_snapshot(&mut store, &planned);
+        }
+        // An old-style FTP list may hold any name, even one on another
+        // account's domain.
+        let legacy = br#"{"Action":"configure-ftp","Account":"bob","Owner":"seller","Accounts":[{"Username":"shared@alice.example.test","PasswordHash":"$6$rounds=5000$saltsalt$1234567890abcdef1234567890abcdef"}],"Generation":2}"#;
+        let planned =
+            plan_mutation(&policy, &store, &AgentRequest::parse(legacy).unwrap()).unwrap();
+        apply_to_snapshot(&mut store, &planned);
+
+        const HASH: &str = "$6$rounds=5000$saltsalt$1234567890abcdef1234567890abcdef";
+        let req = |account: &str, action: &str, login: &str, gen: i64| {
+            let json = format!(
+                r#"{{"Action":"manage-ftp-entry","Account":"{account}","Owner":"seller","EntryAction":"{action}","Login":"{login}","PasswordHash":"{HASH}","RelHome":"public_html/shop","QuotaMiB":100,"Generation":{gen}}}"#
+            );
+            AgentRequest::parse(json.as_bytes()).unwrap()
+        };
+        let add = plan_mutation(
+            &policy,
+            &store,
+            &req("alice", "add", "deploy@alice.example.test", 2),
+        )
+        .unwrap();
+        assert_eq!(add.next_record.ftp_logins, ["deploy@alice.example.test"]);
+        assert!(!add.fingerprint.contains("$6$"), "{}", add.fingerprint);
+        let MutationKind::ManageFtpEntry {
+            login,
+            edit: FtpEdit::Add(line),
+        } = &add.kind
+        else {
+            panic!("wrong mutation")
+        };
+        assert_eq!(login, "deploy@alice.example.test");
+        assert!(line.starts_with(&format!("deploy@alice.example.test:{HASH}:40000:40000::")));
+        assert!(line.contains("::/home/alice/public_html/shop/./:::::::104857600:"));
+        apply_to_snapshot(&mut store, &add);
+
+        for (account, login, why) in [
+            ("alice", "deploy@alice.example.test", "already exists"),
+            ("alice", "deploy@bob.example.test", "does not belong"),
+            ("alice", "shared@alice.example.test", "another account"),
+            ("alice", "Deploy2@alice.example.test", "lowercase"),
+            ("alice", "deploy2", "name@domain"),
+        ] {
+            let err = plan_mutation(&policy, &store, &req(account, "add", login, 3)).unwrap_err();
+            assert!(err.to_string().contains(why), "{login}: {err}");
+        }
+        let add2 = plan_mutation(
+            &policy,
+            &store,
+            &req("alice", "add", "web@alice.example.test", 3),
+        )
+        .unwrap();
+        apply_to_snapshot(&mut store, &add2);
+        let err = plan_mutation(
+            &policy,
+            &store,
+            &req("alice", "add", "more@alice.example.test", 4),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("MaxFtpAccounts"), "{err}");
+
+        let pw = plan_mutation(
+            &policy,
+            &store,
+            &req("alice", "set-password", "web@alice.example.test", 4),
+        )
+        .unwrap();
+        assert!(
+            matches!(&pw.kind, MutationKind::ManageFtpEntry { edit: FtpEdit::SetHash(h), .. } if h == HASH)
+        );
+        assert_eq!(pw.next_record.ftp_logins.len(), 2);
+        for (account, action, login) in [
+            ("alice", "set-password", "gone@alice.example.test"),
+            ("alice", "delete", "gone@alice.example.test"),
+            ("bob", "delete", "web@alice.example.test"),
+            ("bob", "set-password", "web@alice.example.test"),
+        ] {
+            assert!(
+                plan_mutation(&policy, &store, &req(account, action, login, 4)).is_err(),
+                "{account} {action} {login}"
+            );
+        }
+        let del = plan_mutation(
+            &policy,
+            &store,
+            &req("alice", "delete", "web@alice.example.test", 4),
+        )
+        .unwrap();
+        assert_eq!(del.next_record.ftp_logins, ["deploy@alice.example.test"]);
+        assert!(matches!(
+            del.kind,
+            MutationKind::ManageFtpEntry {
+                edit: FtpEdit::Delete,
+                ..
+            }
+        ));
+
+        let list = br#"{"Action":"list-ftp","Account":"alice","Owner":"seller","Generation":5}"#;
+        assert!(plan_mutation(&policy, &store, &AgentRequest::parse(list).unwrap()).is_err());
     }
 
     /// The exact JSON the Go panel sends (internal/panelapi/apps.go).

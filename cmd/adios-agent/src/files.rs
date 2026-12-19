@@ -14,8 +14,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::process::{Command, Stdio};
 
-const OPS: [&str; 10] = [
+const OPS: [&str; 11] = [
     "list", "read", "write", "mkdir", "rename", "delete", "chmod", "extract", "compress", "import",
+    "usage",
 ];
 
 /// The largest upload the file manager takes (`adios-files upload`).
@@ -68,10 +69,24 @@ fn valid_path(p: &str) -> bool {
     p.len() <= 4096 && !p.contains('\0') && !p.starts_with('-')
 }
 
+/// The helper's first arguments: the operation, the home, and for an FTP
+/// account's own login the folder everything stays in.
+fn base_args(bin: &str, home: &str, op: &str, root: Option<&str>, path: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec![bin.into(), op.into(), "--home".into(), home.into()];
+    if let Some(r) = root.filter(|r| *r != ".") {
+        args.extend(["--root".into(), r.into()]);
+    }
+    args.extend(["--path".into(), path.into()]);
+    args
+}
+
+/// `ftp_root` is the folder of an FTP account using the file manager with
+/// its own login: every path is then inside it.
 #[allow(clippy::too_many_arguments)]
 pub fn file_op(
     policy: &AgentPolicy,
     rec: &AccountRecord,
+    ftp_root: Option<&str>,
     op: &str,
     path: &str,
     to: Option<&str>,
@@ -86,19 +101,17 @@ pub fn file_op(
     if !OPS.contains(&op) || !valid_path(path) || to.is_some_and(|t| !valid_path(t)) {
         return Err("invalid file operation".into());
     }
+    if let Some(r) = ftp_root {
+        if r != "." && adios_agent_core::validate::validate_rel_clean_path(r).is_err() {
+            return Err("invalid FTP folder".into());
+        }
+    }
     if op == "import" {
         // A whole file the panel received (`to` names it), copied in as
         // the account's user so it counts against the account's quota.
         let upload = open_upload(policy, to.ok_or("which upload?")?)?;
         let paths = AccountPaths::for_account(policy, rec);
-        let mut args: Vec<String> = vec![
-            policy.files_bin.clone(),
-            "upload".into(),
-            "--home".into(),
-            paths.home_dir.clone(),
-            "--path".into(),
-            path.into(),
-        ];
+        let mut args = base_args(&policy.files_bin, &paths.home_dir, "upload", ftp_root, path);
         if let Some(m) = mode {
             args.extend(["--mode".into(), m.into()]);
         }
@@ -121,14 +134,7 @@ pub fn file_op(
         return Err("send at most 256 KiB of base64 data at a time".into());
     }
     let paths = AccountPaths::for_account(policy, rec);
-    let mut args: Vec<String> = vec![
-        policy.files_bin.clone(),
-        op.into(),
-        "--home".into(),
-        paths.home_dir.clone(),
-        "--path".into(),
-        path.into(),
-    ];
+    let mut args = base_args(&policy.files_bin, &paths.home_dir, op, ftp_root, path);
     if let Some(t) = to {
         args.extend(["--to".into(), t.into()]);
     }
@@ -236,6 +242,35 @@ pub fn run_in_slice_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ftp_login_works_inside_its_folder() {
+        assert_eq!(
+            base_args(
+                "/bin/f",
+                "/home/alice",
+                "list",
+                Some("public_html/shop"),
+                "x"
+            ),
+            [
+                "/bin/f",
+                "list",
+                "--home",
+                "/home/alice",
+                "--root",
+                "public_html/shop",
+                "--path",
+                "x"
+            ]
+        );
+        for root in [None, Some(".")] {
+            assert_eq!(
+                base_args("/bin/f", "/home/alice", "list", root, "x"),
+                ["/bin/f", "list", "--home", "/home/alice", "--path", "x"]
+            );
+        }
+    }
 
     #[test]
     fn opens_only_plain_uploads_of_the_panel() {

@@ -88,6 +88,32 @@ Tokens cannot call `/api/v1/auth/*`, `/api/v1/tokens*` or `/api/v1/users/passwor
 
 **Login alerts.** After a sign-in with the password (`POST /api/v1/auth/login`) from a network the login has not used in the last 90 days (an IPv4 /24 or an IPv6 /64), the panel mails the login's contact address, also when alerts are off. The mail says when (UTC) and from which address, and what to do if it was not them: change the password, which ends every other session, or ask the hosting provider. It has no links. A login's first sign-in only records its network; logins that signed in before this version start fresh the same way. Each login keeps its 50 most recent networks, and at most 3 notices go out per login per hour (more new networks are only recorded). Login links ("log in as", billing single sign-on) and API tokens neither send a notice nor record a network. Each notice is in the audit log as `login-alert` (`sent` or `failed`).
 
+## Mailbox and FTP logins
+
+As cPanel's webmail and FTP sub-accounts, a mailbox or an FTP account can sign in to the panel with its whole address (`info@example.com`, `deploy@example.com`) and its own password, once the account's login, its reseller or an admin turns that on. It is off for every new mailbox and FTP account. Ordinary logins cannot have `@` in their names, so the two never meet.
+
+- **A mailbox** manages its own password (also for mail and webmail), forwarding (up to 10 addresses, with or without a copy kept), filters and autoreply, and sees how much mail it holds and the account's spam settings, with a link to webmail on port 2096 (no single sign-on).
+- **An FTP account** gets the file manager inside its folder (list, read, download, write, folders, rename, delete, permissions, archives; not the large-file uploads) and changes its own password (also for FTP). The agent looks the folder up in the FTP server's list on each call and `adios-files` opens it as its root, so nothing outside it can be reached, also not through links. A folder that is part of a website lets it change, and so run, the site's code as the account, as over FTP.
+- **Everything else answers 403**: `subLoginRoutes` lists the only endpoints such a login may call, checked before any handler runs, and a test calls every other route with both kinds of session. Such a login is never its account's login: it has no account to manage, no API tokens, no terminal, alerts, lists, billing, "log in as" or plan features.
+- **Passwords.** The panel keeps an Argon2id copy of the password whenever it sets the mailbox's or FTP account's password itself (8 to 512 characters); the login can be turned on only then. Mailboxes and FTP accounts that came with a migration, or with a whole new list (`/api/v1/services`, kinds `mail` and `ftp`), have no copy until their password is set in the panel once. No agent action checks passwords.
+- **Sign-in** goes through `POST /api/v1/auth/login` with the same lockouts (5 wrong passwords, then 30 seconds doubling up to 8 minutes), timing, guard log lines and CSRF tokens as other logins, and needs no 2FA code: mail and FTP take the same password without one. There are no password resets by mail and no login alerts for these logins, since the only address they surely read is the mailbox itself; the account's owner sets a new password instead. A reset request with such a name answers as for any name.
+- **It ends at once** (the next request answers 401 and the login's sessions are deleted) when the mailbox or FTP account is deleted, the login is turned off, the account is suspended or terminated, the address's domain leaves the account, or, for FTP logins, the plan leaves out the file manager. A new password ends the login's other sessions. Terminating an account forgets its logins, so a later account of the same name starts without them.
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/sublogins[?account=]` | session | The mailbox and FTP logins of one account, or of all you manage: `kind`, `name`, `account`, `enabled`, `has_password`, `locked` |
+| `POST /api/v1/sublogins` | session | `{account, kind, name, enabled}`; `kind` is `mailbox` or `ftp`. 409 when the panel has no copy of the password, another login of that name is on, or (for `ftp`) the plan leaves out the file manager |
+| `GET /api/v1/ftp?account=` | session | The account's FTP accounts (`login`, `folder`, `quota_mib`; `folder` is `.` for the whole home and empty when the FTP server lacks the line) and `max`, the plan's `MaxFtpAccounts` |
+| `POST /api/v1/ftp` | session | `{account, action, login, password, folder, quota_mib}`: `add` (login `name@domain` on one of the account's domains, folder in its home, at most the plan's number), `password` or `delete` one FTP account; the others stay as they are |
+| `GET /api/v1/sub/mailbox` | mailbox | `email`, `quota_mib`, `forward_to`, `keep_copy`, `filters`, `spam` |
+| `GET /api/v1/sub/mailbox/usage` | mailbox | `bytes` and `messages` in the mailbox, and `quota_mib` |
+| `POST /api/v1/sub/mailbox/forwarders` | mailbox | `{forward_to, keep_copy}`; an empty list stops forwarding |
+| `POST /api/v1/sub/mailbox/filters` | mailbox | `{filters}`, as `POST /api/v1/email/filters` |
+| `GET /api/v1/sub/ftp` | ftp | `login`, `folder`, `quota_mib` |
+| `POST /api/v1/sub/password` | mailbox, ftp | `{current_password, new_password}`; the session that asks stays. After 5 wrong current passwords in 15 minutes it answers 429 |
+
+FTP logins also use `GET /api/v1/files`, `/files/read`, `/files/download`, `POST /api/v1/files/write` and `/files/action`, where `account` is ignored and paths are relative to their folder. Both kinds use `GET /api/v1/auth/me` (with an empty `owner`) and `POST /api/v1/auth/logout`.
+
 ## Billing systems (WHMCS, Blesta, HostBill, Paymenter, FOSSBilling)
 
 The panel serves the WHM API 1 calls billing modules use at `/json-api/` (port 2087) and the DirectAdmin calls at `/CMD_` (port 2222), through the same code as its own API. Accounts made this way appear in the panel and get their login; `create_user_session` returns a one-time login link (single sign-on).

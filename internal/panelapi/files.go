@@ -20,9 +20,19 @@ import (
 const maxDownload = 64 << 20
 
 func (s *Server) fileOp(w http.ResponseWriter, r *http.Request, sess panelauth.Session, account string, req agentclient.FileOpRequest) (map[string]any, bool) {
-	acct, ok := s.managedAccountFor(w, r, sess, account)
-	if !ok {
-		return nil, false
+	var acct panelauth.ManagedAccount
+	if sess.Role == panelauth.RoleFTP {
+		// An FTP account's own login: its account, inside its folder.
+		var ok bool
+		if acct, ok = s.subAccount(w, r, sess); !ok {
+			return nil, false
+		}
+		req.FtpLogin = sess.Username
+	} else {
+		var ok bool
+		if acct, ok = s.managedAccountFor(w, r, sess, account); !ok {
+			return nil, false
+		}
 	}
 	if err := s.agentReady(); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
@@ -109,7 +119,11 @@ func (s *Server) handleFileAction(w http.ResponseWriter, r *http.Request, sess p
 		return
 	}
 	if body.Op == "delete" || body.Op == "rename" {
-		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "file-"+body.Op, body.Account+":"+body.Path, peerIP(r).String(), "ok")
+		target := body.Account
+		if sess.Role == panelauth.RoleFTP {
+			target = sess.Owner
+		}
+		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "file-"+body.Op, target+":"+body.Path, peerIP(r).String(), "ok")
 	}
 	out["ok"] = true
 	writeJSON(w, http.StatusOK, out)

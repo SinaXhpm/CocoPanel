@@ -31,7 +31,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := peerIP(r)
-	tok, sess, err := s.cfg.Auth.Login(r.Context(), body.Username, body.Password, body.TOTPCode, ip, time.Now())
+	// A name with @ may be a mailbox's or FTP account's own login; when it
+	// is not one, it is tried as an ordinary login.
+	tok, sess, err := "", panelauth.Session{}, panelauth.ErrNoSubLogin
+	if strings.Contains(body.Username, "@") {
+		tok, sess, err = s.subLogin(r.Context(), body.Username, body.Password, ip)
+	}
+	if errors.Is(err, panelauth.ErrNoSubLogin) {
+		tok, sess, err = s.cfg.Auth.Login(r.Context(), body.Username, body.Password, body.TOTPCode, ip, time.Now())
+	}
 	if err != nil {
 		code := http.StatusUnauthorized
 		switch err {
@@ -45,13 +53,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.logAuthEvent(true, ip, body.Username)
-	s.noteSignIn(r.Context(), sess.Username, ip, time.Now())
+	if !panelauth.IsSubRole(sess.Role) {
+		s.noteSignIn(r.Context(), sess.Username, ip, time.Now())
+	}
 	setSessionCookie(w, tok)
 	writeJSON(w, http.StatusOK, s.withDefaultPHP(map[string]any{
 		"ok":                 true,
 		"username":           sess.Username,
 		"role":               sess.Role,
-		"owner":              sess.Owner,
+		"owner":              sessionOwner(sess),
 		"csrf_token":         sess.CSRFToken,
 		"mfa_setup_required": sess.MFASetupRequired,
 	}))
@@ -88,7 +98,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, sess panelauth
 		"ok":                 true,
 		"username":           sess.Username,
 		"role":               sess.Role,
-		"owner":              sess.Owner,
+		"owner":              sessionOwner(sess),
 		"csrf_token":         sess.CSRFToken,
 		"mfa_setup_required": sess.MFASetupRequired,
 		"via":                sess.Via,
@@ -358,6 +368,9 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 		// never find this token.
 		_, _ = s.forgetCloudflare(ctx, acct.Account)
 		_ = s.cfg.Auth.DeleteManagedAccount(ctx, acct.Account)
+		// Its mailbox and FTP logins go with it: a later account of the
+		// same name starts without them.
+		_ = s.cfg.Auth.DeleteSubLogins(ctx, acct.Account, "")
 		// After the account itself: an alert round running now cannot
 		// give an alert back to an account that is gone. The account's
 		// alerts stay the admins', and a later account of the same name
@@ -370,6 +383,9 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 	} else {
 		acct.Gen = nextGen
 		_ = s.cfg.Auth.UpsertManagedAccount(ctx, acct)
+	}
+	if in.Action == "suspend" {
+		_ = s.cfg.Auth.RevokeAccountSubSessions(ctx, acct.Account)
 	}
 	// The account's login follows the account.
 	if u, err := s.cfg.Auth.GetUser(ctx, acct.Account); err == nil && u.Role == panelauth.RoleUser {
@@ -663,6 +679,14 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, sess pan
 	}
 	acct.Gen = nextGen
 	_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), acct)
+	// A whole new list of FTP accounts or mailboxes brings its own
+	// passwords, so the panel's copies of the old ones go, with their logins.
+	switch body.Kind {
+	case "ftp":
+		_ = s.cfg.Auth.DeleteSubLogins(r.Context(), acct.Account, panelauth.RoleFTP)
+	case "mail":
+		_ = s.cfg.Auth.DeleteSubLogins(r.Context(), acct.Account, panelauth.RoleMailbox)
+	}
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "service-"+body.Kind, acct.Account, ip, "ok")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": nextGen})
 }
@@ -890,6 +914,12 @@ func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, 
 			_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "migration-execute", body.Account, ip, "failed")
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "migration step rejected by agent", "applied_steps": applied})
 			return
+		}
+		if applied == start {
+			// The agent took the account for this owner. Migrated mailboxes
+			// and FTP accounts bring their own passwords, so the panel's
+			// copies of any earlier ones go, with their logins.
+			_ = s.cfg.Auth.DeleteSubLogins(r.Context(), body.Account, "")
 		}
 		applied++
 	}

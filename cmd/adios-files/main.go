@@ -13,7 +13,10 @@
 //	adios-files chmod    --home DIR --path P --mode M
 //	adios-files extract  --home DIR --path ARCHIVE --to DIR        (zip, tar, tar.gz)
 //	adios-files compress --home DIR --path P --to ARCHIVE.zip
+//	adios-files usage    --home DIR --path P                       (bytes in files under P)
 //
+// --root R (any operation) works inside the folder R of the home instead,
+// made first when missing: an FTP account's own login sees only its folder.
 // Each prints one JSON object; errors go to stderr with exit status 1.
 package main
 
@@ -413,6 +416,53 @@ func compress(root *os.Root, src, dst string) (any, error) {
 	return map[string]any{"archive": dst, "files": files}, nil
 }
 
+// usage adds up the sizes of the plain files under p (a mailbox's mail, for
+// example), looking at no more than maxEntries entries. Nothing there yet
+// counts as empty.
+func usage(root *os.Root, p string) (any, error) {
+	if _, err := root.Lstat(p); errors.Is(err, fs.ErrNotExist) {
+		return map[string]any{"path": p, "bytes": 0, "files": 0, "truncated": false}, nil
+	} else if err != nil {
+		return nil, err
+	}
+	var total int64
+	seen, files, truncated := 0, 0, false
+	_ = fs.WalkDir(root.FS(), p, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // gone meanwhile, or unreadable: left out
+		}
+		if seen++; seen > maxEntries {
+			truncated = true
+			return fs.SkipAll
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			files++
+			total += info.Size()
+		}
+		return nil
+	})
+	return map[string]any{"path": p, "bytes": total, "files": files, "truncated": truncated}, nil
+}
+
+// subRoot opens the folder dir of the home as the root everything stays in,
+// making it first when it is missing.
+func subRoot(home *os.Root, dir string) (*os.Root, error) {
+	r, err := rel(dir)
+	if err != nil {
+		return nil, err
+	}
+	if r == "." {
+		return nil, errors.New("--root must name a folder in the home")
+	}
+	if err := home.MkdirAll(r, 0o755); err != nil {
+		return nil, err
+	}
+	return home.OpenRoot(r)
+}
+
 func run(args []string, in io.Reader) (any, error) {
 	if len(args) == 0 {
 		return nil, errors.New("expected an operation")
@@ -421,6 +471,7 @@ func run(args []string, in io.Reader) (any, error) {
 	fl := flag.NewFlagSet(op, flag.ContinueOnError)
 	fl.SetOutput(io.Discard)
 	home := fl.String("home", "", "the account's home")
+	sub := fl.String("root", "", "a folder of the home to work inside")
 	p := fl.String("path", "", "path under the home")
 	to := fl.String("to", "", "second path under the home")
 	modeStr := fl.String("mode", "", "octal permissions")
@@ -438,6 +489,12 @@ func run(args []string, in io.Reader) (any, error) {
 		return nil, err
 	}
 	defer root.Close()
+	if *sub != "" {
+		if root, err = subRoot(root, *sub); err != nil {
+			return nil, err
+		}
+		defer root.Close()
+	}
 	src, err := rel(*p)
 	if err != nil {
 		return nil, err
@@ -445,6 +502,8 @@ func run(args []string, in io.Reader) (any, error) {
 	switch op {
 	case "list":
 		return list(root, src)
+	case "usage":
+		return usage(root, src)
 	case "read":
 		return read(root, src, *offset)
 	case "write":

@@ -18,6 +18,7 @@ use adios_agent_core::db::{
     render_drop_sql, render_running_statements_sql, render_sessions_sql,
     render_stop_statements_sql, sum_account_db_bytes, DbEngine,
 };
+use adios_agent_core::ftp::{edit_pureftpd_passwd, parse_pureftpd_entries, FtpEdit, FtpEntryInfo};
 use adios_agent_core::mail::{
     diagnose_mail_deliverability, parse_postqueue_json_lines, render_combined_postfix_maps,
     render_sender_maps, AccountMailMaps, DeliverabilityInput, MailSecurityPolicy,
@@ -1613,6 +1614,75 @@ fn apply_ftp_passwd_tx(
     Ok(())
 }
 
+/// Changes one FTP account's line in the shared passwd file and rebuilds
+/// the FTP server's database; on failure the file goes back as it was.
+fn apply_ftp_entry_tx(
+    deadline: Instant,
+    policy: &AgentPolicy,
+    uid: u32,
+    login: &str,
+    edit: &FtpEdit,
+) -> Result<()> {
+    let text = read_ftp_passwd(policy)?;
+    let next = edit_pureftpd_passwd(&text, uid, login, edit)?;
+    let mut tx = ConfigTransaction::default();
+    tx.write_atomic(&policy.pureftpd_passwd_file, next.as_bytes(), 0o600)?;
+    let pdb_path = format!("{}.pdb", policy.pureftpd_passwd_file);
+    if let Err(e) = run_timeout(
+        deadline,
+        "/usr/bin/pure-pw",
+        &["mkdb", &pdb_path, "-f", &policy.pureftpd_passwd_file],
+        None,
+    ) {
+        let _ = tx.rollback();
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn read_ftp_passwd(policy: &AgentPolicy) -> Result<String> {
+    let raw = read_optional_regular_bounded(Path::new(&policy.pureftpd_passwd_file), 8 << 20)?;
+    let text = String::from_utf8(raw).map_err(|_| "the FTP passwd file is not UTF-8")?;
+    Ok(text)
+}
+
+/// The account's FTP accounts with their folders and quotas, in the order
+/// the account record lists them; a folder is "" when the FTP server's list
+/// lacks the account.
+fn ftp_entries(policy: &AgentPolicy, rec: &AccountRecord) -> Result<Vec<FtpEntryInfo>> {
+    let text = if policy.manage_ftp {
+        read_ftp_passwd(policy)?
+    } else {
+        String::new()
+    };
+    let found = parse_pureftpd_entries(&text, rec.uid, &policy.home_base, &rec.account);
+    Ok(rec
+        .ftp_logins
+        .iter()
+        .map(|login| {
+            found
+                .iter()
+                .find(|e| &e.login == login)
+                .cloned()
+                .unwrap_or_else(|| FtpEntryInfo {
+                    login: login.clone(),
+                    folder: String::new(),
+                    quota_mib: 0,
+                })
+        })
+        .collect())
+}
+
+/// The folder an FTP account may use, for the file manager of its own
+/// panel login.
+fn ftp_folder(policy: &AgentPolicy, rec: &AccountRecord, login: &str) -> Result<String> {
+    ftp_entries(policy, rec)?
+        .into_iter()
+        .find(|e| e.login == login && !e.folder.is_empty())
+        .map(|e| e.folder)
+        .ok_or_else(|| "unknown FTP account".into())
+}
+
 fn write_postfix_virtual_parts_tx(
     deadline: Instant,
     policy: &AgentPolicy,
@@ -2161,6 +2231,12 @@ fn execute_mutation(
         MutationKind::ConfigureFtp { passwd_lines } => {
             if policy.manage_ftp {
                 apply_ftp_passwd_tx(deadline, policy, rec.uid, passwd_lines)?;
+            }
+        }
+
+        MutationKind::ManageFtpEntry { login, edit } => {
+            if policy.manage_ftp {
+                apply_ftp_entry_tx(deadline, policy, rec.uid, login, edit)?;
             }
         }
 
@@ -3499,6 +3575,24 @@ pub fn run() -> Result<RunOutput> {
                 json: serde_json::to_string(&resp)?,
             });
         }
+        // An account's FTP accounts, without their passwords: a read of the
+        // FTP server's list, so it bypasses generations too.
+        if let AgentRequest::ListFtp { account, owner, .. } = &req {
+            let rec = snapshot
+                .accounts
+                .get(account)
+                .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
+                .ok_or("unknown account")?;
+            let entries = ftp_entries(&policy, rec)?;
+            let resp = AgentResponse::ok_with_details(
+                Some(rec.summary()),
+                serde_json::json!({ "ftp": entries }),
+            );
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
         // File and Git operations run as the account's user for up to 50
         // seconds and touch no agent state, so other requests need not wait
         // on the state lock meanwhile.
@@ -3511,6 +3605,14 @@ pub fn run() -> Result<RunOutput> {
                 .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
                 .cloned()
                 .ok_or("unknown account")?;
+            // An FTP account's own panel login works only in its folder.
+            let ftp_root = match &req {
+                AgentRequest::FileOp {
+                    ftp_login: Some(login),
+                    ..
+                } => Some(ftp_folder(&policy, &rec, login)?),
+                _ => None,
+            };
             drop(snapshot);
             drop(db);
             drop(_lock);
@@ -3527,6 +3629,7 @@ pub fn run() -> Result<RunOutput> {
                 } => crate::files::file_op(
                     &policy,
                     &rec,
+                    ftp_root.as_deref(),
                     op,
                     path,
                     to.as_deref(),

@@ -159,7 +159,7 @@
       $("accountsTable").replaceChildren(ul);
       const first = list[0];
       if (first) {
-        ["diagAccount", "spamAccount", "policyAccount", "mbAccount", "fwdAccount", "rptAccount"].forEach((id) => {
+        ["diagAccount", "spamAccount", "policyAccount", "mbAccount", "fwdAccount", "rptAccount", "ftpAccount"].forEach((id) => {
           if ($(id) && !$(id).value) $(id).value = first.account;
         });
         if ($("diagDomain") && !$("diagDomain").value) $("diagDomain").value = first.domain;
@@ -182,10 +182,16 @@
     csrfToken = info.csrf_token || "";
     sessionRole = info.role || "";
     $("loginView").classList.add("hidden");
-    $("appView").classList.remove("hidden");
     $("navControls").classList.remove("hidden");
     $("roleBadge").textContent = `${info.username} (${info.role})`;
     $("roleBadge").classList.remove("hidden");
+    if (sessionRole === "mailbox" || sessionRole === "ftp") {
+      // A mailbox's or FTP account's own login sees its own page only.
+      $("globalSearch").classList.add("hidden");
+      enterSubSession(sessionRole);
+      return;
+    }
+    $("appView").classList.remove("hidden");
     document.querySelectorAll(".admin-only").forEach((n) => n.classList.toggle("hidden", sessionRole !== "admin"));
     document.querySelectorAll(".staff-only").forEach((n) => n.classList.toggle("hidden", sessionRole === "user"));
     if (info.mfa_setup_required) {
@@ -1100,7 +1106,10 @@
     const dir = encodeURIComponent($("mailDirFilter").value);
     const st = encodeURIComponent($("mailStatusFilter").value);
     try {
-      const data = await api("GET", `/api/v1/email/overview?q=${q}&direction=${dir}&status=${st}`);
+      const [data, logins] = await Promise.all([
+        api("GET", `/api/v1/email/overview?q=${q}&direction=${dir}&status=${st}`),
+        subLoginMap("").catch(() => ({}))
+      ]);
       const stats = data.stats || {};
       $("kpiDelivered").textContent = String(stats.delivered || 0);
       $("kpiQuarantined").textContent = String(stats.quarantined || 0);
@@ -1159,7 +1168,9 @@
           await api("POST", "/api/v1/email/mailbox", { action: "delete", account: m.account, email: m.email });
           refreshEmailHub();
         });
-        card.append(top, delBtn);
+        const acts = el("div", "mail-actions");
+        acts.append(panelLoginButton(m.account, "mailbox", m.email, logins["mailbox " + m.email], refreshEmailHub), delBtn);
+        card.append(top, acts);
         return card;
       });
       const boxes = (data.mailboxes || []).map((m) => m.email);
@@ -1437,20 +1448,42 @@
     row.read = () => ({ Field: field.value, Op: op.value, Value: value.value.trim(), Action: action.value, Target: needsTarget(action.value) ? target.value.trim() : "" });
     return row;
   }
+  // The editor's fields: filterRules, arEnabled and so on for the owner's
+  // editor, subFilterRules, subArEnabled and so on for a mailbox's own.
+  const filterField = (prefix, name) => $(prefix ? prefix + name[0].toUpperCase() + name.slice(1) : name);
+  function showFilters(prefix, f) {
+    const field = (name) => filterField(prefix, name);
+    field("filterRules").replaceChildren(...(f.Rules || []).map(filterRow));
+    const a = f.Autoreply || {};
+    field("arEnabled").checked = !!a.Enabled;
+    field("arSubject").value = a.Subject || "";
+    field("arMessage").value = a.Message || "";
+    field("arStart").value = a.Start || "";
+    field("arEnd").value = a.End || "";
+    field("arDays").value = a.Days || 1;
+  }
+  function readFilters(prefix) {
+    const field = (name) => filterField(prefix, name);
+    const rules = [...field("filterRules").querySelectorAll(".filter-rule")].map((r) => r.read()).filter((r) => r.Value);
+    const filters = { Rules: rules };
+    if (field("arEnabled").checked || field("arSubject").value.trim()) {
+      filters.Autoreply = {
+        Enabled: field("arEnabled").checked,
+        Subject: field("arSubject").value.trim(),
+        Message: field("arMessage").value,
+        Days: Number(field("arDays").value) || 1,
+        Start: field("arStart").value,
+        End: field("arEnd").value
+      };
+    }
+    return filters;
+  }
   async function loadFilters() {
     const email = $("filterMailbox").value.trim();
     if (!email) return;
     try {
       const res = await api("GET", "/api/v1/email/filters?email=" + encodeURIComponent(email));
-      const f = res.filters || {};
-      $("filterRules").replaceChildren(...(f.Rules || []).map(filterRow));
-      const a = f.Autoreply || {};
-      $("arEnabled").checked = !!a.Enabled;
-      $("arSubject").value = a.Subject || "";
-      $("arMessage").value = a.Message || "";
-      $("arStart").value = a.Start || "";
-      $("arEnd").value = a.End || "";
-      $("arDays").value = a.Days || 1;
+      showFilters("", res.filters || {});
       $("filterEditor").classList.remove("hidden");
     } catch (e) {
       setStatus("Filters: " + e.message);
@@ -1459,23 +1492,293 @@
   $("filterLoadBtn").addEventListener("click", loadFilters);
   $("filterAddBtn").addEventListener("click", () => $("filterRules").appendChild(filterRow()));
   $("filterSaveBtn").addEventListener("click", async () => {
-    const rules = [...document.querySelectorAll("#filterRules .filter-rule")].map((r) => r.read()).filter((r) => r.Value);
-    const filters = { Rules: rules };
-    if ($("arEnabled").checked || $("arSubject").value.trim()) {
-      filters.Autoreply = {
-        Enabled: $("arEnabled").checked,
-        Subject: $("arSubject").value.trim(),
-        Message: $("arMessage").value,
-        Days: Number($("arDays").value) || 1,
-        Start: $("arStart").value,
-        End: $("arEnd").value
-      };
-    }
     try {
-      await api("POST", "/api/v1/email/filters", { email: $("filterMailbox").value.trim(), filters });
+      await api("POST", "/api/v1/email/filters", { email: $("filterMailbox").value.trim(), filters: readFilters("") });
       setStatus("Filters saved for " + $("filterMailbox").value.trim() + ".");
     } catch (e) {
       setStatus(e.message);
+    }
+  });
+
+  // ---------- Panel sign-in of mailboxes and FTP accounts ----------
+  // The mailbox and FTP logins of one account ("" for all the caller's),
+  // by "kind name".
+  async function subLoginMap(account) {
+    const res = await api("GET", "/api/v1/sublogins" + (account ? "?account=" + encodeURIComponent(account) : ""));
+    const map = {};
+    (res.logins || []).forEach((l) => {
+      map[l.kind + " " + l.name] = l;
+    });
+    return map;
+  }
+  function panelLoginButton(account, kind, name, login, after) {
+    const on = !!(login && login.enabled);
+    const btn = el("button", "secondary", on ? "Panel sign-in: on" : "Panel sign-in: off");
+    btn.type = "button";
+    btn.title = on ? "Turn its panel sign-in off" : "Let it sign in to this panel with its own address and password";
+    btn.addEventListener("click", async () => {
+      try {
+        await api("POST", "/api/v1/sublogins", { account, kind, name, enabled: !on });
+        setStatus(`Panel sign-in ${on ? "off" : "on"} for ${name}.`);
+        after();
+      } catch (e) {
+        setStatus("Error: " + e.message);
+      }
+    });
+    return btn;
+  }
+
+  // ---------- FTP accounts ----------
+  async function loadFtp() {
+    const account = $("ftpAccount").value.trim();
+    if (!account) return;
+    try {
+      const [res, logins] = await Promise.all([
+        api("GET", "/api/v1/ftp?account=" + encodeURIComponent(account)),
+        subLoginMap(account)
+      ]);
+      const list = res.ftp || [];
+      const rows = list.map((f) => {
+        const card = el("div", "check-card");
+        const top = el("div", "card-top");
+        const where = f.folder === "." ? "the whole home" : f.folder || "missing from the FTP server's list";
+        top.append(el("strong", "", f.login), el("span", "msg", where + (f.quota_mib ? `, ${f.quota_mib} MiB` : "")));
+        const acts = el("div", "mail-actions");
+        if (f.login.includes("@")) acts.append(panelLoginButton(account, "ftp", f.login, logins["ftp " + f.login], loadFtp));
+        const pw = document.createElement("input");
+        pw.type = "password";
+        pw.placeholder = "New password";
+        pw.autocomplete = "new-password";
+        const setPw = el("button", "secondary", "Set password");
+        setPw.type = "button";
+        setPw.addEventListener("click", async () => {
+          if (!pw.value) return;
+          try {
+            await api("POST", "/api/v1/ftp", { account, action: "password", login: f.login, password: pw.value });
+            pw.value = "";
+            setStatus("Password set for " + f.login + ".");
+            loadFtp();
+          } catch (e) {
+            setStatus("Error: " + e.message);
+          }
+        });
+        const del = el("button", "secondary", "Delete");
+        del.type = "button";
+        del.addEventListener("click", async () => {
+          if (!confirm("Delete the FTP account " + f.login + "? Its files stay.")) return;
+          try {
+            await api("POST", "/api/v1/ftp", { account, action: "delete", login: f.login });
+            setStatus("Deleted " + f.login + ".");
+            loadFtp();
+          } catch (e) {
+            setStatus("Error: " + e.message);
+          }
+        });
+        acts.append(pw, setPw, del);
+        card.append(top, acts);
+        return card;
+      });
+      const used = el("p", "msg", res.max === undefined ? `${list.length} FTP accounts.` : `${list.length} of ${res.max} FTP accounts in use.`);
+      $("ftpList").replaceChildren(used, ...rows);
+    } catch (e) {
+      setStatus("FTP: " + e.message);
+    }
+  }
+  $("ftpLoadBtn").addEventListener("click", loadFtp);
+  $("ftpAddForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const fd = Object.fromEntries(new FormData(ev.target));
+    try {
+      await api("POST", "/api/v1/ftp", {
+        account: $("ftpAccount").value.trim(),
+        action: "add",
+        login: fd.login.trim(),
+        password: fd.password,
+        folder: fd.folder.trim(),
+        quota_mib: Number(fd.quota_mib) || 0
+      });
+      ev.target.reset();
+      setStatus("FTP account added.");
+      loadFtp();
+    } catch (e) {
+      setStatus("Error: " + e.message);
+    }
+  });
+
+  // ---------- A mailbox's or FTP account's own page ----------
+  const subStatus = (text) => {
+    $("subStatus").textContent = text;
+  };
+  function enterSubSession(role) {
+    const mail = role === "mailbox";
+    $("subView").classList.remove("hidden");
+    $("subMailbox").classList.toggle("hidden", !mail);
+    $("subFtp").classList.toggle("hidden", mail);
+    $("subPasswordNote").textContent = mail
+      ? "Your mail app and webmail use this password too."
+      : "Your FTP program uses this password too.";
+    if (mail) {
+      $("subWebmail").href = `https://${location.hostname}:2096/`;
+      loadSubMailbox();
+    } else {
+      loadSubFtp();
+    }
+  }
+  async function loadSubMailbox() {
+    try {
+      const m = await api("GET", "/api/v1/sub/mailbox");
+      $("subMailTitle").textContent = m.email;
+      const f = $("subForwardForm").elements;
+      const to = m.forward_to || [];
+      f.forward_to.value = to.join("\n");
+      f.keep_copy.checked = to.length === 0 || !!m.keep_copy;
+      const s = m.spam || {};
+      $("subSpam").textContent = `Protection level: ${s.preset || "balanced"}. Greylisting of unknown senders: ${s.greylist ? "on" : "off"}. ` +
+        `Mail scoring ${(s.quarantine_tenths || 0) / 10} or more goes to Junk; ${(s.reject_tenths || 0) / 10} or more is refused.`;
+      showFilters("sub", m.filters || {});
+    } catch (e) {
+      subStatus("Error: " + e.message);
+      return;
+    }
+    try {
+      const u = await api("GET", "/api/v1/sub/mailbox/usage");
+      $("subMailUsage").textContent = `${u.messages} messages, ${fmtBytes(u.bytes) || "0 KiB"}` +
+        (u.quota_mib ? ` of ${u.quota_mib} MiB` : "") + (u.truncated ? " (counted in part)" : "");
+    } catch (e) {
+      $("subMailUsage").textContent = "How much mail it holds is not known right now.";
+    }
+  }
+  $("subForwardForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const f = ev.target.elements;
+    const list = f.forward_to.value.split(/[\s,;]+/).filter(Boolean);
+    try {
+      await api("POST", "/api/v1/sub/mailbox/forwarders", { forward_to: list, keep_copy: f.keep_copy.checked });
+      subStatus(list.length ? "Forwarding saved." : "Forwarding is off.");
+    } catch (e) {
+      subStatus("Error: " + e.message);
+    }
+  });
+  $("subFilterAddBtn").addEventListener("click", () => $("subFilterRules").appendChild(filterRow()));
+  $("subFilterSaveBtn").addEventListener("click", async () => {
+    try {
+      await api("POST", "/api/v1/sub/mailbox/filters", { filters: readFilters("sub") });
+      subStatus("Filters saved.");
+    } catch (e) {
+      subStatus(e.message);
+    }
+  });
+  $("subPasswordForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const fd = Object.fromEntries(new FormData(ev.target));
+    try {
+      await api("POST", "/api/v1/sub/password", { current_password: fd.current_password, new_password: fd.new_password });
+      ev.target.reset();
+      subStatus("Password changed. Use the new one from now on.");
+    } catch (e) {
+      subStatus("Error: " + e.message);
+    }
+  });
+
+  let subPath = ".";
+  const subJoin = (dir, name) => (dir === "." ? name : dir + "/" + name);
+  async function loadSubFtp() {
+    try {
+      const f = await api("GET", "/api/v1/sub/ftp");
+      $("subFtpTitle").textContent = f.login;
+      $("subFtpInfo").textContent = (f.folder === "." ? "Your folder is the account's whole home" : `Your folder is ${f.folder}`) +
+        (f.quota_mib ? `, with room for ${f.quota_mib} MiB` : "") + ". Here and over FTP you see only this folder.";
+    } catch (e) {
+      subStatus("Error: " + e.message);
+    }
+    listSubFiles(".");
+  }
+  async function listSubFiles(dir) {
+    try {
+      const res = await api("GET", "/api/v1/files?path=" + encodeURIComponent(dir));
+      subPath = dir;
+      $("subFilesPath").textContent = "/" + (dir === "." ? "" : dir);
+      $("subFilesUp").disabled = dir === ".";
+      const rows = (res.entries || []).map((e) => {
+        const p = subJoin(dir, e.name);
+        const card = el("div", "check-card");
+        const top = el("div", "card-top");
+        if (e.type === "dir") {
+          const open = el("button", "secondary", e.name + "/");
+          open.type = "button";
+          open.addEventListener("click", () => listSubFiles(p));
+          top.append(open);
+        } else if (e.type === "file") {
+          const a = el("a", "", e.name);
+          a.href = "/api/v1/files/download?path=" + encodeURIComponent(p);
+          top.append(a, el("span", "msg", fmtBytes(e.size) || "empty"));
+        } else {
+          top.append(el("span", "", e.name), el("span", "msg", e.type));
+        }
+        const del = el("button", "secondary", "Delete");
+        del.type = "button";
+        del.addEventListener("click", async () => {
+          if (!confirm("Delete " + p + "?")) return;
+          try {
+            await api("POST", "/api/v1/files/action", { op: "delete", path: p });
+            listSubFiles(dir);
+          } catch (err) {
+            subStatus("Error: " + err.message);
+          }
+        });
+        top.append(del);
+        card.append(top);
+        return card;
+      });
+      if (rows.length === 0) {
+        $("subFilesList").replaceChildren(el("p", "msg", "This folder is empty."));
+      } else {
+        $("subFilesList").replaceChildren(...rows);
+      }
+      if (res.truncated) $("subFilesList").append(el("p", "msg", "Only the first entries are shown."));
+    } catch (e) {
+      subStatus("Error: " + e.message);
+    }
+  }
+  $("subFilesUp").addEventListener("click", () => {
+    const i = subPath.lastIndexOf("/");
+    listSubFiles(i < 0 ? "." : subPath.slice(0, i));
+  });
+  $("subMkdirBtn").addEventListener("click", async () => {
+    const name = $("subNewFolder").value.trim();
+    if (!name) return;
+    try {
+      await api("POST", "/api/v1/files/action", { op: "mkdir", path: subJoin(subPath, name) });
+      $("subNewFolder").value = "";
+      listSubFiles(subPath);
+    } catch (e) {
+      subStatus("Error: " + e.message);
+    }
+  });
+  // Uploads go 192 KiB at a time through the file manager's writes.
+  $("subUploadBtn").addEventListener("click", async () => {
+    const file = $("subUploadFile").files[0];
+    if (!file) return;
+    if (file.size > 16 << 20) {
+      subStatus("Files over 16 MiB go over FTP.");
+      return;
+    }
+    const p = subJoin(subPath, file.name);
+    try {
+      const data = new Uint8Array(await file.arrayBuffer());
+      const step = 192 << 10;
+      for (let off = 0; off === 0 || off < data.length; off += step) {
+        const part = data.subarray(off, off + step);
+        let bin = "";
+        for (let i = 0; i < part.length; i++) bin += String.fromCharCode(part[i]);
+        await api("POST", "/api/v1/files/write", { path: p, content_b64: btoa(bin), append: off > 0 });
+        subStatus(`Uploading ${file.name}: ${Math.round((Math.min(off + step, data.length) / Math.max(data.length, 1)) * 100)}%`);
+      }
+      $("subUploadFile").value = "";
+      subStatus("Uploaded " + file.name + ".");
+      listSubFiles(subPath);
+    } catch (e) {
+      subStatus("Error: " + e.message);
     }
   });
 
