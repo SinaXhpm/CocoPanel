@@ -383,6 +383,11 @@ pub enum MutationKind {
         rules: String,
         nginx_snippet: String,
     },
+    /// Every account's front configuration is written again with the
+    /// switch; the agent keeps it in `host_config` (`under-attack-all`).
+    SetUnderAttackAll {
+        on: bool,
+    },
     ConfigurePhpGuard,
     ScanMalware,
     MalwareFileAction {
@@ -545,6 +550,18 @@ pub fn render_configs(
     })
 }
 
+/// An account's front-server configuration and its file, as
+/// `render_configs` has them: what a host-wide switch writes again.
+pub fn render_front_config(policy: &AgentPolicy, rec: &AccountRecord) -> Result<(String, String)> {
+    let plan = policy
+        .plans
+        .get(&rec.plan)
+        .ok_or("account plan missing from policy")?;
+    let paths = AccountPaths::for_account(policy, rec);
+    let vhost = render_customer_vhost(&paths, rec, plan.entry_processes());
+    Ok((paths.customer_vhost_path, vhost))
+}
+
 /// The account's distinct database principals for one engine, as
 /// `(user, host)`. MariaDB accounts are `'user'@'host'`; a PostgreSQL role is
 /// one principal whatever the host.
@@ -661,6 +678,11 @@ fn active_account<'a>(
     }
     Ok(existing)
 }
+
+/// Under-attack mode only works through the guard's gate; without it a
+/// site would be served as usual, so turning the mode on is refused.
+const UNDER_ATTACK_NEEDS_GATE: &str =
+    "under-attack mode needs the guard's gate (GuardGateSocket in the agent policy)";
 
 fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
     AccountRecord {
@@ -861,6 +883,25 @@ pub fn plan_mutation(
             fingerprint: fp,
             is_idempotent_noop: completed,
             next_record: dummy_host_record("__host_waf__", owner, generation),
+            disk_mib: 0,
+            inodes: 0,
+            configs: None,
+            web_enabled: false,
+        });
+    }
+
+    if let AgentRequest::SetUnderAttackAll { owner, on, .. } = req {
+        if *on && policy.guard_gate_socket.is_none() {
+            return Err(UNDER_ATTACK_NEEDS_GATE.into());
+        }
+        let fp = build_fingerprint(&[owner, if *on { "on" } else { "off" }]);
+        let completed = check_generation(store, "__host_under_attack__", generation, op_name, &fp)?;
+        return Ok(PlannedMutation {
+            kind: MutationKind::SetUnderAttackAll { on: *on },
+            op_name,
+            fingerprint: fp,
+            is_idempotent_noop: completed,
+            next_record: dummy_host_record("__host_under_attack__", owner, generation),
             disk_mib: 0,
             inodes: 0,
             configs: None,
@@ -1686,6 +1727,9 @@ pub fn plan_mutation(
                 Some(_) => {}
             }
             settings.validate()?;
+            if settings.under_attack_on() && policy.guard_gate_socket.is_none() {
+                return Err(UNDER_ATTACK_NEEDS_GATE.into());
+            }
             let kept = settings.without_secrets();
             let fp = build_fingerprint(&[owner, &normalized, &serde_json::to_string(&kept)?]);
             let completed = check_generation(store, account, generation, op_name, &fp)?;
@@ -2384,6 +2428,7 @@ pub fn plan_mutation(
         | AgentRequest::UpdateCountries { .. }
         | AgentRequest::ApplyHostTuning { .. }
         | AgentRequest::ConfigureWaf { .. }
+        | AgentRequest::SetUnderAttackAll { .. }
         | AgentRequest::ConfigureSpamFilter { .. }
         | AgentRequest::ConfigureOffsiteBackup { .. }
         | AgentRequest::RunOffsiteBackup { .. }
@@ -4346,5 +4391,98 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn under_attack_requests() {
+        let mut policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+        let parse = |json: &str| AgentRequest::parse(json.as_bytes()).unwrap();
+        let create = parse(
+            r#"{"Action":"create-account","Account":"alice","Owner":"seller","UID":40000,"Project":100000,"Domain":"alice.example.test","Plan":"starter","PhpVersion":"8.4","Generation":1}"#,
+        );
+        let planned = plan_mutation(&policy, &store, &create).unwrap();
+        apply_to_snapshot(&mut store, &planned);
+        let site = |on: bool| {
+            parse(&format!(
+                r#"{{"Action":"configure-web-protection","Account":"alice","Owner":"seller","Domain":"alice.example.test","Settings":{{"ProtectedDirs":[],"DenyIps":[],"ErrorPages":[],"UnderAttack":{{"On":{on},"ExemptPaths":["/api"]}}}},"Generation":2}}"#
+            ))
+        };
+        let all = |on: bool, generation: i64| {
+            parse(&format!(
+                r#"{{"Action":"set-under-attack-all","Owner":"root","On":{on},"Generation":{generation}}}"#
+            ))
+        };
+        let gate = "auth_request /__adios_site_gate;";
+
+        // Without the guard's gate the mode would do nothing: turning it
+        // on is refused, turning it off is not.
+        for req in [site(true), all(true, 5)] {
+            let err = plan_mutation(&policy, &store, &req).unwrap_err();
+            assert!(err.to_string().contains("GuardGateSocket"), "{err}");
+        }
+        let off = plan_mutation(&policy, &store, &site(false)).unwrap();
+        assert_eq!(
+            off.next_record.web_settings["alice.example.test"].exempt_paths(),
+            ["/api"]
+        );
+        assert!(plan_mutation(&policy, &store, &all(false, 5)).is_ok());
+
+        policy.guard_gate_socket = Some("/run/adios-guard/gate.sock".into());
+        let on = plan_mutation(&policy, &store, &site(true)).unwrap();
+        let configs = on.configs.as_ref().unwrap();
+        assert!(configs.customer_vhost.contains(gate));
+        // A host-wide switch writes the same file with the same text.
+        assert_eq!(
+            render_front_config(&policy, &on.next_record).unwrap(),
+            (
+                configs.paths.customer_vhost_path.clone(),
+                configs.customer_vhost.clone()
+            )
+        );
+
+        let rec = store.accounts["alice"].clone();
+        assert!(!render_front_config(&policy, &rec).unwrap().1.contains(gate));
+        policy.under_attack_all = true;
+        let (path, every) = render_front_config(&policy, &rec).unwrap();
+        assert!(every.contains(gate));
+        let configs = render_configs(&policy, &rec, &policy.plans["starter"]).unwrap();
+        assert_eq!(
+            (path, every),
+            (configs.paths.customer_vhost_path, configs.customer_vhost)
+        );
+        let mut lost = rec.clone();
+        lost.plan = "gone".into();
+        assert!(render_front_config(&policy, &lost).is_err());
+
+        // The switch for every site is a host change with its own
+        // generations, kept out of the accounts.
+        let p = plan_mutation(&policy, &store, &all(true, 5)).unwrap();
+        assert_eq!(p.kind, MutationKind::SetUnderAttackAll { on: true });
+        assert_eq!(
+            (p.op_name, p.next_record.account.as_str()),
+            ("set-under-attack-all", "__host_under_attack__")
+        );
+        assert!(p.configs.is_none() && !p.is_idempotent_noop);
+        store.last_ops.insert(
+            "__host_under_attack__".into(),
+            RecordedOp {
+                generation: 5,
+                op: p.op_name.into(),
+                fingerprint: p.fingerprint.clone(),
+                completed: true,
+            },
+        );
+        assert!(
+            plan_mutation(&policy, &store, &all(true, 5))
+                .unwrap()
+                .is_idempotent_noop
+        );
+        for (req, why) in [(all(false, 5), "conflicting"), (all(false, 4), "stale")] {
+            let err = plan_mutation(&policy, &store, &req).unwrap_err();
+            assert!(err.to_string().contains(why), "{err}");
+        }
+        let p = plan_mutation(&policy, &store, &all(false, 6)).unwrap();
+        assert_eq!(p.kind, MutationKind::SetUnderAttackAll { on: false });
     }
 }

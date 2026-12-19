@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"unicode/utf8"
 )
 
 // Alert is one problem the panel noticed. At most one alert per key is open
@@ -323,4 +324,23 @@ func (s *Store) SetMeta(ctx context.Context, key, value string) error {
 func (s *Store) DeleteMeta(ctx context.Context, key string) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM panel_meta WHERE key=?", key)
 	return err
+}
+
+// MetaWithPrefix returns the values whose keys start with prefix, by key.
+func (s *Store) MetaWithPrefix(ctx context.Context, prefix string) (map[string]string, error) {
+	// substr counts characters.
+	rows, err := s.db.QueryContext(ctx, "SELECT key, value FROM panel_meta WHERE substr(key, 1, ?) = ?", utf8.RuneCountInString(prefix), prefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
 }

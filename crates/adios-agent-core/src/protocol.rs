@@ -429,6 +429,14 @@ pub enum AgentRequest {
         spec: WafSpec,
         generation: i64,
     },
+    /// Under-attack mode for every site of the server at once; a site's own
+    /// switch is in its web settings (`ConfigureWebProtection`).
+    #[serde(rename_all = "PascalCase")]
+    SetUnderAttackAll {
+        owner: String,
+        on: bool,
+        generation: i64,
+    },
     /// Mail Doctor: what happened to recent mail of one address (read-only).
     #[serde(rename_all = "PascalCase")]
     TraceMail {
@@ -925,6 +933,7 @@ impl AgentRequest {
             | AgentRequest::FirewallStatus { .. }
             | AgentRequest::UpdateCountries { .. } => "__host_firewall__",
             AgentRequest::ConfigureWaf { .. } => "__host_waf__",
+            AgentRequest::SetUnderAttackAll { .. } => "__host_under_attack__",
             AgentRequest::ConfigureSpamFilter { .. } => "__host_spam__",
             AgentRequest::ConfigureOffsiteBackup { .. }
             | AgentRequest::RunOffsiteBackup { .. }
@@ -987,6 +996,7 @@ impl AgentRequest {
             | AgentRequest::MailQueueAction { owner, .. }
             | AgentRequest::ApplyHostTuning { owner, .. }
             | AgentRequest::ConfigureWaf { owner, .. }
+            | AgentRequest::SetUnderAttackAll { owner, .. }
             | AgentRequest::ConfigureSpamFilter { owner, .. }
             | AgentRequest::ConfigurePhpGuard { owner, .. }
             | AgentRequest::ScanMalware { owner, .. }
@@ -1070,6 +1080,7 @@ impl AgentRequest {
             | AgentRequest::MailQueueAction { generation, .. }
             | AgentRequest::ApplyHostTuning { generation, .. }
             | AgentRequest::ConfigureWaf { generation, .. }
+            | AgentRequest::SetUnderAttackAll { generation, .. }
             | AgentRequest::ConfigureSpamFilter { generation, .. }
             | AgentRequest::ConfigurePhpGuard { generation, .. }
             | AgentRequest::ScanMalware { generation, .. }
@@ -1153,6 +1164,7 @@ impl AgentRequest {
             AgentRequest::MailQueueAction { .. } => "mail-queue-action",
             AgentRequest::ApplyHostTuning { .. } => "apply-host-tuning",
             AgentRequest::ConfigureWaf { .. } => "configure-waf",
+            AgentRequest::SetUnderAttackAll { .. } => "set-under-attack-all",
             AgentRequest::ConfigureSpamFilter { .. } => "configure-spam-filter",
             AgentRequest::ConfigurePhpGuard { .. } => "configure-php-guard",
             AgentRequest::ScanMalware { .. } => "scan-malware",
@@ -1358,6 +1370,49 @@ mod tests {
         for (json, op, account) in cases {
             let req = AgentRequest::parse(json.as_bytes()).unwrap();
             assert_eq!((req.op_name(), req.account()), (op, account));
+        }
+    }
+
+    /// The exact JSON the Go panel client produces for under-attack mode
+    /// (internal/panelapi/underattack_test.go).
+    #[test]
+    fn parses_go_client_under_attack_requests() {
+        let all = AgentRequest::parse(
+            br#"{"Action":"set-under-attack-all","Owner":"root","On":true,"Generation":7}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (all.op_name(), all.account(), all.owner(), all.generation()),
+            ("set-under-attack-all", "__host_under_attack__", "root", 7)
+        );
+        assert!(matches!(
+            all,
+            AgentRequest::SetUnderAttackAll { on: true, .. }
+        ));
+        let site = AgentRequest::parse(
+            br#"{"Action":"configure-web-protection","Account":"alice","Owner":"seller1","Domain":"shop.example","Settings":{"ProtectedDirs":[],"DenyIps":[],"ErrorPages":[],"UnderAttack":{"On":true,"ExemptPaths":["/api","/hooks/pay"]}},"Generation":9}"#,
+        )
+        .unwrap();
+        let AgentRequest::ConfigureWebProtection { settings, .. } = &site else {
+            panic!("wrong request");
+        };
+        settings.validate().unwrap();
+        assert!(settings.under_attack_on());
+        assert_eq!(settings.exempt_paths(), ["/api", "/hooks/pay"]);
+        // Settings from a panel that does not know the mode.
+        let before = AgentRequest::parse(
+            br#"{"Action":"configure-web-protection","Account":"alice","Owner":"seller1","Domain":"shop.example","Settings":{"ProtectedDirs":[],"DenyIps":[],"ErrorPages":[]},"Generation":9}"#,
+        )
+        .unwrap();
+        let AgentRequest::ConfigureWebProtection { settings, .. } = &before else {
+            panic!("wrong request");
+        };
+        assert!(settings.under_attack.is_none());
+        for bad in [
+            r#"{"Action":"set-under-attack-all","Owner":"root","Generation":7}"#,
+            r#"{"Action":"set-under-attack-all","Owner":"root","On":"yes","Generation":7}"#,
+        ] {
+            assert!(AgentRequest::parse(bad.as_bytes()).is_err(), "{bad}");
         }
     }
 

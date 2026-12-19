@@ -59,6 +59,8 @@
     "restore": "backups",
     "cpmove": "backups",
     "brute force": "security",
+    "under attack": "security",
+    "ddos": "security",
     "ban": "security",
     "waf": "security",
     "modsecurity": "security",
@@ -103,6 +105,7 @@
       refreshMonitoring();
     } else if (name === "security") {
       refreshGuard();
+      loadUnderAttack();
       loadFirewall();
     } else if (name === "dns") {
       loadDNSSECRollovers();
@@ -667,6 +670,86 @@
 
   $("guardRefreshBtn").addEventListener("click", refreshGuard);
   $("guardMineRefreshBtn").addEventListener("click", refreshGuard);
+
+  // Under-attack mode: a switch and the paths that skip the browser check
+  // for each site the login manages; admins also switch every site.
+  let uaAllOn = false;
+
+  function uaRow(s, guardDown) {
+    const on = el("input");
+    on.type = "checkbox";
+    on.checked = !!s.on;
+    // Without the guard a site can only go out of the mode.
+    on.disabled = guardDown && !s.on;
+    on.setAttribute("aria-label", "Under-attack mode for " + s.domain);
+    const paths = el("input");
+    paths.value = (s.exempt_paths || []).join(", ");
+    paths.placeholder = "e.g. /api, /webhooks/stripe";
+    paths.setAttribute("aria-label", "Paths of " + s.domain + " that skip the check");
+    const save = button("Save", async () => {
+      const exempt = paths.value.split(/[\s,]+/).filter(Boolean);
+      if (on.checked && !s.on && !confirm("Every visitor of " + s.domain + " will have to pass the browser check; visitors without JavaScript, feed readers, apps and other servers will not get through, except on the paths listed. Turn it on?")) {
+        return;
+      }
+      try {
+        await api("POST", "/api/v1/web/under-attack", { account: s.account, domain: s.domain, on: on.checked, exempt_paths: exempt });
+        setStatus(on.checked ? s.domain + " is in under-attack mode." : s.domain + " is out of under-attack mode.");
+        loadUnderAttack();
+      } catch (e) {
+        // The edits stay, to be fixed.
+        setStatus("Under-attack mode: " + e.message);
+      }
+    });
+    return [s.domain, s.account, on, paths, save];
+  }
+
+  async function loadUnderAttack() {
+    let res;
+    try {
+      res = await api("GET", "/api/v1/web/under-attack");
+    } catch (e) {
+      // A plan without web settings, or a login without sites.
+      $("uaCard").classList.add("hidden");
+      return;
+    }
+    $("uaCard").classList.remove("hidden");
+    uaAllOn = !!res.all_sites;
+    const down = res.guard !== "ok";
+    $("uaGuardDown").classList.toggle("hidden", !down);
+    $("uaGuardDown").textContent = res.guard === "off"
+      ? "This panel does not use the security guard, so under-attack mode cannot be turned on."
+      : "The security guard does not answer: sites in under-attack mode show every visitor \"temporarily unavailable\" until it does, and the mode cannot be turned on meanwhile.";
+    $("uaAllText").textContent = uaAllOn
+      ? "Every site of this server is in under-attack mode."
+      : "Under-attack mode for every site of this server at once, each with its own paths:";
+    $("uaAllBtn").textContent = uaAllOn ? "Turn off for every site" : "Turn on for every site";
+    $("uaAllBtn").disabled = down && !uaAllOn;
+    $("uaStatusOut").textContent = uaAllOn
+      ? "The server's switch puts every site in the mode; a site's own switch counts again once it is off."
+      : "";
+    const sites = res.sites || [];
+    fill("uaSites", sites.length
+      ? table(["Site", "Account", "On", "Paths that skip the check (up to " + res.max_exempt_paths + ")", ""], sites.map((s) => uaRow(s, down)))
+      : el("span", "msg", "No sites yet."));
+  }
+
+  $("uaRefreshBtn").addEventListener("click", loadUnderAttack);
+
+  $("uaAllBtn").addEventListener("click", async () => {
+    const on = !uaAllOn;
+    if (on && !confirm("Every visitor of every site on this server will have to pass the browser check; visitors without JavaScript, feed readers and other servers will not get through, except on each site's own paths. Turn it on?")) {
+      return;
+    }
+    try {
+      const res = await api("POST", "/api/v1/web/under-attack/all", { on });
+      let msg = on ? "Every site is in under-attack mode." : "Under-attack mode for every site is off; sites switched on one by one stay on.";
+      if (res.failed && res.failed.length) msg += " Not changed (their plan is missing): " + res.failed.join(", ") + ".";
+      setStatus(msg);
+    } catch (e) {
+      setStatus("Under-attack mode: " + e.message);
+    }
+    loadUnderAttack();
+  });
 
   $("liftMyIpBtn").addEventListener("click", async () => {
     try {

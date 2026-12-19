@@ -316,6 +316,28 @@ Each night, just before an account's logs are rotated, the agent sums the day's 
 
 A user without `password` keeps its current one. `path` `/` protects the whole site. Passwords are never returned or stored by the panel.
 
+`GET` also returns `under_attack` (`{on, exempt_paths}`, left out while the mode is off with no paths). `POST` keeps it as it is: sent back unchanged it is accepted, sent changed it is refused (400); it changes only under [under-attack mode](#under-attack-mode). A new protected folder that would hold one of its paths is refused until the path is taken out.
+
+## Under-attack mode
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/web/under-attack[?account=]` | anyone signed in | The sites of the accounts in scope (`account`, `domain`, `on`, `exempt_paths`), `all_sites`, `guard` (`ok`, `down`, or `off` when the panel has no guard) and `max_exempt_paths` |
+| `POST /api/v1/web/under-attack` | account in scope | `{account, domain, on, exempt_paths}`: one site's switch and the paths that skip the check. Answers the `site` |
+| `POST /api/v1/web/under-attack/all` | admin | `{on}`: every site of the server, each with its own paths. Answers `accounts` (how many were written again) and `failed` (accounts left as they were because their plan is missing) |
+
+A site in under-attack mode shows every visitor the guard's browser check before the site sees a request: a page that waits a few seconds in JavaScript, then gets a pass cookie (`adios_pass`, `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS) that works for an hour, on that site only, from the same IPv4 address or IPv6 /64. Use it while a site is flooded with requests. The page answers 503 with `Retry-After: 300`, so search engines and feed readers come back later rather than drop the page. Visitors without JavaScript, feed readers, apps, other servers' webhooks and monitoring cannot pass, except on the site's exempt paths. The guard's allow list and the server itself always pass. The mode does not turn on by itself; the login check does, on login pages, when the guard sees attacks on them.
+
+- `/.well-known/` always skips the check, so certificates still renew (also over HTTP), as do MTA-STS policies, `security.txt` and app links. `robots.txt` does not.
+- Exempt paths: at most 10 per site, such as `/api` or `/webhooks/stripe`. Each one covers itself and everything below it. Letters, digits, `.`, `_`, `~` and `-` only, between single `/`s. Not `/`, `/.well-known`, the guard's `/__adios` paths, a login page (`wp-login.php`, `xmlrpc.php`, `administrator/index.php`, `user/login`, which keep their own check) or a path in a protected folder (whose password it would skip); a password on the whole site still applies on them. The paths are kept while the mode is off.
+- Banned addresses get the guard's block page. A protected folder's password prompt still reaches the browser after the check.
+- While the guard does not answer, sites in the mode are closed: every visitor gets 503 "Temporarily unavailable" with `Retry-After: 60`, rather than the attack getting through. nginx waits at most 1 second to reach the guard and 3 seconds for its answer. The `guard` alert is then critical and names those sites. Turning the mode on is refused (503) while the guard does not answer or the panel has none; turning it off always works.
+- The switch for every site is the agent's (`set-under-attack-all`); a site's own switch counts again once that one is off.
+- Changes are in the audit log as `under-attack`, for the domain or `all sites`, with `ok on`, `ok off` or `failed`.
+- It belongs to the plan feature `web-settings`. API tokens may use it within their login's scope; read-only tokens only read. Mailbox and FTP logins cannot.
+- Redirect domains have no site to protect; the agent refuses them (400).
+- Removing a domain or terminating its account forgets its web settings, the mode included.
+
 ## Plans and reseller limits
 
 | Endpoint | Who | What |
@@ -458,7 +480,7 @@ With a Spamhaus DQS key in the spam filter settings, ZEN is asked through DQS in
 | `guard:attack:other` | warning | A distributed attack on names that belong to no account |
 | `guard:stuffing` | warning, high when panel logins were tried | Addresses trying many login names |
 | `guard:panel-bans` | warning, high when a tried login exists here | Addresses blocked from the panel and every other port |
-| `guard` | high | The guard did not answer twice in a row |
+| `guard` | high, critical while sites are in under-attack mode | The guard did not answer twice in a row. With sites in [under-attack mode](#under-attack-mode) those sites are closed, and the title says which (one by name, a count, or every site) |
 
 While the guard cannot be asked, or no socket is set, none of its alerts counts as solved. Account owners get a mail about brute force, credential stuffing and distributed attacks on their own account (what was attacked, from which addresses, and advice), at most once a day per account and kind and 20 mails a round. Alerts and owner mails show a name an attacker chose only when it belongs to the account or is a plain name of letters, digits, `_` and `-`, because mail apps turn text that looks like a web address into a link. With alerts off, the guard is not read and owners get no such mail.
 

@@ -731,12 +731,29 @@ type DeletePlanRequest struct {
 }
 
 // WebSettings are a domain's protected folders, hotlink protection,
-// blocked addresses and error pages.
+// blocked addresses, error pages and under-attack mode.
 type WebSettings struct {
 	ProtectedDirs []ProtectedDir `json:"ProtectedDirs"`
 	Hotlink       *Hotlink       `json:"Hotlink,omitempty"`
 	DenyIps       []string       `json:"DenyIps"`
 	ErrorPages    []ErrorPage    `json:"ErrorPages"`
+	UnderAttack   *UnderAttack   `json:"UnderAttack,omitempty"`
+}
+
+// UnderAttack is a site's under-attack mode: every visitor passes the
+// guard's browser check first, except on /.well-known/ and ExemptPaths.
+type UnderAttack struct {
+	On          bool     `json:"On"`
+	ExemptPaths []string `json:"ExemptPaths"`
+}
+
+// SetUnderAttackAllRequest turns under-attack mode on or off for every
+// site of the server at once.
+type SetUnderAttackAllRequest struct {
+	Action     string `json:"Action"` // set-under-attack-all
+	Owner      string `json:"Owner"`
+	On         bool   `json:"On"`
+	Generation int64  `json:"Generation"`
 }
 
 type ProtectedDir struct {

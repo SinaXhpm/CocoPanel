@@ -82,6 +82,8 @@ pub struct AccountPaths {
     pub php_guard_rules_path: String,
     /// Brute-force gate socket, when the guard is enabled in policy.
     pub guard_gate_socket: Option<String>,
+    /// Under-attack mode for every site of the server.
+    pub under_attack_all: bool,
     /// A path on the tenant volume; systemd applies `IO*Max=` to its disk.
     pub io_limit_path: String,
     /// How units that run account code get their own `/tmp`.
@@ -212,6 +214,7 @@ impl AccountPaths {
             htpasswd_dir: format!("{}/{a}", policy.htpasswd_dir),
             php_guard_rules_path: format!("{}/{a}.rules", policy.php_guard_dir),
             guard_gate_socket: policy.guard_gate_socket.clone(),
+            under_attack_all: policy.under_attack_all,
             io_limit_path: policy.home_base.clone(),
             home_dir,
             run_dir,
@@ -729,6 +732,37 @@ fn render_proxy_location(paths: &AccountPaths) -> String {
     )
 }
 
+/// A site in under-attack mode: every request passes the guard's browser
+/// check first, except `/.well-known/` and the exempt paths. Without the
+/// guard's gate in the policy there is nothing to check with, and the site
+/// is served as usual.
+fn render_site_proxy(paths: &AccountPaths, exempt: &[String], well_known: bool) -> String {
+    let body = render_proxy_body(paths);
+    // Validated with the settings; anything else is left out.
+    let mut usable: Vec<String> = Vec::new();
+    for p in exempt {
+        if adios_guard_core::gate::valid_exempt_path(p) && !usable.contains(p) {
+            usable.push(p.clone());
+        }
+    }
+    usable.truncate(adios_guard_core::gate::MAX_EXEMPT_PATHS);
+    paths
+        .guard_gate_socket
+        .as_deref()
+        .and_then(|sock| {
+            adios_guard_core::gate::render_site_locations(sock, &body, &usable, well_known).ok()
+        })
+        .map_or_else(
+            || render_proxy_location(paths),
+            |gate| {
+                format!(
+                    "{gate}    location / {{\n{}{body}    }}\n",
+                    adios_guard_core::gate::site_check(false)
+                )
+            },
+        )
+}
+
 /// What passes a request on to the account's web server. The traffic
 /// snippet may be missing (no limit reached yet): an include pattern with a
 /// wildcard matches nothing without an error.
@@ -790,18 +824,38 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
     let acme = render_acme_location(paths);
 
     for dom in rec.all_domains() {
+        let ws = rec.web_settings.get(&dom.domain);
+        // Under-attack mode: the site's own switch or the host's for all
+        // sites. Redirects serve nothing to protect.
+        let attack = dom.kind != DomainKind::Redirect
+            && paths.guard_gate_socket.is_some()
+            && (paths.under_attack_all || ws.is_some_and(|w| w.under_attack_on()));
+        let check = if attack {
+            adios_guard_core::gate::site_check(false)
+        } else {
+            String::new()
+        };
         // Protected folders and hotlink rules go before the site's own
         // location; blocked addresses and a whole-site password on the server.
-        let (guard_lines, protect) = match rec.web_settings.get(&dom.domain) {
+        let (guard_lines, protect) = match ws {
             Some(ws) if dom.kind != DomainKind::Redirect => crate::webprotect::render_front(
                 ws,
                 &dom.domain,
                 &paths.htpasswd_dir,
                 &render_proxy_body(paths),
+                &check,
             ),
             _ => (String::new(), String::new()),
         };
-        let site = format!("{protect}{proxy}");
+        let site = if attack {
+            // A protected folder called .well-known has that location.
+            let well_known =
+                !ws.is_some_and(|w| w.protected_dirs.iter().any(|d| d.path == "/.well-known"));
+            let exempt = ws.map_or(&[][..], |w| w.exempt_paths());
+            format!("{protect}{}", render_site_proxy(paths, exempt, well_known))
+        } else {
+            format!("{protect}{proxy}")
+        };
         let http_body = if dom.kind == DomainKind::Redirect {
             let target = dom.redirect_target.as_deref().unwrap_or("");
             format!(
@@ -1160,6 +1214,7 @@ mod tests {
                     allowed_sites: vec![],
                     allow_direct: true,
                 }),
+                under_attack: None,
             },
         );
         let gv = render_customer_vhost(&paths, &guarded, 8);
@@ -1235,6 +1290,144 @@ mod tests {
         assert_eq!(vhost.matches("limit_conn adios_fe_alice 64;").count(), 3);
         // No per-site access_log: it would drop the guard's inherited login log.
         assert!(!vhost.contains("access_log"));
+    }
+
+    /// The server block of `name` (HTTPS or plain HTTP).
+    fn server_block(vhost: &str, name: &str, https: bool) -> String {
+        vhost
+            .split("server {\n")
+            .skip(1)
+            .find(|b| {
+                b.contains(&format!("server_name {name};\n"))
+                    && b.contains("ssl_certificate") == https
+            })
+            .unwrap_or_else(|| panic!("no server block for {name}"))
+            .to_string()
+    }
+
+    #[test]
+    fn under_attack_mode() {
+        use crate::webprotect::UnderAttack;
+        let mut policy = debian_policy();
+        policy.guard_gate_socket = Some("/run/adios-guard/gate.sock".into());
+        let mut rec = platform_record("8.4", "8.3");
+        let paths = AccountPaths::for_account(&policy, &rec);
+        let before = render_customer_vhost(&paths, &rec, 8);
+        assert!(before.contains("auth_request /__adios_gate;"));
+        assert!(!before.contains("__adios_site_gate"));
+        // Off, with paths kept for next time: nothing changes.
+        rec.web_settings
+            .get_mut("alice.example.test")
+            .unwrap()
+            .under_attack = Some(UnderAttack {
+            on: false,
+            exempt_paths: vec!["/api".into(), "/hooks/pay".into()],
+        });
+        assert_eq!(render_customer_vhost(&paths, &rec, 8), before);
+
+        // On for alice.example.test (HTTPS only, plain HTTP redirects).
+        let ws = rec.web_settings.get_mut("alice.example.test").unwrap();
+        ws.under_attack.as_mut().unwrap().on = true;
+        let v = render_customer_vhost(&paths, &rec, 8);
+        // For live nginx checks.
+        if std::env::var_os("ADIOS_PRINT_ATTACK").is_some() {
+            println!("BEGIN-VHOST\n{v}END-VHOST");
+        }
+        let site = server_block(&v, "alice.example.test", true);
+        let check =
+            "        auth_request /__adios_site_gate;\n        auth_request_set $adios_verdict";
+        assert!(site.contains(&format!("    location / {{\n{check}")));
+        assert!(site.contains(&format!("    location ^~ /admin/ {{\n{check}")));
+        assert!(site.contains(&format!("    location = /admin {{\n{check}")));
+        assert!(site.contains("        auth_request /__adios_site_gate_login;\n"));
+        assert!(site.contains("    location = /__adios_site_gate {\n        internal;\n"));
+        assert!(site.contains("    location @adios_closed {\n"));
+        assert!(!site.contains("location = /__adios_gate {") && !site.contains("@adios_open"));
+        // Every location that reaches the site checks first, except
+        // /.well-known/ and the exempt paths (two locations each).
+        let web = format!("proxy_pass http://unix:{};", paths.web_socket);
+        let checks = site
+            .matches("        auth_request /__adios_site_gate")
+            .count();
+        assert_eq!(checks, 4);
+        assert_eq!(site.matches(&web).count(), checks + 1 + 4);
+        let exempt = |path: &str| {
+            format!("    location {path} {{\n        include /etc/adios/traffic/alice.conf*;\n")
+        };
+        for path in [
+            "^~ /.well-known/",
+            "= /api",
+            "/api/",
+            "= /hooks/pay",
+            "/hooks/pay/",
+        ] {
+            assert!(site.contains(&exempt(path)), "{path} is not exempt");
+        }
+        // Plain HTTP only redirects, and ACME is answered there as before.
+        let http = server_block(&v, "alice.example.test", false);
+        assert_eq!(http, server_block(&before, "alice.example.test", false));
+        // Other sites of the account keep the login-only check.
+        for (name, https) in [("shop.example.test", true), ("shop.example.test", false)] {
+            assert_eq!(
+                server_block(&v, name, https),
+                server_block(&before, name, https)
+            );
+        }
+
+        // A protected folder called .well-known keeps its location.
+        let mut odd = rec.clone();
+        odd.web_settings
+            .get_mut("alice.example.test")
+            .unwrap()
+            .protected_dirs[0]
+            .path = "/.well-known".into();
+        let site = server_block(
+            &render_customer_vhost(&paths, &odd, 8),
+            "alice.example.test",
+            true,
+        );
+        assert_eq!(site.matches("location ^~ /.well-known/ {").count(), 1);
+        assert!(site.contains(&format!("    location ^~ /.well-known/ {{\n{check}")));
+
+        // Every site of the server, each with its own exempt paths.
+        let mut all = paths.clone();
+        all.under_attack_all = true;
+        let v = render_customer_vhost(&all, &platform_record("8.4", "8.3"), 8);
+        for (name, https) in [
+            ("alice.example.test", true),
+            ("shop.example.test", true),
+            ("shop.example.test", false),
+            ("blog.alice.example.test", false),
+            ("alias.example.test", false),
+        ] {
+            let b = server_block(&v, name, https);
+            assert!(b.contains(&format!("    location / {{\n{check}")), "{name}");
+        }
+        // Plain HTTP answers ACME from the panel's files, then the site,
+        // with no check; the rest of /.well-known/ skips it too.
+        let http = server_block(&v, "shop.example.test", false);
+        let acme = http
+            .split("location ^~ /.well-known/acme-challenge/ {")
+            .nth(1)
+            .unwrap()
+            .split("location @adios_site {")
+            .next()
+            .unwrap();
+        assert!(acme.contains("try_files $uri @adios_site;") && !acme.contains("auth_request"));
+        let named = http.split("location @adios_site {").nth(1).unwrap();
+        assert!(!named
+            .split("    }\n")
+            .next()
+            .unwrap()
+            .contains("auth_request"));
+        assert!(http.contains(&exempt("^~ /.well-known/")));
+        let redirect = server_block(&v, "old.example.test", false);
+        assert!(!redirect.contains("auth_request"));
+
+        // Without the guard's gate there is nothing to check with.
+        let mut no_gate = all.clone();
+        no_gate.guard_gate_socket = None;
+        assert!(!render_customer_vhost(&no_gate, &rec, 8).contains("auth_request"));
     }
 
     #[test]
@@ -1323,6 +1516,7 @@ mod tests {
                     path: "/missing.html".into(),
                 }],
                 hotlink: None,
+                under_attack: None,
             },
         );
         let cron =

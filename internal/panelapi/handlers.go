@@ -381,6 +381,12 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 		// and webhooks.
 		_ = s.cfg.Auth.DeleteMeta(ctx, gitMetaKey(acct.Account))
 		_ = s.cfg.Auth.DeleteMeta(ctx, appsMetaKey(acct.Account))
+		// Its domains' web settings too, under-attack mode included.
+		s.webSettingsMu.Lock()
+		for _, d := range accountDomainList(acct) {
+			_ = s.cfg.Auth.DeleteMeta(ctx, webSettingsKey(normDomain(d)))
+		}
+		s.webSettingsMu.Unlock()
 	} else {
 		acct.Gen = nextGen
 		_ = s.cfg.Auth.UpsertManagedAccount(ctx, acct)
@@ -531,6 +537,11 @@ func (s *Server) handleDomainAction(w http.ResponseWriter, r *http.Request, sess
 	case "remove":
 		_ = s.cfg.Auth.DeleteTLSCert(r.Context(), body.Domain)
 		s.unwatchDNSSEC(r.Context(), strings.ToLower(body.Domain))
+		// The agent's record drops them too; the domain added again
+		// starts without them (and without under-attack mode).
+		s.webSettingsMu.Lock()
+		_ = s.cfg.Auth.DeleteMeta(r.Context(), webSettingsKey(normDomain(body.Domain)))
+		s.webSettingsMu.Unlock()
 	case "tls":
 		s.recordCustomCert(r.Context(), acct.Account, strings.ToLower(body.Domain), body.CertPEM)
 	}

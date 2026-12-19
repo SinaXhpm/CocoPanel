@@ -99,6 +99,11 @@ type Server struct {
 	// firewallNotes serialises copying the agent's own firewall undos
 	// into the audit log.
 	firewallNotes sync.Mutex
+	// underAttackMu gives each switch for every site its own generation.
+	underAttackMu sync.Mutex
+	// webSettingsMu keeps a change of a domain's web settings from losing
+	// another made meanwhile (under-attack mode is changed on its own).
+	webSettingsMu sync.Mutex
 	// whm and da serve the billing APIs (WHM API 1 and DirectAdmin).
 	whm, da http.Handler
 }
@@ -200,6 +205,9 @@ func (s *Server) registerRoutes() {
 	s.route("GET /api/v1/stats/server", s.withSession(false, s.handleServerHistory))
 	s.route("GET /api/v1/web/settings", s.withSession(false, s.handleGetWebSettings))
 	s.route("POST /api/v1/web/settings", s.withSession(true, s.handleSetWebSettings))
+	s.route("GET /api/v1/web/under-attack", s.withSession(false, s.handleUnderAttack))
+	s.route("POST /api/v1/web/under-attack", s.withSession(true, s.handleSetUnderAttack))
+	s.route("POST /api/v1/web/under-attack/all", s.withSession(true, s.handleUnderAttackAll))
 	s.route("GET /api/v1/plans", s.withSession(false, s.handleListPlans))
 	s.route("GET /api/v1/plans/features", s.withSession(false, s.handlePlanFeatures))
 	s.route("POST /api/v1/plans", s.withSession(true, s.handleSavePlan))

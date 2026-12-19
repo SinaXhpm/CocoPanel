@@ -427,7 +427,8 @@ proxy_set_header Content-Length "";
 proxy_set_header X-Adios-IP $remote_addr;
         proxy_set_header X-Adios-Host $host;
         proxy_set_header X-Adios-Proto $scheme;
-proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge;
+rewrite ^ /challenge? break;
+proxy_pass http://unix:/run/adios-guard/gate.sock;
 }
 location @adios_denied {
 proxy_method GET;
@@ -438,7 +439,8 @@ proxy_set_header X-Adios-Retry $adios_retry;
 proxy_set_header X-Adios-IP $remote_addr;
         proxy_set_header X-Adios-Host $host;
         proxy_set_header X-Adios-Proto $scheme;
-proxy_pass http://unix:/run/adios-guard/gate.sock:/denied;
+rewrite ^ /denied? break;
+proxy_pass http://unix:/run/adios-guard/gate.sock;
 }
 location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
 auth_request /__adios_gate;
@@ -519,7 +521,8 @@ proxy_set_header Content-Length "";
 proxy_set_header X-Adios-IP $remote_addr;
         proxy_set_header X-Adios-Host $host;
         proxy_set_header X-Adios-Proto $scheme;
-proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge;
+rewrite ^ /challenge? break;
+proxy_pass http://unix:/run/adios-guard/gate.sock;
 }
 location @adios_denied {
 proxy_method GET;
@@ -530,7 +533,8 @@ proxy_set_header X-Adios-Retry $adios_retry;
 proxy_set_header X-Adios-IP $remote_addr;
         proxy_set_header X-Adios-Host $host;
         proxy_set_header X-Adios-Proto $scheme;
-proxy_pass http://unix:/run/adios-guard/gate.sock:/denied;
+rewrite ^ /denied? break;
+proxy_pass http://unix:/run/adios-guard/gate.sock;
 }
 location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
 auth_request /__adios_gate;
@@ -601,7 +605,8 @@ proxy_set_header Content-Length "";
 proxy_set_header X-Adios-IP $remote_addr;
         proxy_set_header X-Adios-Host $host;
         proxy_set_header X-Adios-Proto $scheme;
-proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge;
+rewrite ^ /challenge? break;
+proxy_pass http://unix:/run/adios-guard/gate.sock;
 }
 location @adios_denied {
 proxy_method GET;
@@ -612,7 +617,8 @@ proxy_set_header X-Adios-Retry $adios_retry;
 proxy_set_header X-Adios-IP $remote_addr;
         proxy_set_header X-Adios-Host $host;
         proxy_set_header X-Adios-Proto $scheme;
-proxy_pass http://unix:/run/adios-guard/gate.sock:/denied;
+rewrite ^ /denied? break;
+proxy_pass http://unix:/run/adios-guard/gate.sock;
 }
 location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
 auth_request /__adios_gate;
@@ -693,7 +699,8 @@ proxy_set_header Content-Length "";
 proxy_set_header X-Adios-IP $remote_addr;
         proxy_set_header X-Adios-Host $host;
         proxy_set_header X-Adios-Proto $scheme;
-proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge;
+rewrite ^ /challenge? break;
+proxy_pass http://unix:/run/adios-guard/gate.sock;
 }
 location @adios_denied {
 proxy_method GET;
@@ -704,7 +711,8 @@ proxy_set_header X-Adios-Retry $adios_retry;
 proxy_set_header X-Adios-IP $remote_addr;
         proxy_set_header X-Adios-Host $host;
         proxy_set_header X-Adios-Proto $scheme;
-proxy_pass http://unix:/run/adios-guard/gate.sock:/denied;
+rewrite ^ /denied? break;
+proxy_pass http://unix:/run/adios-guard/gate.sock;
 }
 location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
 auth_request /__adios_gate;
@@ -785,7 +793,8 @@ proxy_set_header Content-Length "";
 proxy_set_header X-Adios-IP $remote_addr;
         proxy_set_header X-Adios-Host $host;
         proxy_set_header X-Adios-Proto $scheme;
-proxy_pass http://unix:/run/adios-guard/gate.sock:/challenge;
+rewrite ^ /challenge? break;
+proxy_pass http://unix:/run/adios-guard/gate.sock;
 }
 location @adios_denied {
 proxy_method GET;
@@ -796,7 +805,8 @@ proxy_set_header X-Adios-Retry $adios_retry;
 proxy_set_header X-Adios-IP $remote_addr;
         proxy_set_header X-Adios-Host $host;
         proxy_set_header X-Adios-Proto $scheme;
-proxy_pass http://unix:/run/adios-guard/gate.sock:/denied;
+rewrite ^ /denied? break;
+proxy_pass http://unix:/run/adios-guard/gate.sock;
 }
 location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
 auth_request /__adios_gate;

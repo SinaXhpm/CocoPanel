@@ -839,6 +839,20 @@
           <h3>Recent security events for your accounts</h3>
           <div id="guardMineIncidents" class="mono"></div>
         </div>
+        <section id="uaCard" class="hidden">
+          <h2>Under-attack mode</h2>
+          <p class="msg">A site in this mode first shows every visitor a browser check that takes a few seconds; a visitor who passed it gets through for an hour, on that site only. Use it while a site is flooded with requests. Visitors without JavaScript, feed readers, apps and other servers cannot pass, except on the paths listed for the site; /.well-known/ (certificates) always passes, login pages never skip the check.</p>
+          <div class="row">
+            <button id="uaRefreshBtn" type="button" class="secondary">Refresh</button>
+            <span id="uaStatusOut" class="msg"></span>
+          </div>
+          <p id="uaGuardDown" class="notice hidden" role="alert"></p>
+          <div class="row admin-only hidden">
+            <span id="uaAllText" class="msg"></span>
+            <button id="uaAllBtn" type="button" class="secondary">Turn on for every site</button>
+          </div>
+          <div id="uaSites"></div>
+        </section>
         <h2>Malware Scan</h2>
         <form id="malwareScanForm" class="row">
           <input name="account" placeholder="Account" required>

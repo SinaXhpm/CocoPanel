@@ -642,9 +642,14 @@ pub struct AgentPolicy {
     #[serde(default = "default_waf_audit_log")]
     pub waf_audit_log: String,
     /// Guard gate socket. When set, customer vhosts send login URLs through
-    /// the brute-force gate (and fall back to the site if it is down).
+    /// the brute-force gate (and fall back to the site if it is down), and
+    /// every request of a site in under-attack mode (closed if it is down).
     #[serde(default)]
     pub guard_gate_socket: Option<String>,
+    /// Under-attack mode for every site: not part of the policy file, but
+    /// the agent's own record, set after the policy is read.
+    #[serde(skip)]
+    pub under_attack_all: bool,
     /// Per-account Snuffleupagus rules.
     #[serde(default = "default_php_guard_dir")]
     pub php_guard_dir: String,
@@ -864,6 +869,9 @@ impl AgentPolicy {
             if sock.len() > 100 {
                 return Err("guard gate socket path is too long".into());
             }
+            // Otherwise the vhosts would leave out the login check and
+            // under-attack mode.
+            adios_guard_core::gate::check_socket(sock)?;
         }
         if policy.customer_http_port == 0
             || policy.customer_https_port == 0
@@ -1063,6 +1071,20 @@ pub(crate) mod tests {
         let p = AgentPolicy::from_json_bytes(&serde_json::to_vec(&v).unwrap()).unwrap();
         assert_eq!(p.plans["starter"].entry_processes(), 40);
         assert_eq!(p.plans["starter"].io_read_iops, 0);
+    }
+
+    #[test]
+    fn gate_socket_suits_nginx() {
+        let mut v: serde_json::Value = serde_json::from_slice(&sample_policy_json()).unwrap();
+        v["GuardGateSocket"] = serde_json::json!("/run/adios-guard/gate.sock");
+        let p = AgentPolicy::from_json_bytes(&serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(
+            p.guard_gate_socket.as_deref(),
+            Some("/run/adios-guard/gate.sock")
+        );
+        // A clean path, but nginx would not take it as the socket alone.
+        v["GuardGateSocket"] = serde_json::json!("/run/adios-guard/gate:80.sock");
+        assert!(AgentPolicy::from_json_bytes(&serde_json::to_vec(&v).unwrap()).is_err());
     }
 
     #[test]

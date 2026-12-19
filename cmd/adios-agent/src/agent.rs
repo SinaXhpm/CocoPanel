@@ -2437,6 +2437,15 @@ fn execute_mutation(
             apply_waf_tx(deadline, policy, rules, nginx_snippet)?;
         }
 
+        MutationKind::SetUnderAttackAll { on } => {
+            // The switch itself is saved with the operation (record_applied).
+            let mut next = policy.clone();
+            next.under_attack_all = *on;
+            return Ok(Some(crate::underattack::apply_all(
+                deadline, &next, snapshot,
+            )?));
+        }
+
         MutationKind::ConfigureSpamFilter { rendered } => {
             if policy.manage_mail {
                 apply_spam_filter_tx(deadline, policy, rendered)?;
@@ -3371,6 +3380,10 @@ pub fn run() -> Result<RunOutput> {
         });
     }
 
+    // Every front configuration is rendered with the host's switch for
+    // under-attack mode (after the firewall's modes, which render none).
+    policy.under_attack_all = crate::underattack::load(&db)?;
+
     // Plans managed from the panel replace the policy's own.
     match load_root_file(Path::new(&policy.plans_file), 1 << 20) {
         Ok(bytes) => policy.apply_plans_file(&bytes)?,
@@ -3429,6 +3442,8 @@ pub fn run() -> Result<RunOutput> {
         let mut failed = Vec::new();
         for name in &names {
             let (lock, db) = open_state(&cfg.state_dir)?;
+            // The switch may have changed while the lock was free.
+            policy.under_attack_all = crate::underattack::load(&db)?;
             let snapshot = load_snapshot(&db)?;
             if let Some(rec) = snapshot
                 .accounts

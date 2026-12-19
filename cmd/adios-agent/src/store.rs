@@ -206,6 +206,18 @@ pub fn record_applied(db: &mut Connection, caller_uid: u32, plan: &PlannedMutati
              ON CONFLICT(key) DO UPDATE SET generation=excluded.generation, value=excluded.value",
             params![rec.generation, host_slice_dropin],
         )?;
+    } else if let MutationKind::SetUnderAttackAll { on } = plan.kind {
+        // A host switch, not an account: saved with the operation, so the
+        // two never disagree.
+        tx.execute(
+            "INSERT INTO host_config(key,generation,value) VALUES(?,?,?)
+             ON CONFLICT(key) DO UPDATE SET generation=excluded.generation, value=excluded.value",
+            params![
+                crate::underattack::KEY,
+                rec.generation,
+                crate::underattack::value(on)
+            ],
+        )?;
     } else if let MutationKind::CreateSnapshot {
         ref snapshot_id,
         ref root_rel,

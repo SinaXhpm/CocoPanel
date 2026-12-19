@@ -128,7 +128,13 @@ func (s *Server) guardAlerts(ctx context.Context, now time.Time, add func(key, s
 		recs, err = read() // once more before calling it a problem
 	}
 	if err != nil {
-		add("guard", "high", "The security guard does not answer",
+		sev, title, detail := "high", "The security guard does not answer", ""
+		// Sites in under-attack mode stay closed while it does not.
+		if closed := s.closedSitesTitle(ctx, ix); closed != "" {
+			sev, title = "critical", title+": "+closed
+			detail = "Sites in under-attack mode show every visitor \"temporarily unavailable\" until the guard answers again or the mode is turned off under Security. "
+		}
+		add("guard", sev, title, detail+
 			"Until it answers, new password guessing is not blocked and attacks are not reported. See: systemctl status adios-guard\n"+err.Error())
 		return false
 	}

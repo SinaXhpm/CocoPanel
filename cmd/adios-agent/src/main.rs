@@ -45,6 +45,8 @@ mod training;
 #[cfg(unix)]
 mod tx;
 #[cfg(unix)]
+mod underattack;
+#[cfg(unix)]
 mod weblogs;
 
 #[cfg(unix)]
