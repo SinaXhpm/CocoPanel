@@ -10,7 +10,6 @@ use crate::db::{
     validate_db_identifier, DbAuth, DbEngine, DbResourceLimits,
 };
 use crate::dns::{parse_bind_zone, render_bind_zone, rewrite_zone_for_migration};
-use crate::firewall::validate_and_render;
 use crate::ftp::{render_pureftpd_passwd, validate_new_ftp_login, FtpAccountSpec, FtpEdit};
 use crate::htaccess::plan_htaccess;
 use crate::mail::{
@@ -298,9 +297,6 @@ pub enum MutationKind {
     },
     ConfigureSsh {
         authorized_keys_body: String,
-    },
-    ApplyFirewall {
-        ruleset: String,
     },
     ConfigureFtp {
         passwd_lines: String,
@@ -715,21 +711,15 @@ pub fn plan_mutation(
     let op_name = req.op_name();
     let generation = req.generation();
 
-    if let AgentRequest::ApplyFirewall { owner, spec, .. } = req {
-        let ruleset = validate_and_render(spec, policy.postfix_uid)?;
-        let fp = build_fingerprint(&[owner, &ruleset]);
-        let completed = check_generation(store, "__host_firewall__", generation, op_name, &fp)?;
-        return Ok(PlannedMutation {
-            kind: MutationKind::ApplyFirewall { ruleset },
-            op_name,
-            fingerprint: fp,
-            is_idempotent_noop: completed,
-            next_record: dummy_host_record("__host_firewall__", owner, generation),
-            disk_mib: 0,
-            inodes: 0,
-            configs: None,
-            web_enabled: false,
-        });
+    if matches!(
+        req,
+        AgentRequest::ApplyFirewall { .. }
+            | AgentRequest::ConfirmFirewall { .. }
+            | AgentRequest::UndoFirewall { .. }
+            | AgentRequest::FirewallStatus { .. }
+            | AgentRequest::UpdateCountries { .. }
+    ) {
+        return Err("firewall changes run as trials, not as planned mutations".into());
     }
 
     if let AgentRequest::ApplyHostTuning {
@@ -2388,6 +2378,10 @@ pub fn plan_mutation(
         }
 
         AgentRequest::ApplyFirewall { .. }
+        | AgentRequest::ConfirmFirewall { .. }
+        | AgentRequest::UndoFirewall { .. }
+        | AgentRequest::FirewallStatus { .. }
+        | AgentRequest::UpdateCountries { .. }
         | AgentRequest::ApplyHostTuning { .. }
         | AgentRequest::ConfigureWaf { .. }
         | AgentRequest::ConfigureSpamFilter { .. }
@@ -3149,18 +3143,6 @@ mod tests {
     use crate::policy::tests::sample_policy_json;
 
     fn apply_to_snapshot(store: &mut StoreSnapshot, planned: &PlannedMutation) {
-        if matches!(planned.kind, MutationKind::ApplyFirewall { .. }) {
-            store.last_ops.insert(
-                "__host_firewall__".to_string(),
-                RecordedOp {
-                    generation: planned.next_record.generation,
-                    op: planned.op_name.to_string(),
-                    fingerprint: planned.fingerprint.clone(),
-                    completed: true,
-                },
-            );
-            return;
-        }
         let rec = planned.next_record.clone();
         store.last_ops.insert(
             rec.account.clone(),
@@ -3829,7 +3811,8 @@ mod tests {
         assert_eq!(cron_plan.configs.as_ref().unwrap().cron_units.len(), 1);
         apply_to_snapshot(&mut store, &cron_plan);
 
-        // Host firewall update succeeds and tracks its own generation.
+        // Firewall changes run as trials (crate::firewall), never through
+        // the generation planner.
         let fw = AgentRequest::parse(
             br#"{
                 "Action": "apply-firewall",
@@ -3839,8 +3822,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let fw_plan = plan_mutation(&policy, &store, &fw).unwrap();
-        apply_to_snapshot(&mut store, &fw_plan);
+        assert!(plan_mutation(&policy, &store, &fw).is_err());
 
         // ConfigureSsh enforces MaxShell and renders sshd drop-in.
         let bad_ssh = AgentRequest::parse(

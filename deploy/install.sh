@@ -410,7 +410,7 @@ nginx -t -c /etc/nginx/nginx.conf
 systemctl reload-or-restart nginx.service
 systemctl daemon-reload
 # The panel serves the WHM and DirectAdmin billing APIs itself (2087 and 2222).
-systemctl enable --now adios-agent.socket adios-quota.socket adios-panel.socket adios-management-nginx.service adios-guard.service adios-usage.timer adios-logrotate.timer
+systemctl enable --now adios-agent.socket adios-quota.socket adios-panel.socket adios-management-nginx.service adios-guard.service adios-usage.timer adios-logrotate.timer adios-firewall.service adios-countries.timer
 if [[ "$ADIOS_PROFILE" == "full" ]]; then systemctl enable --now adios-db-watchdog.timer; fi
 
 echo "==> Applying initial §13 hardware auto-tuning..."

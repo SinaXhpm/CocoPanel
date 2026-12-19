@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/adios-panel/adiospanel/billing"
@@ -95,6 +96,9 @@ type Server struct {
 	term    terminalState
 	// cloudflare tracks DNS-01 records added at Cloudflare.
 	cloudflare cloudflareState
+	// firewallNotes serialises copying the agent's own firewall undos
+	// into the audit log.
+	firewallNotes sync.Mutex
 	// whm and da serve the billing APIs (WHM API 1 and DirectAdmin).
 	whm, da http.Handler
 }
@@ -288,6 +292,14 @@ func (s *Server) registerRoutes() {
 	s.route("POST /api/v1/security/php-guard", s.withSession(true, s.handleSecurityPhpGuard))
 	s.route("POST /api/v1/security/malware/scan", s.withSession(true, s.handleMalwareScan))
 	s.route("POST /api/v1/security/malware/action", s.withSession(true, s.handleMalwareAction))
+	s.route("GET /api/v1/firewall", s.withSession(false, s.handleGetFirewall))
+	s.route("POST /api/v1/firewall", s.withSession(true, s.handleApplyFirewall))
+	s.route("POST /api/v1/firewall/confirm", s.withSession(true, s.handleConfirmFirewall))
+	s.route("POST /api/v1/firewall/undo", s.withSession(true, s.handleUndoFirewall))
+	s.route("POST /api/v1/firewall/profiles", s.withSession(true, s.handleSaveFirewallProfile))
+	s.route("POST /api/v1/firewall/profiles/delete", s.withSession(true, s.handleDeleteFirewallProfile))
+	s.route("POST /api/v1/firewall/profiles/apply", s.withSession(true, s.handleApplyFirewallProfile))
+	s.route("POST /api/v1/firewall/countries/update", s.withSession(true, s.handleUpdateCountries))
 
 	s.route("GET /api/v1/backups", s.withSession(false, s.handleListBackups))
 	s.route("POST /api/v1/backups", s.withSession(true, s.handleStartBackup))

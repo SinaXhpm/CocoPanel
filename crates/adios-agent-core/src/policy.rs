@@ -379,6 +379,9 @@ fn default_dav_users_file() -> String {
 fn default_web_stats_dir() -> String {
     "/var/lib/adios/web-stats".to_string()
 }
+fn default_country_data_dir() -> String {
+    "/var/lib/adios/countries".to_string()
+}
 fn default_apps_env_dir() -> String {
     "/etc/adios/apps".to_string()
 }
@@ -545,6 +548,9 @@ pub struct AgentPolicy {
     /// Each account's visitor statistics history (root only).
     #[serde(default = "default_web_stats_dir")]
     pub web_stats_dir: String,
+    /// The firewall's country data (root only writes it).
+    #[serde(default = "default_country_data_dir")]
+    pub country_data_dir: String,
     /// Environment files of accounts' Node.js and Python apps (root only:
     /// they may hold secrets; systemd reads them).
     #[serde(default = "default_apps_env_dir")]
@@ -846,6 +852,7 @@ impl AgentPolicy {
             (&policy.htpasswd_dir, "password folder directory"),
             (&policy.files_bin, "file manager helper"),
             (&policy.io_scheduler_rule_path, "I/O scheduler udev rule"),
+            (&policy.country_data_dir, "country data directory"),
         ] {
             validate_abs_clean_path(p).map_err(|e| format!("{what}: {e}"))?;
             if !seen_dirs.insert(p.as_str()) {

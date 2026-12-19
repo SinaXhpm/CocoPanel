@@ -120,8 +120,13 @@ func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, 
 		} else {
 			unknown = append(unknown, "backup:")
 		}
+		if resp, err := apply(ctx, agentclient.HostRequest{Action: "firewall-status", Owner: "root", Generation: 1}); err == nil {
+			s.firewallAlerts(ctx, resp.Details, add)
+		} else {
+			unknown = append(unknown, "firewall:")
+		}
 	} else {
-		unknown = append(unknown, "agent", "disk:", "inodes:", "service:", "mail-queue", "backup:")
+		unknown = append(unknown, "agent", "disk:", "inodes:", "service:", "mail-queue", "backup:", "firewall:")
 	}
 	// Whose a problem is comes from the accounts. Without them the
 	// accounts' problems wait for the next round, as they are.

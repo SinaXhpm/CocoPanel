@@ -34,6 +34,8 @@
     "ssh": "security",
     "sftp": "security",
     "firewall": "security",
+    "nftables": "security",
+    "country blocks": "security",
     "monitoring": "monitoring",
     "usage": "monitoring",
     "cpu": "monitoring",
@@ -101,6 +103,7 @@
       refreshMonitoring();
     } else if (name === "security") {
       refreshGuard();
+      loadFirewall();
     } else if (name === "dns") {
       loadDNSSECRollovers();
     }
@@ -2666,26 +2669,366 @@
     ""
   );
 
-  bindJsonForm(
-    "firewallForm",
-    "/api/v1/services",
-    (form) => {
-      const fd = Object.fromEntries(new FormData(form));
-      return {
-        kind: "firewall",
-        firewall: {
-          SshPort: Number(fd.ssh_port),
-          UserPanelPort: Number(fd.user_panel_port),
-          AdminPanelPort: Number(fd.admin_panel_port),
-          WebmailPort: Number(fd.webmail_port),
-          AdminAllowCidrs: (fd.admin_allow_cidrs || "").split(",").map((s) => s.trim()).filter(Boolean),
-          RestrictOutboundSmtp: form.elements.restrict_outbound_smtp.checked
+  // --- Host firewall (admins): rules on trial, profiles, country blocks ---
+
+  // ISO 3166-1 codes and names (and XK, which DB-IP uses for Kosovo).
+  const COUNTRIES = ("AD Andorra|AE United Arab Emirates|AF Afghanistan|AG Antigua and Barbuda|AI Anguilla|AL Albania|" +
+    "AM Armenia|AO Angola|AQ Antarctica|AR Argentina|AS American Samoa|AT Austria|AU Australia|AW Aruba|AX Åland Islands|" +
+    "AZ Azerbaijan|BA Bosnia and Herzegovina|BB Barbados|BD Bangladesh|BE Belgium|BF Burkina Faso|BG Bulgaria|BH Bahrain|" +
+    "BI Burundi|BJ Benin|BL Saint Barthélemy|BM Bermuda|BN Brunei|BO Bolivia|BQ Caribbean Netherlands|BR Brazil|BS Bahamas|" +
+    "BT Bhutan|BV Bouvet Island|BW Botswana|BY Belarus|BZ Belize|CA Canada|CC Cocos (Keeling) Islands|CD DR Congo|" +
+    "CF Central African Republic|CG Congo|CH Switzerland|CI Côte d'Ivoire|CK Cook Islands|CL Chile|CM Cameroon|CN China|" +
+    "CO Colombia|CR Costa Rica|CU Cuba|CV Cape Verde|CW Curaçao|CX Christmas Island|CY Cyprus|CZ Czechia|DE Germany|" +
+    "DJ Djibouti|DK Denmark|DM Dominica|DO Dominican Republic|DZ Algeria|EC Ecuador|EE Estonia|EG Egypt|EH Western Sahara|" +
+    "ER Eritrea|ES Spain|ET Ethiopia|FI Finland|FJ Fiji|FK Falkland Islands|FM Micronesia|FO Faroe Islands|FR France|" +
+    "GA Gabon|GB United Kingdom|GD Grenada|GE Georgia|GF French Guiana|GG Guernsey|GH Ghana|GI Gibraltar|GL Greenland|" +
+    "GM Gambia|GN Guinea|GP Guadeloupe|GQ Equatorial Guinea|GR Greece|GS South Georgia and the South Sandwich Islands|" +
+    "GT Guatemala|GU Guam|GW Guinea-Bissau|GY Guyana|HK Hong Kong|HM Heard Island and McDonald Islands|HN Honduras|" +
+    "HR Croatia|HT Haiti|HU Hungary|ID Indonesia|IE Ireland|IL Israel|IM Isle of Man|IN India|IO British Indian Ocean Territory|" +
+    "IQ Iraq|IR Iran|IS Iceland|IT Italy|JE Jersey|JM Jamaica|JO Jordan|JP Japan|KE Kenya|KG Kyrgyzstan|KH Cambodia|" +
+    "KI Kiribati|KM Comoros|KN Saint Kitts and Nevis|KP North Korea|KR South Korea|KW Kuwait|KY Cayman Islands|KZ Kazakhstan|" +
+    "LA Laos|LB Lebanon|LC Saint Lucia|LI Liechtenstein|LK Sri Lanka|LR Liberia|LS Lesotho|LT Lithuania|LU Luxembourg|" +
+    "LV Latvia|LY Libya|MA Morocco|MC Monaco|MD Moldova|ME Montenegro|MF Saint Martin|MG Madagascar|MH Marshall Islands|" +
+    "MK North Macedonia|ML Mali|MM Myanmar|MN Mongolia|MO Macao|MP Northern Mariana Islands|MQ Martinique|MR Mauritania|" +
+    "MS Montserrat|MT Malta|MU Mauritius|MV Maldives|MW Malawi|MX Mexico|MY Malaysia|MZ Mozambique|NA Namibia|" +
+    "NC New Caledonia|NE Niger|NF Norfolk Island|NG Nigeria|NI Nicaragua|NL Netherlands|NO Norway|NP Nepal|NR Nauru|NU Niue|" +
+    "NZ New Zealand|OM Oman|PA Panama|PE Peru|PF French Polynesia|PG Papua New Guinea|PH Philippines|PK Pakistan|PL Poland|" +
+    "PM Saint Pierre and Miquelon|PN Pitcairn Islands|PR Puerto Rico|PS Palestine|PT Portugal|PW Palau|PY Paraguay|QA Qatar|" +
+    "RE Réunion|RO Romania|RS Serbia|RU Russia|RW Rwanda|SA Saudi Arabia|SB Solomon Islands|SC Seychelles|SD Sudan|" +
+    "SE Sweden|SG Singapore|SH Saint Helena|SI Slovenia|SJ Svalbard and Jan Mayen|SK Slovakia|SL Sierra Leone|SM San Marino|" +
+    "SN Senegal|SO Somalia|SR Suriname|SS South Sudan|ST São Tomé and Príncipe|SV El Salvador|SX Sint Maarten|SY Syria|" +
+    "SZ Eswatini|TC Turks and Caicos Islands|TD Chad|TF French Southern Territories|TG Togo|TH Thailand|TJ Tajikistan|" +
+    "TK Tokelau|TL Timor-Leste|TM Turkmenistan|TN Tunisia|TO Tonga|TR Türkiye|TT Trinidad and Tobago|TV Tuvalu|TW Taiwan|" +
+    "TZ Tanzania|UA Ukraine|UG Uganda|UM U.S. Minor Outlying Islands|US United States|UY Uruguay|UZ Uzbekistan|" +
+    "VA Vatican City|VC Saint Vincent and the Grenadines|VE Venezuela|VG British Virgin Islands|VI U.S. Virgin Islands|" +
+    "VN Vietnam|VU Vanuatu|WF Wallis and Futuna|WS Samoa|XK Kosovo|YE Yemen|YT Mayotte|ZA South Africa|ZM Zambia|ZW Zimbabwe")
+    .split("|").map((s) => [s.slice(0, 2), s.slice(3)]);
+  const countryNames = new Map(COUNTRIES);
+  const countryLabel = (cc) => `${countryNames.get(cc) || cc} (${cc})`;
+
+  // The panel port this browser uses: the agent checks that a new
+  // connection from this address to it would get through the new rules.
+  const panelPort = () => Number(location.port) || (location.protocol === "http:" ? 80 : 443);
+
+  let fwTrial = null;
+  let fwTimer = 0;
+  let fwRetries = 0;
+  let fwTrialSecs = 120;
+  // Edits in the form stay until they are applied or the admin refreshes.
+  let fwDirty = false;
+  const fw = $("fwForm").elements;
+  $("fwForm").addEventListener("input", () => {
+    fwDirty = true;
+  });
+  $("fwForm").addEventListener("change", () => {
+    fwDirty = true;
+  });
+
+  fw.BlockedCountries.replaceChildren(...COUNTRIES.map(([cc]) => {
+    const o = el("option", "", countryLabel(cc));
+    o.value = cc;
+    return o;
+  }));
+
+  function fwShowBlocked() {
+    const picked = Array.from(fw.BlockedCountries.selectedOptions, (o) => countryLabel(o.value));
+    $("fwBlockedSummary").textContent = picked.length ? "Blocking: " + picked.join(", ") : "No country blocked.";
+  }
+  fw.BlockedCountries.addEventListener("change", fwShowBlocked);
+
+  const listOf = (text) => String(text || "").split(/[\s,]+/).filter(Boolean);
+  function portsOf(text, what) {
+    return listOf(text).map((p) => {
+      const n = Number(p);
+      if (!Number.isInteger(n) || n < 1 || n > 65535) throw new Error(`${what}: "${p}" is not a port number`);
+      return n;
+    });
+  }
+
+  function fwSpecFromForm() {
+    const port = (name, what) => {
+      const n = Number(fw[name].value);
+      if (!Number.isInteger(n) || n < 1 || n > 65535) throw new Error(what + " must be a port number");
+      return n;
+    };
+    return {
+      SshPort: port("SshPort", "The SSH port"),
+      UserPanelPort: port("UserPanelPort", "The user panel port"),
+      AdminPanelPort: port("AdminPanelPort", "The admin panel port"),
+      WebmailPort: port("WebmailPort", "The webmail port"),
+      TcpPorts: portsOf(fw.TcpPorts.value, "Open TCP ports"),
+      UdpPorts: portsOf(fw.UdpPorts.value, "Open UDP ports"),
+      AdminAllowCidrs: listOf(fw.AdminAllowCidrs.value),
+      EnableFtpPassive: fw.EnableFtpPassive.checked,
+      RestrictOutboundSmtp: fw.RestrictOutboundSmtp.checked,
+      BlockedCountries: Array.from(fw.BlockedCountries.selectedOptions, (o) => o.value),
+      CountryScope: fw.CountryScope.value,
+      CountryAllowCidrs: listOf(fw.CountryAllowCidrs.value)
+    };
+  }
+
+  function fwFillForm(spec) {
+    ["SshPort", "UserPanelPort", "AdminPanelPort", "WebmailPort"].forEach((k) => {
+      fw[k].value = String(spec[k] || fw[k].defaultValue);
+    });
+    fw.TcpPorts.value = (spec.TcpPorts || []).join(", ");
+    fw.UdpPorts.value = (spec.UdpPorts || []).join(", ");
+    fw.AdminAllowCidrs.value = (spec.AdminAllowCidrs || []).join(", ");
+    fw.EnableFtpPassive.checked = !!spec.EnableFtpPassive;
+    fw.RestrictOutboundSmtp.checked = spec.RestrictOutboundSmtp !== false;
+    fw.CountryScope.value = spec.CountryScope === "logins" ? "logins" : "all";
+    fw.CountryAllowCidrs.value = (spec.CountryAllowCidrs || []).join(", ");
+    const blocked = new Set(spec.BlockedCountries || []);
+    blocked.forEach((cc) => {
+      // A code the list here lacks still shows.
+      if (!countryNames.has(cc) && !Array.from(fw.BlockedCountries.options).some((o) => o.value === cc)) {
+        const o = el("option", "", cc);
+        o.value = cc;
+        fw.BlockedCountries.appendChild(o);
+      }
+    });
+    Array.from(fw.BlockedCountries.options).forEach((o) => {
+      o.selected = blocked.has(o.value);
+    });
+    fwShowBlocked();
+  }
+
+  function fwShowCheck(warnings, counts) {
+    const box = $("fwWarnings");
+    box.replaceChildren(...(warnings || []).map((w) => el("div", "", "Warning: " + w)));
+    const sizes = Object.entries(counts || {}).map(([cc, n]) => `${countryLabel(cc)} ${n[0]} IPv4 and ${n[1]} IPv6`);
+    if (sizes.length) box.appendChild(el("div", "", "Address ranges blocked: " + sizes.join("; ") + "."));
+  }
+
+  function fwTick() {
+    if (!fwTrial) return;
+    const left = Math.max(0, Math.round((fwTrial.endsAt - performance.now()) / 1000));
+    const what = fwTrial.label ? `The firewall rules of profile "${fwTrial.label}"` : "New firewall rules";
+    $("fwTrialText").textContent = left > 0
+      ? `${what} are on trial. Unless you keep them, the server puts the previous rules back in ${left} s.`
+      : "The trial is over: the server is putting the previous rules back.";
+    if (left === 0) {
+      clearInterval(fwTimer);
+      setTimeout(loadFirewall, 5000);
+    }
+  }
+
+  function fwSummary(spec) {
+    const s = spec || {};
+    const parts = [`SSH ${s.SshPort || 22}`];
+    const admin = (s.AdminAllowCidrs || []).length;
+    parts.push(admin ? `admin panel from ${admin} network(s)` : "admin panel from anywhere");
+    const cc = (s.BlockedCountries || []).length;
+    if (cc) parts.push(`${cc} countr${cc === 1 ? "y" : "ies"} blocked${s.CountryScope === "logins" ? " (logins)" : ""}`);
+    return parts.join(", ");
+  }
+
+  function fwRenderCountries(st) {
+    const lines = [];
+    const d = st.countries;
+    if (!d) {
+      lines.push("No country data yet: download it before blocking countries.");
+    } else if (d.error) {
+      lines.push("The kept country data cannot be read: " + d.error);
+    } else {
+      lines.push(`Release ${d.release}, downloaded ${fmtTime(d.fetched)}: ${d.countries} countries, ${d.ranges_v4} IPv4 and ${d.ranges_v6} IPv6 ranges.`);
+    }
+    const u = st.update;
+    if (u) {
+      lines.push(u.ok ? `Last checked ${fmtTime(u.attempted)}: release ${u.release}.`
+        : `The update of ${fmtTime(u.attempted)} failed: ${u.error}. The kept data stays in use.`);
+    }
+    const c = st.committed;
+    const blocked = (c && c.spec && c.spec.BlockedCountries) || [];
+    if (blocked.length) {
+      const counts = c.counts || {};
+      lines.push("Blocked now: " + blocked.map((cc) => {
+        const n = counts[cc] || [0, 0];
+        return `${countryLabel(cc)}, ${n[0]} IPv4 and ${n[1]} IPv6 ranges`;
+      }).join("; ") + (c.spec.CountryScope === "logins" ? " (logins only)." : "."));
+    } else {
+      lines.push("No country is blocked.");
+    }
+    $("fwCountries").replaceChildren(...lines.map((l) => el("div", "", l)));
+  }
+
+  function fwRenderProfiles(list, active) {
+    const rows = (list || []).map((p) => {
+      const actions = el("span");
+      actions.append(
+        button("Apply", () => fwSend("/api/v1/firewall/profiles/apply", { name: p.name, port: panelPort() }, `Profile "${p.name}"`)),
+        button("Edit", () => {
+          fwFillForm(p.spec || {});
+          fwDirty = true;
+          $("fwProfileForm").elements.name.value = p.name;
+          setStatus(`Profile "${p.name}" is in the form: change it, then apply it or save it again.`);
+        }),
+        button("Delete", async () => {
+          if (!confirm(`Delete the profile "${p.name}"? The rules in force do not change.`)) return;
+          try {
+            await api("POST", "/api/v1/firewall/profiles/delete", { name: p.name });
+            setStatus(`Profile "${p.name}" deleted.`);
+          } catch (e) {
+            setStatus("Firewall: " + e.message);
+          }
+          loadFirewall();
+        })
+      );
+      return [p.name + (p.name === active ? " (in force)" : ""), fwSummary(p.spec), fmtTime(p.updated_at), p.updated_by, actions];
+    });
+    fill("fwProfiles", rows.length ? table(["Profile", "Rules", "Saved", "By", ""], rows)
+      : el("span", "msg", "No profiles yet. Save the rules above under a name to switch to them with one click."));
+  }
+
+  function fwRender(res) {
+    const st = res.status || {};
+    fwTrialSecs = st.trial_secs || fwTrialSecs;
+    const c = st.committed;
+    const lines = [];
+    if (st.managed === false) lines.push("This server's agent does not load firewall rules (ManageFirewall is off): changes are only recorded.");
+    if (c) {
+      lines.push(`The confirmed rules were kept ${fmtTime(c.at)}${c.label ? ` (profile "${c.label}")` : ""}.`);
+      if (c.country_error) lines.push("They run without their country blocks: " + c.country_error);
+    } else if (st.legacy) {
+      lines.push("Rules from an older AdiosPanel release are in force; applying rules here replaces them.");
+    } else {
+      lines.push("No AdiosPanel firewall rules are in force yet.");
+    }
+    lines.push(`Your address: ${res.client_ip}.`);
+    $("fwStatusOut").textContent = lines.join(" ");
+    const u = st.last_undone;
+    $("fwLastUndo").textContent = u ? `Last undone ${fmtTime(u.at)}${u.label ? ` (profile "${u.label}")` : ""}: ${u.reason}.` : "";
+    clearInterval(fwTimer);
+    const t = st.trial;
+    if (t) {
+      const left = Math.max(0, (t.deadline || 0) - (st.now || 0));
+      fwTrial = { id: t.id, label: t.label || "", endsAt: performance.now() + left * 1000 };
+      $("fwTrial").classList.remove("hidden");
+      fwTick();
+      if (left > 0) fwTimer = setInterval(fwTick, 1000);
+    } else {
+      fwTrial = null;
+      $("fwTrial").classList.add("hidden");
+    }
+    const live = (t && t.spec) || (c && c.spec);
+    if (live && !fwDirty) fwFillForm(live);
+    fwRenderCountries(st);
+    fwRenderProfiles(res.profiles, c && c.label);
+  }
+
+  async function loadFirewall() {
+    if (sessionRole !== "admin") return;
+    try {
+      const res = await api("GET", "/api/v1/firewall");
+      fwRetries = 0;
+      fwRender(res);
+    } catch (e) {
+      $("fwStatusOut").textContent = "Firewall: " + e.message;
+      // While rules are on trial the page may not reach the panel for a
+      // moment; it asks again until the server has undone them.
+      if (fwTrial && fwRetries++ < 24) setTimeout(loadFirewall, 5000);
+    }
+  }
+
+  // Applies rules or a profile on trial. Rules that would shut this
+  // address out are refused until the admin agrees.
+  async function fwSend(path, body, what) {
+    try {
+      let res;
+      try {
+        res = await api("POST", path, body);
+      } catch (e) {
+        if (!(e.data && e.data.lockout)) throw e;
+        const why = (e.data.warnings || []).join("\n");
+        if (!confirm(`${why}\n\nApply them anyway? You then have ${fwTrialSecs} s to keep them from an address they let in; otherwise the server undoes them by itself.`)) {
+          setStatus("Nothing changed.");
+          return;
         }
-      };
-    },
-    "Host nftables firewall applied cleanly.",
-    ""
-  );
+        res = await api("POST", path, Object.assign({}, body, { accept_lockout: true }));
+      }
+      fwDirty = false;
+      fwShowCheck(res.warnings);
+      setStatus(`${what} on trial: keep them within ${Math.round(fwTrialSecs / 60)} minutes, or they are undone.`);
+    } catch (e) {
+      setStatus("Firewall: " + e.message);
+    }
+    loadFirewall();
+  }
+
+  $("fwForm").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    let spec;
+    try {
+      spec = fwSpecFromForm();
+    } catch (e) {
+      setStatus("Firewall: " + e.message);
+      return;
+    }
+    fwSend("/api/v1/firewall", { spec, port: panelPort() }, "The new rules are");
+  });
+
+  $("fwCheckBtn").addEventListener("click", async () => {
+    try {
+      const res = await api("POST", "/api/v1/firewall", { spec: fwSpecFromForm(), port: panelPort(), dry_run: true });
+      fwShowCheck(res.warnings, res.counts);
+      setStatus(res.lockout ? "These rules would shut your address out of the panel." : "The rules check out; nothing was changed.");
+    } catch (e) {
+      setStatus("Firewall: " + e.message);
+    }
+  });
+
+  $("fwKeepBtn").addEventListener("click", async () => {
+    if (!fwTrial) return;
+    try {
+      await api("POST", "/api/v1/firewall/confirm", { trial: fwTrial.id, port: panelPort() });
+      fwDirty = false;
+      setStatus("The new firewall rules are kept.");
+    } catch (e) {
+      setStatus("Firewall: " + e.message);
+    }
+    loadFirewall();
+  });
+
+  $("fwUndoBtn").addEventListener("click", async () => {
+    if (!fwTrial) return;
+    try {
+      await api("POST", "/api/v1/firewall/undo", { trial: fwTrial.id });
+      fwDirty = false;
+      setStatus("The previous firewall rules are back.");
+    } catch (e) {
+      setStatus("Firewall: " + e.message);
+    }
+    loadFirewall();
+  });
+
+  $("fwProfileForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const name = ev.target.elements.name.value.trim();
+    try {
+      await api("POST", "/api/v1/firewall/profiles", { name, spec: fwSpecFromForm() });
+      setStatus(`Profile "${name}" saved. Apply it from the list to put it in force.`);
+      ev.target.reset();
+    } catch (e) {
+      setStatus("Firewall: " + e.message);
+    }
+    loadFirewall();
+  });
+
+  $("fwCountriesBtn").addEventListener("click", async () => {
+    try {
+      const res = await api("POST", "/api/v1/firewall/countries/update", {});
+      setStatus(res.started ? "The country data is downloading in the background; refresh in a minute."
+        : "This server's agent starts no background jobs (ManageServices is off).");
+    } catch (e) {
+      setStatus("Firewall: " + e.message);
+    }
+  });
+
+  $("fwRefreshBtn").addEventListener("click", () => {
+    fwDirty = false;
+    loadFirewall();
+  });
+  fwShowBlocked();
 
   api("GET", "/api/v1/auth/me").then(enterSession).catch(() => {});
 })();

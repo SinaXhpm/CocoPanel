@@ -149,6 +149,25 @@ The guard knows addresses, login names and site names, not accounts, so the pane
 
 Events with no target, with a name the guard cut at 64 characters, or matching no account or two accounts stay admin-only. A block is shown when an event in the guard's newest 2000 set it (same address, service, reason and step, ending at the same time). The guard forgets its events when it restarts, so blocks from before then stay admin-only. Resellers and users read only the guard's newest 2000 events (fewer when WAF records are large), so a quiet account's older events may be missing on a busy server. `?account=` must be a valid account name (else 400) that exists (404) and that the caller manages (403). A bad `since` or `limit` is a 400 for every role. The Security tab shows these views to resellers and users, read-only: only admins lift blocks on other addresses.
 
+## Host firewall
+
+Admins only, signed in: API tokens get 403 here, and for `kind: "firewall"` on `/api/v1/services`. Every change runs on trial: the agent records it, starts a systemd timer and puts the new rules in force; unless an admin keeps them within 2 minutes, the timer puts the previous rules back. The trial lives in the agent, so closing the browser or restarting the panel changes nothing, and a reboot undoes it ([agent](../adios-agent/README.md)).
+
+| Endpoint | What |
+|---|---|
+| `GET /api/v1/firewall` | The agent's record (`status`: confirmed rules with their profile name and range counts, a trial and its deadline, the last undo and why, the country data and its last update), the saved `profiles`, and the caller's address (`client_ip`) |
+| `POST /api/v1/firewall` | `{spec, port, dry_run, accept_lockout}`: checks the rules (`dry_run`), or puts them on trial. `port` is the panel port the browser uses (nginx passes no port, so the page sends `location.port`, else 443). Rules that would stop the caller's address from opening a new connection to it are a 409 with `lockout: true` and `warnings` until sent again with `accept_lockout` |
+| `POST /api/v1/firewall/confirm` | `{trial, port}`: keeps the trial when its rules let the caller's address open a new connection to `port`; from an address they shut out it is a 409, and the trial runs out |
+| `POST /api/v1/firewall/undo` | `{trial}`: puts the previous rules back now |
+| `POST /api/v1/firewall/profiles` | `{name, spec}`: saves a profile (1 to 64 characters, no control characters, at most 32 profiles) after the agent checked its rules; the same name replaces it |
+| `POST /api/v1/firewall/profiles/apply` | `{name, port, accept_lockout}`: switches to a profile, on trial like any change |
+| `POST /api/v1/firewall/profiles/delete` | `{name}`; the rules in force do not change |
+| `POST /api/v1/firewall/countries/update` | Starts a download of the country data in the background |
+
+A spec has `SshPort`, `UserPanelPort`, `AdminPanelPort`, `WebmailPort` (0 or left out: 22, 2083, 2087, 2096), `TcpPorts` and `UdpPorts` (open to everyone), `AdminAllowCidrs` (who reaches the admin panel port; empty is anyone), `EnableFtpPassive`, `RestrictOutboundSmtp` (left out: on), `BlockedCountries` (ISO 3166-1 codes), `CountryScope` (`all`, the default, or `logins`: websites, incoming mail and DNS stay open to the blocked countries) and `CountryAllowCidrs` (networks country blocks never touch; the admin allow list never is either). Country blocks need the country data first: DB-IP's IP to Country Lite under CC BY 4.0, credited as "IP Geolocation by DB-IP" where the panel shows them, downloaded weekly while a country is blocked. A failed or suspicious update keeps the data in use and raises the `firewall:countries` alert, as do rules running without their country blocks and missing data. Applies, confirms, undos and profile changes are in the audit log; an undo the agent made by itself (timer, restart) is copied there by the next status read or alert round, once.
+
+The Security tab shows the trial with a countdown and "Keep these rules" and "Undo now", the profiles, the blocked countries with their range counts, and the country data's release and last update.
+
 ## Account backups
 
 | Endpoint | Who | What |

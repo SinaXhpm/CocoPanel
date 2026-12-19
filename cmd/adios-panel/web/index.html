@@ -913,19 +913,60 @@
           <input name="command" placeholder="Command path (e.g. /usr/local/bin/php)" required>
           <button type="submit" class="secondary">Save Cron Job</button>
         </form>
-        <form id="firewallForm" class="grid">
-          <h3>Host Firewall (nftables &amp; Port-25 Isolation — Admin)</h3>
-          <label>SSH Port <input name="ssh_port" type="number" min="1" max="65535" value="22"></label>
-          <label>User Panel Port <input name="user_panel_port" type="number" min="1" max="65535" value="2083"></label>
-          <label>Admin Panel Port <input name="admin_panel_port" type="number" min="1" max="65535" value="2087"></label>
-          <label>Webmail Port <input name="webmail_port" type="number" min="1" max="65535" value="2096"></label>
-          <input name="admin_allow_cidrs" placeholder="Admin Allow CIDRs (comma-separated, optional)">
-          <label class="row">
-            <input type="checkbox" name="restrict_outbound_smtp" checked>
-            Block non-Postfix outbound SMTP port 25 traffic per tenant UID
-          </label>
-          <button type="submit">Apply Firewall Ruleset</button>
-        </form>
+        <section id="fwCard" class="admin-only hidden">
+          <h2>Host firewall</h2>
+          <div class="row">
+            <button id="fwRefreshBtn" type="button" class="secondary">Refresh</button>
+            <span id="fwStatusOut" class="msg"></span>
+          </div>
+          <div id="fwTrial" class="notice hidden" role="alert">
+            <p id="fwTrialText"></p>
+            <div class="row">
+              <button id="fwKeepBtn" type="button">Keep these rules</button>
+              <button id="fwUndoBtn" type="button" class="secondary">Undo now</button>
+            </div>
+          </div>
+          <p id="fwLastUndo" class="msg"></p>
+          <form id="fwForm" class="grid">
+            <h3>Rules</h3>
+            <p class="msg">Every change runs on trial for 2 minutes: unless you keep it here, the server puts the previous rules back by itself, also when this page is closed.</p>
+            <label>SSH port <input name="SshPort" type="number" min="1" max="65535" value="22" required></label>
+            <label>User panel port <input name="UserPanelPort" type="number" min="1" max="65535" value="2083" required></label>
+            <label>Admin panel port <input name="AdminPanelPort" type="number" min="1" max="65535" value="2087" required></label>
+            <label>Webmail port <input name="WebmailPort" type="number" min="1" max="65535" value="2096" required></label>
+            <label>Open TCP ports <input name="TcpPorts" value="21, 25, 53, 80, 110, 143, 443, 465, 587, 993, 995, 2222"></label>
+            <label>Open UDP ports <input name="UdpPorts" value="53, 443"></label>
+            <input name="AdminAllowCidrs" placeholder="Networks allowed to the admin panel, comma-separated (empty: any address)">
+            <label class="row"><input type="checkbox" name="EnableFtpPassive" checked> Open the FTP passive ports (49152-65534)</label>
+            <label class="row"><input type="checkbox" name="RestrictOutboundSmtp" checked> Only the mail server may send out on port 25</label>
+            <h3>Country blocks</h3>
+            <select name="BlockedCountries" multiple size="10" aria-label="Countries to block"></select>
+            <p class="msg">Hold Ctrl (⌘ on a Mac) to pick more than one country.</p>
+            <p id="fwBlockedSummary" class="msg"></p>
+            <select name="CountryScope" aria-label="What a country block covers">
+              <option value="all">Block every new connection from these countries</option>
+              <option value="logins">Block logins only (SSH, FTP, panels, webmail, mail apps); websites, incoming mail and DNS stay open</option>
+            </select>
+            <input name="CountryAllowCidrs" placeholder="Networks country blocks never touch, comma-separated (optional)">
+            <div class="row">
+              <button type="submit">Apply on trial</button>
+              <button id="fwCheckBtn" type="button" class="secondary">Check only</button>
+            </div>
+            <div id="fwWarnings" class="msg"></div>
+          </form>
+          <h3>Profiles</h3>
+          <div id="fwProfiles" class="mono"></div>
+          <form id="fwProfileForm" class="row">
+            <input name="name" placeholder="Profile name (e.g. maintenance)" maxlength="64" required>
+            <button type="submit" class="secondary">Save the rules above as a profile</button>
+          </form>
+          <h3>Country data</h3>
+          <div id="fwCountries" class="msg"></div>
+          <div class="row">
+            <button id="fwCountriesBtn" type="button" class="secondary">Download now</button>
+          </div>
+          <p class="msg"><a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a>: DB-IP IP to Country Lite, under the Creative Commons Attribution 4.0 license, updated weekly while a country is blocked.</p>
+        </section>
       </section>
     </section>
 

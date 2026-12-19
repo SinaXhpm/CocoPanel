@@ -9,9 +9,13 @@ mod apps;
 #[cfg(unix)]
 mod backupjob;
 #[cfg(unix)]
+mod countries;
+#[cfg(unix)]
 mod exec;
 #[cfg(unix)]
 mod files;
+#[cfg(unix)]
+mod firewall;
 #[cfg(unix)]
 mod fs_ops;
 #[cfg(unix)]

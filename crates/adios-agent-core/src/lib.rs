@@ -16,6 +16,7 @@ pub mod dnstransfer;
 pub mod export;
 pub mod firewall;
 pub mod ftp;
+pub mod geoip;
 pub mod gitdeploy;
 pub mod health;
 pub mod htaccess;

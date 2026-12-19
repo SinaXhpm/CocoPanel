@@ -1,0 +1,17 @@
+[Unit]
+Description=AdiosPanel: update the firewall's country data (DB-IP IP to Country Lite)
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+# Weekly, and only while the firewall blocks a country. The new data replaces
+# the kept data only when it parses in full and looks complete; otherwise the
+# kept data stays in use and the panel raises an alert.
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/adios-agent -policy /etc/adios/agent.json -state /var/lib/adios-agent -update-countries=if-used
+StandardOutput=null
+Slice=adios-system.slice
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+TimeoutStartSec=10min

@@ -146,6 +146,7 @@ pub fn save_traffic_ledger(db: &Connection, ledger: &TrafficLedger) -> Result<()
     Ok(())
 }
 
+/// The firewall rules releases before trials saved (no spec with them).
 pub fn load_firewall_ruleset(db: &Connection) -> Result<Option<String>> {
     db.query_row(
         "SELECT value FROM host_config WHERE key='firewall'",
@@ -195,13 +196,7 @@ pub fn record_planned(db: &mut Connection, caller_uid: u32, plan: &PlannedMutati
 pub fn record_applied(db: &mut Connection, caller_uid: u32, plan: &PlannedMutation) -> Result<()> {
     let rec = &plan.next_record;
     let tx = db.transaction()?;
-    if let MutationKind::ApplyFirewall { ref ruleset } = plan.kind {
-        tx.execute(
-            "INSERT INTO host_config(key,generation,value) VALUES('firewall',?,?)
-             ON CONFLICT(key) DO UPDATE SET generation=excluded.generation, value=excluded.value",
-            params![rec.generation, ruleset],
-        )?;
-    } else if let MutationKind::ApplyHostTuning {
+    if let MutationKind::ApplyHostTuning {
         ref host_slice_dropin,
         ..
     } = plan.kind

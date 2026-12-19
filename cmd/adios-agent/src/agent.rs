@@ -8,8 +8,8 @@ use crate::fs_ops::{
 };
 use crate::scanner::scan_document_root;
 use crate::store::{
-    backup_agent_db_to, load_firewall_ruleset, load_snapshot, load_traffic_ledger, open_state,
-    record_applied, record_failed, record_planned, save_traffic_ledger,
+    backup_agent_db_to, load_snapshot, load_traffic_ledger, open_state, record_applied,
+    record_failed, record_planned, save_traffic_ledger,
 };
 use crate::tx::ConfigTransaction;
 use adios_agent_core::account_backup::RestoreMode;
@@ -308,33 +308,6 @@ fn run_db_watchdog(policy: &AgentPolicy, snapshot: &StoreSnapshot) -> Result<()>
     Ok(())
 }
 
-fn apply_firewall_tx(deadline: Instant, policy: &AgentPolicy, ruleset: &str) -> Result<()> {
-    let mut tx = ConfigTransaction::default();
-    let res = (|| -> Result<()> {
-        tx.write_atomic(&policy.firewall_path, ruleset.as_bytes(), 0o600)?;
-        if policy.manage_firewall {
-            run_timeout(
-                deadline,
-                "/usr/sbin/nft",
-                &["-c", "-f", &policy.firewall_path],
-                None,
-            )?;
-            run_timeout(
-                deadline,
-                "/usr/sbin/nft",
-                &["-f", &policy.firewall_path],
-                None,
-            )?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = res {
-        let _ = tx.rollback();
-        return Err(e);
-    }
-    Ok(())
-}
-
 fn apply_waf_tx(deadline: Instant, policy: &AgentPolicy, rules: &str, snippet: &str) -> Result<()> {
     if let Some(dir) = Path::new(&policy.waf_audit_log).parent() {
         // The nginx master opens the audit log as root before dropping
@@ -526,7 +499,7 @@ fn start_apply_plan(policy: &AgentPolicy, plan: &str) -> Result<()> {
 
 /// Starts the agent in the background with one mode flag, as a transient
 /// unit named `adios-<name>-<time>`.
-fn start_background(policy: &AgentPolicy, name: &str, flag: &str) -> Result<()> {
+pub(crate) fn start_background(policy: &AgentPolicy, name: &str, flag: &str) -> Result<()> {
     if !policy.manage_services {
         return Ok(());
     }
@@ -2224,10 +2197,6 @@ fn execute_mutation(
             )?;
         }
 
-        MutationKind::ApplyFirewall { ruleset } => {
-            apply_firewall_tx(deadline, policy, ruleset)?;
-        }
-
         MutationKind::ConfigureFtp { passwd_lines } => {
             if policy.manage_ftp {
                 apply_ftp_passwd_tx(deadline, policy, rec.uid, passwd_lines)?;
@@ -3336,13 +3305,72 @@ pub fn run() -> Result<RunOutput> {
         | CliMode::ApplyPlan { .. }
         | CliMode::ApplyDnsTransfers
         | CliMode::RotateLogs
-        | CliMode::OffsiteRun => None,
+        | CliMode::OffsiteRun
+        | CliMode::FirewallUndo { .. }
+        | CliMode::RestoreFirewall
+        | CliMode::UpdateCountries { .. } => None,
         CliMode::Scan { .. } => unreachable!(),
     };
 
     let (_lock, mut db) = open_state(&cfg.state_dir)?;
     let policy_bytes = load_root_file(&cfg.policy_path, 1 << 20)?;
     let mut policy = AgentPolicy::from_json_bytes(&policy_bytes)?;
+
+    // A firewall trial's timer, the rules at boot and the country data
+    // need no plans: a broken plans file does not stand in an undo's way.
+    if let CliMode::FirewallUndo { ref id } = cfg.mode {
+        let out = crate::firewall::timer_undo(&cfg.state_dir, &db, &policy, id)?;
+        return Ok(RunOutput {
+            exit_code: 0,
+            json: out.to_string(),
+        });
+    }
+    if matches!(cfg.mode, CliMode::RestoreFirewall) {
+        let out = crate::firewall::restore(&cfg.state_dir, &db, &policy)?;
+        return Ok(RunOutput {
+            exit_code: 0,
+            json: out.to_string(),
+        });
+    }
+    if let CliMode::UpdateCountries { forced } = cfg.mode {
+        let in_use = crate::firewall::countries_in_use(&db)?;
+        if !forced && in_use.is_empty() {
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: "{\"skipped\":\"no country is blocked\"}".to_string(),
+            });
+        }
+        // The download takes a while; requests must not wait on the lock.
+        drop(db);
+        drop(_lock);
+        let now = crate::firewall::now();
+        let outcome = crate::countries::refresh(&policy, now);
+        let (lock, db) = open_state(&cfg.state_dir)?;
+        let json = match &outcome {
+            Ok(crate::countries::Refreshed::Current(release)) => {
+                crate::firewall::record_update(&db, now, Some(release), None)?;
+                serde_json::json!({ "current": release })
+            }
+            Ok(crate::countries::Refreshed::New(h)) => {
+                crate::firewall::record_update(&db, now, Some(&h.release), None)?;
+                crate::firewall::after_update(&cfg.state_dir, &db, &policy)?;
+                serde_json::json!({ "updated": h })
+            }
+            Err(e) => {
+                // The kept data stays; the panel raises an alert.
+                crate::firewall::record_update(&db, now, None, Some(e))?;
+                eprintln!("country data: {e}");
+                serde_json::json!({ "error": e })
+            }
+        };
+        drop(db);
+        drop(lock);
+        return Ok(RunOutput {
+            exit_code: i32::from(outcome.is_err()),
+            json: json.to_string(),
+        });
+    }
+
     // Plans managed from the panel replace the policy's own.
     match load_root_file(Path::new(&policy.plans_file), 1 << 20) {
         Ok(bytes) => policy.apply_plans_file(&bytes)?,
@@ -3548,6 +3576,65 @@ pub fn run() -> Result<RunOutput> {
         // Host health only reads, and an alert mail changes nothing.
         if let AgentRequest::HostHealth { .. } = &req {
             let resp = AgentResponse::ok_with_details(None, crate::health::host_health(&policy)?);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
+        // Firewall changes run as trials with their own record
+        // (crate::firewall), not as planned mutations.
+        let state_dir = &cfg.state_dir;
+        let firewall = match &req {
+            AgentRequest::ApplyFirewall {
+                spec,
+                label,
+                client_ip,
+                client_port,
+                dry_run,
+                accept_lockout,
+                ..
+            } => Some(crate::firewall::apply(
+                state_dir,
+                &db,
+                &policy,
+                uid,
+                &crate::firewall::ApplyArgs {
+                    spec,
+                    label: label.as_deref(),
+                    client_ip: client_ip.as_deref(),
+                    client_port: *client_port,
+                    dry_run: *dry_run,
+                    accept_lockout: *accept_lockout,
+                },
+            )),
+            AgentRequest::ConfirmFirewall {
+                trial,
+                client_ip,
+                client_port,
+                ..
+            } => Some(crate::firewall::confirm(
+                state_dir,
+                &db,
+                &policy,
+                uid,
+                trial,
+                client_ip,
+                *client_port,
+            )),
+            AgentRequest::UndoFirewall { trial, .. } => {
+                Some(crate::firewall::undo(state_dir, &db, &policy, uid, trial))
+            }
+            AgentRequest::FirewallStatus { .. } => {
+                Some(crate::firewall::status(state_dir, &db, &policy))
+            }
+            AgentRequest::UpdateCountries { .. } => Some(
+                start_background(&policy, "countries", "-update-countries")
+                    .map(|()| serde_json::json!({ "started": policy.manage_services })),
+            ),
+            _ => None,
+        };
+        if let Some(details) = firewall {
+            let resp = AgentResponse::ok_with_details(None, details?);
             return Ok(RunOutput {
                 exit_code: 0,
                 json: serde_json::to_string(&resp)?,
@@ -4000,13 +4087,9 @@ pub fn run() -> Result<RunOutput> {
         eprintln!("mail hosts: {e}");
         failed = true;
     }
-    if let Some(ruleset) = load_firewall_ruleset(&db)? {
-        if let Err(e) =
-            apply_firewall_tx(Instant::now() + Duration::from_secs(15), &policy, &ruleset)
-        {
-            eprintln!("firewall: {e}");
-            failed = true;
-        }
+    if let Err(e) = crate::firewall::reconcile(&cfg.state_dir, &db, &policy) {
+        eprintln!("firewall: {e}");
+        failed = true;
     }
     if failed {
         return Err("reconciliation incomplete".into());

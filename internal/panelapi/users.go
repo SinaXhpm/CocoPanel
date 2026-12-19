@@ -435,7 +435,8 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request, sess 
 func tokenBlocked(path string) bool {
 	return strings.HasPrefix(path, "/api/v1/auth/") || strings.HasPrefix(path, "/api/v1/tokens") ||
 		path == "/api/v1/users/password" || path == "/api/v1/users/email" || path == "/api/v1/alerts/mail" || path == "/api/v1/whmcs/connect" ||
-		strings.HasPrefix(path, "/api/v1/terminal") || path == "/api/v1/monitoring/prometheus"
+		strings.HasPrefix(path, "/api/v1/terminal") || path == "/api/v1/monitoring/prometheus" ||
+		strings.HasPrefix(path, "/api/v1/firewall")
 }
 
 // bearerToken returns the API token in an Authorization header.

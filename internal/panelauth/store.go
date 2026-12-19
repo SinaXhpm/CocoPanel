@@ -282,6 +282,10 @@ func Open(dir string) (*Store, error) {
 	  domain TEXT PRIMARY KEY, account TEXT NOT NULL, created INTEGER NOT NULL,
 	  ksk_wanted INTEGER NOT NULL DEFAULT 0, state_json TEXT NOT NULL DEFAULT '{}',
 	  updated_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS firewall_profiles (
+	  name TEXT PRIMARY KEY, spec_json TEXT NOT NULL,
+	  updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL
 	);`)
 	if err != nil {
 		db.Close()

@@ -619,13 +619,17 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, sess pan
 			writeErr(w, http.StatusForbidden, "admin role and firewall spec required")
 			return
 		}
-		req := agentclient.ApplyFirewallRequest{Action: "apply-firewall", Owner: sess.Owner, Spec: *body.Firewall, Generation: body.Generation}
-		if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
-			writeErr(w, http.StatusBadRequest, "agent rejected firewall change")
+		if _, bearer := bearerToken(r); bearer {
+			writeErr(w, http.StatusForbidden, "API tokens cannot change the firewall; sign in to the panel")
 			return
 		}
-		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "apply-firewall", "host", ip, "ok")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		// The older way in: the change goes on trial like any other, and is
+		// checked against the admin panel port (POST /api/v1/firewall).
+		port := body.Firewall.AdminPanelPort
+		if port == 0 {
+			port = 2087
+		}
+		s.applyFirewall(w, r, sess, *body.Firewall, "", port, false, false)
 		return
 	}
 	acct, err := s.cfg.Auth.GetManagedAccount(r.Context(), body.Account)

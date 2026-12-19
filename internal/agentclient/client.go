@@ -211,6 +211,10 @@ type ConfigureSSHRequest struct {
 	Generation int64    `json:"Generation"`
 }
 
+// FirewallSpec is the host firewall (crates/adios-agent-core/src/firewall.rs).
+// Ports left at 0 take the agent's defaults. RestrictOutboundSMTP nil sends
+// nothing, which the agent takes as true. CountryScope is "all" (the
+// default) or "logins".
 type FirewallSpec struct {
 	SSHPort              uint16   `json:"SshPort,omitempty"`
 	UserPanelPort        uint16   `json:"UserPanelPort,omitempty"`
@@ -220,14 +224,48 @@ type FirewallSpec struct {
 	TCPPorts             []uint16 `json:"TcpPorts,omitempty"`
 	UDPPorts             []uint16 `json:"UdpPorts,omitempty"`
 	EnableFTPPassive     bool     `json:"EnableFtpPassive,omitempty"`
-	RestrictOutboundSMTP bool     `json:"RestrictOutboundSmtp,omitempty"`
+	RestrictOutboundSMTP *bool    `json:"RestrictOutboundSmtp,omitempty"`
+	BlockedCountries     []string `json:"BlockedCountries,omitempty"`
+	CountryScope         string   `json:"CountryScope,omitempty"`
+	CountryAllowCIDRs    []string `json:"CountryAllowCidrs,omitempty"`
 }
 
+// ApplyFirewallRequest puts firewall rules in force on trial: the agent
+// undoes them unless ConfirmFirewallRequest follows in time. DryRun only
+// checks them. ClientIP and ClientPort are the admin's address and panel
+// port; a change that shuts them out needs AcceptLockout. Label names the
+// profile the rules come from.
 type ApplyFirewallRequest struct {
-	Action     string       `json:"Action"`
-	Owner      string       `json:"Owner"`
-	Spec       FirewallSpec `json:"Spec"`
-	Generation int64        `json:"Generation"`
+	Action        string       `json:"Action"` // apply-firewall
+	Owner         string       `json:"Owner"`
+	Spec          FirewallSpec `json:"Spec"`
+	Label         string       `json:"Label,omitempty"`
+	ClientIP      string       `json:"ClientIp,omitempty"`
+	ClientPort    uint16       `json:"ClientPort,omitempty"`
+	DryRun        bool         `json:"DryRun,omitempty"`
+	AcceptLockout bool         `json:"AcceptLockout,omitempty"`
+	Generation    int64        `json:"Generation"`
+}
+
+// ConfirmFirewallRequest keeps the change on trial, when its rules let
+// ClientIP open a new connection to ClientPort.
+type ConfirmFirewallRequest struct {
+	Action     string `json:"Action"` // confirm-firewall
+	Owner      string `json:"Owner"`
+	Trial      string `json:"Trial"`
+	ClientIP   string `json:"ClientIp"`
+	ClientPort uint16 `json:"ClientPort"`
+	Generation int64  `json:"Generation"`
+}
+
+// UndoFirewallRequest takes the change on trial back now. The firewall's
+// status and a country data update are HostRequests (firewall-status,
+// update-countries).
+type UndoFirewallRequest struct {
+	Action     string `json:"Action"` // undo-firewall
+	Owner      string `json:"Owner"`
+	Trial      string `json:"Trial"`
+	Generation int64  `json:"Generation"`
 }
 
 type FTPAccountSpec struct {

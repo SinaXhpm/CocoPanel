@@ -203,10 +203,60 @@ pub enum AgentRequest {
         keys_only: bool,
         generation: i64,
     },
+    /// Puts firewall rules in force on trial: they are undone after
+    /// `firewall::TRIAL_SECS` unless confirmed. `DryRun` only checks them.
+    /// `ClientIp` and `ClientPort` are the admin's address and panel port,
+    /// checked against the rules; a change that shuts them out needs
+    /// `AcceptLockout`. Trials replace generations here.
     #[serde(rename_all = "PascalCase")]
     ApplyFirewall {
         owner: String,
         spec: FirewallSpec,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        client_ip: Option<String>,
+        #[serde(default)]
+        client_port: Option<u16>,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        accept_lockout: bool,
+        #[serde(default)]
+        generation: i64,
+    },
+    /// Keeps the firewall change on trial, when its rules let the
+    /// confirming address reach the panel.
+    #[serde(rename_all = "PascalCase")]
+    ConfirmFirewall {
+        owner: String,
+        trial: String,
+        client_ip: String,
+        client_port: u16,
+        #[serde(default)]
+        generation: i64,
+    },
+    /// Takes the firewall change on trial back now.
+    #[serde(rename_all = "PascalCase")]
+    UndoFirewall {
+        owner: String,
+        trial: String,
+        #[serde(default)]
+        generation: i64,
+    },
+    /// The firewall's rules, trial and country data. Read-only, except that
+    /// a trial left past its deadline is undone first.
+    #[serde(rename_all = "PascalCase")]
+    FirewallStatus {
+        owner: String,
+        #[serde(default)]
+        generation: i64,
+    },
+    /// Starts downloading the country data in the background.
+    #[serde(rename_all = "PascalCase")]
+    UpdateCountries {
+        owner: String,
+        #[serde(default)]
         generation: i64,
     },
     #[serde(rename_all = "PascalCase")]
@@ -869,7 +919,11 @@ impl AgentRequest {
             | AgentRequest::ImportDnssecKeys { account, .. }
             | AgentRequest::TraceMail { account, .. }
             | AgentRequest::ConfigureMailFilters { account, .. } => account,
-            AgentRequest::ApplyFirewall { .. } => "__host_firewall__",
+            AgentRequest::ApplyFirewall { .. }
+            | AgentRequest::ConfirmFirewall { .. }
+            | AgentRequest::UndoFirewall { .. }
+            | AgentRequest::FirewallStatus { .. }
+            | AgentRequest::UpdateCountries { .. } => "__host_firewall__",
             AgentRequest::ConfigureWaf { .. } => "__host_waf__",
             AgentRequest::ConfigureSpamFilter { .. } => "__host_spam__",
             AgentRequest::ConfigureOffsiteBackup { .. }
@@ -915,6 +969,10 @@ impl AgentRequest {
             | AgentRequest::ConfigureCron { owner, .. }
             | AgentRequest::ConfigureSsh { owner, .. }
             | AgentRequest::ApplyFirewall { owner, .. }
+            | AgentRequest::ConfirmFirewall { owner, .. }
+            | AgentRequest::UndoFirewall { owner, .. }
+            | AgentRequest::FirewallStatus { owner, .. }
+            | AgentRequest::UpdateCountries { owner, .. }
             | AgentRequest::ConfigureFtp { owner, .. }
             | AgentRequest::ManageFtpEntry { owner, .. }
             | AgentRequest::ListFtp { owner, .. }
@@ -994,6 +1052,10 @@ impl AgentRequest {
             | AgentRequest::ConfigureCron { generation, .. }
             | AgentRequest::ConfigureSsh { generation, .. }
             | AgentRequest::ApplyFirewall { generation, .. }
+            | AgentRequest::ConfirmFirewall { generation, .. }
+            | AgentRequest::UndoFirewall { generation, .. }
+            | AgentRequest::FirewallStatus { generation, .. }
+            | AgentRequest::UpdateCountries { generation, .. }
             | AgentRequest::ConfigureFtp { generation, .. }
             | AgentRequest::ManageFtpEntry { generation, .. }
             | AgentRequest::ListFtp { generation, .. }
@@ -1073,6 +1135,10 @@ impl AgentRequest {
             AgentRequest::ConfigureCron { .. } => "configure-cron",
             AgentRequest::ConfigureSsh { .. } => "configure-ssh",
             AgentRequest::ApplyFirewall { .. } => "apply-firewall",
+            AgentRequest::ConfirmFirewall { .. } => "confirm-firewall",
+            AgentRequest::UndoFirewall { .. } => "undo-firewall",
+            AgentRequest::FirewallStatus { .. } => "firewall-status",
+            AgentRequest::UpdateCountries { .. } => "update-countries",
             AgentRequest::ConfigureFtp { .. } => "configure-ftp",
             AgentRequest::ManageFtpEntry { .. } => "manage-ftp-entry",
             AgentRequest::ListFtp { .. } => "list-ftp",
@@ -1634,6 +1700,110 @@ mod tests {
         // A key with a field the agent does not know is refused whole.
         let extra = import.replace(r#""Published":true"#, r#""Published":true,"Engine":"x""#);
         assert!(AgentRequest::parse(extra.as_bytes()).is_err());
+    }
+
+    /// The exact JSON the Go panel client produces (TestFirewallRequestsWire
+    /// in internal/agentclient/client_test.go).
+    #[test]
+    fn parses_go_client_firewall_requests() {
+        use crate::firewall::CountryScope;
+        let apply = br#"{"Action":"apply-firewall","Owner":"root","Spec":{"SshPort":22,"UserPanelPort":2083,"AdminPanelPort":2087,"WebmailPort":2096,"AdminAllowCidrs":["203.0.113.0/24"],"TcpPorts":[25,80,443],"UdpPorts":[443],"EnableFtpPassive":true,"RestrictOutboundSmtp":false,"BlockedCountries":["CN","RU"],"CountryScope":"logins","CountryAllowCidrs":["198.51.100.0/24"]},"Label":"lockdown","ClientIp":"192.0.2.1","ClientPort":2087,"AcceptLockout":true,"Generation":0}"#;
+        let req = AgentRequest::parse(apply).unwrap();
+        assert_eq!(
+            (req.op_name(), req.account(), req.owner()),
+            ("apply-firewall", "__host_firewall__", "root")
+        );
+        let AgentRequest::ApplyFirewall {
+            spec,
+            label,
+            client_ip,
+            client_port,
+            dry_run,
+            accept_lockout,
+            ..
+        } = req
+        else {
+            panic!("wrong variant")
+        };
+        assert!(!spec.restrict_outbound_smtp && spec.enable_ftp_passive);
+        assert_eq!(spec.blocked_countries, ["CN", "RU"]);
+        assert_eq!(spec.country_scope, CountryScope::Logins);
+        assert_eq!(spec.country_allow_cidrs, ["198.51.100.0/24"]);
+        assert_eq!(spec.dav_port, 2080);
+        assert_eq!(label.as_deref(), Some("lockdown"));
+        assert_eq!(
+            (client_ip.as_deref(), client_port),
+            (Some("192.0.2.1"), Some(2087))
+        );
+        assert!(!dry_run && accept_lockout);
+
+        // An empty spec takes the defaults, outgoing SMTP limited included.
+        let dry =
+            br#"{"Action":"apply-firewall","Owner":"root","Spec":{},"DryRun":true,"Generation":0}"#;
+        let AgentRequest::ApplyFirewall {
+            spec,
+            dry_run,
+            client_ip,
+            ..
+        } = AgentRequest::parse(dry).unwrap()
+        else {
+            panic!("wrong variant")
+        };
+        assert!(dry_run && client_ip.is_none() && spec.restrict_outbound_smtp);
+        assert_eq!(
+            (spec.ssh_port, spec.admin_panel_port, spec.country_scope),
+            (22, 2087, CountryScope::All)
+        );
+        // What older panels sent still parses.
+        let old =
+            br#"{"Action":"apply-firewall","Owner":"root","Spec":{"SshPort":22},"Generation":3}"#;
+        assert_eq!(AgentRequest::parse(old).unwrap().generation(), 3);
+
+        let confirm = br#"{"Action":"confirm-firewall","Owner":"root","Trial":"00112233445566aa","ClientIp":"2001:db8::1","ClientPort":2087,"Generation":0}"#;
+        let AgentRequest::ConfirmFirewall {
+            trial,
+            client_ip,
+            client_port,
+            ..
+        } = AgentRequest::parse(confirm).unwrap()
+        else {
+            panic!("wrong variant")
+        };
+        assert_eq!(
+            (trial.as_str(), client_ip.as_str(), client_port),
+            ("00112233445566aa", "2001:db8::1", 2087)
+        );
+        let undo = br#"{"Action":"undo-firewall","Owner":"root","Trial":"00112233445566aa","Generation":0}"#;
+        assert_eq!(
+            AgentRequest::parse(undo).unwrap().op_name(),
+            "undo-firewall"
+        );
+        for (json, op) in [
+            (
+                &br#"{"Action":"firewall-status","Owner":"root","Generation":1}"#[..],
+                "firewall-status",
+            ),
+            (
+                br#"{"Action":"update-countries","Owner":"root","Generation":1}"#,
+                "update-countries",
+            ),
+        ] {
+            let req = AgentRequest::parse(json).unwrap();
+            assert_eq!((req.op_name(), req.account()), (op, "__host_firewall__"));
+        }
+        // A confirmation names its address; unknown fields are refused.
+        assert!(AgentRequest::parse(
+            br#"{"Action":"confirm-firewall","Owner":"root","Trial":"00112233445566aa","Generation":0}"#
+        )
+        .is_err());
+        assert!(AgentRequest::parse(
+            br#"{"Action":"undo-firewall","Owner":"root","Trial":"00112233445566aa","Force":true}"#
+        )
+        .is_err());
+        assert!(AgentRequest::parse(
+            br#"{"Action":"apply-firewall","Owner":"root","Spec":{"CountryScope":"web"}}"#
+        )
+        .is_err());
     }
 
     #[test]

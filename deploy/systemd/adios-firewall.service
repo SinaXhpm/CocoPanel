@@ -1,0 +1,25 @@
+[Unit]
+Description=AdiosPanel host firewall: the confirmed rules, at boot
+# Before the network comes up, and after the distribution's own firewall,
+# which empties every table when it starts. Restarting nftables.service
+# restarts this too, so its rules come back. A firewall change still on
+# trial is undone (cmd/adios-agent/src/firewall.rs).
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+After=local-fs.target nftables.service firewalld.service
+PartOf=nftables.service
+Conflicts=shutdown.target
+ConditionPathExists=/etc/adios/agent.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/adios-agent -policy /etc/adios/agent.json -state /var/lib/adios-agent -restore-firewall
+StandardOutput=null
+Slice=adios-system.slice
+UMask=0077
+TimeoutStartSec=2min
+
+[Install]
+WantedBy=multi-user.target
