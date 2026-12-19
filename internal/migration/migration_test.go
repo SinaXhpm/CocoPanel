@@ -380,6 +380,66 @@ func TestDatabaseGrantReadiness(t *testing.T) {
 	}
 }
 
+// A PostgreSQL user with a SCRAM-SHA-256 hash is created with it, one with
+// an MD5 hash too, with a warning, and one without a usable hash is left
+// out without holding the restore. Names outside the account hold it.
+func TestPostgresGrants(t *testing.T) {
+	scram := "SCRAM-SHA-256$4096:" + base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")) + "$" + strings.Repeat("A", 43) + "=:" + strings.Repeat("B", 43) + "="
+	md5 := "md5" + strings.Repeat("0a", 16)
+	for _, tc := range []struct {
+		name, grants, dbs string
+		ready             bool
+		created           string // db/user/hash
+		warning           string
+	}{
+		{"scram", "alice_pg|alice_pgu|" + scram, "alice_pg", true, "alice_pg/alice_pgu/" + scram, ""},
+		{"md5", "alice_pg|alice_pgu|" + md5, "alice_pg", true, "alice_pg/alice_pgu/" + md5, "alice_pgu has an MD5 password hash"},
+		{"no-hash", "alice_pg|alice_pgu|", "alice_pg", true, "", "alice_pgu of database alice_pg has no usable password hash"},
+		{"capital-md5", "alice_pg|alice_pgu|" + strings.ToUpper(md5), "alice_pg", true, "", "database alice_pg has no database user that can be created"},
+		{"bad-scram", "alice_pg|alice_pgu|SCRAM-SHA-256$4096:" + strings.Repeat("x", 300), "alice_pg", true, "", "no usable password hash"},
+		{"second-user", "alice_pg|alice_pgu|" + scram + "\nalice_pg|alice_ro|", "alice_pg", true, "alice_pg/alice_pgu/" + scram, "alice_ro of database alice_pg"},
+		{"no-user", "", "alice_pg", true, "", "database alice_pg has no database user in the backup"},
+		{"foreign", "bob_pg|alice_pgu|" + scram, "bob_pg", false, "", ""},
+		{"foreign-unlisted", "", "wordpress", false, "", ""},
+		{"malformed", "alice_pg", "", false, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"cp/alice": "DNS=alice.example.test", "pgsql_grants.txt": tc.grants, "pgsql_databases.txt": tc.dbs}
+			plan, err := BuildDryRunPlan(PlanRequest{Inputs: ArchiveInputs{Files: files}}, 40010, 100010, time.Unix(1, 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var created []string
+			for _, op := range plan.Operations {
+				var r agentclient.ProvisionDatabaseRequest
+				if err := json.Unmarshal(op, &r); err != nil {
+					t.Fatal(err)
+				}
+				if r.Action == "provision-database" {
+					if r.Engine != agentclient.DbEnginePostgreSQL || r.Host != "localhost" || r.Secret != "" {
+						t.Fatalf("provision: %+v", r)
+					}
+					created = append(created, r.DbName+"/"+r.DbUser+"/"+r.PasswordHash)
+				}
+			}
+			if got := strings.Join(created, "\n"); got != tc.created {
+				t.Fatalf("created %q, want %q", got, tc.created)
+			}
+			r := plan.Report
+			if r.ReadyToExecute != tc.ready || !strings.Contains(strings.Join(r.Warnings, "\n"), tc.warning) {
+				t.Fatalf("ready %v, holds %q, warnings %q", r.ReadyToExecute, r.Holds, r.Warnings)
+			}
+			report, err := json.Marshal(r)
+			if err != nil || bytes.Contains(report, []byte(scram)) || bytes.Contains(report, []byte(md5)) {
+				t.Fatal("credential in report")
+			}
+			if tc.created != "" && (len(r.Databases) == 0 || r.Databases[0].Engine != "postgresql" || !r.Databases[0].HashPreserved) {
+				t.Fatalf("summary: %+v", r.Databases)
+			}
+		})
+	}
+}
+
 // Databases without users are reported, and a backup reader's own notes
 // reach the report, bounded.
 func TestDatabasesWithoutUsersAndReaderNotes(t *testing.T) {

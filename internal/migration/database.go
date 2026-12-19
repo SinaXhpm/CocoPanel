@@ -9,6 +9,13 @@ import (
 var dbSuffix = regexp.MustCompile(`^[a-z0-9_]+$`)
 var mariaDBHash = regexp.MustCompile(`^(\*[0-9A-Fa-f]{40}|[A-Za-z0-9./]{43})$`)
 
+// PostgreSQL password hashes as pg_authid keeps them. PostgreSQL takes any
+// other string, an MD5 hash in capitals among them, as a password to hash.
+var (
+	pgSCRAMHash = regexp.MustCompile(`^SCRAM-SHA-256\$[1-9][0-9]{0,9}:[A-Za-z0-9+/]+={0,2}\$[A-Za-z0-9+/]+={0,2}:[A-Za-z0-9+/]+={0,2}$`)
+	pgMD5Hash   = regexp.MustCompile(`^md5[0-9a-f]{32}$`)
+)
+
 func validDBIdentifier(account, name string) bool {
 	suffix, ok := strings.CutPrefix(name, strings.ReplaceAll(account, "-", "_")+"_")
 	return ok && len(name) <= 63 && dbSuffix.MatchString(suffix)

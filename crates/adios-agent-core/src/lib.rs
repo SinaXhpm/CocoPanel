@@ -24,6 +24,7 @@ pub mod mailhost;
 pub mod mailtrace;
 pub mod migrate;
 pub mod offsite;
+pub mod pg_import;
 pub mod policy;
 pub mod protocol;
 pub mod quota;

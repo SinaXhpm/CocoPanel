@@ -812,6 +812,73 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 				warnings = append(warnings, fmt.Sprintf("database %s has no database user in the backup, so it is not created: add it and its user to the account, then restore the backup again to import its data", dbName))
 			}
 		}
+		// PostgreSQL (`pgsql_grants.txt` and `pgsql_databases.txt`, which
+		// only acctbackup.PlannerInputs writes): `db|user|hash`, as
+		// PostgreSQL users have no client host. Unlike MariaDB's, a user
+		// without a usable hash does not hold the restore: Plesk backups
+		// never have PostgreSQL hashes. The user is left out and reported.
+		pgCreated := map[string]bool{}
+		pgListed := map[string]bool{}
+		if grants, ok := findMetaFile(inputs.Files, "pgsql_grants.txt"); ok {
+			for _, line := range strings.Split(grants, "\n") {
+				if strings.TrimSpace(line) == "" {
+					continue
+				}
+				cols := strings.SplitN(line, "|", 3)
+				if len(cols) < 3 {
+					holds = append(holds, "Malformed database grant record requires review")
+					continue
+				}
+				dbName, dbUser, hash := strings.TrimSpace(cols[0]), strings.TrimSpace(cols[1]), strings.TrimSpace(cols[2])
+				pgListed[dbName] = true
+				if !validDBIdentifier(account, dbName) || !validDBIdentifier(account, dbUser) {
+					holds = append(holds, fmt.Sprintf("PostgreSQL database grant has an unsupported identifier: database %s, user %s (names must start with %s_)", quoteName(dbName), quoteName(dbUser), account))
+					continue
+				}
+				summary := DatabaseCompatibilitySummary{Engine: agentclient.DbEnginePostgreSQL, DbName: dbName, DbUser: dbUser, Host: "localhost"}
+				switch {
+				case len(hash) <= 256 && pgSCRAMHash.MatchString(hash):
+					summary.Compatible, summary.HashPreserved = true, true
+				case pgMD5Hash.MatchString(hash):
+					// PostgreSQL here keeps SCRAM-SHA-256 passwords, and its
+					// default client authentication accepts no other kind.
+					summary.HashPreserved = true
+					summary.Note = "MD5 password hash: set a new password after the restore"
+					warnings = append(warnings, fmt.Sprintf("PostgreSQL user %s has an MD5 password hash, which PostgreSQL here is likely to refuse at sign-in: set a new password for it after the restore", dbUser))
+				default:
+					summary.Note = "no usable password hash in the backup"
+					warnings = append(warnings, fmt.Sprintf("PostgreSQL user %s of database %s has no usable password hash in the backup, so it is not created: add it to the account after the restore", dbUser, dbName))
+					dbSummaries = append(dbSummaries, summary)
+					continue
+				}
+				dbSummaries = append(dbSummaries, summary)
+				pgCreated[dbName] = true
+				dbReqs = append(dbReqs, agentclient.ProvisionDatabaseRequest{
+					Action: "provision-database", Account: account, Owner: owner, Engine: agentclient.DbEnginePostgreSQL,
+					DbName: dbName, DbUser: dbUser, Host: "localhost", PasswordHash: hash,
+				})
+			}
+		}
+		if list, ok := findMetaFile(inputs.Files, "pgsql_databases.txt"); ok {
+			for _, line := range strings.Split(list, "\n") {
+				dbName := strings.TrimSpace(line)
+				if dbName == "" || pgCreated[dbName] {
+					continue
+				}
+				pgCreated[dbName] = true
+				valid := validDBIdentifier(account, dbName)
+				switch {
+				case pgListed[dbName] && valid:
+					warnings = append(warnings, fmt.Sprintf("database %s has no database user that can be created, so it is not created: add it and its user to the account, then restore the backup again to import its data", dbName))
+				case pgListed[dbName]:
+					// Held with its grant.
+				case !valid:
+					holds = append(holds, fmt.Sprintf("Database %s does not start with %s_ as AdiosPanel database names must; rename it, and the site settings that name it, on the old server", quoteName(dbName), account))
+				default:
+					warnings = append(warnings, fmt.Sprintf("database %s has no database user in the backup, so it is not created: add it and its user to the account, then restore the backup again to import its data", dbName))
+				}
+			}
+		}
 		// TLS pairs (`sslcerts/<dom>.crt` + `sslkeys/<dom>.key`)
 		for k, certPEM := range inputs.Files {
 			rel := stripWrapperPrefix(k)

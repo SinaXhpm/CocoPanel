@@ -21,6 +21,20 @@ pub fn run_output(
     args: &[&str],
     stdin_bytes: Option<&[u8]>,
 ) -> Result<Output> {
+    let output = run_unchecked(deadline, program, args, stdin_bytes)?;
+    if !output.status.success() {
+        return Err(format!("{program} failed ({})", output.status).into());
+    }
+    Ok(output)
+}
+
+/// Like `run_output`, but returns the output whatever the exit status.
+pub fn run_unchecked(
+    deadline: Instant,
+    program: &str,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<Output> {
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .ok_or("agent operation timed out")?;
@@ -44,10 +58,6 @@ pub fn run_output(
     } else {
         cmd.stdin(Stdio::null()).output()?
     };
-
-    if !output.status.success() {
-        return Err(format!("{program} failed ({})", output.status).into());
-    }
     Ok(output)
 }
 

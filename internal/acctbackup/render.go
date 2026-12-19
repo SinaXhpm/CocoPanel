@@ -193,8 +193,16 @@ func renderCPanelMeta(b *Bundle, d cpanelDialect) map[string]string {
 	}
 
 	// Databases and grants.
-	var grants, plannerGrants, plannerDBs strings.Builder
+	var grants, plannerGrants, plannerDBs, pgGrants, pgDBs strings.Builder
 	for _, db := range b.Databases {
+		if db.Engine == "postgresql" {
+			// PostgreSQL roles have no client host.
+			pgDBs.WriteString(db.Name + "\n")
+			for _, u := range db.Users {
+				fmt.Fprintf(&pgGrants, "%s|%s|%s\n", db.Name, u.Name, u.PasswordHash)
+			}
+			continue
+		}
 		if db.Engine != "mysql" {
 			continue
 		}
@@ -205,6 +213,12 @@ func renderCPanelMeta(b *Bundle, d cpanelDialect) map[string]string {
 			fmt.Fprintf(&grants, "GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'%s';\n", escapeLikeDB(db.Name), u.Name, u.Host)
 			fmt.Fprintf(&plannerGrants, "%s|%s|%s|%s\n", db.Name, u.Name, u.PasswordHash, u.Host)
 		}
+	}
+	if d == cpanelPlanner && pgGrants.Len() > 0 {
+		f["pgsql_grants.txt"] = pgGrants.String()
+	}
+	if d == cpanelPlanner && pgDBs.Len() > 0 {
+		f["pgsql_databases.txt"] = pgDBs.String()
 	}
 	// The planner reads grants from mysql_grants.txt. It treats mysql.sql as
 	// a dump it cannot restore, while here the dumps are restored by the job.
@@ -282,15 +296,12 @@ func PlannerInputs(res *ReadResult) migration.ArchiveInputs {
 		}
 	}
 	for _, db := range b.Databases {
-		switch {
-		case db.Engine != "mysql":
-			warnings = append(warnings, note("PostgreSQL database %s is not created or imported: the restore handles only MySQL and MariaDB databases so far, so import its dump by hand", db.Name))
-		case db.Dump == "":
+		if db.Dump == "" {
 			holds = append(holds, note("database %s is listed in the backup, but its data is not in it", db.Name))
 		}
 		// The planner's files separate fields with | and :.
 		for _, u := range db.Users {
-			if db.Engine == "mysql" && strings.ContainsAny(u.Name+u.Host+u.PasswordHash, "|\r\n") {
+			if strings.ContainsAny(u.Name+u.Host+u.PasswordHash, "|\r\n") {
 				holds = append(holds, note("the database user %q of %s cannot be passed to the restore: its name, host or password hash holds | or a line break", clip(u.Name), db.Name))
 			}
 		}
@@ -315,7 +326,7 @@ func PlannerInputs(res *ReadResult) migration.ArchiveInputs {
 // under an older number must be checked again before they are restored. The
 // agent keeps the same number (CHECK_VERSION in
 // crates/adios-agent-core/src/account_backup.rs).
-const CheckVersion = 1
+const CheckVersion = 2
 
 // maxCheckHolds bounds the holds a check lists; HoldCount has them all.
 const maxCheckHolds = 100

@@ -447,7 +447,7 @@ func TestPleskCustomerLayout(t *testing.T) {
 	if byName["shop"].Dump != "plesk/0.sql" || byName["shop"].Users[0].PasswordHash != mysqlHash || byName["stats"].Engine != "postgresql" || byName["stats"].Dump != "plesk/1.sql" || len(byName) != 2 {
 		t.Fatalf("databases: %+v", g.Databases)
 	}
-	// PostgreSQL users keep no password: AdiosPanel does not restore them.
+	// Plesk keeps no password for PostgreSQL users.
 	if len(g.Holds) != 1 || !has(g.Holds, `databases/"stray"`, "belongs to no database") || byName["stats"].Users[0].PasswordHash != "" {
 		t.Fatalf("holds: %q", g.Holds)
 	}
@@ -462,7 +462,7 @@ func TestPleskCustomerLayout(t *testing.T) {
 		t.Fatal("web space not restored")
 	}
 	r := dryRun(t, res)
-	if r.ReadyToExecute || !has(r.Holds, "stray") || !has(r.Warnings, "PostgreSQL database stats") || !has(r.Holds, `database "shop", user "shopuser"@"localhost"`, "start with exuser1_") {
+	if r.ReadyToExecute || !has(r.Holds, "stray") || !has(r.Holds, `PostgreSQL database grant`, `database "stats", user "statsuser"`) || !has(r.Holds, `database "shop", user "shopuser"@"localhost"`, "start with exuser1_") {
 		t.Fatalf("plan: holds %q warnings %q", r.Holds, r.Warnings)
 	}
 }

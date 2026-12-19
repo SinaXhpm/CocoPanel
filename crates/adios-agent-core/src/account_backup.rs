@@ -132,8 +132,8 @@ pub struct BackupInputs {
     pub zones: Vec<(String, String)>,
     /// (domain, fullchain PEM, key PEM)
     pub tls: Vec<(String, String, String)>,
-    /// (user, host) -> password hash, read from the database server.
-    pub db_hashes: BTreeMap<(String, String), String>,
+    /// (engine, user, host) -> password hash, read from the database server.
+    pub db_hashes: BTreeMap<(DbEngine, String, String), String>,
     /// Database names with a dump in the staging directory.
     pub dumped: Vec<String>,
 }
@@ -258,7 +258,10 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
             DbEngine::PostgreSql => "postgresql",
         };
         let mut users = Vec::new();
-        if let Some(h) = inp.db_hashes.get(&(b.db_user.clone(), b.host.clone())) {
+        if let Some(h) = inp
+            .db_hashes
+            .get(&(b.engine, b.db_user.clone(), b.host.clone()))
+        {
             users.push(json!({"name": b.db_user, "host": b.host, "password_hash": h}));
         } else {
             warnings.push(format!(
@@ -357,7 +360,7 @@ pub fn strip_definer(line: &str) -> String {
 /// Numbers the rules adios-backup uses to find holds; equals `CheckVersion`
 /// in internal/acctbackup. A check made under an older number must be made
 /// again before a restore.
-pub const CHECK_VERSION: u64 = 1;
+pub const CHECK_VERSION: u64 = 2;
 
 /// How many holds are listed with a backup; `hold_count` counts them all.
 pub const LISTED_HOLDS: usize = 20;
@@ -565,7 +568,13 @@ mod tests {
 
     #[test]
     fn bundle_from_agent_files() {
-        let r = rec();
+        let mut r = rec();
+        r.databases.push(DatabaseBinding {
+            engine: DbEngine::PostgreSql,
+            db_name: "alice_pg".into(),
+            db_user: "alice_wpu".into(),
+            host: "localhost".into(),
+        });
         let mut inp = BackupInputs {
             account_hash: shadow_hash("root:!:1::\nalice:$6$s$h:19000:0:99999:7:::\n", "alice"),
             dovecot_passwd: "info@example.com:{SHA512-CRYPT}$6$a$b:40000:40000::/home/alice::userdb_mail_driver=maildir userdb_mail_path=/home/alice/mail/example.com/info userdb_quota_storage_size=500M\nother@x.org:{CRYPT}$6$x$y:40001:40001::/home/bob::\n".into(),
@@ -574,10 +583,23 @@ mod tests {
             zones: vec![("example.com".into(), "@ IN A 192.0.2.1\n".into())],
             ..Default::default()
         };
-        inp.db_hashes
-            .insert(("alice_wpu".into(), "localhost".into()), "*ABC".into());
-        inp.dumped = vec!["alice_wp".into()];
+        inp.db_hashes.insert(
+            (DbEngine::MariaDb, "alice_wpu".into(), "localhost".into()),
+            "*ABC".into(),
+        );
+        // A PostgreSQL user of the same name keeps its own hash.
+        inp.db_hashes.insert(
+            (DbEngine::PostgreSql, "alice_wpu".into(), "localhost".into()),
+            "SCRAM-SHA-256$4096:x".into(),
+        );
+        inp.dumped = vec!["alice_wp".into(), "alice_pg".into()];
         let b = render_bundle(&r, &inp, 1_797_199_738).unwrap();
+        assert_eq!(b["databases"][1]["engine"], "postgresql");
+        assert_eq!(
+            b["databases"][1]["users"][0]["password_hash"],
+            "SCRAM-SHA-256$4096:x"
+        );
+        assert_eq!(b["databases"][1]["dump"], "postgresql/alice_pg.sql");
         assert_eq!(b["account"], "alice");
         assert_eq!(b["password_hash"], "$6$s$h");
         assert_eq!(b["shell"], "jailed");

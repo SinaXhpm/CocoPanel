@@ -84,7 +84,7 @@ Heavy commands run with `nice -n 19 ionice -c3`, so visitors are served first. N
 3. Lower the DNS TTL a day before, then point DNS at the new server. Use `-new-ipv4`/`-new-ipv6` to rewrite the old IP in copied zones.
 4. Keep the old server running for at least 48 hours.
 
-**Not verified yet:** runs against real cPanel and DirectAdmin servers (tests use a simulated cPanel server over real SSH), and the exact DirectAdmin backup task options. PostgreSQL databases are copied but not imported.
+**Not verified yet:** runs against real cPanel and DirectAdmin servers (tests use a simulated cPanel server over real SSH), and the exact DirectAdmin backup task options. PostgreSQL databases are copied, but cPanel's PostgreSQL users are not read yet, so those databases are not created: add each one and its user to the account, then restore the copy again from the Backups tab to import it.
 
 ## Checking an archive before migration
 

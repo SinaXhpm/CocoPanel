@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adios-panel/adiospanel/internal/agentclient"
 	"github.com/adios-panel/adiospanel/internal/migration"
 	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/zstd"
@@ -339,6 +340,40 @@ func TestConvertBetweenPanels(t *testing.T) {
 	}
 	if readTree(t, h3)["domains/example.com/public_html/index.php"] != "<?php echo 'main';" {
 		t.Fatal("files lost across conversions")
+	}
+}
+
+// A native backup's PostgreSQL database is planned like a MySQL one: it is
+// created with its user's SCRAM-SHA-256 hash, and its dump is handed on.
+func TestNativePostgresReachesThePlanner(t *testing.T) {
+	b, home, dumps := sampleAccount(t)
+	scram := "SCRAM-SHA-256$4096:c2FsdHNhbHRzYWx0c2FsdA==$" + strings.Repeat("A", 43) + "=:" + strings.Repeat("B", 43) + "="
+	b.Databases = append(b.Databases, Database{Engine: "postgresql", Name: "alice_pg", Users: []DBUser{{Name: "alice_pgu", Host: "localhost", PasswordHash: scram}}, Dump: "postgresql/alice_pg.sql"})
+	writeTree(t, dumps, map[string]string{"postgresql/alice_pg.sql": "CREATE TABLE p (id int);\n"})
+	res, _, dumps2 := readInto(t, write(t, ProductNative, b, home, dumps), ProductAuto)
+	if readTree(t, dumps2)["postgresql/alice_pg.sql"] != "CREATE TABLE p (id int);\n" {
+		t.Fatalf("dumps: %v", readTree(t, dumps2))
+	}
+	in := PlannerInputs(res)
+	if in.Files["pgsql_grants.txt"] != "alice_pg|alice_pgu|"+scram+"\n" || in.Files["pgsql_databases.txt"] != "alice_pg\n" || strings.Contains(in.Files["mysql_grants.txt"], "alice_pg") {
+		t.Fatalf("planner files: %q %q", in.Files["pgsql_grants.txt"], in.Files["pgsql_databases.txt"])
+	}
+	plan, err := migration.BuildDryRunPlan(migration.PlanRequest{Inputs: in, RunID: "run-1", SnapshotID: "snap-1"}, 40000, 100000, time.Unix(1765000000, 0))
+	if err != nil || !plan.Report.ReadyToExecute {
+		t.Fatalf("plan: %v %q", err, plan.Report.Holds)
+	}
+	engines := map[string]string{}
+	for _, op := range plan.Operations {
+		var r agentclient.ProvisionDatabaseRequest
+		if err := json.Unmarshal(op, &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Action == "provision-database" {
+			engines[r.DbName] = r.Engine + " " + r.DbUser + " " + r.Host + " " + r.PasswordHash
+		}
+	}
+	if engines["alice_pg"] != "postgresql alice_pgu localhost "+scram || engines["alice_wp"] != "mariadb alice_wpu localhost "+mysqlHash {
+		t.Fatalf("provisioned: %q", engines)
 	}
 }
 
