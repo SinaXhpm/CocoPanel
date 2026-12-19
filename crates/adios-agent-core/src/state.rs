@@ -684,7 +684,19 @@ fn active_account<'a>(
 const UNDER_ATTACK_NEEDS_GATE: &str =
     "under-attack mode needs the guard's gate (GuardGateSocket in the agent policy)";
 
+/// What the key of every server-wide change (`__host_waf__`, …) starts with.
+pub const HOST_KEY_PREFIX: &str = "__host_";
+
+/// A server-wide change is kept in the operations log only, for its
+/// generations: it is no account, and the uid and project of its record (0)
+/// would clash with the next kind's. Account names start with a letter or a
+/// digit, so none has such a key.
+pub fn is_host_key(account: &str) -> bool {
+    account.starts_with(HOST_KEY_PREFIX)
+}
+
 fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
+    debug_assert!(is_host_key(key) || key == "__system_snapshot__", "{key}");
     AccountRecord {
         account: key.to_string(),
         owner: owner.to_string(),
@@ -3198,6 +3210,10 @@ mod tests {
                 completed: true,
             },
         );
+        // As in the agent's store: a server-wide change keeps no account.
+        if is_host_key(&rec.account) {
+            return;
+        }
         store.domains.retain(|_, acct| acct != &rec.account);
         if rec.status != AccountStatus::Terminated {
             for dom in rec.all_domains() {
@@ -4484,5 +4500,46 @@ mod tests {
         }
         let p = plan_mutation(&policy, &store, &all(false, 6)).unwrap();
         assert_eq!(p.kind, MutationKind::SetUnderAttackAll { on: false });
+    }
+
+    #[test]
+    fn server_wide_changes_are_no_accounts() {
+        for key in ["__host_waf__", "__host_plans__", "__host_tls__"] {
+            assert!(is_host_key(key), "{key}");
+        }
+        for name in ["alice", "host_waf", "_host_waf", "__system_snapshot__"] {
+            assert!(!is_host_key(name), "{name}");
+        }
+
+        // Two kinds of server-wide change, one after the other: each keeps
+        // its own generations, and neither needs an account for them.
+        let policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+        let req =
+            |json: serde_json::Value| AgentRequest::parse(json.to_string().as_bytes()).unwrap();
+        let tls = req(serde_json::json!({
+            "Action": "install-host-certificate",
+            "Owner": "root",
+            "CertPem": "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n",
+            "KeyPem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49\n-----END PRIVATE KEY-----\n",
+            "Generation": 1
+        }));
+        let plan = serde_json::to_value(&policy.plans["starter"]).unwrap();
+        let save = req(serde_json::json!(
+            {"Action": "save-plan", "Owner": "root", "Name": "gold", "Plan": plan, "Generation": 1}
+        ));
+        for r in [&tls, &save] {
+            let p = plan_mutation(&policy, &store, r).unwrap();
+            assert!(is_host_key(&p.next_record.account) && !p.is_idempotent_noop);
+            apply_to_snapshot(&mut store, &p);
+        }
+        assert!(store.accounts.is_empty() && store.by_uid.is_empty());
+        for r in [&tls, &save] {
+            assert!(
+                plan_mutation(&policy, &store, r)
+                    .unwrap()
+                    .is_idempotent_noop
+            );
+        }
     }
 }

@@ -49,7 +49,11 @@ Keep `/etc/adios/agent.json` owned by `root:root` and writable only by root (`06
 
 ## Supported socket actions
 
-Connect over a root-managed, socket-activated Unix stream socket (`Accept=yes`, `SocketUser=adios-panel`, `SocketMode=0600`), send one JSON request, shut down the write half, and wait for `{"ok":true,...}`:
+Connect over a root-managed, socket-activated Unix stream socket (`Accept=yes`, `SocketUser=adios-panel`, `SocketMode=0600`), send one JSON request, shut down the write half, and wait for `{"ok":true,...}`.
+
+Changes carry a `Generation` per key that never goes back, and a completed change sent again is answered from the record. The key is the account, or for a server-wide change one starting with `__host_` (`__host_waf__`, `__host_plans__`, …), kept in the operations log only: such keys are no accounts. Older releases also kept a placeholder account for each, which made the second kind of server-wide change fail; opening the state database removes them.
+
+Actions:
 
 - `create-account`: reserves/verifies OS identity (`groupadd`, `useradd`), sets optional pre-hashed password (`chpasswd -e` via stdin only, never persisted in SQLite), prepares home directory with `chattr -p <project> +P`, applies `setquota -P`, writes web-access marker (`0711`), and transactionally renders/validates slice, PHP-FPM, account nginx, and customer frontend vhost configs.
 - `suspend-account` / `resume-account`: atomically toggles web-access state (`0600`/`0711`), locks/unlocks the OS account (`usermod`), and stops or restarts the tenant slice and services.
