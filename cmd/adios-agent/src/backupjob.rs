@@ -162,7 +162,7 @@ fn write_status(dir: &Path, kind: &JobKind, st: &JobStatus) -> Result<()> {
     write_status_file(dir, kind.status_file(), st)
 }
 
-pub(crate) fn write_status_file(dir: &Path, file: &str, st: &JobStatus) -> Result<()> {
+pub(crate) fn write_status_file<T: Serialize>(dir: &Path, file: &str, st: &T) -> Result<()> {
     let tmp = dir.join(format!(".{file}.tmp"));
     let mut f = OpenOptions::new()
         .write(true)
@@ -180,6 +180,29 @@ pub(crate) fn write_status_file(dir: &Path, file: &str, st: &JobStatus) -> Resul
 fn read_status(dir: &Path, file: &str) -> Option<JobStatus> {
     let raw = read_optional_regular_bounded(&dir.join(file), MAX_REPORT).ok()?;
     serde_json::from_slice(&raw).ok()
+}
+
+/// The systemd unit a job runs in.
+fn job_unit(kind: &str, account: &str, id: &str) -> String {
+    format!("adios-{kind}-{account}-{id}.service")
+}
+
+/// Whether a job that calls itself unfinished was cut off: by a restart of
+/// the server, or by its time limit. A job is given a minute to start.
+fn cut_off(st: &JobStatus, now: i64, runs: impl FnOnce() -> bool) -> bool {
+    (st.state == "running" || st.state == "queued") && now - st.started > 60 && !runs()
+}
+
+/// A job's status as it is now. One that was cut off has failed, so that it
+/// can be started again and its backup can be deleted.
+fn job_status(policy: &AgentPolicy, account: &str, dir: &Path, file: &str) -> Option<JobStatus> {
+    let mut st = read_status(dir, file)?;
+    let alive = || crate::apps::is_running(&job_unit(&st.kind, account, &st.id));
+    if policy.manage_services && cut_off(&st, now(), alive) {
+        st.state = "failed".into();
+        st.error = Some("the job was cut off before it ended; start it again".into());
+    }
+    Some(st)
 }
 
 /// The archive inside a backup folder.
@@ -294,7 +317,7 @@ pub fn start(
     };
     let dir = acct_dir.join(&id);
     root_dir(&dir)?;
-    if let Some(st) = read_status(&dir, kind.status_file()) {
+    if let Some(st) = job_status(policy, &rec.account, &dir, kind.status_file()) {
         if st.state == "running" || st.state == "queued" {
             return Err("a job for this backup is already running".into());
         }
@@ -325,7 +348,7 @@ pub fn start(
         Some(f) => format!("-job={}:{}:{id}:{f}", kind.name(), rec.account),
         None => format!("-job={}:{}:{id}", kind.name(), rec.account),
     };
-    let unit = format!("--unit=adios-{}-{}-{id}", kind.name(), rec.account);
+    let unit = format!("--unit={}", job_unit(kind.name(), &rec.account, &id));
     let policy_arg = format!("-policy={}", policy_path.display());
     let state_arg = format!("-state={}", state_dir.display());
     let exe = exe.to_str().ok_or("non-UTF-8 agent path")?;
@@ -378,7 +401,7 @@ pub fn list(policy: &AgentPolicy, rec: &AccountRecord, with_result: Option<&str>
             "bytes": size,
         });
         for file in ["status.json", "inspect.json", "restore.json"] {
-            if let Some(mut st) = read_status(&dir, file) {
+            if let Some(mut st) = job_status(policy, &rec.account, &dir, file) {
                 if with_result != Some(id.as_str()) || file != "inspect.json" {
                     st.result = None;
                 }
@@ -395,7 +418,9 @@ pub fn delete(policy: &AgentPolicy, rec: &AccountRecord, id: &str) -> Result<Val
     validate_backup_id(id)?;
     let dir = account_dir(policy, &rec.account).join(id);
     for file in ["status.json", "inspect.json", "restore.json"] {
-        if read_status(&dir, file).is_some_and(|s| s.state == "running" || s.state == "queued") {
+        if job_status(policy, &rec.account, &dir, file)
+            .is_some_and(|s| s.state == "running" || s.state == "queued")
+        {
             return Err("a job for this backup is still running".into());
         }
     }
@@ -458,7 +483,7 @@ fn staging_for_tenant(staging: &Path, uid: u32) -> Result<()> {
     Ok(())
 }
 
-fn random_hex(n: usize) -> Result<String> {
+pub(crate) fn random_hex(n: usize) -> Result<String> {
     let mut b = vec![0u8; n];
     File::open("/dev/urandom")?.read_exact(&mut b)?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
@@ -1009,6 +1034,7 @@ fn restore(policy: &AgentPolicy, rec: &AccountRecord, dir: &Path, staging: &Path
         import_mysql(name, dump)?;
         imported.push(name.to_string());
     }
+    crate::apps::restart_running(&paths);
     let summary = json!({
         "product": v["product"], "files": v["files"], "bytes": v["bytes"],
         "skipped": v["skipped"], "databases_imported": imported,
@@ -1049,6 +1075,25 @@ mod tests {
         ] {
             assert!(parse_job(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_job_that_was_cut_off_does_not_run_forever() {
+        let st = |state: &str| JobStatus {
+            state: state.into(),
+            started: 1000,
+            ..Default::default()
+        };
+        for state in ["queued", "running"] {
+            assert!(cut_off(&st(state), 1061, || false), "{state}");
+            assert!(!cut_off(&st(state), 90_000, || true), "{state}");
+            assert!(!cut_off(&st(state), 1060, || false), "{state}");
+        }
+        assert!(!cut_off(&st("done"), 90_000, || panic!("not asked")));
+        assert_eq!(
+            job_unit(JobKind::Restore.name(), "alice", "20261214-100000"),
+            "adios-restore-alice-20261214-100000.service"
+        );
     }
 
     /// Needs root (it changes file owners): `cargo test -- --ignored`.

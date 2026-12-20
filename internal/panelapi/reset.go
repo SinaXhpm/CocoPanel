@@ -200,34 +200,22 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// notifyOwners mails each account's owner about new or worse problems of
-// that account: its disk space, its monthly traffic and its domains'
-// certificates. The admin's own channels get every problem anyway.
+// notifyOwners mails each account and its reseller about new or worse
+// problems of that account: its disk space, its monthly traffic, its domains'
+// certificates and attacks on its logins. The admin's own channels get every
+// problem anyway.
 func (s *Server) notifyOwners(ctx context.Context, rep alertReport) {
+	idx, _ := s.securityIndex(ctx)
 	for _, list := range [][]panelauth.Alert{rep.Opened, rep.Worse} {
 		for _, a := range list {
-			account := ""
-			switch {
-			case strings.HasPrefix(a.Key, "traffic:"):
-				account = strings.TrimPrefix(a.Key, "traffic:")
-			case strings.HasPrefix(a.Key, "quota:"):
-				account = strings.TrimPrefix(a.Key, "quota:")
-			case strings.HasPrefix(a.Key, "dnssec:"):
-				account = s.dnssecAccount(ctx, strings.TrimPrefix(a.Key, "dnssec:"))
-			case strings.HasPrefix(a.Key, "cert:") && a.Key != "cert:server":
-				if c, ok, _ := s.cfg.Auth.GetTLSCert(ctx, strings.TrimPrefix(a.Key, "cert:")); ok {
-					account = c.Account
-				}
-			}
+			account := s.alertAccount(ctx, a.Key, idx)
 			if account == "" {
 				continue
 			}
-			u, err := s.cfg.Auth.GetUser(ctx, account)
-			if err != nil || u.Email == "" {
-				continue
-			}
 			text := a.Title + ".\n\n" + a.Detail + "\n\nThis is about your hosting account " + account + "."
-			_ = s.sendMailTo(ctx, []string{u.Email}, "Your hosting account "+account+": "+a.Title, text)
+			for _, addr := range s.alertRecipients(ctx, account) {
+				_ = s.sendMailTo(ctx, []string{addr}, "Your hosting account "+account+": "+a.Title, text)
+			}
 		}
 	}
 }

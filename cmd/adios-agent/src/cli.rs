@@ -29,6 +29,13 @@ pub enum CliMode {
     },
     /// Rotates every account's web logs, as each account's user (daily).
     RotateLogs,
+    /// Copies a mailbox from another provider, started by the agent itself:
+    /// `-mail-import=<account>:<job>`. The old server's login is in a
+    /// root-only file named by the job, never on this command line.
+    MailImport {
+        account: String,
+        job: String,
+    },
     /// Brings every hosted zone under the zone transfer settings, started
     /// by the agent after they change.
     ApplyDnsTransfers,
@@ -96,6 +103,17 @@ where
                     }
                     cfg.mode = CliMode::ApplyPlan {
                         plan: value.to_string(),
+                    }
+                }
+                "-mail-import" | "--mail-import" => {
+                    let (account, job) = value
+                        .split_once(':')
+                        .ok_or("invalid mail import job specification")?;
+                    adios_agent_core::validate::validate_account_name(account)?;
+                    adios_agent_core::mailimport::validate_job_id(job)?;
+                    cfg.mode = CliMode::MailImport {
+                        account: account.to_string(),
+                        job: job.to_string(),
                     }
                 }
                 "-job" | "--job" => {
@@ -204,6 +222,23 @@ mod tests {
             parse_args(["-rotate-logs"]).unwrap().mode,
             CliMode::RotateLogs
         );
+        assert_eq!(
+            parse_args([format!("-mail-import=alice:{}", "ab12cd34".repeat(4))])
+                .unwrap()
+                .mode,
+            CliMode::MailImport {
+                account: "alice".to_string(),
+                job: "ab12cd34".repeat(4),
+            }
+        );
+        // A job name is one random token and nothing else, so it can only
+        // ever name a file in the import folder.
+        for bad in ["alice:../../etc/passwd", "alice:short", "alice", ":abc"] {
+            assert!(
+                parse_args([format!("-mail-import={bad}")]).is_err(),
+                "{bad}"
+            );
+        }
         assert!(parse_args(["-apply-plan="]).is_err());
 
         let usage = parse_args(["-usage"]).unwrap();

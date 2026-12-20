@@ -56,6 +56,11 @@ func newAlertEnv(t *testing.T) *alertEnv {
 	if _, err := auth.CreateUser(ctx, "alice", panelauth.RoleUser, "seller1", "Password-1234!", ""); err != nil {
 		t.Fatal(err)
 	}
+	if err := auth.UpsertManagedAccount(ctx, panelauth.ManagedAccount{
+		Account: "alice", Owner: "seller1", Domain: "alice.example.test", Plan: "starter", Shell: "sftp", Gen: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -250,13 +255,36 @@ func TestAlertLifecycle(t *testing.T) {
 
 func TestAlertSettingsAPI(t *testing.T) {
 	e := newAlertEnv(t)
+	ctx := context.Background()
+	// Two problems of the server's own and one of alice's.
+	for _, a := range []panelauth.Alert{
+		{Key: "disk:/", Severity: "high", Title: "Disk / is 91% full", OpenedAt: 1, LastSeen: 1},
+		{Key: "guard:attacked:panel:root", Severity: "high", Title: "Many addresses are trying the panel login of root", OpenedAt: 1, LastSeen: 1},
+		{Key: "quota:alice", Severity: "warning", Title: "Account alice has used 92% of its disk quota", OpenedAt: 1, LastSeen: 1},
+	} {
+		if _, err := e.auth.InsertAlert(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// An account sees its own problems and none of the server's.
 	alice := login(t, e.srv.Handler(), "alice", "Password-1234!", "")
-	if code, _ := alice.do("GET", "/api/v1/alerts", nil); code != 403 {
-		t.Fatal("a user read the alerts")
+	code, out := alice.do("GET", "/api/v1/alerts", nil)
+	open, _ := out["open"].([]any)
+	if code != 200 || out["scope"] != "account" || out["account"] != "alice" || len(open) != 1 {
+		t.Fatalf("own alerts: %d %v", code, out)
+	}
+	if open[0].(map[string]any)["key"] != "quota:alice" {
+		t.Fatalf("own alerts: %v", open)
+	}
+	if _, has := out["delivery"]; has {
+		t.Fatalf("the admin's own channels were shown to an account: %v", out)
+	}
+	if code, _ := alice.do("GET", "/api/v1/alerts?account=bob", nil); code != 404 && code != 403 {
+		t.Fatalf("a user read another account's alerts: %d", code)
 	}
 	next, _ := panelauth.ComputeTOTP(e.rootSecret, time.Now().Add(30*time.Second))
 	root := login(t, e.srv.Handler(), "root", "Password-1234!", next)
-	code, out := root.do("GET", "/api/v1/alerts/settings", nil)
+	code, out = root.do("GET", "/api/v1/alerts/settings", nil)
 	raw, _ := json.Marshal(out)
 	if code != 200 || strings.Contains(string(raw), testBotToken) || strings.Contains(string(raw), "hook-secret-1") {
 		t.Fatalf("settings: %d %s", code, raw)

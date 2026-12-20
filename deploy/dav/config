@@ -1,0 +1,52 @@
+# AdiosPanel: Radicale serves calendars (CalDAV) and contacts (CardDAV) for
+# mailboxes, as cPanel's cpdavd does on the same port. The management web
+# server ends TLS on 2080 and passes requests here, so Radicale itself only
+# answers on loopback and never sees the network.
+#
+# Managed by the installer. Logins are the mailboxes themselves: Dovecot
+# checks every password over IMAP on loopback, so there is no second password
+# file to keep.
+
+[server]
+# Loopback only: the firewall also keeps hosting accounts off this port, so
+# password attempts have to come through the management server, where
+# adios-guard counts them.
+hosts = 127.0.0.1:5232
+max_connections = 32
+# A calendar or address book of at most 10 MB per request.
+max_content_length = 10000000
+timeout = 30
+
+[auth]
+# Dovecot checks the password: Radicale logs in to IMAP on loopback like an
+# ordinary mail client and keeps nothing. No mailbox hash is ever copied out
+# of Dovecot's file, every scheme Dovecot knows works (including Argon2), and
+# a new password counts at once. Dovecot's own auth socket was tried first
+# and does not work: Radicale 3.5 reads the greeting in one go and expects
+# VERSION, MECH and DONE in it, which Dovecot 2.4 does not send that way.
+type = imap
+imap_host = 127.0.0.1:143
+# No TLS over loopback, which never leaves the machine; Dovecot counts such a
+# connection as secured and so allows the password.
+imap_security = none
+# A wrong password costs a second, so a client cannot try many at once.
+delay = 1
+# The mailbox address is the login, exactly as Dovecot knows it.
+lc_username = true
+
+[rights]
+# Each login reaches its own collections and nobody else's.
+type = owner_only
+
+[storage]
+# One folder per mailbox under here, Radicale's own to read and write.
+filesystem_folder = /var/lib/radicale/collections
+
+[web]
+# No web interface: the panel is the only front end, and clients make their
+# own calendars and address books.
+type = none
+
+[logging]
+level = info
+mask_passwords = true

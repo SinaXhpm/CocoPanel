@@ -1,151 +1,84 @@
-//! The file manager: one operation of `adios-files` in the account's home,
-//! run as the account's user in its own slice, with the rest of the system
-//! read-only and other homes hidden. It can only do what the customer could
-//! over SFTP, and heavy work (archives) counts against the account's limits.
+//! The file manager's units (see `adios_agent_core::filesvc`), and commands
+//! run in an account's slice as its own user.
 
+use crate::exec::run_timeout;
+use crate::tx::ConfigTransaction;
+use adios_agent_core::filesvc::{render_files_service, render_files_socket};
 use adios_agent_core::policy::AgentPolicy;
 use adios_agent_core::render::AccountPaths;
-use adios_agent_core::state::{AccountRecord, AccountStatus};
+use adios_agent_core::state::{AccountRecord, AccountStatus, RenderedConfigs};
 use adios_agent_core::Result;
 use serde_json::Value;
-use std::fs::{File, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-const OPS: [&str; 10] = [
-    "list", "read", "write", "mkdir", "rename", "delete", "chmod", "extract", "compress", "import",
-];
-
-/// The largest upload the file manager takes (`adios-files upload`).
-const MAX_UPLOAD: u64 = 1 << 30;
-
-/// A finished upload in the incoming folder: `up-<32 hex>.file`.
-fn valid_upload_name(name: &str) -> bool {
-    name.len() == 40
-        && name.starts_with("up-")
-        && name.ends_with(".file")
-        && name[3..35]
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+/// Writes one unit and tells whether it changed.
+fn write_unit(tx: &mut ConfigTransaction, path: &str, body: &str) -> Result<bool> {
+    if fs::read_to_string(path).is_ok_and(|have| have == body) {
+        return Ok(false);
+    }
+    tx.write_atomic(path, body.as_bytes(), 0o644)?;
+    Ok(true)
 }
 
-/// Opens an upload the panel finished, never following a link: a plain
-/// file of the panel user with a single link, checked on the open file.
-fn open_upload(policy: &AgentPolicy, name: &str) -> Result<File> {
-    if !valid_upload_name(name) {
-        return Err("invalid upload name".into());
-    }
-    let dir = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_PATH | nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
-        .open(&policy.backup_incoming_dir)?;
-    if dir.metadata()?.uid() != policy.panel_uid {
-        return Err("the incoming folder must belong to the panel user".into());
-    }
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()))?;
-    let m = f.metadata()?;
-    if !(m.is_file() && m.uid() == policy.panel_uid && m.nlink() == 1) {
-        return Err("the upload must be a plain file of the panel user".into());
-    }
-    if m.len() > MAX_UPLOAD {
-        return Err("files over 1 GiB go over SFTP".into());
-    }
-    Ok(f)
+/// Writes the account's file manager units; true when one is new.
+pub fn write_units(tx: &mut ConfigTransaction, cfg: &RenderedConfigs) -> Result<bool> {
+    let socket = write_unit(tx, &cfg.paths.files_socket_path, &cfg.files_socket_unit)?;
+    let service = write_unit(tx, &cfg.paths.files_service_path, &cfg.files_service_unit)?;
+    Ok(socket || service)
 }
 
-/// What a command run in the slice reads.
-pub enum Input<'a> {
-    Bytes(&'a [u8]),
-    File(File),
+fn systemctl(deadline: Instant, args: &[&str]) -> Result<()> {
+    run_timeout(deadline, "/usr/bin/systemctl", args, None).map(|_| ())
 }
 
-fn valid_path(p: &str) -> bool {
-    p.len() <= 4096 && !p.contains('\0') && !p.starts_with('-')
+/// Opens the account's file manager socket, now and after every reboot.
+/// With `fresh`, it is closed first: a changed unit, or one that failed,
+/// only counts for a new start.
+pub fn open(deadline: Instant, paths: &AccountPaths, fresh: bool) -> Result<()> {
+    let (socket, service) = (
+        paths.files_socket_name.as_str(),
+        paths.files_service_name.as_str(),
+    );
+    if fresh {
+        let _ = systemctl(deadline, &["stop", socket, service]);
+        let _ = systemctl(deadline, &["reset-failed", socket, service]);
+    }
+    systemctl(deadline, &["enable", "--now", socket])
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn file_op(
-    policy: &AgentPolicy,
-    rec: &AccountRecord,
-    op: &str,
-    path: &str,
-    to: Option<&str>,
-    mode: Option<&str>,
-    offset: u64,
-    append: bool,
-    content_b64: Option<&str>,
-) -> Result<Value> {
+/// Makes the file manager answer again, when the panel cannot reach it:
+/// after an upgrade, or when its service failed too often.
+pub fn reopen(policy: &AgentPolicy, rec: &AccountRecord) -> Result<Value> {
     if rec.status != AccountStatus::Active {
         return Err("the account is suspended".into());
     }
-    if !OPS.contains(&op) || !valid_path(path) || to.is_some_and(|t| !valid_path(t)) {
-        return Err("invalid file operation".into());
-    }
-    if op == "import" {
-        // A whole file the panel received (`to` names it), copied in as
-        // the account's user so it counts against the account's quota.
-        let upload = open_upload(policy, to.ok_or("which upload?")?)?;
-        let paths = AccountPaths::for_account(policy, rec);
-        let mut args: Vec<String> = vec![
-            policy.files_bin.clone(),
-            "upload".into(),
-            "--home".into(),
-            paths.home_dir.clone(),
-            "--path".into(),
-            path.into(),
-        ];
-        if let Some(m) = mode {
-            args.extend(["--mode".into(), m.into()]);
-        }
-        let out = run_in_slice_with(rec, &paths, false, &[], &args, Input::File(upload))?;
-        return Ok(serde_json::from_slice(&out)?);
-    }
-    if mode.is_some_and(|m| {
-        m.is_empty() || m.len() > 4 || !m.bytes().all(|b| (b'0'..=b'7').contains(&b))
-    }) {
-        return Err("mode must be octal permissions such as 0644".into());
-    }
-    // The helper decodes the data; here only its size and alphabet count.
-    // (Uploads were handled above.)
-    let data = content_b64.unwrap_or("").as_bytes();
-    if data.len() > 350_000
-        || !data
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(b))
-    {
-        return Err("send at most 256 KiB of base64 data at a time".into());
+    if !Path::new(&policy.files_bin).is_file() {
+        return Err("the file manager is not installed on this server".into());
     }
     let paths = AccountPaths::for_account(policy, rec);
-    let mut args: Vec<String> = vec![
-        policy.files_bin.clone(),
-        op.into(),
-        "--home".into(),
-        paths.home_dir.clone(),
-        "--path".into(),
-        path.into(),
-    ];
-    if let Some(t) = to {
-        args.extend(["--to".into(), t.into()]);
+    let mut tx = ConfigTransaction::default();
+    for (path, body) in [
+        (
+            &paths.files_socket_path,
+            render_files_socket(&paths, rec, policy.panel_uid),
+        ),
+        (
+            &paths.files_service_path,
+            render_files_service(&paths, rec, &policy.files_bin),
+        ),
+    ] {
+        write_unit(&mut tx, path, &body)?;
     }
-    if let Some(m) = mode {
-        args.extend(["--mode".into(), m.into()]);
+    if policy.manage_services {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        systemctl(deadline, &["daemon-reload"])?;
+        open(deadline, &paths, true)?;
     }
-    if offset > 0 {
-        args.extend(["--offset".into(), offset.to_string()]);
-    }
-    if append {
-        args.push("--append".into());
-    }
-    if content_b64.is_some() {
-        args.push("--b64".into());
-    }
-    let out = run_in_slice(rec, &paths, false, &[], &args, data)?;
-    Ok(serde_json::from_slice(&out)?)
+    Ok(serde_json::json!({ "socket": paths.files_socket }))
 }
 
 /// Runs a command as the account's user in its slice, with the system
@@ -159,18 +92,6 @@ pub fn run_in_slice(
     env: &[(&str, &str)],
     cmd: &[String],
     stdin_data: &[u8],
-) -> Result<Vec<u8>> {
-    run_in_slice_with(rec, paths, network, env, cmd, Input::Bytes(stdin_data))
-}
-
-/// [`run_in_slice`] with stdin from bytes or straight from a file.
-pub fn run_in_slice_with(
-    rec: &AccountRecord,
-    paths: &AccountPaths,
-    network: bool,
-    env: &[(&str, &str)],
-    cmd: &[String],
-    input: Input,
 ) -> Result<Vec<u8>> {
     let mut args: Vec<String> = vec![
         "--quiet".into(),
@@ -198,20 +119,16 @@ pub fn run_in_slice_with(
     }
     args.push("--".into());
     args.extend(cmd.iter().cloned());
-    let (stdin, data) = match input {
-        Input::Bytes(b) => (Stdio::piped(), b),
-        Input::File(f) => (Stdio::from(f), &b""[..]),
-    };
     let mut child = Command::new("/usr/bin/systemd-run")
         .args(&args)
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin")
-        .stdin(stdin)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(data)?;
+        stdin.write_all(stdin_data)?;
     }
     let mut out = Vec::new();
     if let Some(o) = child.stdout.take() {
@@ -231,44 +148,4 @@ pub fn run_in_slice_with(
         return Err(line.to_string().into());
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn opens_only_plain_uploads_of_the_panel() {
-        let dir = std::env::temp_dir().join(format!("adios-upload-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let me = nix::unistd::Uid::effective().as_raw();
-        let policy: AgentPolicy = serde_json::from_value(serde_json::json!({
-            "PanelUID": me, "VolumeUUID": "00000000-0000-4000-8000-000000000001",
-            "UIDRange": {"First": 40000, "Last": 49999}, "ProjectRange": {"First": 100000, "Last": 109999},
-            "PhpVersions": ["8.4"], "Plans": {}, "BackupIncomingDir": dir.to_str().unwrap()
-        }))
-        .unwrap();
-        let name = |c: char| format!("up-{}.file", c.to_string().repeat(32));
-        std::fs::write(dir.join(name('a')), b"data").unwrap();
-        std::os::unix::fs::symlink("/etc/passwd", dir.join(name('b'))).unwrap();
-        std::fs::write(dir.join(name('c')), b"x").unwrap();
-        std::fs::hard_link(dir.join(name('c')), dir.join("other")).unwrap();
-        nix::unistd::mkfifo(&dir.join(name('d')), nix::sys::stat::Mode::S_IRWXU).unwrap();
-        let mut got = String::new();
-        open_upload(&policy, &name('a'))
-            .unwrap()
-            .read_to_string(&mut got)
-            .unwrap();
-        assert_eq!(got, "data");
-        assert!(open_upload(&policy, &name('b')).is_err(), "a link");
-        assert!(
-            open_upload(&policy, &name('c')).is_err(),
-            "a second hard link"
-        );
-        assert!(open_upload(&policy, &name('d')).is_err(), "a FIFO");
-        assert!(open_upload(&policy, "../etc/passwd").is_err());
-        assert!(open_upload(&policy, &format!("up-{}.file", "A".repeat(32))).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }

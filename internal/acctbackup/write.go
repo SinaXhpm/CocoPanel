@@ -305,8 +305,10 @@ const nativeReadme = `AdiosPanel account backup: %[1]s
 Created: %[2]s
 
 account.json   Account settings: domains, mailboxes, forwarders, databases and
-               their users, FTP accounts, SSH keys and the spam filter's allow
-               and block lists. Passwords are stored only as hashes.
+               their users, FTP accounts, SSH keys, the spam filter's allow and
+               block lists, and the Node.js, Python, Rust and Laravel apps.
+               Login passwords are stored only as hashes; the environment
+               variables of apps are stored as they were set.
 home/          An exact copy of /home/%[1]s, the account's home folder.
                Websites are in their document roots (home/public_html) and
                mailboxes in home/mail/<domain>/<user>/, where they live on
@@ -319,7 +321,8 @@ cron.txt       Scheduled jobs in crontab format.
 Restore it in AdiosPanel (Backups > Restore). AdiosPanel can also turn this
 backup into a cPanel or DirectAdmin backup.
 
-Keep this backup private: it contains private keys and password hashes.
+Keep this backup private: it contains private keys, password hashes and the
+settings of your websites and apps.
 `
 
 func writeNative(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
@@ -410,8 +413,17 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
+// noPlaceForApps warns that a format cannot carry the account's apps. Their
+// files are in the home folder and stay in the backup.
+func (o *tarOut) noPlaceForApps(b *Bundle, format string) {
+	if len(b.Apps) > 0 {
+		o.stats.warn("the %s format has no place for apps: set these up again after a restore: %s", format, b.appNames())
+	}
+}
+
 func writeCPanel(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
 	b := opt.Bundle
+	out.noPlaceForApps(b, "cPanel")
 	top := "cpmove-" + b.Account + "/"
 	if err := out.dir(top); err != nil {
 		return err
@@ -451,6 +463,7 @@ func writeCPanel(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
 
 func writeDirectAdmin(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
 	b := opt.Bundle
+	out.noPlaceForApps(b, "DirectAdmin")
 	owner := b.Owner
 	if owner == "" {
 		owner = "admin"

@@ -8,8 +8,9 @@ for arg in "$@"; do
   case "$arg" in
     --check) check=true ;;
     --scheduled-reboots) reboots=scheduled ;;
+    --fast-reboots) reboots=fast ;;
     --manual-reboots) reboots=manual ;;
-    *) echo "Usage: bash deploy/configure-upgrades.sh [--check] [--manual-reboots|--scheduled-reboots]" >&2; exit 2 ;;
+    *) echo "Usage: bash deploy/configure-upgrades.sh [--check] [--manual-reboots|--scheduled-reboots|--fast-reboots]" >&2; exit 2 ;;
   esac
 done
 
@@ -27,7 +28,7 @@ assets="$(cd "$(dirname "$0")/upgrades" && pwd)"
 packages=(unattended-upgrades curl)
 if systemd-detect-virt --quiet --container; then
   echo "Container detected. The host manages the kernel."
-  if [[ "$reboots" == scheduled ]]; then
+  if [[ "$reboots" != manual ]]; then
     echo "Configure scheduled kernel reboots on the container host." >&2
     exit 1
   fi
@@ -35,9 +36,9 @@ else
   release="$(uname -r)"
   kernel="${ADIOS_KERNEL_METAPACKAGE:-}"
   if [[ -z "$kernel" ]]; then
-    if [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\+deb[0-9]+|-[0-9]+)-([a-z0-9-]+)$ ]] &&
+    if [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\+deb[0-9]+(\.[0-9]+)?|-[0-9]+)-([a-z][a-z0-9-]*)$ ]] &&
        [[ "$(dpkg-query -W -f='${db:Status-Status}' "linux-image-$release" 2>/dev/null)" == installed ]]; then
-      kernel="linux-image-${BASH_REMATCH[2]}"
+      kernel="linux-image-${BASH_REMATCH[3]}"
     else
       echo "Could not identify the Debian kernel flavor. Set ADIOS_KERNEL_METAPACKAGE to its tracking package." >&2
       exit 1
@@ -47,7 +48,7 @@ else
     echo "Expected a Debian linux-image flavor metapackage." >&2
     exit 1
   fi
-  packages+=("$kernel" reboot-notifier)
+  packages+=("$kernel" reboot-notifier kexec-tools)
   echo "Kernel tracking package: $kernel. Reboot policy: $reboots."
 fi
 
@@ -65,10 +66,17 @@ for unit in apt-daily.timer apt-daily-upgrade.timer apt-daily-upgrade.service; d
   install -D -m 0644 "$assets/$unit.conf" "/etc/systemd/system/$unit.d/50-adios.conf"
 done
 install -m 0644 "$assets"/adios-maintenance-reboot.{service,timer} /etc/systemd/system/
+install -m 0755 "$assets/adios-fast-reboot" /usr/local/sbin/adios-fast-reboot
+fast=/etc/systemd/system/adios-maintenance-reboot.service.d/50-fast.conf
+if [[ "$reboots" == fast ]]; then
+  install -D -m 0644 "$assets/adios-maintenance-reboot.fast.conf" "$fast"
+else
+  rm -f "$fast"
+fi
 systemctl daemon-reload
 systemctl enable apt-daily.timer apt-daily-upgrade.timer
 systemctl restart apt-daily.timer apt-daily-upgrade.timer
-if [[ "$reboots" == scheduled ]]; then
+if [[ "$reboots" != manual ]]; then
   systemctl enable --now adios-maintenance-reboot.timer
 else
   systemctl disable --now adios-maintenance-reboot.timer

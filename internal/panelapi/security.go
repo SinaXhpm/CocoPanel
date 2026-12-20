@@ -52,8 +52,14 @@ func requireAdmin(w http.ResponseWriter, sess panelauth.Session) bool {
 	return true
 }
 
+// handleSecurityOverview shows an admin the whole server. A reseller or an
+// account, and an admin who names an account, get that account's own view:
+// the server's counters, its ban list and its attacked list name other
+// tenants' logins and sites, so they stay with the admin.
 func (s *Server) handleSecurityOverview(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
-	if !requireAdmin(w, sess) {
+	account := r.URL.Query().Get("account")
+	if account != "" || sess.Role != panelauth.RoleAdmin {
+		s.accountSecurityOverview(w, r, sess, account)
 		return
 	}
 	status, err := s.guard(r.Context(), map[string]any{"op": "status"})
@@ -80,8 +86,12 @@ func (s *Server) handleSecurityOverview(w http.ResponseWriter, r *http.Request, 
 	})
 }
 
+// handleSecurityIncidents lists what the guard saw. An admin sees the whole
+// server; everyone else sees only the incidents that name their own account.
 func (s *Server) handleSecurityIncidents(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
-	if !requireAdmin(w, sess) {
+	account := r.URL.Query().Get("account")
+	if account != "" || sess.Role != panelauth.RoleAdmin {
+		s.accountSecurityIncidents(w, r, sess, account)
 		return
 	}
 	q := r.URL.Query()
@@ -238,7 +248,7 @@ func (s *Server) handleSecurityWaf(w http.ResponseWriter, r *http.Request, sess 
 	ip := peerIP(r).String()
 	if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
 		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "configure-waf", "host", ip, "failed")
-		writeErr(w, http.StatusBadRequest, "agent rejected the WAF settings")
+		writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected the WAF settings"))
 		return
 	}
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "configure-waf", "host", ip, "ok")
@@ -292,7 +302,7 @@ func (s *Server) handleSecurityPhpGuard(w http.ResponseWriter, r *http.Request, 
 	resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req)
 	if err != nil {
 		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "configure-php-guard", acct.Account, ip, "failed")
-		writeErr(w, http.StatusBadRequest, "agent rejected the PHP protection settings")
+		writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected the PHP protection settings"))
 		return
 	}
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "configure-php-guard", acct.Account, ip, "ok")

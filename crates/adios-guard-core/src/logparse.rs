@@ -19,6 +19,8 @@ pub enum Service {
     Smtp,
     Imap,
     Pop3,
+    /// Calendars and contacts (CalDAV, CardDAV), with the mailbox's password.
+    Dav,
     Webmail,
     Panel,
     Wordpress,
@@ -77,7 +79,7 @@ impl Service {
         match self {
             Service::Ssh => Family::Ssh,
             Service::Ftp => Family::Ftp,
-            Service::Smtp | Service::Imap | Service::Pop3 => Family::Mail,
+            Service::Smtp | Service::Imap | Service::Pop3 | Service::Dav => Family::Mail,
             Service::Webmail => Family::Webmail,
             Service::Panel => Family::Panel,
             Service::WordpressXmlrpc => Family::Xmlrpc,
@@ -138,6 +140,7 @@ pub fn parse_syslog<'a>(ident: &str, msg: &'a str) -> Option<AuthEvent<'a>> {
     match ident {
         "sshd" | "sshd-session" => parse_sshd(msg),
         "dovecot" => parse_dovecot(msg),
+        "radicale" => parse_radicale(msg),
         "pure-ftpd" => parse_pure_ftpd(msg),
         "roundcube" => parse_roundcube(msg),
         "adios-panel" => parse_panel(msg),
@@ -239,6 +242,47 @@ pub fn parse_dovecot(msg: &str) -> Option<AuthEvent<'_>> {
     let mut ev = AuthEvent::new(service, Outcome::Failure, ip).with_user(user);
     ev.weight = attempts;
     Some(ev)
+}
+
+/// Radicale (calendars and contacts), which checks a mailbox's password by
+/// logging in to Dovecot's IMAP on loopback. Only failures carry an address:
+/// `Failed login attempt from 127.0.0.1 (forwarded for '203.0.113.5'): 'user' (imap)`.
+/// A successful login is logged without one, so the DAV port cannot grant the
+/// larger allowance a success gives; the same client's IMAP success does.
+pub fn parse_radicale(msg: &str) -> Option<AuthEvent<'_>> {
+    let rest = msg.strip_prefix("Failed login attempt from ")?;
+    let (from, login) = rest.split_once(": ")?;
+    let conn = ip_at(from)?;
+    // Radicale answers on loopback only, behind the management web server,
+    // which overwrites whatever address the client claimed. So the forwarded
+    // address is trusted exactly when the request really came over loopback.
+    let ip = if conn.is_loopback() {
+        let fwd = after(from, "(forwarded for ")?;
+        ip_at(fwd.trim_start_matches(['\'', '"']))?
+    } else {
+        conn
+    };
+    // Nothing is counted against the server itself: a loopback attempt either
+    // comes from a local program or from a proxy that reported no client.
+    if ip.is_loopback() {
+        return None;
+    }
+    Some(AuthEvent::new(Service::Dav, Outcome::Failure, ip).with_user(Some(radicale_login(login))))
+}
+
+/// Takes the login out of the `repr()` Python printed for it, without the
+/// `(imap)` note that names how it was checked. The login is the attacker's
+/// own text, so nothing but the quotes is assumed.
+fn radicale_login(s: &str) -> &str {
+    let quote = match s.chars().next() {
+        Some(q @ ('\'' | '"')) => q,
+        _ => return s,
+    };
+    let body = &s[1..];
+    match body.rfind(quote) {
+        Some(end) => &body[..end],
+        None => body,
+    }
 }
 
 /// Postfix smtpd SASL failures and successes.
@@ -490,6 +534,52 @@ mod tests {
         )
         .is_none());
         assert!(parse_dovecot("auth: passwd-file(a,192.0.2.1): unknown user").is_none());
+    }
+
+    #[test]
+    fn radicale_lines() {
+        let e = parse_syslog(
+            "radicale",
+            "Failed login attempt from 127.0.0.1 (forwarded for '203.0.113.5'): 'info@example.com' (imap)",
+        )
+        .unwrap();
+        assert_eq!(
+            (e.service, e.outcome, e.ip, e.user),
+            (
+                Service::Dav,
+                Outcome::Failure,
+                ip("203.0.113.5"),
+                Some("info@example.com")
+            )
+        );
+        assert_eq!(e.service.family(), Family::Mail);
+        // An IPv6 client, and a login name with a colon and quotes in it.
+        let e = parse_radicale(
+            "Failed login attempt from 127.0.0.1 (forwarded for '2001:db8::7, 10.0.0.1'): \"a: 'b'\" (imap)",
+        )
+        .unwrap();
+        assert_eq!((e.ip, e.user), (ip("2001:db8::7"), Some("a: 'b'")));
+        // Older versions log no note after the login.
+        let e =
+            parse_radicale("Failed login attempt from 127.0.0.1 (forwarded for '192.0.2.8'): 'x'")
+                .unwrap();
+        assert_eq!((e.ip, e.user), (ip("192.0.2.8"), Some("x")));
+        // Nothing is counted against the server itself.
+        assert!(parse_radicale("Failed login attempt from 127.0.0.1: 'x' (imap)").is_none());
+        assert!(parse_radicale(
+            "Failed login attempt from 127.0.0.1 (forwarded for '127.0.0.1'): 'x' (imap)"
+        )
+        .is_none());
+        // A request that did not come over loopback cannot name another address.
+        let e = parse_radicale(
+            "Failed login attempt from 198.51.100.4 (forwarded for '192.0.2.9'): 'x' (imap)",
+        )
+        .unwrap();
+        assert_eq!(e.ip, ip("198.51.100.4"));
+        // Successes carry no address, and other lines are not logins.
+        assert!(parse_radicale("Successful login: 'info@example.com' (imap)").is_none());
+        assert!(parse_radicale("1 potential security problem found").is_none());
+        assert!(parse_syslog("radicale", "Failed login attempt from unknown: 'x'").is_none());
     }
 
     #[test]

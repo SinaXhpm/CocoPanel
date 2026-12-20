@@ -1,0 +1,4 @@
+# Everything here runs on Debian. Unix line endings on every system, so a copy
+# made from a Windows checkout works there too: a shell does not run a script
+# whose lines end in CR.
+* text=auto eol=lf

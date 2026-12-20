@@ -15,6 +15,7 @@ import (
 	"github.com/adios-panel/adiospanel/billing"
 	"github.com/adios-panel/adiospanel/internal/acmeissue"
 	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/adios-panel/adiospanel/internal/fileclient"
 	"github.com/adios-panel/adiospanel/internal/guardclient"
 	"github.com/adios-panel/adiospanel/internal/panelauth"
 
@@ -55,6 +56,11 @@ type Config struct {
 	// IncomingDir is the agent's incoming backup folder, owned by the panel's
 	// user; uploads grow there. Empty turns uploads off.
 	IncomingDir string
+	// FilesDir holds the sockets of the accounts' file services (the agent's
+	// FilesRunDir); empty uses /run/adios-files. FilesDial replaces them
+	// (tests).
+	FilesDir  string
+	FilesDial func(ctx context.Context, account string) (net.Conn, error)
 	// FreeBytes replaces the free disk space check (tests).
 	FreeBytes func(dir string) int64
 	// AlertHTTPClient sends Telegram and webhook alerts (tests); nil uses a
@@ -82,6 +88,11 @@ type Server struct {
 	git     gitState
 	ds      dsState
 	term    terminalState
+	files   *fileclient.Client
+	fileSt  fileState
+	disks   webDiskState
+	bl      blocklistState
+	lists   uploadLocks // one change at a time of lists sent whole
 	// whm and da serve the billing APIs (WHM API 1 and DirectAdmin).
 	whm, da http.Handler
 }
@@ -108,7 +119,8 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.LocalIPs == nil {
 		cfg.LocalIPs = publicIPs
 	}
-	s := &Server{cfg: cfg, mux: http.NewServeMux()}
+	s := &Server{cfg: cfg, mux: http.NewServeMux(), files: fileclient.New(cfg.FilesDir, cfg.FilesDial)}
+	s.cfg.ApplyAgent = s.numbered(cfg.ApplyAgent)
 	if s.cfg.ReadUsage == nil {
 		s.cfg.ReadUsage = s.agentUsage
 	}
@@ -126,6 +138,14 @@ func (s *Server) Handler() http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			h.Set("Cache-Control", "no-store")
+		}
+		if r.Header.Get(webDiskHeader) == webDiskService {
+			s.serveWebDisk(w, r)
+			return
+		}
+		if ch := s.compatHandler(r.URL.Path); ch != nil {
+			ch.ServeHTTP(w, r)
+			return
 		}
 		if bh := s.billingHandler(r.URL.Path); bh != nil {
 			bh.ServeHTTP(w, r)
@@ -152,8 +172,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/apps", s.withSession(false, s.handleListApps))
 	s.mux.HandleFunc("POST /api/v1/apps", s.withSession(true, s.handleSaveApps))
 	s.mux.HandleFunc("POST /api/v1/apps/action", s.withSession(true, s.handleAppAction))
+	s.mux.HandleFunc("POST /api/v1/apps/restore", s.withSession(true, s.handleRestoreApps))
 	s.mux.HandleFunc("GET /api/v1/apps/logs", s.withSession(false, s.handleAppLogs))
-	s.mux.HandleFunc("GET /api/v1/apps/install", s.withSession(false, s.handleAppInstallStatus))
+	s.mux.HandleFunc("GET /api/v1/apps/install", s.withSession(false, s.handleAppJob("install-status")))
+	s.mux.HandleFunc("GET /api/v1/apps/run", s.withSession(false, s.handleAppJob("run-status")))
 	s.mux.HandleFunc("GET /api/v1/git", s.withSession(false, s.handleListGit))
 	s.mux.HandleFunc("POST /api/v1/git", s.withSession(true, s.handleGitAction))
 	s.mux.HandleFunc("POST /api/v1/git/hook/{account}/{id}/{key}", s.handleGitHook)
@@ -163,8 +185,29 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/files/uploads/{id}/finish", s.withSession(true, s.handleFinishUpload))
 	s.mux.HandleFunc("DELETE /api/v1/files/uploads/{id}", s.withSession(true, s.handleCancelUpload))
 	s.mux.HandleFunc("GET /api/v1/files", s.withSession(false, s.handleListFiles))
-	s.mux.HandleFunc("GET /api/v1/files/read", s.withSession(false, s.handleReadFile))
+	for name := range fileQueries {
+		s.mux.HandleFunc("GET /api/v1/files/"+name, s.withSession(false, s.handleFileQuery))
+	}
+	s.mux.HandleFunc("GET /api/v1/files/jobs/{id}", s.withSession(false, s.handleFileJob))
+	s.mux.HandleFunc("DELETE /api/v1/files/jobs/{id}", s.withSession(true, s.handleFileJob))
+	s.mux.HandleFunc("GET /api/v1/files/settings", s.withSession(false, s.handleGetFileSettings))
+	s.mux.HandleFunc("POST /api/v1/files/settings", s.withSession(true, s.handleSetFileSettings))
 	s.mux.HandleFunc("GET /api/v1/files/download", s.withSession(false, s.handleDownloadFile))
+	s.mux.HandleFunc("GET /api/v1/files/content", s.withSession(false, s.handleFileContent))
+	s.mux.HandleFunc("PUT /api/v1/files/content", s.withSession(true, s.handlePutContent))
+	s.mux.HandleFunc("GET /api/v1/settings", s.withSession(false, s.handleGetSettings))
+	s.mux.HandleFunc("POST /api/v1/settings", s.withSession(true, s.handleSetSettings))
+	s.mux.HandleFunc("GET /api/v1/cron", s.withSession(false, s.handleListCron))
+	s.mux.HandleFunc("POST /api/v1/cron", s.withSession(true, s.handleCronAction))
+	s.mux.HandleFunc("GET /api/v1/cron/log", s.withSession(false, s.handleCronLog))
+	s.mux.HandleFunc("GET /api/v1/databases", s.withSession(false, s.handleListDatabases))
+	s.mux.HandleFunc("POST /api/v1/databases", s.withSession(true, s.handleDatabaseAction))
+	s.mux.HandleFunc("GET /api/v1/ftp", s.withSession(false, s.handleListFTP))
+	s.mux.HandleFunc("POST /api/v1/ftp", s.withSession(true, s.handleFTPAction))
+	s.mux.HandleFunc("GET /api/v1/ssh-keys", s.withSession(false, s.handleListSSHKeys))
+	s.mux.HandleFunc("POST /api/v1/ssh-keys", s.withSession(true, s.handleSSHKeyAction))
+	s.mux.HandleFunc("GET /api/v1/webdisk", s.withSession(false, s.handleListWebDisks))
+	s.mux.HandleFunc("POST /api/v1/webdisk", s.withSession(true, s.handleWebDiskAction))
 	s.mux.HandleFunc("POST /api/v1/files/write", s.withSession(true, s.handleWriteFile))
 	s.mux.HandleFunc("POST /api/v1/files/action", s.withSession(true, s.handleFileAction))
 	s.mux.HandleFunc("GET /api/v1/logs", s.withSession(false, s.handleAccountLogs))
@@ -184,6 +227,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/system/services/logs", s.withSession(false, s.handleServiceLogs))
 	s.mux.HandleFunc("GET /api/v1/system/processes", s.withSession(false, s.handleProcessList))
 	s.mux.HandleFunc("POST /api/v1/system/processes/kill", s.withSession(true, s.handleKillProcess))
+	s.mux.HandleFunc("GET /api/v1/dns/records", s.withSession(false, s.handleListDNSRecords))
+	s.mux.HandleFunc("POST /api/v1/dns/records", s.withSession(true, s.handleDNSRecordAction))
 	s.mux.HandleFunc("GET /api/v1/dns/settings", s.withSession(false, s.handleGetDNSSettings))
 	s.mux.HandleFunc("POST /api/v1/dns/settings", s.withSession(true, s.handleSetDNSSettings))
 	s.mux.HandleFunc("POST /api/v1/dns/zone/default", s.withSession(true, s.handleDefaultZone))
@@ -230,6 +275,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/email/spam-filter", s.withSession(true, s.handleSetSpamFilter))
 	s.mux.HandleFunc("POST /api/v1/email/mailbox", s.withSession(true, s.handleEmailMailbox))
 	s.mux.HandleFunc("POST /api/v1/email/action", s.withSession(true, s.handleEmailAction))
+	s.mux.HandleFunc("POST /api/v1/email/webmail-sso", s.withSession(true, s.handleWebmailSso))
+	s.mux.HandleFunc("GET /api/v1/email/import", s.withSession(false, s.handleMailImportStatus))
+	s.mux.HandleFunc("POST /api/v1/email/import", s.withSession(true, s.handleStartMailImport))
 	s.mux.HandleFunc("POST /api/v1/email/reports", s.withSession(true, s.handleEmailIngestReport))
 	s.mux.HandleFunc("POST /api/v1/snapshots", s.withSession(true, s.handleCreateSnapshot))
 	s.mux.HandleFunc("POST /api/v1/migrations/execute", s.withSession(true, s.handleExecuteMigration))
@@ -239,6 +287,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/security/overview", s.withSession(false, s.handleSecurityOverview))
 	s.mux.HandleFunc("GET /api/v1/security/incidents", s.withSession(false, s.handleSecurityIncidents))
 	s.mux.HandleFunc("GET /api/v1/security/my-ip", s.withSession(false, s.handleSecurityMyIP))
+	s.mux.HandleFunc("GET /api/v1/security/blocklist", s.withSession(false, s.handleSecurityBlocklist))
 	s.mux.HandleFunc("POST /api/v1/security/lift", s.withSession(true, s.handleSecurityLift))
 	s.mux.HandleFunc("POST /api/v1/security/ban", s.withSession(true, s.handleSecurityBan))
 	s.mux.HandleFunc("POST /api/v1/security/waf", s.withSession(true, s.handleSecurityWaf))
@@ -350,6 +399,15 @@ func (s *Server) logAuthEvent(success bool, ip netip.Addr, username string) {
 func (s *Server) withSession(requireCSRF bool, next authedHandler) http.HandlerFunc {
 	next = s.featureGate(next)
 	return func(w http.ResponseWriter, r *http.Request) {
+		if isLocalRoot(r.Context()) {
+			sess, err := s.localSession(r)
+			if err != nil {
+				writeAPIError(w, err)
+				return
+			}
+			next(w, r, sess, "")
+			return
+		}
 		// API tokens come in the Authorization header. Browsers never add
 		// it by themselves, so token requests need no CSRF check.
 		if raw, ok := bearerToken(r); ok {

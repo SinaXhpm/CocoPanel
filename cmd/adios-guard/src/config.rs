@@ -45,6 +45,8 @@ pub struct TrustedUnits {
     pub ssh: Vec<String>,
     #[serde(default = "units_dovecot")]
     pub dovecot: Vec<String>,
+    #[serde(default = "units_radicale")]
+    pub radicale: Vec<String>,
     #[serde(default = "units_postfix")]
     pub postfix: Vec<String>,
     #[serde(default = "units_ftp")]
@@ -64,6 +66,9 @@ fn units_ssh() -> Vec<String> {
 fn units_dovecot() -> Vec<String> {
     units(&["dovecot.service"])
 }
+fn units_radicale() -> Vec<String> {
+    units(&["radicale.service"])
+}
 fn units_postfix() -> Vec<String> {
     units(&["postfix@-.service", "postfix.service"])
 }
@@ -82,6 +87,7 @@ impl Default for TrustedUnits {
         TrustedUnits {
             ssh: units_ssh(),
             dovecot: units_dovecot(),
+            radicale: units_radicale(),
             postfix: units_postfix(),
             ftp: units_ftp(),
             webmail: units_webmail(),
@@ -106,6 +112,7 @@ impl TrustedUnits {
         let list = match ident {
             "sshd" | "sshd-session" => &self.ssh,
             "dovecot" => &self.dovecot,
+            "radicale" => &self.radicale,
             "pure-ftpd" => &self.ftp,
             "roundcube" => &self.webmail,
             "adios-panel" => &self.panel,
@@ -297,6 +304,8 @@ mod tests {
             Some("postfix@-.service"),
             Some(105)
         ));
+        assert!(t.allows("radicale", Some("radicale.service"), Some(110)));
+        assert!(!t.allows("radicale", Some("adios-fpm-alice-84.service"), Some(0)));
         // A customer's PHP can log with identifier "sshd", but not from ssh.service.
         assert!(!t.allows("sshd", Some("adios-fpm-alice-84.service"), Some(40001)));
         // A known unit that is not trusted stays rejected even for root.

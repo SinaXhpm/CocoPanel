@@ -37,9 +37,27 @@ func embeddedStaticFS() (http.FileSystem, error) {
 	return http.FS(sub), nil
 }
 
+// rootPeer marks a connection whose other end runs as root.
+type rootPeer struct{}
+
+func markRootPeer(ctx context.Context, c net.Conn) context.Context {
+	if uid, ok := peerUID(c); ok && uid == 0 {
+		return context.WithValue(ctx, rootPeer{}, true)
+	}
+	return ctx
+}
+
 func wrapManagementProxy(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		values := r.Header.Values("X-Adios-Client-IP")
+		// The management web server always sends the client's address, so a
+		// request without one came from a program on this server: from root's
+		// commands (whmapi1, /scripts), or it is refused.
+		if root, _ := r.Context().Value(rootPeer{}).(bool); root && len(values) == 0 {
+			r.RemoteAddr = "127.0.0.1:0"
+			next.ServeHTTP(w, r.WithContext(panelapi.WithLocalRoot(r.Context())))
+			return
+		}
 		if len(values) != 1 {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -81,6 +99,7 @@ func serveManagementSocket(srv *http.Server) error {
 		return errors.New("socket access must be restricted to the management proxy")
 	}
 	srv.Handler = wrapManagementProxy(srv.Handler)
+	srv.ConnContext = markRootPeer
 	return srv.Serve(listener)
 }
 
@@ -282,6 +301,9 @@ func run(args []string, out io.Writer) error {
 }
 
 func main() {
+	if name, args, ok := compatCommand(os.Args); ok {
+		os.Exit(runCommand(name, args))
+	}
 	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		if len(os.Args) > 1 && os.Args[1] == "ingest-mail-report" {

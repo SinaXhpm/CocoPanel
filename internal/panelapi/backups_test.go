@@ -56,9 +56,10 @@ func inspectResult(t *testing.T) json.RawMessage {
 		PasswordHash: "$6$saltsalt$abcdefghijklmnopqrstuvwxyz0123456789",
 		Domains:      []acctbackup.Domain{{Name: "alice.example.test", Kind: "main", DocrootRel: "public_html"}},
 		Mailboxes:    []acctbackup.Mailbox{{Address: "info@alice.example.test", PasswordHash: "$6$saltsalt$abcdefghijklmnopqrstuvwxyz0123456789"}},
+		Apps:         []acctbackup.App{{Name: "api", Kind: "rust", Root: "apps/api", Startup: "api", Domain: "alice.example.test", Path: "/", Env: map[string]string{"KEY": "k-123"}}},
 	}
 	var arc bytes.Buffer
-	if _, err := acctbackup.Write(&arc, acctbackup.WriteOptions{Product: acctbackup.ProductCPanel, Bundle: b, HomeDir: home}); err != nil {
+	if _, err := acctbackup.Write(&arc, acctbackup.WriteOptions{Product: acctbackup.ProductNative, Bundle: b, HomeDir: home}); err != nil {
 		t.Fatal(err)
 	}
 	res, err := acctbackup.Read(&arc, acctbackup.ReadOptions{})
@@ -151,8 +152,11 @@ func TestBackupEndpoints(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"mailboxes_preserved":1`) {
 		t.Fatalf("plan: %d %s", w.Code, w.Body.String())
 	}
-	if strings.Contains(w.Body.String(), "$6$saltsalt") {
-		t.Fatal("password hashes must not reach the browser")
+	if !strings.Contains(w.Body.String(), `"apps":[{"name":"api","kind":"rust","root":"apps/api","domain":"alice.example.test","path":"/","enabled":false}]`) {
+		t.Fatalf("apps in the plan: %s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "$6$saltsalt") || strings.Contains(w.Body.String(), "k-123") {
+		t.Fatal("password hashes and apps' variables must not reach the browser")
 	}
 	if w := do("POST", "/api/v1/backups/delete", map[string]string{"account": "alice", "backup_id": "20261214-100000"}); w.Code != 200 {
 		t.Fatalf("delete: %d", w.Code)

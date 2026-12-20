@@ -632,6 +632,62 @@ func TestLocalImportKeepsTheOriginal(t *testing.T) {
 	}
 }
 
+// The apps of an AdiosPanel backup are set up when their files are there,
+// once: a later sync keeps what changed on this server.
+func TestAppsFollowTheirFiles(t *testing.T) {
+	home := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(home, "apps", "api"), 0o755)
+	_ = os.WriteFile(filepath.Join(home, "apps", "api", "main.rs"), []byte("fn main() {}"), 0o644)
+	b := &acctbackup.Bundle{Account: "erin", Owner: "root", PrimaryDomain: "erin.example", Shell: "sftp",
+		PasswordHash: "$6$saltsalt$" + strings.Repeat("a", 86),
+		Domains:      []acctbackup.Domain{{Name: "erin.example", Kind: "main", DocrootRel: "public_html"}},
+		Apps:         []acctbackup.App{{Name: "api", Kind: "rust", Root: "apps/api", Startup: "api", Domain: "erin.example", Path: "/", Env: map[string]string{"KEY": "k-123"}, Enabled: true}}}
+	dir := t.TempDir()
+	var arc bytes.Buffer
+	if _, err := acctbackup.Write(&arc, acctbackup.WriteOptions{Product: acctbackup.ProductNative, Bundle: b, HomeDir: home}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "erin-backup.tar.zst"), arc.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agent := &fakeAgent{last: map[string]int64{}, imported: map[string]string{}}
+	reg := &fakeRegistry{accts: map[string]panelauth.ManagedAccount{}}
+	opt := options(t, agent, reg)
+	opt.RunID, opt.Execute = "local", true
+	var calls []string
+	var fail error
+	opt.Apps = func(_ context.Context, account string, apps []acctbackup.App) ([]string, error) {
+		if ops := agent.opsFor(account); ops[len(ops)-1] != "start-restore" {
+			t.Errorf("before the files: %v", ops)
+		}
+		calls = append(calls, account+":"+apps[0].Name+":"+apps[0].Env["KEY"])
+		return []string{"app " + apps[0].Name + ": set up as before"}, fail
+	}
+	fail = errors.New("the agent did not answer")
+	reps, err := RunLocal(context.Background(), dir, opt)
+	if err != nil || reps[0].State != "migrated" || len(reps[0].Report.Apps) != 1 {
+		t.Fatalf("%+v %v", reps, err)
+	}
+	if notes := strings.Join(reps[0].Notes, "\n"); !strings.Contains(notes, "the next sync tries again: the agent did not answer") {
+		t.Fatalf("notes: %s", notes)
+	}
+	if all, _ := json.Marshal(reps); strings.Contains(string(all), "k-123") {
+		t.Fatal("an app's variables in the report")
+	}
+	fail, opt.Resync = nil, true
+	for range 2 {
+		if reps, err = RunLocal(context.Background(), dir, opt); err != nil || reps[0].State != "synced" {
+			t.Fatalf("sync: %+v %v", reps, err)
+		}
+	}
+	if strings.Join(calls, " ") != "erin:api:k-123 erin:api:k-123" {
+		t.Fatalf("once more after the failure, then no more: %v", calls)
+	}
+	if raw, _ := os.ReadFile(opt.statePath("erin")); len(raw) == 0 || strings.Contains(string(raw), "k-123") {
+		t.Fatalf("the progress file keeps what it no longer needs: %s", raw)
+	}
+}
+
 func TestRunsWithTheSameIDDoNotOverlap(t *testing.T) {
 	opt := Options{Incoming: t.TempDir(), StateDir: t.TempDir(), RunID: "r1"}
 	if err := opt.check(); err != nil {

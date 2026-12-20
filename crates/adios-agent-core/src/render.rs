@@ -2,8 +2,9 @@ use crate::cron::render_cron_units;
 use crate::htaccess::plan_htaccess;
 use crate::policy::{AgentPolicy, PlanPolicy};
 use crate::protocol::DomainKind;
+use crate::sitesettings::{php_value, site_names, Rewrite, SiteSettings};
 use crate::ssh::render_sshd_account_dropin;
-use crate::state::AccountRecord;
+use crate::state::{AccountRecord, DomainEntry};
 use crate::Result;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -27,13 +28,27 @@ pub struct CronUnitPaths {
     pub timer_path: String,
 }
 
-/// One app's systemd unit and environment file.
+/// The systemd unit of one part of an app, and the app's environment file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppUnitPaths {
-    pub name: String,
+    pub app: String,
+    pub role: crate::apps::AppRole,
+    /// The part's name in the API: `web`, `queue-1`, `schedule`.
+    pub label: String,
     pub service_name: String,
     pub service_path: String,
+    /// Name and path of the timer that starts a scheduler.
+    pub timer: Option<(String, String)>,
     pub env_path: String,
+}
+
+impl AppUnitPaths {
+    /// The unit to start, stop and enable: the timer when there is one.
+    pub fn control_name(&self) -> &str {
+        self.timer
+            .as_ref()
+            .map_or(&self.service_name, |(name, _)| name)
+    }
 }
 
 /// Derived, policy-rooted paths for one managed account.
@@ -62,12 +77,20 @@ pub struct AccountPaths {
     pub sshd_dropin_path: String,
     pub user_slice_dropin_path: String,
     pub container_units: Vec<(String, String)>,
-    /// The account's apps, in the record's order.
+    /// The units of the account's apps, in the record's order.
     pub app_units: Vec<AppUnitPaths>,
+    /// The file manager's socket and its two units (see `filesvc`).
+    pub files_socket: String,
+    pub files_socket_name: String,
+    pub files_socket_path: String,
+    pub files_service_name: String,
+    pub files_service_path: String,
     pub tls_dir: String,
     pub acme_webroot: String,
     pub customer_http_port: u16,
     pub customer_https_port: u16,
+    /// Webmail's loopback port, for `webmail.<domain>`.
+    pub webmail_http_port: u16,
     pub customer_ipv6: bool,
     /// The account's traffic-limit snippet (see [`traffic_snippet`]).
     pub traffic_snippet_path: String,
@@ -95,6 +118,13 @@ impl AccountPaths {
                 }
             }
         }
+        // A Laravel project may use another version than its domain.
+        versions.extend(
+            rec.apps
+                .iter()
+                .filter(|app| app.enabled)
+                .filter_map(|app| app.php_version(rec)),
+        );
         let php_pools = versions
             .into_iter()
             .map(|version| {
@@ -134,12 +164,7 @@ impl AccountPaths {
         let app_units = rec
             .apps
             .iter()
-            .map(|app| AppUnitPaths {
-                name: app.name.clone(),
-                service_name: app.unit_name(a),
-                service_path: format!("{}/{}", policy.systemd_unit_dir, app.unit_name(a)),
-                env_path: format!("{}/{a}-{}.env", policy.apps_env_dir, app.name),
-            })
+            .flat_map(|app| app.unit_paths(policy, a))
             .collect();
 
         let container_units = rec
@@ -178,11 +203,17 @@ impl AccountPaths {
             ),
             container_units,
             app_units,
+            files_socket: format!("{}/{a}.sock", policy.files_run_dir),
+            files_socket_name: format!("adios-files-{a}.socket"),
+            files_socket_path: format!("{}/adios-files-{a}.socket", policy.systemd_unit_dir),
+            files_service_name: format!("adios-files-{a}.service"),
+            files_service_path: format!("{}/adios-files-{a}.service", policy.systemd_unit_dir),
             tls_dir: policy.tls_dir.clone(),
             acme_webroot: policy.acme_webroot.clone(),
             customer_http_port: policy.customer_http_port,
             customer_nginx_group: policy.customer_nginx_group.clone(),
             customer_https_port: policy.customer_https_port,
+            webmail_http_port: policy.webmail_http_port,
             customer_ipv6: policy.customer_ipv6,
             traffic_snippet_path: format!("{}/{a}.conf", policy.traffic_dir),
             htpasswd_dir: format!("{}/{a}", policy.htpasswd_dir),
@@ -348,6 +379,8 @@ pub fn render_php_fpm_pool_for_count(
         "[global]\n\
 pid = {run_dir}/php{tag}.pid\n\
 error_log = {logs_dir}/php{tag}-fpm-error.log\n\
+; A reload lets running requests finish, for this long at most.\n\
+process_control_timeout = 5s\n\
 \n\
 [{account}]\n\
 user = {account}\n\
@@ -419,6 +452,7 @@ ProtectKernelModules=yes\n\
 RestrictSUIDSGID=yes\n\
 ExecStartPre=/usr/sbin/php-fpm{php_ver}{guard} -t -y {conf}\n\
 ExecStart=/usr/sbin/php-fpm{php_ver}{guard} --nodaemonize --fpm-config {conf}\n\
+ExecReload=/bin/kill -USR2 $MAINPID\n\
 Restart=on-failure\n\
 RestartSec=2s\n\
 \n\
@@ -457,37 +491,117 @@ pub fn render_account_nginx_conf_with_cap(
 ) -> Result<String> {
     let entry_cap = max_entry_conns.max(4);
     let mut servers = String::new();
-    for dom in rec.all_domains() {
+    let mut cache_maps = String::new();
+    for (i, dom) in rec.all_domains().into_iter().enumerate() {
         if dom.kind == DomainKind::Redirect {
             continue;
         }
-        let ht = plan_htaccess(dom.htaccess.as_deref().unwrap_or("").as_bytes())?;
-        let converted: String = if ht.server.is_empty() {
+        // A Laravel project answers its whole domain: from the project's
+        // public folder, with its own PHP version. The domain's folder and
+        // .htaccess wait until it is gone.
+        let laravel = crate::apps::laravel_site(rec, &dom.domain);
+        let dom = match laravel {
+            Some(app) => DomainEntry {
+                docroot_rel: format!("{}/public", app.root),
+                php_version: Some(
+                    app.php_version(rec)
+                        .ok_or_else(|| format!("choose a PHP version for {}", app.name))?,
+                ),
+                htaccess: None,
+                ..dom
+            },
+            None => dom,
+        };
+        // An imported .htaccess was checked when it came in; what it says is
+        // part of the site's settings.
+        plan_htaccess(dom.htaccess.as_deref().unwrap_or("").as_bytes())?;
+        let site = SiteSettings::of(rec, &dom);
+        let on = |yes: bool| if yes { "on" } else { "off" };
+        let mut pages = format!(
+            "        index {};\n        autoindex {};\n        gzip {};\n",
+            site.index_files.join(" "),
+            on(site.directory_listing),
+            on(site.compress),
+        );
+        if site.cache_days > 0 {
+            let name = format!("$adios_cache_{i}");
+            cache_maps.push_str(&format!(
+                "    map $uri {name} {{ default off; \"~*\\.(?:css|m?js|png|jpe?g|gif|webp|avif|svg|ico|bmp|woff2?|ttf|otf|eot|mp4|webm|ogg|mp3|pdf)$\" {}d; }}\n",
+                site.cache_days
+            ));
+            pages.push_str(&format!("        expires {name};\n"));
+        }
+        // What answers an address that is no file. An app on "/" answers
+        // everything itself.
+        let app_root = laravel.is_none()
+            && rec
+                .apps
+                .iter()
+                .any(|a| a.enabled && a.domain == dom.domain && a.path == "/");
+        let page = match site.rewrite {
+            _ if laravel.is_some() => Some("index.php"),
+            Rewrite::Auto if dom.php_version.is_some() => Some("index.php"),
+            Rewrite::SinglePage => Some("index.html"),
+            _ => None,
+        };
+        let (front, controller) = match page {
+            Some(page) => (
+                "@adios_front",
+                format!(
+                    "        location @adios_front {{\n\
+            if (!-f $document_root/{page}) {{ return 404; }}\n\
+            rewrite ^ /{page} last;\n\
+        }}\n"
+                ),
+            ),
+            None => ("=404", String::new()),
+        };
+        let root_location = if app_root {
             String::new()
         } else {
-            ht.server
-                .lines()
-                .map(|l| format!("        {l}\n"))
-                .collect()
+            format!("        location / {{ try_files $uri $uri/ {front}; }}\n")
         };
+        let fallback = root_location + &controller;
         let mut php_block = String::new();
+        if laravel.is_some() {
+            // Only Laravel's entry point runs; a script someone uploaded to
+            // public/storage does not.
+            php_block.push_str(
+                "        location ~ ^/(?!index\\.php(?:/|$)).*\\.php(?:/|$) { return 404; }\n",
+            );
+        }
         if let Some(ref ver) = dom.php_version {
             let sock = paths
                 .php_socket_for(ver)
                 .ok_or("missing PHP-FPM socket for domain")?;
-            php_block = format!(
-                "        location ~ \\.php$ {{\n\
-            {try_files}\n\
+            let missing = format!("try_files $fastcgi_script_name {front};");
+            // The script must be a file; what follows its name is PATH_INFO,
+            // saved first because try_files clears it.
+            php_block.push_str(&format!(
+                "        location ~ \\.php(?:/|$) {{\n\
+            fastcgi_split_path_info ^(.+?\\.php)(/.*)$;\n\
+            set $adios_path_info $fastcgi_path_info;\n\
+            {missing}\n\
             include /etc/nginx/fastcgi_params;\n\
             fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n\
+            fastcgi_param PATH_INFO $adios_path_info;\n\
             fastcgi_param HTTPS $adios_https if_not_empty;\n\
             fastcgi_param REQUEST_SCHEME $adios_scheme;\n\
             fastcgi_param SERVER_PORT $adios_port;\n\
+            fastcgi_param PHP_VALUE \"{php_value}\";\n\
+            fastcgi_read_timeout {seconds}s;\n\
+            fastcgi_send_timeout {seconds}s;\n\
             fastcgi_pass unix:{sock};\n\
         }}\n",
-                try_files = ht.php_try_files,
-            );
+                php_value = php_value(rec, &dom)?,
+                seconds = site.max_seconds + 10,
+            ));
         }
+        // A script PHP does not run would be sent as it is, passwords and
+        // all.
+        php_block.push_str(
+            "        location ~* \\.(?:php\\d?|phtml|phps|phar)(?:/|$) { return 403; }\n",
+        );
         let docroot = format!("{}/{}", paths.home_dir, dom.docroot_rel);
         let error_pages = rec
             .web_settings
@@ -497,20 +611,23 @@ pub fn render_account_nginx_conf_with_cap(
         servers.push_str(&format!(
             "    server {{\n\
         listen unix:{web_socket};\n\
-        server_name {domain};\n\
+        server_name {names};\n\
         root {docroot};\n\
         disable_symlinks if_not_owner;\n\
+        client_max_body_size {body}m;\n\
+{pages}\
         limit_conn acct_entry {entry_cap};\n\
         error_page 508 @adios_limit;\n\
         location @adios_limit {{\n\
             default_type text/html;\n\
             return 508 '{LIMIT_PAGE}';\n\
         }}\n\
-{error_pages}{converted}{apps}        location ~ /\\. {{ return 404; }}\n\
-{php_block}    }}\n",
+{error_pages}{apps}        location ~ /\\.(?!well-known(?:/|$)) {{ return 404; }}\n\
+{fallback}{php_block}    }}\n",
             web_socket = paths.web_socket,
-            domain = dom.domain,
-            apps = crate::apps::render_app_locations(paths, &rec.apps, &dom.domain),
+            names = all_names(rec, &dom).join(" "),
+            body = site.body_limit_mib(),
+            apps = crate::apps::render_app_locations(paths, rec, &dom.domain)?,
         ));
     }
 
@@ -525,12 +642,20 @@ events {{\n\
 http {{\n\
     include /etc/nginx/mime.types;\n\
     default_type application/octet-stream;\n\
+    absolute_redirect off;\n\
     set_real_ip_from unix:;\n\
     real_ip_header X-Real-IP;\n\
     map $http_x_forwarded_proto $adios_scheme {{ https https; default http; }}\n\
     map $http_x_forwarded_proto $adios_https {{ https on; default \"\"; }}\n\
     map $http_x_forwarded_proto $adios_port {{ https 443; default 80; }}\n\
     map $http_upgrade $adios_connection {{ default upgrade; '' close; }}\n\
+{cache_maps}\
+    server_names_hash_bucket_size 256;\n\
+    gzip_min_length 1024;\n\
+    gzip_comp_level 5;\n\
+    gzip_proxied any;\n\
+    gzip_vary on;\n\
+    gzip_types text/plain text/css text/xml text/javascript application/javascript application/json application/xml application/rss+xml application/manifest+json image/svg+xml;\n\
     log_format adios_site '$host $remote_addr - $remote_user [$time_local] \"$request\" $status $body_bytes_sent \"$http_referer\" \"$http_user_agent\"';\n\
     access_log {logs_dir}/nginx-access.log adios_site;\n\
     client_body_temp_path {tmp_dir}/nginx-body;\n\
@@ -603,20 +728,70 @@ WantedBy=multi-user.target\n",
     )
 }
 
-fn render_proxy_directives(web_sock: &str) -> String {
+/// Addresses people know from cPanel and DirectAdmin, the same for every
+/// site, in files of their own: `/cpanel`, `/whm` and `/webmail` on a site,
+/// and where `cpanel.<domain>` and `whm.<domain>` lead. Written as patterns
+/// (each matches just its file), because nginx accepts a pattern without a
+/// match and refuses to start over a missing file.
+const PANEL_PATHS: &str = "/etc/nginx/adios-panel-path[s].conf";
+const PANEL_NAMES: &str = "/etc/nginx/adios-panel-name[s].conf";
+
+/// Whether a site's owner protects a folder of one of these names with a
+/// password. Its location would be there twice, which nginx refuses, and
+/// the folder shows that the site uses the name itself.
+fn uses_panel_paths(rec: &AccountRecord, domain: &str) -> bool {
+    rec.web_settings.get(domain).is_some_and(|ws| {
+        ws.protected_dirs.iter().any(|d| {
+            let name = d.path.trim_matches('/');
+            ["cpanel", "controlpanel", "whm", "webmail"].contains(&name)
+        })
+    })
+}
+
+/// Every name a domain's site has, also one that only redirects.
+fn all_names(rec: &AccountRecord, dom: &DomainEntry) -> Vec<String> {
+    let (mut names, moved) = site_names(rec, dom);
+    names.extend(moved.map(|(from, _)| from));
+    names
+}
+
+/// How the shared front server passes a request to the account's own.
+/// Uploads and answers are never stored on the front server's disk, which
+/// no account's quota covers: an upload goes straight on and is stored in
+/// the account's home, and an answer waits there until the visitor took it.
+fn render_proxy_directives(account: &str, web_sock: &str, seconds: u32) -> String {
     format!(
-        "        proxy_set_header Host $host;\n\
+        "        proxy_http_version 1.1;\n\
+        proxy_set_header Host $host;\n\
         proxy_set_header X-Real-IP $remote_addr;\n\
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
         proxy_set_header X-Forwarded-Proto $scheme;\n\
+        proxy_set_header Upgrade $http_upgrade;\n\
+        proxy_set_header Connection $adios_up_{account};\n\
+        proxy_request_buffering off;\n\
+        proxy_max_temp_file_size 0;\n\
+        proxy_read_timeout {seconds}s;\n\
+        proxy_send_timeout {seconds}s;\n\
         proxy_pass http://unix:{web_sock};\n"
     )
+}
+
+/// How long the front server waits for a site: a little longer than the
+/// site's own limit, so the account's server answers first; at least five
+/// minutes for apps, whose WebSockets may be quiet that long.
+fn front_seconds(rec: &AccountRecord, dom: &DomainEntry) -> u32 {
+    let site = SiteSettings::of(rec, dom).max_seconds + 20;
+    if rec.apps.iter().any(|a| a.enabled && a.domain == dom.domain) {
+        site.max(310)
+    } else {
+        site
+    }
 }
 
 /// ACME HTTP-01 challenges: the panel's challenge files first, then the site
 /// itself, so an account can still run its own ACME client. Served on plain
 /// HTTP for every domain, also redirect domains and those forcing HTTPS.
-fn render_acme_location(paths: &AccountPaths) -> String {
+fn render_acme_location(paths: &AccountPaths, directives: &str) -> String {
     format!(
         "    location ^~ /.well-known/acme-challenge/ {{\n\
         auth_basic off;\n\
@@ -627,32 +802,29 @@ fn render_acme_location(paths: &AccountPaths) -> String {
     }}\n\
     location @adios_site {{\n{directives}    }}\n",
         root = paths.acme_webroot,
-        directives = render_proxy_directives(&paths.web_socket),
     )
 }
 
-fn render_proxy_location(paths: &AccountPaths) -> String {
-    let directives = render_proxy_directives(&paths.web_socket);
+fn render_proxy_location(paths: &AccountPaths, directives: &str) -> String {
     // Login URLs go through the brute-force gate first, when it is enabled.
     let gate = paths
         .guard_gate_socket
         .as_deref()
-        .and_then(|sock| adios_guard_core::gate::render_nginx_locations(sock, &directives).ok())
+        .and_then(|sock| adios_guard_core::gate::render_nginx_locations(sock, directives).ok())
         .unwrap_or_default();
     format!(
         "{gate}    location / {{\n{}    }}\n",
-        render_proxy_body(paths)
+        render_proxy_body(paths, directives)
     )
 }
 
 /// What passes a request on to the account's web server. The traffic
 /// snippet may be missing (no limit reached yet): an include pattern with a
 /// wildcard matches nothing without an error.
-fn render_proxy_body(paths: &AccountPaths) -> String {
+fn render_proxy_body(paths: &AccountPaths, directives: &str) -> String {
     format!(
         "        include {snippet}*;\n{directives}",
         snippet = paths.traffic_snippet_path,
-        directives = render_proxy_directives(&paths.web_socket)
     )
 }
 
@@ -700,12 +872,17 @@ pub fn render_customer_vhost(
     );
     let mut out = format!(
         "map $host $adios_fe_{a} {{ default \"{a}\"; }}\n\
+map $http_upgrade $adios_up_{a} {{ default upgrade; '' \"\"; }}\n\
 limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
     );
-    let proxy = render_proxy_location(paths);
-    let acme = render_acme_location(paths);
 
     for dom in rec.all_domains() {
+        let directives = render_proxy_directives(a, &paths.web_socket, front_seconds(rec, &dom));
+        let proxy = render_proxy_location(paths, &directives);
+        let acme = render_acme_location(paths, &directives);
+        let body = SiteSettings::of(rec, &dom).body_limit_mib();
+        let (names, moved) = site_names(rec, &dom);
+        let names = names.join(" ");
         // Protected folders and hotlink rules go before the site's own
         // location; blocked addresses and a whole-site password on the server.
         let (guard_lines, protect) = match rec.web_settings.get(&dom.domain) {
@@ -713,11 +890,16 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
                 ws,
                 &dom.domain,
                 &paths.htpasswd_dir,
-                &render_proxy_body(paths),
+                &render_proxy_body(paths, &directives),
             ),
             _ => (String::new(), String::new()),
         };
-        let site = format!("{protect}{proxy}");
+        let panel = if uses_panel_paths(rec, &dom.domain) {
+            String::new()
+        } else {
+            format!("    include {PANEL_PATHS};\n")
+        };
+        let site = format!("{protect}{panel}{proxy}");
         let http_body = if dom.kind == DomainKind::Redirect {
             let target = dom.redirect_target.as_deref().unwrap_or("");
             format!(
@@ -742,14 +924,14 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
         out.push_str(&format!(
             "server {{\n\
 {listen_http}\
-    server_name {domain};\n\
+    server_name {names};\n\
+    client_max_body_size {body}m;\n\
     open_file_cache off;\n\
 {limits}\
 {guard_lines}\
     if (!-x {web_access}) {{ return 403; }}\n\
 {http_body}}}\n",
             listen_http = listen(paths.customer_http_port, ""),
-            domain = dom.domain,
             web_access = paths.web_access_file,
         ));
 
@@ -765,7 +947,8 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
                 "server {{\n\
 {listen_https}\
     http2 on;\n\
-    server_name {domain};\n\
+    server_name {names};\n\
+    client_max_body_size {body}m;\n\
     ssl_certificate {cert};\n\
     ssl_certificate_key {key};\n\
     ssl_protocols TLSv1.2 TLSv1.3;\n\
@@ -775,10 +958,134 @@ limit_conn_zone $adios_fe_{a} zone=adios_fe_{a}:32k;\n"
     if (!-x {web_access}) {{ return 403; }}\n\
 {https_body}}}\n",
                 listen_https = listen(paths.customer_https_port, " ssl"),
-                domain = dom.domain,
                 web_access = paths.web_access_file,
             ));
         }
+
+        // The name that only sends visitors to the other one.
+        if let Some((from, to)) = moved {
+            let scheme = if dom.has_tls && dom.force_https {
+                "https"
+            } else {
+                "$scheme"
+            };
+            out.push_str(&format!(
+                "server {{\n\
+{listen_http}\
+    server_name {from};\n\
+{limits}\
+{acme}    location / {{ return 301 {scheme}://{to}$request_uri; }}\n\
+}}\n",
+                listen_http = listen(paths.customer_http_port, ""),
+            ));
+            if dom.has_tls {
+                let (cert, key) = paths.tls_cert_and_key(&dom.domain);
+                out.push_str(&format!(
+                    "server {{\n\
+{listen_https}\
+    http2 on;\n\
+    server_name {from};\n\
+    ssl_certificate {cert};\n\
+    ssl_certificate_key {key};\n\
+    ssl_protocols TLSv1.2 TLSv1.3;\n\
+{limits}\
+    return 301 https://{to}$request_uri;\n\
+}}\n",
+                    listen_https = listen(paths.customer_https_port, " ssl"),
+                ));
+            }
+        }
+    }
+    out.push_str(&render_webmail_vhosts(paths, rec));
+    out
+}
+
+/// `webmail.<domain>` on the ordinary web ports, as cPanel serves it, and
+/// `cpanel.<domain>` and `whm.<domain>`, which lead to the panel. Their
+/// plain HTTP side is the same for all domains (`adios-default.conf`).
+///
+/// Webmail's PHP pool answers only to the management web server, so this
+/// passes the request to it over loopback. Plain HTTP carries nothing but
+/// the certificate challenge and a redirect: a mailbox password is never
+/// sent before the name has a certificate of its own. Until it has one,
+/// nothing answers its HTTPS, so it leads to webmail under the server's name.
+fn render_webmail_vhosts(paths: &AccountPaths, rec: &AccountRecord) -> String {
+    let mut out = String::new();
+    let listen = |port: u16, extra: &str| {
+        let mut l = format!("listen {port}{extra};\n");
+        if paths.customer_ipv6 {
+            l.push_str(&format!("listen [::]:{port}{extra};\n"));
+        }
+        l
+    };
+    for dom in rec.all_domains() {
+        if dom.kind == DomainKind::Redirect {
+            continue;
+        }
+        let name = format!("webmail.{}", dom.domain);
+        let directives = render_proxy_directives(&rec.account, &paths.web_socket, 60);
+        let to_server = if dom.has_tls {
+            String::new()
+        } else {
+            format!("include {PANEL_NAMES}; ")
+        };
+        out.push_str(&format!(
+            "server {{\n\
+{listen_http}\
+    server_name {name};\n\
+{acme}    location / {{ {to_server}return 301 https://$host$request_uri; }}\n\
+}}\n",
+            listen_http = listen(paths.customer_http_port, ""),
+            acme = render_acme_location(paths, &directives),
+        ));
+        if !dom.has_tls {
+            continue;
+        }
+        let (cert, key) = paths.tls_cert_and_key(&dom.domain);
+        out.push_str(&format!(
+            "server {{\n\
+{listen_https}\
+    http2 on;\n\
+    server_name {name};\n\
+    ssl_certificate {cert};\n\
+    ssl_certificate_key {key};\n\
+    ssl_protocols TLSv1.2 TLSv1.3;\n\
+    client_max_body_size 26m;\n\
+    location / {{\n\
+        proxy_set_header Host $host;\n\
+        proxy_set_header X-Forwarded-For $remote_addr;\n\
+        proxy_set_header X-Forwarded-Proto https;\n\
+        proxy_set_header Connection \"\";\n\
+        proxy_read_timeout 120s;\n\
+        proxy_pass http://127.0.0.1:{webmail_http};\n\
+    }}\n\
+}}\n",
+            listen_https = listen(paths.customer_https_port, " ssl"),
+            webmail_http = paths.webmail_http_port,
+        ));
+        // A site of the account's own with such a name stays what it is.
+        let sites = rec.all_domains();
+        let names: Vec<String> = ["cpanel", "whm"]
+            .iter()
+            .map(|sub| format!("{sub}.{}", dom.domain))
+            .filter(|n| !sites.iter().any(|d| d.domain == *n))
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "server {{\n\
+{listen_https}\
+    http2 on;\n\
+    server_name {names};\n\
+    ssl_certificate {cert};\n\
+    ssl_certificate_key {key};\n\
+    ssl_protocols TLSv1.2 TLSv1.3;\n\
+    include {PANEL_NAMES};\n\
+}}\n",
+            listen_https = listen(paths.customer_https_port, " ssl"),
+            names = names.join(" "),
+        ));
     }
     out
 }
@@ -864,6 +1171,7 @@ mod tests {
             databases: vec![],
             cron_jobs: vec![],
             apps: vec![],
+            app_ports: Default::default(),
             ssh_keys_only: false,
             ftp_logins: vec![],
             mailbox_addresses: vec![],
@@ -872,6 +1180,7 @@ mod tests {
             remote_mail_domains: vec![],
             dnssec_zones: vec![],
             web_settings: Default::default(),
+            site_settings: Default::default(),
             db_read_only: false,
             mail_policy: Default::default(),
             php_guard: None,
@@ -911,29 +1220,14 @@ mod tests {
 
         // Apps: a sandboxed unit each, and a location on their domain.
         let mut with_apps = rec.clone();
-        with_apps.apps = vec![
-            crate::apps::AppSpec {
-                name: "shop".into(),
-                kind: crate::apps::AppKind::Node,
-                root: "apps/shop".into(),
-                startup: "server.js".into(),
-                domain: "alice.example.test".into(),
-                path: "/".into(),
-                env: Default::default(),
-                enabled: true,
-            },
-            crate::apps::AppSpec {
-                name: "api".into(),
-                kind: crate::apps::AppKind::Python,
-                root: "apps/api".into(),
-                startup: "app:app".into(),
-                domain: "alice.example.test".into(),
-                path: "/api".into(),
-                env: Default::default(),
-                enabled: false,
-            },
-        ];
-        assert!(crate::apps::validate_apps(&with_apps, &with_apps.apps).is_ok());
+        with_apps.apps = serde_json::from_value(json!([
+            {"Name": "shop", "Kind": "node", "Root": "apps/shop", "Startup": "server.js",
+             "Domain": "alice.example.test"},
+            {"Name": "api", "Kind": "python", "Root": "apps/api", "Startup": "app:app",
+             "Domain": "alice.example.test", "Path": "/api", "Enabled": false},
+        ]))
+        .unwrap();
+        assert!(crate::apps::validate_apps(&policy, &with_apps, &with_apps.apps).is_ok());
         let app_paths = AccountPaths::for_account(&policy, &with_apps);
         assert_eq!(
             app_paths.app_units[1].service_name,
@@ -943,12 +1237,11 @@ mod tests {
             app_paths.app_units[1].env_path,
             "/etc/adios/apps/alice-api.env"
         );
-        let node_unit = crate::apps::render_app_service(
-            &app_paths,
-            &with_apps,
-            &with_apps.apps[0],
-            &app_paths.app_units[0].env_path,
-        );
+        let unit = |i: usize| {
+            let app = crate::apps::render_app(&policy, &app_paths, &with_apps, &with_apps.apps[i]);
+            app.unwrap().units.remove(0).service
+        };
+        let node_unit = unit(0);
         for line in [
             "User=alice\n",
             "Slice=adios-acct-alice.slice\n",
@@ -963,12 +1256,7 @@ mod tests {
         ] {
             assert!(node_unit.contains(line), "{line}");
         }
-        let py_unit = crate::apps::render_app_service(
-            &app_paths,
-            &with_apps,
-            &with_apps.apps[1],
-            &app_paths.app_units[1].env_path,
-        );
+        let py_unit = unit(1);
         assert!(py_unit.contains("gunicorn \"$$@\"; fi' gunicorn --bind unix:/run/adios-accounts/alice/app-api.sock --umask 0077 --workers 2 --threads 4 --access-logfile - app:app\n"), "{py_unit}");
         let conf = render_account_nginx_conf_with_cap(&app_paths, &with_apps, 8).unwrap();
         assert!(conf.contains("map $http_upgrade $adios_connection { default upgrade; '' close; }"));
@@ -976,6 +1264,41 @@ mod tests {
         assert!(conf.contains("proxy_pass http://unix:/run/adios-accounts/alice/app-shop.sock;"));
         // A stopped app gets no location.
         assert!(!conf.contains("app-api.sock"));
+
+        // A Laravel project answers its whole domain from its public folder,
+        // with a PHP version of its own.
+        let mut laravel = rec.clone();
+        laravel.apps = serde_json::from_value(json!([
+            {"Name": "site", "Kind": "laravel", "Root": "apps/site", "Php": "8.3",
+             "Domain": "alice.example.test"},
+        ]))
+        .unwrap();
+        let site_paths = AccountPaths::for_account(&policy, &laravel);
+        let versions: Vec<&str> = site_paths
+            .php_pools
+            .iter()
+            .map(|p| p.version.as_str())
+            .collect();
+        assert_eq!(versions, ["8.3", "8.4"]);
+        let conf = render_account_nginx_conf_with_cap(&site_paths, &laravel, 8).unwrap();
+        let guard = "location ~ ^/(?!index\\.php(?:/|$)).*\\.php(?:/|$) { return 404; }\n";
+        for line in [
+            "root /home/alice/apps/site/public;\n",
+            "location / { try_files $uri $uri/ @adios_front; }\n",
+            "fastcgi_pass unix:/run/adios-accounts/alice/php83.sock;\n",
+            guard,
+        ] {
+            assert!(conf.contains(line), "{line}\n{conf}");
+        }
+        // nginx takes the first expression that matches: the guard.
+        assert!(conf.find(guard) < conf.find("location ~ \\.php(?:/|$) {"));
+        // Not the domain's own folder or .htaccess.
+        assert!(!conf.contains("public_html"));
+        laravel.apps[0].enabled = false;
+        let site_paths = AccountPaths::for_account(&policy, &laravel);
+        let conf = render_account_nginx_conf_with_cap(&site_paths, &laravel, 8).unwrap();
+        assert!(conf.contains("root /home/alice/public_html;\n") && !conf.contains(guard));
+        assert!(conf.contains("absolute_redirect off;\n"));
 
         let acct_nginx = render_account_nginx_conf_with_cap(&paths, &rec, 8).unwrap();
         assert!(acct_nginx.contains("disable_symlinks if_not_owner;"));
@@ -1108,9 +1431,10 @@ mod tests {
         assert!(vhost.contains("return 301 https://$host$request_uri;"));
         assert!(vhost.contains("return 301 https://alice.example.test/;"));
         // Every plain-HTTP server answers ACME challenges, redirects included,
-        // from the panel's web root first and then from the site.
+        // from the panel's web root first and then from the site: the site, the
+        // redirect left behind by the old name, and webmail.
         let http_blocks = vhost.matches("listen 80;").count();
-        assert_eq!(http_blocks, 2);
+        assert_eq!(http_blocks, 3);
         assert_eq!(
             vhost
                 .matches("location ^~ /.well-known/acme-challenge/ {\nauth_basic off;\nroot /var/lib/adios-acme;\n")
@@ -1121,6 +1445,46 @@ mod tests {
             vhost.matches("try_files $uri @adios_site;").count(),
             http_blocks
         );
+        // Webmail answers on the account's own name, over TLS only: a mailbox
+        // password is never asked for before the name has a certificate. The
+        // name that only redirects does not get one.
+        assert!(vhost.contains("server_name webmail.alice.example.test;"));
+        assert!(!vhost.contains("webmail.old.example.test"));
+        assert_eq!(
+            vhost.matches("proxy_pass http://127.0.0.1:2095;\n").count(),
+            1
+        );
+        // Before that, its plain address leads to webmail on the server's name.
+        let own_name = "location / { return 301 https://$host$request_uri; }";
+        assert!(vhost.contains(own_name));
+        let mut no_cert = rec.clone();
+        no_cert.has_tls = false;
+        let no_cert = render_customer_vhost(&paths, &no_cert, 8);
+        assert!(!no_cert.contains(own_name));
+        assert!(no_cert.contains(&format!(
+            "location / {{ include {PANEL_NAMES}; return 301 https://$host$request_uri; }}"
+        )));
+        // The old panels' addresses: on the site itself, not on a domain
+        // that only redirects, and names of their own over TLS.
+        assert_eq!(
+            vhost.matches(&format!("include {PANEL_PATHS};\n")).count(),
+            1
+        );
+        assert!(vhost.contains("server_name cpanel.alice.example.test whm.alice.example.test;"));
+        assert!(!vhost.contains("cpanel.old.example.test"));
+        let mut own = rec.clone();
+        own.web_settings.insert(
+            "alice.example.test".to_string(),
+            serde_json::from_value(serde_json::json!({
+                "ProtectedDirs": [{"Path": "/webmail", "Realm": "Staff", "Users": []}]
+            }))
+            .unwrap(),
+        );
+        assert!(!render_customer_vhost(&paths, &own, 8).contains(PANEL_PATHS));
+        own.extra_domains[0].domain = "cpanel.alice.example.test".to_string();
+        let own = render_customer_vhost(&paths, &own, 8);
+        assert!(own.contains("server_name whm.alice.example.test;"));
+        assert!(!own.contains("server_name cpanel.alice.example.test whm"));
         assert!(vhost.contains("disable_symlinks on;"));
         assert!(vhost.contains("location / { return 301 https://alice.example.test/; }"));
         assert!(vhost.contains("if (!-x /var/lib/adios-web-access/100000) { return 403; }"));

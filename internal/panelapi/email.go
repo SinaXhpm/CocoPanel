@@ -681,7 +681,7 @@ func (s *Server) handleEmailDiagnose(w http.ResponseWriter, r *http.Request, ses
 		resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req)
 		if err != nil {
 			_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "mail-diagnose", body.Domain, ip, "failed")
-			writeErr(w, http.StatusBadRequest, "agent rejected mail diagnosis")
+			writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected mail diagnosis"))
 			return
 		}
 		if len(resp.Details) > 0 {
@@ -860,7 +860,7 @@ func (s *Server) handleEmailPolicy(w http.ResponseWriter, r *http.Request, sess 
 	ip := peerIP(r).String()
 	if err := applyMailPolicy(r.Context(), s.cfg.Auth, s.agentApply(), &acct, pol); err != nil {
 		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "mail-policy", acct.Account, ip, "failed")
-		writeErr(w, http.StatusBadRequest, "agent rejected mail policy")
+		writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected mail policy"))
 		return
 	}
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "mail-policy", acct.Account, ip, "ok")
@@ -931,7 +931,7 @@ func (s *Server) handleEmailMailbox(w http.ResponseWriter, r *http.Request, sess
 				QuotaMiB: body.QuotaMiB, Generation: nextGen,
 			}
 			if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
-				writeErr(w, http.StatusBadRequest, "agent rejected mailbox update")
+				writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected mailbox update"))
 				return
 			}
 			acct.Gen = nextGen
@@ -964,7 +964,7 @@ func (s *Server) handleEmailMailbox(w http.ResponseWriter, r *http.Request, sess
 				EntryAction: "delete-mailbox", Email: body.Email, Generation: nextGen,
 			}
 			if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
-				writeErr(w, http.StatusBadRequest, "agent rejected mailbox removal")
+				writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected mailbox removal"))
 				return
 			}
 			acct.Gen = nextGen
@@ -990,7 +990,7 @@ func (s *Server) handleEmailMailbox(w http.ResponseWriter, r *http.Request, sess
 			return
 		}
 		if err := s.syncForwardersToAgent(r, sess, &acct); err != nil {
-			writeErr(w, http.StatusBadRequest, "agent rejected forwarder sync")
+			writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected forwarder sync"))
 			return
 		}
 		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "mail-save-forwarder", body.Source, ip, "ok")
@@ -1002,7 +1002,7 @@ func (s *Server) handleEmailMailbox(w http.ResponseWriter, r *http.Request, sess
 			return
 		}
 		if err := s.syncForwardersToAgent(r, sess, &acct); err != nil {
-			writeErr(w, http.StatusBadRequest, "agent rejected forwarder removal")
+			writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected forwarder removal"))
 			return
 		}
 		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "mail-delete-forwarder", body.Source, ip, "ok")
@@ -1125,7 +1125,7 @@ func (s *Server) handleEmailAction(w http.ResponseWriter, r *http.Request, sess 
 		}
 		resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "agent rejected mail control action")
+			writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected mail control action"))
 			return
 		}
 		if len(resp.Details) > 0 {

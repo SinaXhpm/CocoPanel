@@ -1,5 +1,6 @@
+use crate::backupjob::random_hex;
 use crate::cli::{parse_args, CliMode};
-use crate::exec::{probe_nss, run_timeout};
+use crate::exec::{probe_nss, run_timeout, shown};
 use crate::fs_ops::{
     ensure_owned_dir, ensure_run_base, load_etc_file, load_root_file, prepare_account_storage,
     read_optional_regular_bounded, remove_account_storage, remove_domain_tls_dir,
@@ -22,6 +23,7 @@ use adios_agent_core::mail::{
     diagnose_mail_deliverability, parse_postqueue_json_lines, render_combined_postfix_maps,
     render_sender_maps, AccountMailMaps, DeliverabilityInput, MailSecurityPolicy,
 };
+use adios_agent_core::mailsso;
 use adios_agent_core::policy::{AgentPolicy, PlanPolicy, TrafficOver};
 use adios_agent_core::protocol::{
     AgentRequest, AgentResponse, DomainKind, MailControlAction, MalwareFileOp, MAX_REQUEST_BYTES,
@@ -56,6 +58,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, Instant};
 
@@ -472,7 +475,7 @@ fn write_htpasswd_files(
                     .password_hash
                     .clone()
                     .or_else(|| old.get(&u.name).cloned())
-                    .ok_or_else(|| format!("{} needs a password", u.name))?;
+                    .ok_or_else(|| shown(format!("{} needs a password", u.name).into()))?;
                 users.push((u.name.clone(), hash));
             }
             tx.write_atomic(&file, render_htpasswd(&users).as_bytes(), 0o640)?;
@@ -636,6 +639,33 @@ fn apply_configs_tx(
 
     let mut tx = ConfigTransaction::default();
     let mut changed_apps: Vec<String> = Vec::new();
+    let mut files_changed = false;
+    // Services whose files stay the same keep running untouched, so one
+    // change does not cut off the visitors of everything else.
+    let same = |p: &str, want: &str| fs::read_to_string(p).is_ok_and(|have| have == want);
+    let web_same = same(&cfg.paths.account_nginx_conf_path, &cfg.account_nginx_conf);
+    let web_unit_same = same(&cfg.paths.web_service_path, &cfg.account_nginx_service);
+    let front_same =
+        tls_material.is_none() && same(&cfg.paths.customer_vhost_path, &cfg.customer_vhost);
+    let guard_same = cfg
+        .php_guard_rules
+        .as_ref()
+        .is_none_or(|r| same(&cfg.paths.php_guard_rules_path, r));
+    // The web server's configuration carries the sites' PHP settings, which
+    // workers keep: they are renewed when it changes.
+    let pool_verbs: Vec<&str> = cfg
+        .php_pools
+        .iter()
+        .map(|p| {
+            if !same(&p.paths.service_path, &p.service_unit) {
+                "restart"
+            } else if web_same && guard_same && same(&p.paths.conf_path, &p.pool_conf) {
+                "start"
+            } else {
+                "reload-or-restart"
+            }
+        })
+        .collect();
     let result = (|| -> Result<()> {
         tx.write_atomic(&cfg.paths.slice_unit_path, cfg.slice_unit.as_bytes(), 0o644)?;
         tx.write_atomic(
@@ -719,17 +749,31 @@ fn apply_configs_tx(
             tx.write_atomic(&unit_paths.service_path, svc_body.as_bytes(), 0o644)?;
             tx.write_atomic(&unit_paths.timer_path, timer_body.as_bytes(), 0o644)?;
         }
+        // The file manager: its socket listens, and the service behind it
+        // starts with the first request.
+        files_changed = crate::files::write_units(&mut tx, cfg)?;
         // Apps: restarted below only when their unit or settings changed.
         if !cfg.apps.is_empty() {
             crate::backupjob::root_dir(Path::new(&policy.apps_env_dir))?;
         }
-        for (unit, body, env, _) in &cfg.apps {
-            let same = |p: &str, want: &str| fs::read_to_string(p).is_ok_and(|have| have == want);
-            if !same(&unit.service_path, body) || !same(&unit.env_path, env) {
-                changed_apps.push(unit.service_name.clone());
+        for app in &cfg.apps {
+            let mut env_changed = false;
+            if let Some((path, text)) = &app.env {
+                env_changed = !same(path, text);
+                tx.write_atomic(path, text.as_bytes(), 0o600)?;
             }
-            tx.write_atomic(&unit.env_path, env.as_bytes(), 0o600)?;
-            tx.write_atomic(&unit.service_path, body.as_bytes(), 0o644)?;
+            for unit in &app.units {
+                let mut files = vec![(&unit.paths.service_path, &unit.service)];
+                if let (Some((_, path)), Some(text)) = (&unit.paths.timer, &unit.timer) {
+                    files.push((path, text));
+                }
+                if env_changed || files.iter().any(|(path, text)| !same(path, text)) {
+                    changed_apps.push(unit.paths.control_name().to_string());
+                }
+                for (path, text) in files {
+                    tx.write_atomic(path, text.as_bytes(), 0o644)?;
+                }
+            }
         }
         for old in removed_cron {
             if policy.manage_services {
@@ -761,24 +805,24 @@ fn apply_configs_tx(
                 );
             }
             if start_or_reload {
-                run_timeout(
-                    deadline,
-                    "/usr/bin/systemctl",
-                    &["start", &cfg.paths.slice_name],
-                    None,
-                )?;
-                for pool in &cfg.php_pools {
+                start_slice(deadline, &cfg.paths.slice_name)?;
+                for (pool, verb) in cfg.php_pools.iter().zip(&pool_verbs) {
                     run_timeout(
                         deadline,
                         "/usr/bin/systemctl",
-                        &["reload-or-restart", &pool.paths.service_name],
+                        &[verb, &pool.paths.service_name],
                         None,
                     )?;
                 }
+                let verb = match (web_unit_same, web_same) {
+                    (false, _) => "restart",
+                    (true, false) => "reload-or-restart",
+                    (true, true) => "start",
+                };
                 run_timeout(
                     deadline,
                     "/usr/bin/systemctl",
-                    &["reload-or-restart", &cfg.paths.web_service_name],
+                    &[verb, &cfg.paths.web_service_name],
                     None,
                 )?;
                 // Enabled, so the site starts again after a reboot without a
@@ -789,7 +833,14 @@ fn apply_configs_tx(
                 run_timeout(
                     deadline,
                     "/usr/bin/systemctl",
-                    &["reload-or-restart", &policy.customer_nginx_unit],
+                    &[
+                        if front_same {
+                            "start"
+                        } else {
+                            "reload-or-restart"
+                        },
+                        &policy.customer_nginx_unit,
+                    ],
                     None,
                 )?;
                 for (unit_paths, _, _) in &cfg.cron_units {
@@ -800,28 +851,12 @@ fn apply_configs_tx(
                         None,
                     )?;
                 }
-                // An app that fails to start does not stop the change: its
-                // status and log tell the owner why.
-                for (unit, _, _, enabled) in &cfg.apps {
-                    let name = unit.service_name.as_str();
-                    if *enabled {
-                        let verb = if changed_apps.iter().any(|c| c == name) {
-                            "restart"
-                        } else {
-                            "start"
-                        };
-                        let _ =
-                            run_timeout(deadline, "/usr/bin/systemctl", &["enable", name], None);
-                        let _ = run_timeout(deadline, "/usr/bin/systemctl", &[verb, name], None);
-                    } else {
-                        let _ = run_timeout(
-                            deadline,
-                            "/usr/bin/systemctl",
-                            &["disable", "--now", name],
-                            None,
-                        );
-                    }
+                // The panel asks again (`open-files`) when the file manager
+                // does not answer, so a site's change does not fail with it.
+                if let Err(e) = crate::files::open(deadline, &cfg.paths, files_changed) {
+                    eprintln!("{}: file manager: {e}", rec.account);
                 }
+                crate::apps::switch_units(&cfg.apps, &changed_apps);
             }
         }
         Ok(())
@@ -842,8 +877,20 @@ fn apply_configs_tx(
     Ok(())
 }
 
-/// Stops, disables and removes apps the account no longer has (deleted, or
-/// gone with their domain).
+/// Starts an account's slice unless it is there already. All services of the
+/// account are ordered after it, so while one of them stops, which takes a
+/// busy queue worker up to an hour, systemd makes even a needless start wait.
+fn start_slice(deadline: Instant, slice: &str) -> Result<()> {
+    let systemctl = |args: &[&str]| run_timeout(deadline, "/usr/bin/systemctl", args, None);
+    if systemctl(&["is-active", "--quiet", "--", slice]).is_err() {
+        systemctl(&["start", "--", slice])?;
+    }
+    Ok(())
+}
+
+/// Stops, disables and removes units of apps the account no longer has:
+/// apps that were deleted or went with their domain, and workers or
+/// schedulers taken out of an app.
 fn remove_stale_apps(
     deadline: Instant,
     policy: &AgentPolicy,
@@ -853,27 +900,22 @@ fn remove_stale_apps(
     let Some(old) = snapshot.accounts.get(&rec.account) else {
         return Ok(());
     };
-    let current = AccountPaths::for_account(policy, rec);
-    for stale in AccountPaths::for_account(policy, old)
-        .app_units
-        .into_iter()
-        .filter(|a| {
-            !current
-                .app_units
-                .iter()
-                .any(|c| c.service_name == a.service_name)
-        })
-    {
-        if policy.manage_services {
-            let _ = run_timeout(
-                deadline,
-                "/usr/bin/systemctl",
-                &["disable", "--now", &stale.service_name],
-                None,
-            );
+    let current = AccountPaths::for_account(policy, rec).app_units;
+    let mut stale = AccountPaths::for_account(policy, old).app_units;
+    stale.retain(|a| !current.iter().any(|c| c.service_name == a.service_name));
+    if policy.manage_services {
+        let names: Vec<&str> = stale.iter().map(|a| a.control_name()).collect();
+        crate::apps::stop_units(&names);
+    }
+    for unit in &stale {
+        let _ = fs::remove_file(&unit.service_path);
+        if let Some((_, timer_path)) = &unit.timer {
+            let _ = fs::remove_file(timer_path);
         }
-        let _ = fs::remove_file(&stale.service_path);
-        let _ = fs::remove_file(&stale.env_path);
+        // The parts of an app share its settings file.
+        if !current.iter().any(|c| c.env_path == unit.env_path) {
+            let _ = fs::remove_file(&unit.env_path);
+        }
     }
     if policy.manage_services {
         let _ = run_timeout(deadline, "/usr/bin/systemctl", &["daemon-reload"], None);
@@ -941,7 +983,10 @@ fn stop_account_services(
     units.extend(paths.cron_units.iter().map(|c| c.timer_name.as_str()));
     units.push(&paths.web_service_name);
     units.extend(paths.php_pools.iter().map(|p| p.service_name.as_str()));
-    units.extend(paths.app_units.iter().map(|a| a.service_name.as_str()));
+    crate::apps::halt_apps(paths);
+    // The socket first, or a request would start the service again.
+    units.push(&paths.files_socket_name);
+    units.push(&paths.files_service_name);
     for unit in units {
         let _ = run_timeout(
             deadline,
@@ -1040,6 +1085,8 @@ fn cleanup_terminated_account(
         tx.remove_if_exists(&paths.web_service_path)?;
         tx.remove_if_exists(&paths.account_nginx_conf_path)?;
         tx.remove_if_exists(&paths.sandbox_manifest_path)?;
+        tx.remove_if_exists(&paths.files_socket_path)?;
+        tx.remove_if_exists(&paths.files_service_path)?;
         for pool in &paths.php_pools {
             tx.remove_if_exists(&pool.service_path)?;
             tx.remove_if_exists(&pool.conf_path)?;
@@ -1047,6 +1094,9 @@ fn cleanup_terminated_account(
         for app in &paths.app_units {
             tx.remove_if_exists(&app.service_path)?;
             tx.remove_if_exists(&app.env_path)?;
+            if let Some((_, timer_path)) = &app.timer {
+                tx.remove_if_exists(timer_path)?;
+            }
         }
         tx.remove_if_exists(crate::weblogs::history_path(policy, &rec.account))?;
         for (svc_name, _) in &paths.container_units {
@@ -1119,7 +1169,18 @@ fn cleanup_terminated_account(
         let _ = apply_ftp_passwd_tx(deadline, policy, rec.uid, "");
     }
     if policy.manage_mail {
-        let _ = replace_uid_scoped_passwd_lines(&policy.dovecot_passwd_file, rec.uid, "", 0o640);
+        let _ = replace_uid_scoped_passwd_lines(
+            &policy.dovecot_passwd_file,
+            rec.uid,
+            "",
+            0o640,
+            Some(&policy.dovecot_group),
+        );
+        // The account's mailboxes lose their calendar and contact logins
+        // with their Dovecot lines: Radicale asks Dovecot about every one.
+        // Nothing is left to import into, and an unfinished import's
+        // settings still hold another server's password.
+        crate::mailimportjob::forget_account(policy, &rec.account);
         let vdir = Path::new(&policy.postfix_virtual_dir);
         for suffix in ["domains", "vmailbox", "valias"] {
             let _ = fs::remove_file(vdir.join(format!("{}.{suffix}", rec.account)));
@@ -1172,6 +1233,23 @@ fn replace_scoped_lines<F>(path: &str, mode: u32, keep: F, new_lines: &str) -> R
 where
     F: Fn(&str) -> bool,
 {
+    replace_scoped_lines_for_group(path, mode, None, keep, new_lines)
+}
+
+/// As [`replace_scoped_lines`], but also gives the file to `group`, for maps
+/// a service reads as its own user rather than as root. A missing group
+/// leaves the file root-owned instead of failing: the service is not
+/// installed, so nothing reads the file anyway.
+fn replace_scoped_lines_for_group<F>(
+    path: &str,
+    mode: u32,
+    group: Option<&str>,
+    keep: F,
+    new_lines: &str,
+) -> Result<()>
+where
+    F: Fn(&str) -> bool,
+{
     let existing = read_optional_regular_bounded(Path::new(path), 8 << 20)?;
     let existing_str = String::from_utf8(existing).map_err(|_| "scoped map is not UTF-8")?;
     let mut next = String::new();
@@ -1184,12 +1262,29 @@ where
     next.push_str(new_lines);
     let mut tx = ConfigTransaction::default();
     tx.write_atomic(path, next.as_bytes(), mode)?;
+    if let Some(name) = group {
+        if let Some(g) = nix::unistd::Group::from_name(name)? {
+            chown(Path::new(path), Some(Uid::from_raw(0)), Some(g.gid))?;
+        }
+    }
     Ok(())
 }
 
-fn replace_uid_scoped_passwd_lines(path: &str, uid: u32, new_lines: &str, mode: u32) -> Result<()> {
+fn replace_uid_scoped_passwd_lines(
+    path: &str,
+    uid: u32,
+    new_lines: &str,
+    mode: u32,
+    group: Option<&str>,
+) -> Result<()> {
     let uid_needle = format!(":{uid}:{uid}:");
-    replace_scoped_lines(path, mode, |line| !line.contains(&uid_needle), new_lines)
+    replace_scoped_lines_for_group(
+        path,
+        mode,
+        group,
+        |line| !line.contains(&uid_needle),
+        new_lines,
+    )
 }
 
 fn apply_postfix_sender_hold_tx(
@@ -1415,6 +1510,20 @@ fn ensure_domain_dkim_key(deadline: Instant, domain: &str, selector: &str) -> Re
         .recursive(true)
         .mode(0o750)
         .create(dkim_dir)?;
+    let key_path = dkim_dir.join(format!("{domain}.{selector}.key"));
+    // Rspamd signs as a user of its own, and may read the keys but not
+    // change them. Also for keys an earlier version kept for root alone.
+    let readable = |path: &Path, mode: u32| -> Result<()> {
+        if let Some(g) = nix::unistd::Group::from_name("_rspamd")? {
+            std::os::unix::fs::lchown(path, Some(0), Some(g.gid.as_raw()))?;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    };
+    readable(dkim_dir, 0o750)?;
+    if key_path.exists() {
+        readable(&key_path, 0o640)?;
+    }
     let pub_path = dkim_dir.join(format!("{domain}.{selector}.txt"));
     let existing = read_optional_regular_bounded(&pub_path, 8 << 10)?;
     if !existing.is_empty() {
@@ -1424,7 +1533,6 @@ fn ensure_domain_dkim_key(deadline: Instant, domain: &str, selector: &str) -> Re
             return Ok(trimmed);
         }
     }
-    let key_path = dkim_dir.join(format!("{domain}.{selector}.key"));
     let key_str = key_path.to_str().ok_or("non-UTF8 DKIM key path")?;
     let generated = run_timeout(
         deadline,
@@ -1446,6 +1554,7 @@ fn ensure_domain_dkim_key(deadline: Instant, domain: &str, selector: &str) -> Re
     if trimmed.is_empty() {
         return Err("rspamadm dkim_keygen produced empty public TXT".into());
     }
+    readable(&key_path, 0o640)?;
     let mut tx = ConfigTransaction::default();
     tx.write_atomic(&pub_path, trimmed.as_bytes(), 0o644)?;
     Ok(trimmed)
@@ -1598,13 +1707,57 @@ fn execute_mail_diagnose(
     Ok(serde_json::to_value(report)?)
 }
 
+/// The account's FTP logins, with their password hashes, from the FTP
+/// server's password file.
+fn ftp_logins(
+    policy: &AgentPolicy,
+    rec: &AccountRecord,
+) -> Result<Vec<adios_agent_core::ftp::FtpAccountSpec>> {
+    let raw = read_optional_regular_bounded(Path::new(&policy.pureftpd_passwd_file), 8 << 20)?;
+    Ok(adios_agent_core::ftp::parse_pureftpd_logins(
+        &String::from_utf8_lossy(&raw),
+        &rec.account,
+        rec.uid,
+        &policy.home_base,
+    ))
+}
+
+/// Writes the account's FTP logins again: its own one with a new password
+/// when there is one, and all of them closed while it is suspended.
+fn refresh_ftp_logins(
+    deadline: Instant,
+    policy: &AgentPolicy,
+    rec: &AccountRecord,
+    own_password: Option<&str>,
+) -> Result<()> {
+    if !policy.manage_ftp || !Path::new("/usr/bin/pure-pw").exists() {
+        return Ok(());
+    }
+    let mut logins = ftp_logins(policy, rec)?;
+    if let Some(hash) = own_password {
+        adios_agent_core::ftp::set_own_login(&mut logins, &rec.account, hash);
+    }
+    if logins.is_empty() {
+        return Ok(());
+    }
+    let lines = adios_agent_core::ftp::render_pureftpd_passwd(
+        &rec.account,
+        rec.uid,
+        &policy.home_base,
+        &logins,
+        rec.status != AccountStatus::Active,
+    )?;
+    apply_ftp_passwd_tx(deadline, policy, rec.uid, &lines)
+}
+
 fn apply_ftp_passwd_tx(
     deadline: Instant,
     policy: &AgentPolicy,
     uid: u32,
     passwd_lines: &str,
 ) -> Result<()> {
-    replace_uid_scoped_passwd_lines(&policy.pureftpd_passwd_file, uid, passwd_lines, 0o600)?;
+    // pure-ftpd reads its own file as root, so it stays root-only.
+    replace_uid_scoped_passwd_lines(&policy.pureftpd_passwd_file, uid, passwd_lines, 0o600, None)?;
     let pdb_path = format!("{}.pdb", policy.pureftpd_passwd_file);
     run_timeout(
         deadline,
@@ -1656,7 +1809,13 @@ fn apply_mail_tx(
     vmailbox_map: &str,
     valias_map: &str,
 ) -> Result<()> {
-    replace_uid_scoped_passwd_lines(&policy.dovecot_passwd_file, rec.uid, dovecot_lines, 0o640)?;
+    replace_uid_scoped_passwd_lines(
+        &policy.dovecot_passwd_file,
+        rec.uid,
+        dovecot_lines,
+        0o640,
+        Some(&policy.dovecot_group),
+    )?;
     write_postfix_virtual_parts_tx(
         deadline,
         policy,
@@ -1665,6 +1824,91 @@ fn apply_mail_tx(
         Some(vmailbox_map),
         Some(valias_map),
     )
+}
+
+// Calendars and contacts have no password file of their own: Radicale asks
+// Dovecot over its auth socket whether a mailbox's address and password
+// belong together, so every mailbox has calendars as soon as it exists,
+// whatever scheme its password is hashed with, and no hash is ever copied.
+
+/// The master password webmail signs in with, made on first use.
+///
+/// It is kept as written rather than hashed: a ticket has to carry the
+/// password itself, so the agent reads it back here. The file is Dovecot's
+/// to read and no one else's, the same as the mailbox hashes beside it.
+fn ensure_sso_master_password(policy: &AgentPolicy) -> Result<String> {
+    let path = Path::new(&policy.dovecot_master_file);
+    let existing = read_optional_regular_bounded(path, 64 << 10)?;
+    if let Ok(text) = String::from_utf8(existing) {
+        if let Some(pass) = mailsso::parse_master_password(&text) {
+            return Ok(pass);
+        }
+    }
+    let pass = random_hex(32)?;
+    let group = nix::unistd::Group::from_name(&policy.dovecot_group)?
+        .ok_or("Dovecot's group is missing, so webmail cannot sign in")?;
+    ConfigTransaction::default().write_atomic(
+        path,
+        mailsso::render_master_passdb(&pass)?.as_bytes(),
+        0o640,
+    )?;
+    chown(path, Some(Uid::from_raw(0)), Some(group.gid))?;
+    Ok(pass)
+}
+
+/// Leaves the mailbox and the master password where webmail can pick them
+/// up once, and answers with the ticket's name for the panel to hand to the
+/// browser. The browser only ever sees the name.
+fn mint_webmail_sso_ticket(policy: &AgentPolicy, address: &str) -> Result<serde_json::Value> {
+    let pass = ensure_sso_master_password(policy)?;
+    let group = nix::unistd::Group::from_name(&policy.webmail_group)?
+        .ok_or("webmail is not installed on this server")?;
+    let dir = Path::new(&policy.webmail_sso_dir);
+    // Searchable and writable by webmail's group, so it can read one ticket
+    // by name and delete it, but never list the tickets it was not given.
+    if !dir.is_dir() {
+        fs::DirBuilder::new()
+            .mode(0o730)
+            .recursive(true)
+            .create(dir)?;
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o730))?;
+    chown(dir, Some(Uid::from_raw(0)), Some(group.gid))?;
+    sweep_webmail_sso_tickets(dir);
+    let id = random_hex(32)?;
+    mailsso::validate_ticket_id(&id)?;
+    let path = dir.join(&id);
+    ConfigTransaction::default().write_atomic(
+        &path,
+        mailsso::render_ticket(address, &pass)?.as_bytes(),
+        0o640,
+    )?;
+    chown(&path, Some(Uid::from_raw(0)), Some(group.gid))?;
+    Ok(serde_json::json!({
+        "Ticket": id,
+        "ExpiresInSeconds": mailsso::SSO_TICKET_TTL_SECS,
+    }))
+}
+
+/// Drops tickets nobody redeemed. Webmail deletes the one it uses, so these
+/// are the sign-ins that were never finished.
+fn sweep_webmail_sso_tickets(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let ttl = Duration::from_secs(mailsso::SSO_TICKET_TTL_SECS);
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age > ttl);
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn apply_mail_entry_tx(
@@ -1680,17 +1924,19 @@ fn apply_mail_entry_tx(
 ) -> Result<()> {
     if let (Some(addr), Some(line)) = (dovecot_upsert_addr, dovecot_upsert_line) {
         let prefix = format!("{addr}:");
-        replace_scoped_lines(
+        replace_scoped_lines_for_group(
             &policy.dovecot_passwd_file,
             0o640,
+            Some(&policy.dovecot_group),
             |l| !l.starts_with(&prefix),
             line,
         )?;
     } else if let Some(addr) = dovecot_remove_addr {
         let prefix = format!("{addr}:");
-        replace_scoped_lines(
+        replace_scoped_lines_for_group(
             &policy.dovecot_passwd_file,
             0o640,
+            Some(&policy.dovecot_group),
             |l| !l.starts_with(&prefix),
             "",
         )?;
@@ -1890,6 +2136,7 @@ fn execute_mutation(
             } = raw_req
             {
                 set_account_password(deadline, &rec.account, hash)?;
+                refresh_ftp_logins(deadline, policy, rec, Some(hash))?;
             }
             prepare_docroots_for_record(deadline, policy, &paths, rec, ssh_keys)?;
             copy_skeleton(deadline, policy, rec, &paths)?;
@@ -1928,6 +2175,7 @@ fn execute_mutation(
                 &["--lock", "--expiredate", "1", &rec.account],
                 None,
             )?;
+            refresh_ftp_logins(deadline, policy, rec, None)?;
             stop_account_services(deadline, policy, &paths)?;
             // Open SSH, SFTP and FTP sessions run outside the account slice
             // and would otherwise keep working while suspended.
@@ -1968,6 +2216,7 @@ fn execute_mutation(
                 .as_ref()
                 .ok_or("missing rendered configs for resume")?;
             apply_configs_tx(deadline, policy, rec, configs, true, None, &[])?;
+            refresh_ftp_logins(deadline, policy, rec, None)?;
             // Suspension disabled the containers; bring them back.
             if policy.manage_containers && policy.manage_services {
                 for (svc_name, _) in &paths.container_units {
@@ -2015,9 +2264,10 @@ fn execute_mutation(
                 return Err("mismatched password request".into());
             };
             set_account_password(deadline, &rec.account, password_hash)?;
+            refresh_ftp_logins(deadline, policy, rec, Some(password_hash))?;
         }
 
-        MutationKind::ConfigureWeb | MutationKind::AddDomain => {
+        MutationKind::ConfigureWeb | MutationKind::ConfigureSite | MutationKind::AddDomain => {
             prepare_docroots_for_record(deadline, policy, &paths, rec, &[])?;
             let configs = planned
                 .configs
@@ -2051,6 +2301,7 @@ fn execute_mutation(
             )?;
             remove_stale_php_pools(deadline, policy, snapshot, rec)?;
             remove_stale_apps(deadline, policy, snapshot, rec)?;
+            crate::apps::refresh_port_rules(policy, snapshot, Some(rec))?;
             remove_domain_tls_dir(&policy.tls_dir, removed_domain)?;
         }
 
@@ -2102,7 +2353,9 @@ fn execute_mutation(
         MutationKind::ConfigureSsh {
             authorized_keys_body,
         } => {
-            write_authorized_keys_body(&paths, rec.uid, authorized_keys_body)?;
+            if let Some(keys) = authorized_keys_body {
+                write_authorized_keys_body(&paths, rec.uid, keys)?;
+            }
             if rec.status == AccountStatus::Active {
                 run_timeout(
                     deadline,
@@ -2132,8 +2385,39 @@ fn execute_mutation(
 
         MutationKind::ConfigureFtp { passwd_lines } => {
             if policy.manage_ftp {
-                apply_ftp_passwd_tx(deadline, policy, rec.uid, passwd_lines)?;
+                // The account's own login is not in the list, but stays.
+                let mut own = ftp_logins(policy, rec)?;
+                own.retain(|l| {
+                    l.username == rec.account
+                        && !passwd_lines
+                            .lines()
+                            .any(|n| n.split(':').next() == Some(l.username.as_str()))
+                });
+                let own = adios_agent_core::ftp::render_pureftpd_passwd(
+                    &rec.account,
+                    rec.uid,
+                    &policy.home_base,
+                    &own,
+                    false,
+                )?;
+                apply_ftp_passwd_tx(deadline, policy, rec.uid, &format!("{own}{passwd_lines}"))?;
             }
+        }
+
+        MutationKind::ManageFtp { change } => {
+            if !policy.manage_ftp {
+                return Err(shown("this server has no FTP".into()));
+            }
+            let mut logins = ftp_logins(policy, rec)?;
+            change.apply(&mut logins)?;
+            let lines = adios_agent_core::ftp::render_pureftpd_passwd(
+                &rec.account,
+                rec.uid,
+                &policy.home_base,
+                &logins,
+                false,
+            )?;
+            apply_ftp_passwd_tx(deadline, policy, rec.uid, &lines)?;
         }
 
         MutationKind::ConfigureMail {
@@ -2279,6 +2563,19 @@ fn execute_mutation(
                     valias_map.as_deref(),
                 )?;
             }
+        }
+
+        MutationKind::WebmailSsoTicket { email } => {
+            return Ok(Some(mint_webmail_sso_ticket(policy, email)?));
+        }
+
+        MutationKind::ImportMail { email, spec, force } => {
+            if !policy.manage_mail {
+                return Err("mail is not managed on this server".into());
+            }
+            return Ok(Some(crate::mailimportjob::start(
+                policy, rec, email, spec, *force,
+            )?));
         }
 
         MutationKind::DiagnoseMail {
@@ -2429,7 +2726,8 @@ fn execute_mutation(
                 rec,
                 crate::backupjob::JobKind::Backup(*format),
                 None,
-            )?;
+            )
+            .map_err(shown)?;
             return Ok(Some(d));
         }
 
@@ -2438,7 +2736,7 @@ fn execute_mutation(
                 RestoreMode::Inspect => crate::backupjob::JobKind::Inspect,
                 RestoreMode::Unpack => crate::backupjob::JobKind::Restore,
             };
-            let d = crate::backupjob::start(policy, rec, kind, Some(backup_id))?;
+            let d = crate::backupjob::start(policy, rec, kind, Some(backup_id)).map_err(shown)?;
             return Ok(Some(d));
         }
 
@@ -2451,15 +2749,18 @@ fn execute_mutation(
         }
 
         MutationKind::DeleteBackup { backup_id } => {
-            return Ok(Some(crate::backupjob::delete(policy, rec, backup_id)?));
+            let d = crate::backupjob::delete(policy, rec, backup_id).map_err(shown)?;
+            return Ok(Some(d));
         }
 
         MutationKind::ImportBackupFile { file_name } => {
-            return Ok(Some(crate::backupjob::import_file(policy, rec, file_name)?));
+            let d = crate::backupjob::import_file(policy, rec, file_name).map_err(shown)?;
+            return Ok(Some(d));
         }
 
         MutationKind::ConfigureOffsite { spec } => {
-            return Ok(Some(crate::offsite::configure(policy, spec)?));
+            let d = crate::offsite::configure(policy, spec).map_err(shown)?;
+            return Ok(Some(d));
         }
 
         MutationKind::RunOffsite => {
@@ -2474,6 +2775,8 @@ fn execute_mutation(
                 .configs
                 .as_ref()
                 .ok_or("missing rendered configs for apps")?;
+            // Before any app opens its port.
+            crate::apps::refresh_port_rules(policy, snapshot, Some(rec))?;
             apply_configs_tx(
                 deadline,
                 policy,
@@ -2484,6 +2787,7 @@ fn execute_mutation(
                 &[],
             )?;
             remove_stale_apps(deadline, policy, snapshot, rec)?;
+            remove_stale_php_pools(deadline, policy, snapshot, rec)?;
         }
 
         MutationKind::ConfigureWebProtection { domain, settings } => {
@@ -2592,6 +2896,7 @@ fn execute_mutation(
         MutationKind::Terminate => {
             cleanup_terminated_account(deadline, policy, rec, &paths)?;
             let _ = fs::remove_file(&paths.php_guard_rules_path);
+            crate::apps::refresh_port_rules(policy, snapshot, Some(rec))?;
         }
     }
     Ok(None)
@@ -2707,12 +3012,7 @@ fn apply_containers_tx(
         if policy.manage_services {
             run_timeout(deadline, "/usr/bin/systemctl", &["daemon-reload"], None)?;
             if start_units {
-                run_timeout(
-                    deadline,
-                    "/usr/bin/systemctl",
-                    &["start", &paths.slice_name],
-                    None,
-                )?;
+                start_slice(deadline, &paths.slice_name)?;
                 for u in units {
                     run_timeout(
                         deadline,
@@ -3219,6 +3519,7 @@ pub fn run() -> Result<RunOutput> {
         | CliMode::DbWatchdog
         | CliMode::Snapshot { .. }
         | CliMode::Job { .. }
+        | CliMode::MailImport { .. }
         | CliMode::ApplyPlan { .. }
         | CliMode::ApplyDnsTransfers
         | CliMode::RotateLogs
@@ -3229,6 +3530,11 @@ pub fn run() -> Result<RunOutput> {
     let (_lock, mut db) = open_state(&cfg.state_dir)?;
     let policy_bytes = load_root_file(&cfg.policy_path, 1 << 20)?;
     let mut policy = AgentPolicy::from_json_bytes(&policy_bytes)?;
+    if policy.postfix_uid.is_none() {
+        // The firewall lets only root and Postfix send mail to other
+        // servers. Without its user, turning it on would stop all of it.
+        policy.postfix_uid = nix::unistd::User::from_name("postfix")?.map(|u| u.uid.as_raw());
+    }
     // Plans managed from the panel replace the policy's own.
     match load_root_file(Path::new(&policy.plans_file), 1 << 20) {
         Ok(bytes) => policy.apply_plans_file(&bytes)?,
@@ -3323,6 +3629,29 @@ pub fn run() -> Result<RunOutput> {
         drop(db);
         drop(_lock);
         crate::backupjob::run_job(&policy, &rec, kind, &id)?;
+        return Ok(RunOutput {
+            exit_code: 0,
+            json: "{\"ok\":true}".to_string(),
+        });
+    }
+
+    if let CliMode::MailImport {
+        ref account,
+        ref job,
+    } = cfg.mode
+    {
+        let snapshot = load_snapshot(&db)?;
+        let rec = snapshot
+            .accounts
+            .get(account)
+            .filter(|r| r.status != AccountStatus::Terminated)
+            .cloned()
+            .ok_or("unknown account")?;
+        // Copying a mailbox takes hours; nothing else may wait on the lock.
+        drop(snapshot);
+        drop(db);
+        drop(_lock);
+        crate::mailimportjob::run(&policy, &rec, job)?;
         return Ok(RunOutput {
             exit_code: 0,
             json: "{\"ok\":true}".to_string(),
@@ -3471,12 +3800,25 @@ pub fn run() -> Result<RunOutput> {
                 json: serde_json::to_string(&resp)?,
             });
         }
-        // File and Git operations run as the account's user for up to 50
-        // seconds and touch no agent state, so other requests need not wait
-        // on the state lock meanwhile.
-        if let AgentRequest::FileOp { account, owner, .. }
-        | AgentRequest::GitOp { account, owner, .. } = &req
-        {
+        // How an account's mail imports are going. Read-only, and asked
+        // again every few seconds while one runs, so it spends no generation.
+        if let AgentRequest::MailImportStatus { account, owner, .. } = &req {
+            let rec = snapshot
+                .accounts
+                .get(account)
+                .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
+                .ok_or("unknown account")?;
+            let details = crate::mailimportjob::list(&policy, rec)?;
+            let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
+        // Git operations run as the account's user for up to 50 seconds and
+        // touch no agent state, so other requests need not wait on the state
+        // lock meanwhile.
+        if let AgentRequest::GitOp { account, owner, .. } = &req {
             let rec = snapshot
                 .accounts
                 .get(account)
@@ -3487,26 +3829,6 @@ pub fn run() -> Result<RunOutput> {
             drop(db);
             drop(_lock);
             let details = match &req {
-                AgentRequest::FileOp {
-                    op,
-                    path,
-                    to,
-                    mode,
-                    offset,
-                    append,
-                    content_b64,
-                    ..
-                } => crate::files::file_op(
-                    &policy,
-                    &rec,
-                    op,
-                    path,
-                    to.as_deref(),
-                    mode.as_deref(),
-                    *offset,
-                    *append,
-                    content_b64.as_deref(),
-                )?,
                 AgentRequest::GitOp {
                     op,
                     path,
@@ -3522,7 +3844,8 @@ pub fn run() -> Result<RunOutput> {
                     url.as_deref(),
                     branch.as_deref(),
                     target.as_deref(),
-                )?,
+                )
+                .map_err(shown)?,
                 _ => unreachable!(),
             };
             let resp = AgentResponse::ok_with_details(None, details);
@@ -3555,6 +3878,46 @@ pub fn run() -> Result<RunOutput> {
                 AgentRequest::ServiceLogs { unit, lines, .. } => {
                     Some(crate::system::logs(&policy, unit, *lines))
                 }
+                AgentRequest::OpenFiles { account, owner, .. } => Some(
+                    host_scope(&Some(account.clone()), owner)
+                        .and_then(|a| crate::files::reopen(&policy, a.ok_or("unknown account")?)),
+                ),
+                AgentRequest::AccountDetails { account, owner, .. } => {
+                    Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
+                        let rec = a.ok_or("unknown account")?;
+                        let ftp = if policy.manage_ftp {
+                            ftp_logins(&policy, rec)?
+                        } else {
+                            Vec::new()
+                        };
+                        Ok(adios_agent_core::details::account_details(
+                            &policy, rec, &ftp,
+                        ))
+                    }))
+                }
+                AgentRequest::CronAction {
+                    account,
+                    owner,
+                    verb,
+                    name,
+                    ..
+                } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
+                    crate::cronjobs::cron_action(
+                        &policy,
+                        a.ok_or("unknown account")?,
+                        verb,
+                        name.as_deref(),
+                    )
+                    .map_err(shown)
+                })),
+                AgentRequest::DnsZoneRecords {
+                    account,
+                    owner,
+                    domain,
+                    ..
+                } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
+                    crate::pdns::zone_records(a.ok_or("unknown account")?, domain).map_err(shown)
+                })),
                 AgentRequest::TerminalKey {
                     account,
                     owner,
@@ -3568,9 +3931,11 @@ pub fn run() -> Result<RunOutput> {
                     owner,
                     name,
                     verb,
+                    args,
                     ..
                 } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
-                    crate::apps::app_action(&policy, a.ok_or("unknown account")?, name, verb)
+                    crate::apps::app_action(&policy, a.ok_or("unknown account")?, name, verb, args)
+                        .map_err(shown)
                 })),
                 AgentRequest::AccountLogs {
                     account,
@@ -3610,7 +3975,7 @@ pub fn run() -> Result<RunOutput> {
                 _ => None,
             };
         if let Some(details) = system {
-            let resp = AgentResponse::ok_with_details(None, details?);
+            let resp = AgentResponse::ok_with_details(None, details.map_err(shown)?);
             return Ok(RunOutput {
                 exit_code: 0,
                 json: serde_json::to_string(&resp)?,
@@ -3711,7 +4076,9 @@ pub fn run() -> Result<RunOutput> {
                 json: serde_json::to_string(&resp)?,
             });
         }
-        let planned = plan_mutation(&policy, &snapshot, &req)?;
+        // The planner checks what was asked for, so its answers are for the
+        // person who asked.
+        let planned = plan_mutation(&policy, &snapshot, &req).map_err(shown)?;
         if planned.is_idempotent_noop {
             let account = Some(planned.next_record.summary());
             let response = if matches!(
@@ -3753,6 +4120,9 @@ pub fn run() -> Result<RunOutput> {
                 {
                     eprintln!("mail hosts: {e}");
                 }
+                if let Err(e) = crate::userdomains::refresh(&snapshot, Some(&planned.next_record)) {
+                    eprintln!("domain lists: {e}");
+                }
                 let resp = match details {
                     Some(d) => {
                         AgentResponse::ok_with_details(Some(planned.next_record.summary()), d)
@@ -3779,6 +4149,10 @@ pub fn run() -> Result<RunOutput> {
             failed = true;
         }
     }
+    if let Err(e) = crate::apps::refresh_port_rules(&policy, &snapshot, None) {
+        eprintln!("{e}");
+        failed = true;
+    }
     if let Err(e) = refresh_sender_maps(&policy, &snapshot, None) {
         eprintln!("sender maps: {e}");
         failed = true;
@@ -3789,6 +4163,10 @@ pub fn run() -> Result<RunOutput> {
     }
     if let Err(e) = crate::mailhost::refresh(&policy, &snapshot, None) {
         eprintln!("mail hosts: {e}");
+        failed = true;
+    }
+    if let Err(e) = crate::userdomains::refresh(&snapshot, None) {
+        eprintln!("domain lists: {e}");
         failed = true;
     }
     if let Some(ruleset) = load_firewall_ruleset(&db)? {

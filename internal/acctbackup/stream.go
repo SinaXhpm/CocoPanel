@@ -202,10 +202,11 @@ func parentDir(root *os.Root, rel string) error {
 	return nil
 }
 
-// clearLink removes an existing symlink at rel so a restored file replaces
-// the link instead of writing through it.
-func clearLink(root *os.Root, rel string) {
-	if fi, err := root.Lstat(rel); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+// clearOld removes what is at rel, unless it is a folder, so a restored file
+// takes its place instead of being written into it. Writing into a link would
+// change another file, and Linux refuses to write into a running program.
+func clearOld(root *os.Root, rel string) {
+	if fi, err := root.Lstat(rel); err == nil && !fi.IsDir() {
 		_ = root.Remove(rel)
 	}
 }
@@ -252,7 +253,7 @@ func (s *Sink) writeEntry(dumps bool, rel string, hdr *tar.Header, r io.Reader, 
 	if err := parentDir(root, rel); err != nil {
 		return false, err
 	}
-	clearLink(root, rel)
+	clearOld(root, rel)
 	f, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode|0o600)
 	if err != nil {
 		return false, err
@@ -281,7 +282,7 @@ func (s *Sink) writeStream(dumps bool, rel string, r io.Reader, c *counter) (int
 	if err := parentDir(root, rel); err != nil {
 		return 0, err
 	}
-	clearLink(root, rel)
+	clearOld(root, rel)
 	f, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return 0, err

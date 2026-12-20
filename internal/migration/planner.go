@@ -69,6 +69,17 @@ type MigratedDomainSummary struct {
 	ForceHTTPS bool   `json:"force_https"`
 }
 
+// MigratedApp is a Node.js, Python, Rust or Laravel app of an AdiosPanel
+// backup. Its environment variables are never part of a report.
+type MigratedApp struct {
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	Root    string `json:"root"`
+	Domain  string `json:"domain"`
+	Path    string `json:"path"`
+	Enabled bool   `json:"enabled"`
+}
+
 // DatabaseCompatibilitySummary reports database grants and MariaDB 11.8 compatibility.
 type DatabaseCompatibilitySummary struct {
 	Engine        string `json:"engine"`
@@ -98,6 +109,7 @@ type DryRunReport struct {
 	CronJobsCount        int                            `json:"cron_jobs_count"`
 	SSHKeysCount         int                            `json:"ssh_keys_count"`
 	Databases            []DatabaseCompatibilitySummary `json:"databases"`
+	Apps                 []MigratedApp                  `json:"apps,omitempty"` // set up after the files, not by the operations
 	WHMCSCandidates      []WHMCCandidate                `json:"whmcs_candidates"`
 	Warnings             []string                       `json:"warnings"`
 	Holds                []string                       `json:"holds"`
@@ -1064,7 +1076,7 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 		TargetPlan: targetPlan, Settings: settings, Domains: domains, DNSZones: dnsZones,
 		FTPAccountsPreserved: len(ftpAccounts), MailboxesPreserved: len(mailboxes), ForwardersCount: len(forwarders),
 		TLSCertsCount: len(tlsReqs), CronJobsCount: len(cronJobs), SSHKeysCount: len(sshKeys),
-		Databases: dbSummaries, WHMCSCandidates: whmcs, Warnings: warnings, Holds: holds,
+		Databases: dbSummaries, Apps: inputs.Apps, WHMCSCandidates: whmcs, Warnings: warnings, Holds: holds,
 		ReadyToExecute: len(holds) == 0, CustomerNotice: notice,
 	}
 	res.Operations = ops

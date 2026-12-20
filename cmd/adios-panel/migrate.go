@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"text/tabwriter"
 
+	"github.com/adios-panel/adiospanel/internal/acctbackup"
 	"github.com/adios-panel/adiospanel/internal/agentclient"
 	"github.com/adios-panel/adiospanel/internal/panelapi"
 	"github.com/adios-panel/adiospanel/internal/panelauth"
@@ -152,6 +153,20 @@ func runMigrate(args []string, out, logw io.Writer, stdin io.Reader) error {
 			}, &acct, allow, block)
 			return err
 		},
+		Apps: func(ctx context.Context, account string, apps []acctbackup.App) ([]string, error) {
+			results, err := panelapi.RestoreApps(ctx, store, func(ctx context.Context, req any) (agentclient.Response, error) {
+				return agentclient.Apply(ctx, *agentSocket, req)
+			}, account, apps)
+			notes := make([]string, 0, len(results))
+			for _, r := range results {
+				if r.Restored {
+					notes = append(notes, "app "+r.Name+": set up as before")
+				} else {
+					notes = append(notes, "app "+r.Name+" was not set up: "+r.Error)
+				}
+			}
+			return notes, err
+		},
 		Audit: func(action, target, status string) {
 			_ = store.AppendAudit(context.Background(), "cli-migrate", panelauth.RoleAdmin, action, target, "local", status)
 		},
@@ -218,6 +233,9 @@ func printReports(out io.Writer, reports []remotemig.AccountReport, executed boo
 		detail := r.Error
 		if detail == "" && r.Report != nil {
 			detail = fmt.Sprintf("%d domains, %d mailboxes, %d databases", len(r.Report.Domains), r.Report.MailboxesPreserved, len(r.Report.Databases))
+			if n := len(r.Report.Apps); n > 0 {
+				detail += fmt.Sprintf(", %d apps", n)
+			}
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", r.Account, r.State, detail)
 	}

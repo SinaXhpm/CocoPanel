@@ -1,6 +1,6 @@
 # Migration compatibility map
 
-AdiosPanel can move accounts from a live cPanel or DirectAdmin server, import backup files, inspect account archives and export selected account metadata. The acceptance checks below track the work required for a complete restore.
+AdiosPanel can move accounts from a live cPanel or DirectAdmin server, import backup files, inspect account archives and export selected account metadata. The acceptance checks below track the work required for a complete restore. What administrators and customers find in its old place afterwards is in [FAMILIAR.md](FAMILIAR.md).
 
 ## Moving accounts from a live server
 
@@ -47,6 +47,7 @@ Heavy commands run with `nice -n 19 ionice -c3`, so visitors are served first. N
 - **Verified server.** The old server's host key must be given (`-host-key` or `-known-hosts`); an unknown key is refused and its fingerprint shown.
 - **Disk space.** The old server needs room for the account's settings and databases (cPanel) or about 1.1 times the account (DirectAdmin), plus 1 GiB. The new server needs about twice the account plus 1 GiB.
 - **No overwrites.** An account that already exists on AdiosPanel is held, never replaced. Planner holds also stop an account.
+- **Apps.** The Node.js, Python, Rust and Laravel apps of an AdiosPanel backup are set up once their files are there, one time only, so a later sync keeps what you changed here. The report names every app that does not fit this server and why.
 - **Safety snapshot.** Before the first new account, the agent snapshots AdiosPanel's own state, databases and DNS.
 - **Resumable.** Progress is saved per account under `/var/lib/adios-panel/migrate/<run>/`. Running the same command again continues; a second copy of the same run is refused while one is active.
 - **Restore sandbox.** Copies are restored by the same backup job as the Backups tab: files and mail as the account's own user, databases only into that account's databases.

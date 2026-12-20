@@ -100,14 +100,18 @@ func (e *certEnv) root(t *testing.T) *testClient {
 func TestCertNamesFollowDNS(t *testing.T) {
 	here := netip.MustParseAddr("203.0.113.10")
 	dns := fakeDNS{host: map[string][]string{
-		"alice.example.test":      {"203.0.113.10"},
-		"www.alice.example.test":  {"203.0.113.10"},
-		"mail.alice.example.test": {"203.0.113.10", "198.51.100.1"},
-		"away.example.test":       {"198.51.100.1"},
+		"alice.example.test":         {"203.0.113.10"},
+		"www.alice.example.test":     {"203.0.113.10"},
+		"mail.alice.example.test":    {"203.0.113.10", "198.51.100.1"},
+		"webmail.alice.example.test": {"203.0.113.10"},
+		"cpanel.alice.example.test":  {"203.0.113.10"},
+		"whm.alice.example.test":     {"198.51.100.1"},
+		"away.example.test":          {"198.51.100.1"},
 	}}
 	srv, _ := NewServer(Config{Auth: &panelauth.Store{}, DoctorDNS: dns, LocalIPs: func() []netip.Addr { return []netip.Addr{here} }})
 	ctx := context.Background()
-	if got, err := srv.certNames(ctx, "alice.example.test"); err != nil || !slices.Equal(got, []string{"alice.example.test", "www.alice.example.test"}) {
+	want := []string{"alice.example.test", "www.alice.example.test", "webmail.alice.example.test", "cpanel.alice.example.test"}
+	if got, err := srv.certNames(ctx, "alice.example.test"); err != nil || !slices.Equal(got, want) {
 		t.Fatalf("names = %v, %v (mail points partly elsewhere and must be left out)", got, err)
 	}
 	if _, err := srv.certNames(ctx, "away.example.test"); err == nil || !strings.Contains(err.Error(), "points to 198.51.100.1") {

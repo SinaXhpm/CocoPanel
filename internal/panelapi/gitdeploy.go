@@ -6,7 +6,9 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,7 +21,8 @@ import (
 // an account's home over HTTPS, or over SSH with the account's deploy key;
 // pulled from the panel or by a webhook (GitHub, GitLab, Gitea and others);
 // and a branch's files put into a folder such as public_html, by hand or
-// after each pull. The agent runs git as the account's user. The list is
+// after each pull. New files can also build and restart one of the
+// account's apps. The agent runs git as the account's user. The list is
 // kept in panel_meta "git_repos:<account>".
 
 const maxGitRepos = 20
@@ -31,7 +34,10 @@ type gitRepo struct {
 	Branch string `json:"branch,omitempty"` // cloned and deployed; empty: the checked-out one
 	Target string `json:"target,omitempty"` // folder to deploy to
 	// AutoDeploy deploys after each pull, also those started by the webhook.
-	AutoDeploy bool   `json:"auto_deploy"`
+	AutoDeploy bool `json:"auto_deploy"`
+	// App is installed (built) and restarted when a pull or deploy brings
+	// new files.
+	App        string `json:"app,omitempty"`
 	HookHash   string `json:"hook_hash,omitempty"` // SHA-256 of the webhook key
 	Commit     string `json:"commit,omitempty"`
 	Subject    string `json:"subject,omitempty"`
@@ -182,6 +188,7 @@ func (s *Server) runGit(ctx context.Context, acct panelauth.ManagedAccount, id, 
 		return gitRepo{}, errCode(http.StatusNotFound, "unknown repository")
 	}
 	repo := list[i]
+	before := repo.Commit
 	var runErr error
 	var out map[string]any
 	deploy := op == "deploy" || (op == "pull" && repo.AutoDeploy && repo.Target != "")
@@ -199,6 +206,11 @@ func (s *Server) runGit(ctx context.Context, acct panelauth.ManagedAccount, id, 
 		if runErr == nil {
 			repo.Deployed, _ = out["commit"].(string)
 			repo.DeployedAt = time.Now().Unix()
+		}
+	}
+	if runErr == nil && repo.App != "" && (op == "deploy" || (op == "pull" && repo.Commit != before)) {
+		if err := s.buildApp(ctx, acct, repo.App); err != nil {
+			runErr = fmt.Errorf("the files are there, but app %s was not built: %w", repo.App, err)
 		}
 	}
 	repo.LastRun, repo.LastError = time.Now().Unix(), ""
@@ -224,11 +236,62 @@ func (s *Server) runGit(ctx context.Context, acct panelauth.ManagedAccount, id, 
 	return repo, saveErr
 }
 
+// appBuildPoll is how often a waiting build looks whether it can start.
+var appBuildPoll = 5 * time.Second
+
+// buildApp installs (builds) an app after new files came in; the agent
+// restarts it when that went well. While an install runs, one more follows
+// it, however many pushes came meanwhile: the files changed under it.
+func (s *Server) buildApp(ctx context.Context, acct panelauth.ManagedAccount, name string) error {
+	running := func(ctx context.Context) (bool, error) {
+		st, err := s.appAction(ctx, acct, name, "install-status")
+		busy, _ := st["running"].(bool)
+		return busy, err
+	}
+	busy, err := running(ctx)
+	if err != nil {
+		return err
+	}
+	if !busy {
+		_, err = s.appAction(ctx, acct, name, "install")
+		return err
+	}
+	key := acct.Account + "/app:" + name
+	if !s.gitBegin(key, false) {
+		return nil // one is waiting already
+	}
+	go func() {
+		defer s.gitEnd(key)
+		// An install takes an hour at most.
+		ctx, cancel := context.WithTimeout(context.Background(), 70*time.Minute)
+		defer cancel()
+		for tick := time.NewTicker(appBuildPoll); ; {
+			select {
+			case <-ctx.Done():
+				tick.Stop()
+				return
+			case <-tick.C:
+			}
+			if busy, err := running(ctx); err != nil || busy {
+				continue
+			}
+			tick.Stop()
+			result := "ok"
+			if _, err := s.appAction(ctx, acct, name, "install"); err != nil {
+				result = "failed"
+			}
+			_ = s.cfg.Auth.AppendAudit(ctx, "git", "hook", "app-install", acct.Account+":"+name, "", result)
+			return
+		}
+	}()
+	return nil
+}
+
 // gitView is a repository as the API shows it: the webhook key never.
 func gitView(r gitRepo) map[string]any {
 	return map[string]any{
 		"id": r.ID, "path": r.Path, "url": r.URL, "branch": r.Branch, "target": r.Target,
-		"auto_deploy": r.AutoDeploy, "webhook": r.HookHash != "", "commit": r.Commit,
+		"auto_deploy": r.AutoDeploy, "app": r.App, "webhook": r.HookHash != "", "commit": r.Commit,
 		"subject": r.Subject, "date": r.Date, "deployed": r.Deployed, "deployed_at": r.DeployedAt,
 		"last_run": r.LastRun, "last_error": r.LastError,
 	}
@@ -252,14 +315,15 @@ func (s *Server) handleListGit(w http.ResponseWriter, r *http.Request, sess pane
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "repos": views})
 }
 
-// POST /api/v1/git {account, op, id, path, url, branch, target, auto_deploy}
+// POST /api/v1/git {account, op, id, path, url, branch, target, auto_deploy, app}
 //
 //	key       the account's deploy key (made once), for private repositories
 //	clone     url and path (branch optional): adds a repository
 //	pull      id: fetches and fast-forwards, then deploys if auto_deploy
 //	deploy    id: puts the branch's files into the target folder
 //	status    id: reads the current commit again
-//	settings  id: branch, target and auto_deploy
+//	settings  id: branch, target, auto_deploy and app (built when new files
+//	          come in)
 //	webhook   id: a new webhook address (shown once); off: true removes it
 //	remove    id: forgets the repository; its files stay
 func (s *Server) handleGitAction(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
@@ -272,6 +336,7 @@ func (s *Server) handleGitAction(w http.ResponseWriter, r *http.Request, sess pa
 		Branch     string `json:"branch"`
 		Target     string `json:"target"`
 		AutoDeploy bool   `json:"auto_deploy"`
+		App        string `json:"app"`
 		Off        bool   `json:"off"`
 	}
 	if err := decodeJSON(r, 8<<10, &body); err != nil {
@@ -378,6 +443,13 @@ func (s *Server) handleGitAction(w http.ResponseWriter, r *http.Request, sess pa
 			writeErr(w, http.StatusBadRequest, "not a branch name such as main or origin/production")
 			return
 		}
+		if body.App != "" {
+			apps, err := s.loadApps(ctx, acct.Account)
+			if err != nil || !slices.ContainsFunc(apps, func(a appSettings) bool { return a.Name == body.App }) {
+				writeErr(w, http.StatusBadRequest, "no such app; add it under apps first")
+				return
+			}
+		}
 		var view map[string]any
 		err := s.updateGitRepos(ctx, acct.Account, func(list []gitRepo) ([]gitRepo, error) {
 			i := findGitRepo(list, body.ID)
@@ -389,6 +461,7 @@ func (s *Server) handleGitAction(w http.ResponseWriter, r *http.Request, sess pa
 				return nil, errCode(http.StatusBadRequest, "deploy to a folder outside the repository")
 			}
 			list[i].Branch, list[i].Target, list[i].AutoDeploy = body.Branch, t, body.AutoDeploy && t != ""
+			list[i].App = body.App
 			view = gitView(list[i])
 			return list, nil
 		})

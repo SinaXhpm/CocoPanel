@@ -260,11 +260,8 @@ ELSE\n\
     ALTER ROLE \"{db_user}\" WITH LOGIN {pg_auth} CONNECTION LIMIT {conns};\n\
 END IF;\n\
 END $$;{timeout_sql}\n\
-DO $$ BEGIN\n\
-IF NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '{db_name}') THEN\n\
-    CREATE DATABASE \"{db_name}\" OWNER \"{db_user}\";\n\
-END IF;\n\
-END $$;\n\
+SELECT 'CREATE DATABASE \"{db_name}\" OWNER \"{db_user}\"' \
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '{db_name}')\\gexec\n\
 REVOKE ALL ON DATABASE \"{db_name}\" FROM PUBLIC;\n\
 GRANT ALL PRIVILEGES ON DATABASE \"{db_name}\" TO \"{db_user}\";\n",
                 conns = limits.max_connections
@@ -317,7 +314,7 @@ DROP USER IF EXISTS '{db_user}'@'{host}';\n\
 FLUSH PRIVILEGES;\n"
         ),
         DbEngine::PostgreSql => format!(
-            "DROP DATABASE IF EXISTS \"{db_name}\";\n\
+            "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE);\n\
 DROP ROLE IF EXISTS \"{db_user}\";\n"
         ),
     };
@@ -329,7 +326,7 @@ pub fn render_drop_database_sql(engine: DbEngine, account: &str, db_name: &str) 
     validate_db_identifier(account, db_name)?;
     Ok(match engine {
         DbEngine::MariaDb => format!("DROP DATABASE IF EXISTS `{db_name}`;\n"),
-        DbEngine::PostgreSql => format!("DROP DATABASE IF EXISTS \"{db_name}\";\n"),
+        DbEngine::PostgreSql => format!("DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE);\n"),
     })
 }
 

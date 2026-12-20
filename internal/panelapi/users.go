@@ -309,7 +309,7 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request, sess p
 
 // POST /api/v1/users/login-link {username}: a one-time link that opens the
 // login's panel ("log in as"). Admin logins always need their own password
-// and 2FA.
+// and 2FA, except for the server's root on its command line (whmlogin).
 func (s *Server) handleLoginLink(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
 	var body struct {
 		Username string `json:"username"`
@@ -324,7 +324,7 @@ func (s *Server) handleLoginLink(w http.ResponseWriter, r *http.Request, sess pa
 		writeErr(w, http.StatusNotFound, "unknown login")
 		return
 	}
-	if u.Role == panelauth.RoleAdmin || u.Username == sess.Username || !canManageLogin(sess, u) {
+	if !isLocalRoot(ctx) && (u.Role == panelauth.RoleAdmin || u.Username == sess.Username || !canManageLogin(sess, u)) {
 		writeErr(w, http.StatusForbidden, "login outside caller scope")
 		return
 	}

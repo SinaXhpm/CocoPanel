@@ -20,7 +20,8 @@ One plain folder per account. Extracting it with `tar` gives you a single folder
 alice/
   README.txt        what each folder is
   account.json      settings: domains, mailboxes, forwarders, databases and
-                    their users, FTP accounts, SSH keys (passwords as hashes only)
+                    their users, FTP accounts, SSH keys (passwords as hashes only),
+                    and the apps with their environment variables as set
   home/             an exact copy of /home/alice: websites in their document
                     roots (home/public_html), mailboxes in home/mail/<domain>/<user>/
   databases/<name>.sql     one SQL dump per database (<name>.pg.sql for PostgreSQL)
@@ -37,13 +38,17 @@ The file is `alice-backup.tar.zst` inside `<backup_dir>/alice/<id>/`. Look insid
 
 Restores keep mail folders, flags and IMAP UIDs. Dovecot's index, cache and quota files are left out, and an old panel's spam folder becomes `Junk` (see the [migration guide](../../MIGRATION.md#moving-accounts-from-a-live-server)). The spam filter's allow and block lists travel in `account.json`; SpamAssassin's `user_prefs` lists are read from other panels' backups. `inspect` and `unpack` report the mailboxes, folders and messages found.
 
+## Apps in backups
+
+`account.json` also holds the settings of the account's Node.js, Python, Rust and Laravel apps; their files are in `home/`. Only AdiosPanel's own format has a place for them, and `pack` and `convert` to another format warn about apps they leave out. `inspect` lists the apps; the planner's inputs never contain their variables. Restoring files sets up no app: the panel does that afterwards, through the agent, which checks every setting again ([how](../adios-panel/README.md#apps-nodejs-python-rust-and-laravel)).
+
 ## How a backup or restore runs
 
 The panel asks the root agent to start a job. Backups can take a long time, so the agent starts a separate systemd unit with idle disk priority and returns immediately. The panel shows the job's state.
 
 - **Backup:** root dumps each database and writes `account.json`. `adios-backup pack` then runs **as the account's own user**, in its slice, with no network. Only the account's home (read-only) and its staging folder are visible. The archive is stored root-only in `<backup_dir>/<account>/<id>/`.
 - **Check (inspect):** `adios-backup inspect` reads the backup as a throwaway user (`DynamicUser`) and changes nothing. The panel turns the result into the restore planner's dry-run report: what will be restored, what changes and what cannot move.
-- **Restore (unpack):** `adios-backup unpack` runs as the account's user and writes files and mail into the home. Root then imports each dump, but only into databases the account already owns, and only through a temporary database user limited to that one database. `DEFINER` clauses are removed during import.
+- **Restore (unpack):** `adios-backup unpack` runs as the account's user and writes files and mail into the home. Root then imports each dump, but only into databases the account already owns, and only through a temporary database user limited to that one database. `DEFINER` clauses are removed during import. At the end the account's running apps start again, with the restored files.
 
 - **Upload:** the panel receives a backup file in chunks into the agent's incoming folder, and the agent moves it, as root, into `<backup_dir>/<account>/<id>/` (only a plain file of the panel's user with one link). It is then checked and restored like any other backup.
 

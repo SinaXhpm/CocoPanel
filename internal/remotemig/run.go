@@ -45,15 +45,18 @@ type Options struct {
 	// already created: the final sync just before switching DNS.
 	Resync bool
 	// Owner is the AdiosPanel owner (reseller or root) of new accounts.
-	Owner                     string
-	TargetPlan, DefaultPHP    string
-	NewIPv4, NewIPv6          string
-	Agent                     func(ctx context.Context, req any) (agentclient.Response, error)
-	Reserve                   func(ctx context.Context, owner, account string) (uint32, uint32, error)
-	Registry                  Registry
+	Owner                  string
+	TargetPlan, DefaultPHP string
+	NewIPv4, NewIPv6       string
+	Agent                  func(ctx context.Context, req any) (agentclient.Response, error)
+	Reserve                func(ctx context.Context, owner, account string) (uint32, uint32, error)
+	Registry               Registry
 	// SenderLists applies the spam filter lists carried over from the old
 	// server (SpamAssassin's whitelist_from and blacklist_from).
 	SenderLists func(ctx context.Context, account string, allow, block []string) error
+	// Apps sets up the apps of an AdiosPanel backup once their files are
+	// there; the notes say which ones do not fit this server.
+	Apps                      func(ctx context.Context, account string, apps []acctbackup.App) (notes []string, err error)
 	Audit                     func(action, target, status string)
 	Log                       func(format string, args ...any)
 	WaitRestore, PollInterval time.Duration
@@ -77,6 +80,9 @@ type accountState struct {
 	Created  bool   `json:"created"`
 	BackupID string `json:"backup_id,omitempty"`
 	Restored int64  `json:"restored_at,omitempty"`
+	// Apps wait here for the files; they are set up once, so that a later
+	// sync keeps what changed on this server.
+	Apps []acctbackup.App `json:"apps,omitempty"`
 }
 
 // RunIDs are short so snapshot and file names stay within the agent's limits.
@@ -460,7 +466,7 @@ func (r *runner) process(ctx context.Context, user string, st accountState, rep 
 		if err := r.create(ctx, user, plan, bundle); err != nil {
 			return fail("%v", err)
 		}
-		st.Created = true
+		st.Created, st.Apps = true, bundle.Apps
 		if err := opt.saveState(user, st); err != nil {
 			return fail("%v", err)
 		}
@@ -497,6 +503,15 @@ func (r *runner) process(ctx context.Context, user string, st accountState, rep 
 	}
 	if state, msg := r.waitRestore(ctx, user, st.BackupID); state != "done" {
 		return fail("restore %s: %s", state, msg)
+	}
+	if len(st.Apps) > 0 && opt.Apps != nil {
+		notes, err := opt.Apps(ctx, user, st.Apps)
+		rep.Notes = append(rep.Notes, notes...)
+		if err != nil {
+			rep.Notes = append(rep.Notes, "the apps were not set up, the next sync tries again: "+err.Error())
+		} else {
+			st.Apps = nil
+		}
 	}
 	resynced := st.Restored != 0 || opt.Resync
 	st.Restored = opt.Now().Unix()

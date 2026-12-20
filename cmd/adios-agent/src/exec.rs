@@ -1,4 +1,36 @@
 use adios_agent_core::Result;
+
+/// A failure whose text is written for the person at the panel. Any other
+/// error is answered with a general sentence and its text only logged.
+#[derive(Debug)]
+pub struct Shown(String);
+
+impl std::fmt::Display for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Shown {}
+
+/// Marks an error as one to show: its first line, shortened.
+pub fn shown(
+    e: Box<dyn std::error::Error + Send + Sync>,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    if e.is::<Shown>() {
+        return e;
+    }
+    let text = e.to_string();
+    let line: String = text
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    Box::new(Shown(line))
+}
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 use std::time::Instant;
@@ -23,7 +55,7 @@ pub fn run_output(
 ) -> Result<Output> {
     let remaining = deadline
         .checked_duration_since(Instant::now())
-        .ok_or("agent operation timed out")?;
+        .ok_or_else(|| too_slow(program))?;
     let mut cmd = Command::new("/usr/bin/timeout");
     cmd.arg("--signal=KILL")
         .arg(format!("{:.6}", remaining.as_secs_f64().max(0.000001)))
@@ -45,10 +77,52 @@ pub fn run_output(
         cmd.stdin(Stdio::null()).output()?
     };
 
+    if !output.status.success() && Instant::now() >= deadline {
+        return Err(too_slow(program));
+    }
     if !output.status.success() {
-        return Err(format!("{program} failed ({})", output.status).into());
+        // For the server's log. A program that got something on stdin may
+        // repeat it, and that can be a password.
+        let said = if stdin_bytes.is_none() {
+            last_words(&output.stderr)
+        } else {
+            String::new()
+        };
+        return Err(format!("{program} failed ({}){said}", output.status).into());
     }
     Ok(output)
+}
+
+/// The time for a change ran out. What was begun is done again by the next try.
+fn too_slow(program: &str) -> Box<dyn std::error::Error + Send + Sync> {
+    eprintln!("no time left for {program}");
+    Box::new(Shown(
+        "the server is too busy to finish this now; try again in a minute".to_string(),
+    ))
+}
+
+/// The last lines a program wrote about its failure, on one line.
+fn last_words(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let mut lines: Vec<&str> = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .collect();
+    lines.reverse();
+    let one: String = lines
+        .join(" | ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(600)
+        .collect();
+    if one.is_empty() {
+        one
+    } else {
+        format!(": {one}")
+    }
 }
 
 /// Runs `/usr/bin/getent <database> <key>`, treating exit code 2 with empty stderr as absent.
@@ -73,4 +147,27 @@ pub fn probe_nss(deadline: Instant, database: &str, key: &str) -> Result<bool> {
         return Ok(false);
     }
     Err(format!("NSS {database} lookup failed ({})", output.status).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_change_without_time_says_so() {
+        for (left, program) in [(0, "/usr/bin/true"), (100, "/usr/bin/sleep")] {
+            let e = run_output(
+                Instant::now() + Duration::from_millis(left),
+                program,
+                &["5"],
+                None,
+            )
+            .unwrap_err();
+            assert!(e.is::<Shown>() && e.to_string().contains("too busy"), "{e}");
+        }
+        let soon = Instant::now() + Duration::from_secs(20);
+        let e = run_output(soon, "/usr/bin/false", &[], None).unwrap_err();
+        assert!(!e.is::<Shown>());
+    }
 }

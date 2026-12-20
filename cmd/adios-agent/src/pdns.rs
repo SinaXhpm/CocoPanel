@@ -4,10 +4,13 @@
 
 use crate::exec::run_timeout;
 use crate::tx::ConfigTransaction;
+use adios_agent_core::dns::parse_listed_zone;
 use adios_agent_core::dnstransfer::{
     listed_serial, tsig_secret, DnsTransfers, TSIG_ALGORITHM, TSIG_KEY,
 };
 use adios_agent_core::policy::AgentPolicy;
+use adios_agent_core::state::AccountRecord;
+use adios_agent_core::validate::normalize_domain;
 use adios_agent_core::Result;
 use serde_json::{json, Value};
 use std::process::{Command, Stdio};
@@ -85,6 +88,26 @@ pub fn load_zone(policy: &AgentPolicy, domain: &str, zone_path: &str) -> Result<
         notify(domain);
     }
     Ok(())
+}
+
+/// The records of one of the account's zones, as PowerDNS has them now.
+pub fn zone_records(rec: &AccountRecord, domain: &str) -> Result<Value> {
+    let domain = normalize_domain(domain)?;
+    if !rec.dns_zones.contains(&domain) {
+        return Err("this server does not keep the DNS zone of this domain".into());
+    }
+    let zone = parse_listed_zone(&domain, &pdnsutil(&["list-zone", &domain])?)?;
+    let records: Vec<Value> = zone
+        .records
+        .iter()
+        .map(|r| {
+            json!({
+                "name": r.name, "ttl": r.ttl, "type": r.kind.as_str(),
+                "value": r.value, "priority": r.priority,
+            })
+        })
+        .collect();
+    Ok(json!({ "domain": domain, "records": records }))
 }
 
 /// The serial of the zone PowerDNS has now, if it has the zone.

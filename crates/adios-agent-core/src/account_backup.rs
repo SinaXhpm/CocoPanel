@@ -4,6 +4,7 @@
 //! The JSON matches `internal/acctbackup.Bundle` in the Go code. Everything
 //! here is pure; the agent reads the files and runs the jobs.
 
+use crate::apps::AppSpec;
 use crate::db::DbEngine;
 use crate::policy::ShellMode;
 use crate::protocol::DomainKind;
@@ -185,6 +186,22 @@ fn cron_lines(rec: &AccountRecord, warnings: &mut Vec<String>) -> Vec<String> {
     out
 }
 
+/// An app in the panel's form, the one of `/api/v1/apps`. `None` is written
+/// as null, which the panel reads as unset.
+fn app_value(a: &AppSpec) -> Value {
+    let workers: Vec<Value> = a
+        .workers
+        .iter()
+        .map(|w| json!({"name": w.name, "run": w.run, "processes": w.processes}))
+        .collect();
+    json!({
+        "name": a.name, "kind": a.kind, "root": a.root, "startup": a.startup,
+        "domain": a.domain, "path": a.path, "env": a.env, "enabled": a.enabled,
+        "listen": a.listen, "args": a.args, "workers": workers, "php": a.php,
+        "scheduler": a.scheduler, "websockets": a.websockets, "migrate": a.migrate,
+    })
+}
+
 /// Builds the account description in the JSON format adios-backup reads.
 pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Result<Value> {
     let mut warnings = Vec::new();
@@ -239,7 +256,8 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
     let mut ftp = Vec::new();
     for line in inp.ftp_passwd.lines() {
         let cols: Vec<&str> = line.split(':').collect();
-        if cols.len() < 6 || cols[2] != rec.uid.to_string() {
+        // The account's own login comes back with its password.
+        if cols.len() < 6 || cols[2] != rec.uid.to_string() || cols[0] == rec.account {
             continue;
         }
         let dir = cols[5].trim_end_matches("/./").trim_end_matches('/');
@@ -248,7 +266,7 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
             None => ".".to_string(),
         };
         let rel = if rel.is_empty() { ".".to_string() } else { rel };
-        ftp.push(json!({"login": cols[0], "password_hash": cols[1], "dir_rel": rel}));
+        ftp.push(json!({"login": cols[0], "password_hash": cols[1].trim_start_matches('!'), "dir_rel": rel}));
     }
 
     let mut databases = Vec::new();
@@ -285,6 +303,7 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
         .map(|(d, c, k)| json!({"domain": d, "cert_pem": c, "key_pem": k}))
         .collect();
     let cron = cron_lines(rec, &mut warnings);
+    let apps: Vec<Value> = rec.apps.iter().map(app_value).collect();
 
     Ok(json!({
         "format_version": 1,
@@ -306,6 +325,7 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
         "tls": tls,
         "cron": cron,
         "ftp": ftp,
+        "apps": apps,
         "warnings": warnings,
     }))
 }
@@ -415,7 +435,7 @@ mod tests {
             account_hash: shadow_hash("root:!:1::\nalice:$6$s$h:19000:0:99999:7:::\n", "alice"),
             dovecot_passwd: "info@example.com:{SHA512-CRYPT}$6$a$b:40000:40000::/home/alice::userdb_mail_driver=maildir userdb_mail_path=/home/alice/mail/example.com/info userdb_quota_storage_size=500M\nother@x.org:{CRYPT}$6$x$y:40001:40001::/home/bob::\n".into(),
             valias: "sales@example.com info@example.com, boss@example.org\n@example.com info@example.com\n".into(),
-            ftp_passwd: "deploy:$6$f$g:40000:40000::/home/alice/public_html/./::::::::::::\nbobftp:$6$z$z:40001:40001::/home/bob/./::::::::::::\n".into(),
+            ftp_passwd: "alice:$6$own$pw:40000:40000::/home/alice/./::::::::::::\ndeploy:!$6$f$g:40000:40000::/home/alice/public_html/./::::::::::::\nbobftp:$6$z$z:40001:40001::/home/bob/./::::::::::::\n".into(),
             zones: vec![("example.com".into(), "@ IN A 192.0.2.1\n".into())],
             ..Default::default()
         };
@@ -433,6 +453,7 @@ mod tests {
         assert_eq!(b["forwarders"][1]["source"], "@example.com");
         assert_eq!(b["ftp"].as_array().unwrap().len(), 1);
         assert_eq!(b["ftp"][0]["dir_rel"], "public_html");
+        assert_eq!(b["ftp"][0]["password_hash"], "$6$f$g");
         assert_eq!(b["databases"][0]["users"][0]["password_hash"], "*ABC");
         assert_eq!(b["databases"][0]["dump"], "mysql/alice_wp.sql");
         assert_eq!(b["cron"].as_array().unwrap().len(), 1);
@@ -441,6 +462,25 @@ mod tests {
             .unwrap()
             .contains("systemd schedule"));
         let _ = AccountStatus::Active;
+    }
+
+    /// The panel reads these lines back (internal/panelapi/apps_test.go,
+    /// appsInBackup).
+    #[test]
+    fn bundle_has_the_apps_in_the_panels_form() {
+        let mut r = rec();
+        r.apps = serde_json::from_str(
+            r#"[{"Name":"site","Kind":"laravel","Root":"apps/site","Startup":"","Domain":"alice.example.test","Path":"/","Env":{},"Enabled":true,"Workers":[{"Name":"queue","Run":["queue:work","--tries=3"],"Processes":2}],"Php":"8.4","Scheduler":true,"Websockets":true,"Migrate":true},
+            {"Name":"api","Kind":"rust","Root":"apps/api","Startup":"shop-api","Domain":"alice.example.test","Path":"/api","Env":{"KEY":"k-123"},"Enabled":false,"Listen":"socket","Args":["start"]}]"#,
+        )
+        .unwrap();
+        let b = render_bundle(&r, &BackupInputs::default(), 1).unwrap();
+        let want: Value = serde_json::from_str(
+            r#"[{"name":"site","kind":"laravel","root":"apps/site","startup":"","domain":"alice.example.test","path":"/","env":{},"enabled":true,"listen":null,"args":[],"workers":[{"name":"queue","run":["queue:work","--tries=3"],"processes":2}],"php":"8.4","scheduler":true,"websockets":true,"migrate":true},
+            {"name":"api","kind":"rust","root":"apps/api","startup":"shop-api","domain":"alice.example.test","path":"/api","env":{"KEY":"k-123"},"enabled":false,"listen":"socket","args":["start"],"workers":[],"php":null,"scheduler":false,"websockets":false,"migrate":false}]"#,
+        )
+        .unwrap();
+        assert_eq!(b["apps"], want);
     }
 
     #[test]

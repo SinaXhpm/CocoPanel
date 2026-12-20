@@ -35,6 +35,9 @@ var billingWrites = map[string]bool{
 // billingAuthorize checks a billing request's API token and returns a
 // service bound to its login.
 func (s *Server) billingAuthorize(ctx context.Context, protocol, command, user, token string, peer netip.Addr) billing.Service {
+	if root := s.localBilling(ctx); root != nil {
+		return root
+	}
 	sess, err := s.cfg.Auth.ValidateAPIToken(ctx, token, peer, time.Now())
 	if err != nil || sess.Username != user {
 		s.logAuthEvent(false, peer, "billing-api")
@@ -133,6 +136,9 @@ func (b *panelBilling) Apply(ctx context.Context, c billing.Change) (billing.Acc
 		}, "", b.ip)
 	default:
 		err = errors.New("unsupported operation")
+	}
+	if err != nil && isLocalRoot(ctx) {
+		err = billing.PublicError(err.Error())
 	}
 	return out, err
 }

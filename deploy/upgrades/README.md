@@ -8,9 +8,26 @@ The setup tracks the running Debian kernel flavor, such as `linux-image-cloud-am
 
 ## Kernel activation
 
-By default the new kernel starts at the next operator reboot. To enable automatic reboots, pass `--scheduled-reboots` to the installer or to the standalone setup. At 04:00 server local time, the reboot timer checks Debian's `/run/reboot-required` marker. It requires a successful unattended-upgrade run that day, an inactive APT upgrade service and a healthy local management endpoint. An active or failed upgrade, an unavailable panel, or a missed window defers the reboot. A scheduled reboot interrupts customer services.
+By default the new kernel starts at the next operator reboot. To enable automatic reboots, pass `--scheduled-reboots` (or `--fast-reboots`, below) to the installer or to the standalone setup. At 04:00 server local time, the reboot timer checks Debian's `/run/reboot-required` marker. It requires a successful unattended-upgrade run that day, an inactive APT upgrade service and a healthy local management endpoint. An active or failed upgrade, an unavailable panel, or a missed window defers the reboot. A scheduled reboot interrupts customer services.
 
-Create `/run/adios-defer-reboot` to defer scheduled reboots until the file is removed or the host restarts. Rerun setup with `--manual-reboots` to disable the reboot timer. The upgrade policy disables unattended kernel pruning. Monitor free space in `/boot`. If a newly activated kernel fails to boot, select a previously installed kernel through the host's boot console. Package and boot rollback are manual.
+Create `/run/adios-defer-reboot` to defer scheduled reboots until the file is removed or the host restarts. Rerun setup with `--manual-reboots` to disable the reboot timer, and with the option you want to change between usual and fast reboots. The upgrade policy disables unattended kernel pruning. Monitor free space in `/boot`. If a newly activated kernel fails to boot, select a previously installed kernel through the host's boot console. Package and boot rollback are manual.
+
+### Fast reboots
+
+`--fast-reboots` does the same at the same hour, but starts the new kernel directly from the running one (kexec), without the firmware and the boot menu. Services stop and start as at every reboot, so sites are still away for that time; what goes is the start of the hardware, which takes minutes on many physical servers and a few seconds on most virtual ones. By hand, at any time and with any reboot policy:
+
+```sh
+sudo adios-fast-reboot --check   # what it would do; changes nothing
+sudo adios-fast-reboot           # restart now
+```
+
+It starts the newest installed kernel of the same flavor, with the options the running one has. It reboots the usual way instead, and says why, when the kernel cannot be prepared, the boot menu is set to another entry (`GRUB_DEFAULT`, `grub-reboot`), or the running kernel is not Debian's. A changed kernel command line in GRUB takes effect at the next usual reboot, and so does new firmware or CPU microcode of the BIOS.
+
+Some hardware does not work after a start without its firmware. The new kernel therefore gets `panic=30`: when it stops, or does not find its disk, the server starts the usual way by itself after about a minute. A kernel that hangs silently still needs the console, as after any reboot, so try `adios-fast-reboot` once by hand on a physical server before you leave it to the night.
+
+### Live patching
+
+Debian publishes no live patches for its kernels. The service that offers them for Debian 13, KernelCare, is commercial and closed source, and AdiosPanel does not install it (owner's decision, 2026-12-20). An operator who adds it should use `--manual-reboots`; otherwise the nightly reboot still happens.
 
 ## Verification
 

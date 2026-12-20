@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -215,7 +216,7 @@ func (s *Server) createAccount(ctx context.Context, sess panelauth.Session, in c
 	})
 	if err != nil {
 		_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, "create-account", in.Account, ip, "failed")
-		return nil, false, errCode(http.StatusBadRequest, "agent rejected account creation")
+		return nil, false, errCode(http.StatusBadRequest, agentReason(err, "agent rejected account creation"))
 	}
 	_ = s.cfg.Auth.UpsertManagedAccount(ctx, panelauth.ManagedAccount{
 		Account:   in.Account,
@@ -332,7 +333,7 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 	}
 	if _, err := s.cfg.ApplyAgent(ctx, s.cfg.AgentSocket, req); err != nil {
 		_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, in.Action, acct.Account, ip, "failed")
-		return 0, errCode(http.StatusBadRequest, "agent rejected operation")
+		return 0, errCode(http.StatusBadRequest, agentReason(err, "agent rejected operation"))
 	}
 	if in.Action == "terminate" {
 		_ = s.cfg.Auth.DeleteManagedAccount(ctx, acct.Account)
@@ -340,6 +341,7 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 		// and webhooks.
 		_ = s.cfg.Auth.DeleteMeta(ctx, gitMetaKey(acct.Account))
 		_ = s.cfg.Auth.DeleteMeta(ctx, appsMetaKey(acct.Account))
+		s.forgetFiles(ctx, acct.Account)
 	} else {
 		acct.Gen = nextGen
 		_ = s.cfg.Auth.UpsertManagedAccount(ctx, acct)
@@ -451,7 +453,7 @@ func (s *Server) handleDomainAction(w http.ResponseWriter, r *http.Request, sess
 	ip := peerIP(r).String()
 	if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
 		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "domain-"+body.Action, body.Domain, ip, "failed")
-		writeErr(w, http.StatusBadRequest, "agent rejected domain operation")
+		writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected domain operation"))
 		return
 	}
 	acct.Gen = nextGen
@@ -530,7 +532,7 @@ func (s *Server) handleDNSZone(w http.ResponseWriter, r *http.Request, sess pane
 	ip := peerIP(r).String()
 	if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
 		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "configure-dns", body.Domain, ip, "failed")
-		writeErr(w, http.StatusBadRequest, "agent rejected DNS zone")
+		writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected DNS zone"))
 		return
 	}
 	acct.Gen = nextGen
@@ -538,6 +540,14 @@ func (s *Server) handleDNSZone(w http.ResponseWriter, r *http.Request, sess pane
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "configure-dns", body.Domain, ip, "ok")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": nextGen})
 }
+
+// The ports of the server's public services, besides those the firewall
+// knows by name (SSH, the panel, webmail, calendars and the Web Disk): FTP,
+// mail, DNS, sites, and DirectAdmin's API for billing systems.
+var (
+	serviceTCPPorts = []uint16{21, 25, 53, 80, 110, 143, 443, 465, 587, 993, 995, 2222, 4190}
+	serviceUDPPorts = []uint16{53}
+)
 
 func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
 	if err := s.agentReady(); err != nil {
@@ -575,9 +585,17 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, sess pan
 			writeErr(w, http.StatusForbidden, "admin role and firewall spec required")
 			return
 		}
-		req := agentclient.ApplyFirewallRequest{Action: "apply-firewall", Owner: sess.Owner, Spec: *body.Firewall, Generation: body.Generation}
+		spec := *body.Firewall
+		if spec.TCPPorts == nil && spec.UDPPorts == nil {
+			// Everything not named is closed. A request that names no ports,
+			// as the panel's own form sends it, means the usual ones: without
+			// them every site, mailbox and DNS zone would be unreachable.
+			spec.TCPPorts, spec.UDPPorts, spec.EnableFTPPassive = slices.Clone(serviceTCPPorts), slices.Clone(serviceUDPPorts), true
+		}
+		req := agentclient.ApplyFirewallRequest{Action: "apply-firewall", Owner: sess.Owner, Spec: spec, Generation: generationOrNow(body.Generation)}
 		if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
-			writeErr(w, http.StatusBadRequest, "agent rejected firewall change")
+			_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "apply-firewall", "host", ip, "failed")
+			writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected firewall change"))
 			return
 		}
 		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "apply-firewall", "host", ip, "ok")
@@ -631,7 +649,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, sess pan
 	}
 	if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
 		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "service-"+body.Kind, acct.Account, ip, "failed")
-		writeErr(w, http.StatusBadRequest, "agent rejected service operation")
+		writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected service operation"))
 		return
 	}
 	acct.Gen = nextGen
@@ -677,7 +695,7 @@ func (s *Server) handleHostTuning(w http.ResponseWriter, r *http.Request, sess p
 	ip := peerIP(r).String()
 	if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
 		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "apply-host-tuning", "host", ip, "failed")
-		writeErr(w, http.StatusBadRequest, "agent rejected host tuning")
+		writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected host tuning"))
 		return
 	}
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "apply-host-tuning", "host", ip, "ok")
@@ -732,7 +750,7 @@ func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request, se
 		Generation:       body.Generation,
 	}
 	if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
-		writeErr(w, http.StatusBadRequest, "agent failed to create pre-migration snapshot")
+		writeErr(w, http.StatusBadRequest, agentReason(err, "agent failed to create pre-migration snapshot"))
 		return
 	}
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "create-snapshot", body.SnapshotID, peerIP(r).String(), "ok")
@@ -794,7 +812,7 @@ func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, 
 		if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, rawOp); err != nil {
 			_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "failed", body.SnapshotID, "{}")
 			_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "migration-execute", body.Account, ip, "failed")
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "migration step rejected by agent", "applied_steps": applied})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": agentReason(err, "migration step rejected by agent"), "applied_steps": applied})
 			return
 		}
 		applied++

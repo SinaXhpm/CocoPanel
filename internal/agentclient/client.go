@@ -202,13 +202,15 @@ type ConfigureCronRequest struct {
 }
 
 type ConfigureSSHRequest struct {
-	Action     string   `json:"Action"`
-	Account    string   `json:"Account"`
-	Owner      string   `json:"Owner"`
-	Shell      string   `json:"Shell,omitempty"`
-	SSHKeys    []string `json:"SSHKeys,omitempty"`
-	KeysOnly   bool     `json:"KeysOnly,omitempty"`
-	Generation int64    `json:"Generation"`
+	Action   string   `json:"Action"`
+	Account  string   `json:"Account"`
+	Owner    string   `json:"Owner"`
+	Shell    string   `json:"Shell,omitempty"`
+	SSHKeys  []string `json:"SSHKeys,omitempty"`
+	KeysOnly bool     `json:"KeysOnly,omitempty"`
+	// KeepKeys leaves the account's keys as they are and ignores SSHKeys.
+	KeepKeys   bool  `json:"KeepKeys,omitempty"`
+	Generation int64 `json:"Generation"`
 }
 
 type FirewallSpec struct {
@@ -216,6 +218,10 @@ type FirewallSpec struct {
 	UserPanelPort        uint16   `json:"UserPanelPort,omitempty"`
 	AdminPanelPort       uint16   `json:"AdminPanelPort,omitempty"`
 	WebmailPort          uint16   `json:"WebmailPort,omitempty"`
+	DavPort              uint16   `json:"DavPort,omitempty"`
+	WebDiskPort          uint16   `json:"WebDiskPort,omitempty"`
+	DavBackendPort       uint16   `json:"DavBackendPort,omitempty"`
+	WebmailHTTPPort      uint16   `json:"WebmailHttpPort,omitempty"`
 	AdminAllowCIDRs      []string `json:"AdminAllowCidrs,omitempty"`
 	TCPPorts             []uint16 `json:"TcpPorts,omitempty"`
 	UDPPorts             []uint16 `json:"UdpPorts,omitempty"`
@@ -275,6 +281,51 @@ type ManageMailEntryRequest struct {
 	QuotaMiB     uint32              `json:"QuotaMiB,omitempty"`
 	Forwarders   []MailForwarderSpec `json:"Forwarders,omitempty"`
 	Generation   int64               `json:"Generation"`
+}
+
+// WebmailSsoTicketRequest asks for a one-time ticket that lets webmail open
+// a mailbox without its password. The answer names the ticket; the password
+// it stands for is left in a file only webmail can read.
+type WebmailSsoTicketRequest struct {
+	Action     string `json:"Action"`
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Email      string `json:"Email"`
+	Generation int64  `json:"Generation"`
+}
+
+// MailImportSpec is the login on the old provider's server. The password
+// goes to the agent over the local socket for this one request and is never
+// kept in the panel's own state.
+type MailImportSpec struct {
+	Host           string `json:"Host"`
+	Port           uint16 `json:"Port,omitempty"`
+	Security       string `json:"Security,omitempty"`
+	User           string `json:"User"`
+	Password       string `json:"Password"`
+	Folder         string `json:"Folder,omitempty"`
+	AllowUntrusted bool   `json:"AllowUntrusted,omitempty"`
+}
+
+// MailImportRequest starts a background copy of a mailbox at another
+// provider into one here. Force is needed when the local mailbox already
+// holds mail, because the import makes it a copy of the old one.
+type MailImportRequest struct {
+	Action     string         `json:"Action"`
+	Account    string         `json:"Account"`
+	Owner      string         `json:"Owner"`
+	Email      string         `json:"Email"`
+	Spec       MailImportSpec `json:"Spec"`
+	Force      bool           `json:"Force,omitempty"`
+	Generation int64          `json:"Generation"`
+}
+
+// MailImportStatusRequest asks how this account's imports are going.
+type MailImportStatusRequest struct {
+	Action     string `json:"Action"`
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Generation int64  `json:"Generation"`
 }
 
 type MailSecurityPolicy struct {
@@ -429,6 +480,28 @@ type ApplyHostTuningRequest struct {
 	Generation             int64               `json:"Generation"`
 }
 
+// Rejected is the agent's refusal. Its reason is written for the person who
+// asked; what went wrong inside the server is only in the server's log.
+type Rejected struct{ Reason string }
+
+func (r *Rejected) Error() string { return r.Reason }
+
+func plainReason(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	if s = strings.TrimSpace(s); s == "" {
+		return "the server did not confirm the change"
+	}
+	if len(s) > 400 {
+		s = strings.ToValidUTF8(s[:400], "") + "..."
+	}
+	return s
+}
+
 // IsAbsPath checks clean absolute filesystem/socket paths across Linux and Windows unit mocks.
 func IsAbsPath(p string) bool {
 	if p == "" || strings.Contains(p, "..") || strings.ContainsAny(p, "\x00\n\r") {
@@ -486,10 +559,7 @@ func applyDial(ctx context.Context, dial func(context.Context) (net.Conn, error)
 		return Response{}, errors.New("malformed agent response")
 	}
 	if !reply.OK {
-		if reply.Error != "" {
-			return reply, errors.New("agent operation rejected")
-		}
-		return reply, errors.New("agent did not confirm operation")
+		return reply, &Rejected{Reason: plainReason(reply.Error)}
 	}
 	return reply, nil
 }
@@ -675,21 +745,6 @@ type AccountStatsRequest struct {
 	Owner      string `json:"Owner"`
 	Domain     string `json:"Domain,omitempty"`
 	Days       int    `json:"Days,omitempty"` // of history; 0: the last two logs
-	Generation int64  `json:"Generation"`
-}
-
-// FileOpRequest is one file manager operation in an account's home.
-type FileOpRequest struct {
-	Action     string `json:"Action"` // file-op
-	Account    string `json:"Account"`
-	Owner      string `json:"Owner"`
-	Op         string `json:"Op"`
-	Path       string `json:"Path"`
-	To         string `json:"To,omitempty"`
-	Mode       string `json:"Mode,omitempty"`
-	Offset     int64  `json:"Offset,omitempty"`
-	Append     bool   `json:"Append,omitempty"`
-	ContentB64 string `json:"ContentB64,omitempty"`
 	Generation int64  `json:"Generation"`
 }
 

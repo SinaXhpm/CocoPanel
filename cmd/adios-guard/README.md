@@ -8,7 +8,7 @@ The daemon runs as the unprivileged `adios-guard` user. It holds `CAP_NET_ADMIN`
 
 | Part | How it works |
 |---|---|
-| Brute-force protection | Login results from SSH, Dovecot (IMAP, POP3, submission), Postfix SASL, Pure-FTPd, Roundcube, the panel and CMS logins (WordPress, `xmlrpc.php`, Joomla, Drupal, Magento, PrestaShop, OpenCart) |
+| Brute-force protection | Login results from SSH, Dovecot (IMAP, POP3, submission), Postfix SASL, Pure-FTPd, Roundcube, Radicale (calendars and contacts), the panel and CMS logins (WordPress, `xmlrpc.php`, Joomla, Drupal, Magento, PrestaShop, OpenCart) |
 | Detection | Failures per IPv4 address or IPv6 /64 in a sliding window, credential stuffing (many login names from one source), distributed attacks (many sources against one login or site) |
 | Response steps | Web logins: delay (429), browser challenge, short ban, long ban. Other services: 15 min, 1 h, 1 day, 7 days. Offences reset after a quiet day. A source that logged in successfully gets twice the allowance. |
 | Bans | `inet adios_guard` table with kernel timeouts, hooked before the main firewall. Bans expire even if the daemon stops. Service bans leave the panel ports open so users can lift a ban on their own address. Attacks on the panel itself block all ports. |
@@ -17,6 +17,8 @@ The daemon runs as the unprivileged `adios-guard` user. It holds `CAP_NET_ADMIN`
 | Malware scan and quarantine | `scan-tree` and `file-action`, run by the root agent as the account's own user |
 
 Log lines are accepted only from their real systemd unit (`trusted-units`). journald sets `_SYSTEMD_UNIT`; the sender sets `SYSLOG_IDENTIFIER`. Without this check, a customer's PHP could log a fake `sshd` failure and get any address banned. Sometimes journald cannot name the unit because the sender already exited; `sshd-session` often logs just before it exits. Such a line counts only if the kernel-reported `_UID` is a system account (999 or lower).
+
+Calendar and contact logins (Radicale on port 2080) are the mailbox's own, so they count with IMAP, POP3 and submission: one ban covers all of them. Radicale sits behind the management web server and sees every request as coming from loopback, so the client's address is read from the address that server forwarded, and only from a request that really arrived over loopback. Nothing is ever counted against the server itself. A successful calendar login is logged without an address, so it cannot grant the larger allowance a success gives; the same client's IMAP success does.
 
 ## Commands
 

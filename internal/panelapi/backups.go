@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/adios-panel/adiospanel/internal/acctbackup"
 	"github.com/adios-panel/adiospanel/internal/agentclient"
 	"github.com/adios-panel/adiospanel/internal/migration"
 	"github.com/adios-panel/adiospanel/internal/panelauth"
@@ -143,29 +144,57 @@ func (s *Server) handleBackupPlan(w http.ResponseWriter, r *http.Request, sess p
 	if !ok {
 		return
 	}
+	backup, ok := s.inspectedBackup(w, r, acct, id)
+	if !ok {
+		return
+	}
+	plan, err := migration.BuildDryRunPlan(migration.PlanRequest{
+		Inputs: backup.PlannerInputs, Account: acct.Account, Owner: acct.Owner, RunID: "restore-" + id, SnapshotID: "restore-" + id,
+	}, 0, 0, time.Now())
+	if err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, "the backup cannot be planned: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "source_format": backup.Product, "report": plan.Report})
+}
+
+// backupContents is what an inspection found in a backup. It holds password
+// hashes and keys; only chosen parts may go into an answer.
+type backupContents struct {
+	Product       string                  `json:"product"`
+	PlannerInputs migration.ArchiveInputs `json:"planner_inputs"`
+	Bundle        struct {
+		Apps []acctbackup.App `json:"apps"`
+	} `json:"bundle"`
+	restoring bool // its files are being put back right now
+}
+
+// inspectedBackup reads the result of a finished inspection; without one it
+// answers the request itself.
+func (s *Server) inspectedBackup(w http.ResponseWriter, r *http.Request, acct panelauth.ManagedAccount, id string) (backupContents, bool) {
+	var none backupContents
 	resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, agentclient.ListBackupsRequest{
 		Action: "list-backups", Account: acct.Account, Owner: acct.Owner, WithResult: &id, Generation: acct.Gen + 1,
 	})
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "could not read the backup")
-		return
+		return none, false
 	}
 	var list struct {
 		Backups []struct {
 			ID      string `json:"id"`
 			Inspect *struct {
-				State  string `json:"state"`
-				Error  string `json:"error"`
-				Result *struct {
-					Product       string                  `json:"product"`
-					PlannerInputs migration.ArchiveInputs `json:"planner_inputs"`
-				} `json:"result"`
+				State  string          `json:"state"`
+				Result *backupContents `json:"result"`
 			} `json:"inspect"`
+			Restore *struct {
+				State string `json:"state"`
+			} `json:"restore"`
 		} `json:"backups"`
 	}
 	if err := json.Unmarshal(resp.Details, &list); err != nil {
 		writeErr(w, http.StatusBadGateway, "malformed backup list")
-		return
+		return none, false
 	}
 	for _, b := range list.Backups {
 		if b.ID != id {
@@ -177,19 +206,14 @@ func (s *Server) handleBackupPlan(w http.ResponseWriter, r *http.Request, sess p
 				state = b.Inspect.State
 			}
 			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "the backup has not been inspected yet", "state": state})
-			return
+			return none, false
 		}
-		plan, err := migration.BuildDryRunPlan(migration.PlanRequest{
-			Inputs: b.Inspect.Result.PlannerInputs, Account: acct.Account, Owner: acct.Owner, RunID: "restore-" + id, SnapshotID: "restore-" + id,
-		}, 0, 0, time.Now())
-		if err != nil {
-			writeErr(w, http.StatusUnprocessableEntity, "the backup cannot be planned: "+err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "source_format": b.Inspect.Result.Product, "report": plan.Report})
-		return
+		found := *b.Inspect.Result
+		found.restoring = b.Restore != nil && (b.Restore.State == "queued" || b.Restore.State == "running")
+		return found, true
 	}
 	writeErr(w, http.StatusNotFound, "unknown backup")
+	return none, false
 }
 
 // POST /api/v1/backups/delete {account, backup_id}

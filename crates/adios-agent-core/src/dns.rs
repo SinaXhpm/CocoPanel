@@ -342,6 +342,45 @@ pub fn parse_bind_zone(zone_domain: &str, zone_text: &str) -> Result<DnsZone> {
     })
 }
 
+/// Reads what `pdnsutil list-zone` prints: tab-separated records with whole
+/// names that lack their last dot. Types the panel does not handle, such as
+/// the ones of DNSSEC, are left out; PowerDNS keeps those itself.
+pub fn parse_listed_zone(zone_domain: &str, text: &str) -> Result<DnsZone> {
+    let origin = normalize_domain(zone_domain.trim_end_matches('.'))?;
+    let mut records = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.trim_end().splitn(5, '\t').collect();
+        let [name, ttl, "IN", kind, value] = f[..] else {
+            continue;
+        };
+        let (Ok(ttl), Ok(kind)) = (ttl.parse::<u32>(), DnsRecordKind::parse(kind)) else {
+            continue;
+        };
+        let (priority, value) = match (kind, value.split_once(' ')) {
+            (DnsRecordKind::Mx, Some((prio, host))) => (
+                Some(prio.parse().map_err(|_| "invalid MX preference")?),
+                host,
+            ),
+            _ => (None, value),
+        };
+        records.push(DnsRecord {
+            name: format!("{}.", name.trim_end_matches('.')),
+            ttl,
+            kind,
+            value: value.to_string(),
+            priority,
+        });
+    }
+    if !records.iter().any(|r| r.kind == DnsRecordKind::Soa) {
+        return Err("the zone could not be read".into());
+    }
+    Ok(DnsZone {
+        origin,
+        default_ttl: 3600,
+        records,
+    })
+}
+
 fn tokenize_zone_line(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -844,6 +883,33 @@ mod tests {
         assert_eq!(zone.records[0].kind, DnsRecordKind::A);
         assert_eq!(zone.records[1].ttl, 3600);
         assert_eq!(zone.records[2].value, "ns.example.test.");
+    }
+
+    #[test]
+    fn reads_what_the_name_server_has() {
+        // From `pdnsutil list-zone` 4.9 of a zone the agent made.
+        let listed = "$ORIGIN .\n\
+_dmarc.alice.example\t3600\tIN\tTXT\t\"v=DMARC1; p=none\"\n\
+alice.example\t3600\tIN\tCAA\t0 issue \"letsencrypt.org\"\n\
+alice.example\t3600\tIN\tMX\t0 mail.alice.example.\n\
+alice.example\t3600\tIN\tNS\tns1.lab.example.\n\
+alice.example\t3600\tIN\tCDS\t12345 13 2 ABCD\n\
+alice.example\t3600\tIN\tSOA\tns1.lab.example hostmaster.alice.example 2026121901 3600 600 1209600 3600\n";
+        let z = parse_listed_zone("alice.example", listed).unwrap();
+        assert_eq!(z.records.len(), 5, "CDS is the name server's own");
+        let mx = z
+            .records
+            .iter()
+            .find(|r| r.kind == DnsRecordKind::Mx)
+            .unwrap();
+        assert_eq!(
+            (mx.name.as_str(), mx.priority, mx.value.as_str()),
+            ("alice.example.", Some(0), "mail.alice.example.")
+        );
+        // And it goes back the same way.
+        let again = parse_bind_zone("alice.example", &render_bind_zone(&z)).unwrap();
+        assert_eq!(again.records, z.records);
+        assert!(parse_listed_zone("alice.example", "Zone 'alice.example' doesn't exist").is_err());
     }
 
     #[test]

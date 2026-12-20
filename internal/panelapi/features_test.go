@@ -14,7 +14,7 @@ import (
 )
 
 func TestPlanFeatureLists(t *testing.T) {
-	e := newCertEnv(t, Config{})
+	e := newCertEnv(t, Config{FilesDial: newFileHomes(t).dial})
 	var agentDown atomic.Bool
 	e.hook = func(req map[string]any) (agentclient.Response, error) {
 		switch req["Action"] {
@@ -23,8 +23,6 @@ func TestPlanFeatureLists(t *testing.T) {
 				return agentclient.Response{}, errors.New("agent unavailable")
 			}
 			return agentclient.Response{OK: true, Details: json.RawMessage(`{"plans":{"starter":{"DiskMiB":1024,"DisabledFeatures":["git","api-tokens"]}}}`)}, nil
-		case "file-op":
-			return agentclient.Response{OK: true, Details: json.RawMessage(`{"entries":[]}`)}, nil
 		}
 		return agentclient.Response{OK: true}, nil
 	}
@@ -82,7 +80,7 @@ func TestPlanFeatureLists(t *testing.T) {
 		t.Fatalf("plans asked for %d times while the agent was away", n)
 	}
 	_, out = e.alice.do("GET", "/api/v1/plans/features", nil)
-	if f := out["features"].([]any); len(f) != 10 || f[0].(map[string]any)["name"] != "files" {
+	if f := out["features"].([]any); len(f) != 11 || f[0].(map[string]any)["name"] != "files" {
 		t.Fatalf("features: %v", out)
 	}
 }

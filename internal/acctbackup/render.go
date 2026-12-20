@@ -260,10 +260,15 @@ func PlannerInputs(res *ReadResult) migration.ArchiveInputs {
 		}
 	}
 	sort.Strings(tree)
+	var apps []migration.MigratedApp
+	for _, a := range res.Bundle.Apps {
+		apps = append(apps, migration.MigratedApp{Name: a.Name, Kind: a.Kind, Root: a.Root, Domain: a.Domain, Path: a.Path, Enabled: a.Enabled})
+	}
 	return migration.ArchiveInputs{
 		Product:     "cpanel",
 		VersionHint: string(res.Product),
 		Files:       files,
 		TreePaths:   tree,
+		Apps:        apps,
 	}
 }

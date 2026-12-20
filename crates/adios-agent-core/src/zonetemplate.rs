@@ -1,7 +1,7 @@
 //! The DNS zone a domain gets when it is added (cPanel's zone template):
 //! SOA and NS for this server's name servers and CAA for the certificate
 //! authorities the panel uses, then everything mail needs (A/AAAA, MX,
-//! SPF, DKIM, DMARC, MTA-STS, TLS-RPT, `www` and the service names) from the
+//! SPF, DKIM, DMARC, MTA-STS, TLS-RPT, `www` and the service names), from the
 //! same code as the Mail Doctor's automatic fix.
 
 use crate::dns::{render_bind_zone, DnsRecord, DnsRecordKind, DnsZone};
@@ -80,6 +80,21 @@ pub fn render_default_zone(
         let issuer = normalize_domain(issuer)?;
         records.push(rec(DnsRecordKind::Caa, format!("0 issue \"{issuer}\"")));
     }
+    // Names people type from habit: `ftp.` in an FTP program and `cpanel.`
+    // in a browser. The mail names come with the mail records below.
+    for sub in ["ftp", "cpanel"] {
+        for (kind, ip) in [
+            (DnsRecordKind::A, t.ipv4.as_deref()),
+            (DnsRecordKind::Aaaa, t.ipv6.as_deref()),
+        ] {
+            if let Some(ip) = ip {
+                records.push(DnsRecord {
+                    name: format!("{sub}.{apex}"),
+                    ..rec(kind, ip.to_string())
+                });
+            }
+        }
+    }
     let base = DnsZone {
         origin: dom.clone(),
         default_ttl: TTL,
@@ -145,7 +160,15 @@ mod tests {
             "0 issue \"pki.goog\""
         ));
         assert!(has("_dmarc.shop.example.", DnsRecordKind::Txt, "v=DMARC1"));
-        for sub in ["www", "mail", "webmail", "autodiscover", "autoconfig"] {
+        for sub in [
+            "www",
+            "mail",
+            "webmail",
+            "autodiscover",
+            "autoconfig",
+            "ftp",
+            "cpanel",
+        ] {
             assert!(
                 zone.records
                     .iter()

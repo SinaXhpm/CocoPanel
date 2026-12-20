@@ -21,6 +21,7 @@ pub fn managed_units(policy: &AgentPolicy) -> Vec<String> {
         "mariadb.service",
         "postgresql.service",
         "pure-ftpd.service",
+        "radicale.service",
         "ssh.service",
         "cron.service",
         "nftables.service",
@@ -29,8 +30,12 @@ pub fn managed_units(policy: &AgentPolicy) -> Vec<String> {
     .iter()
     .map(|u| u.to_string())
     .collect();
-    for u in [&policy.customer_nginx_unit, &policy.management_nginx_unit] {
-        if !units.contains(u) {
+    for u in [
+        &policy.customer_nginx_unit,
+        &policy.management_nginx_unit,
+        &policy.webmail_php_unit,
+    ] {
+        if !u.is_empty() && !units.contains(u) {
             units.push(u.clone());
         }
     }
@@ -146,6 +151,24 @@ pub fn check_unit(policy: &AgentPolicy, unit: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webmail_php_is_shown_only_where_it_is_installed() {
+        let mut policy =
+            AgentPolicy::from_json_bytes(include_bytes!("../../../deploy/agent.json.example"))
+                .unwrap();
+        assert_eq!(policy.webmail_php_unit, "php8.4-fpm.service");
+        let units = managed_units(&policy);
+        assert!(units.contains(&"php8.4-fpm.service".to_string()));
+        assert!(units.contains(&"radicale.service".to_string()));
+        // Accounts run a PHP pool and a unit of their own, which the panel
+        // lists with the account, not here.
+        assert!(!units.iter().any(|u| u.starts_with("adios-fpm-")));
+        policy.webmail_php_unit = String::new();
+        assert!(!managed_units(&policy)
+            .iter()
+            .any(|u| u.contains("fpm") || u.is_empty()));
+    }
 
     #[test]
     fn parses_systemctl_show() {

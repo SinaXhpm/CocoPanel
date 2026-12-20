@@ -43,6 +43,73 @@ def wordpress_block(first, directives):
             raise ValueError(f"line {number}: unsupported or incomplete WordPress rewrite block; hold migration")
 
 
+# Laravel's own public/.htaccess, versions 5.0 to 13: the same groups of rules
+# in different orders. The first, the front controller, is required; the next
+# four take a trailing slash off, by a 308 in 13 and a 301 before.
+LARAVEL_RULES = [
+    [b"RewriteCond %{REQUEST_FILENAME} !-d",
+     b"RewriteCond %{REQUEST_FILENAME} !-f",
+     b"RewriteRule ^ index.php [L]"],
+    [b"RewriteCond %{REQUEST_FILENAME} !-d",
+     b"RewriteCond %{REQUEST_URI} (.+)/$",
+     b"RewriteRule ^ %1 [L,R=301]"],
+    [b"RewriteCond %{REQUEST_FILENAME} !-d",
+     b"RewriteCond %{REQUEST_URI} (.+)/$",
+     b"RewriteRule ^ %1 [L,R=308,NE]"],
+    [b"RewriteCond %{REQUEST_FILENAME} !-d",
+     rb"RewriteRule ^(.*)/$ /$1 [L,R=301]"],
+    [rb"RewriteRule ^(.*)/$ /$1 [L,R=301]"],
+    [b"RewriteCond %{HTTP:Authorization} .",
+     b"RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]"],
+    [b"RewriteCond %{HTTP:x-xsrf-token} .",
+     b"RewriteRule .* - [E=HTTP_X_XSRF_TOKEN:%{HTTP:X-XSRF-Token}]"],
+]
+# How nginx writes them. `return` sends its text as it is, so the 308 takes the
+# address from the request, never decoded, and never one that starts with "//".
+LARAVEL_301 = "rewrite ^(.+)/$ $1 permanent;"
+LARAVEL_308 = r"if ($request_uri ~ ^(/[^/?\x5c][^?]*)/(\?.*)?$) { return 308 $1$2; }"
+LARAVEL_SLASHES = {1: LARAVEL_301, 2: LARAVEL_308, 3: LARAVEL_301, 4: LARAVEL_301}
+
+
+def starts_laravel_block(lines):
+    """Whether the block opened just before these lines is Laravel's."""
+    return lines[:1] == [b"<IfModule mod_negotiation.c>"] or (
+        lines[:1] == [b"RewriteEngine On"] and lines[1:2] != [] and lines[1].startswith(b"RewriteCond "))
+
+
+def laravel_block(number, entries, cursor):
+    """Consume Laravel's rules; returns the next position, -Indexes and the slash redirect."""
+    lines = [line for _, line in entries]
+
+    def hold(position):
+        at = entries[min(position, len(entries) - 1)][0] if entries else number
+        return ValueError(f"line {at}: unsupported or incomplete Laravel rewrite block; hold migration")
+
+    listings_off, slashes = False, ""
+    if lines[cursor:cursor + 1] == [b"<IfModule mod_negotiation.c>"]:
+        if lines[cursor + 1:cursor + 2] not in ([b"Options -MultiViews"], [b"Options -MultiViews -Indexes"]):
+            raise hold(cursor + 1)
+        listings_off = lines[cursor + 1].endswith(b"-Indexes")
+        if lines[cursor + 2:cursor + 3] != [b"</IfModule>"]:
+            raise hold(cursor + 2)
+        cursor += 3
+    if lines[cursor:cursor + 1] != [b"RewriteEngine On"]:
+        raise hold(cursor)
+    cursor += 1
+    seen = set()
+    while lines[cursor:cursor + 1] != [b"</IfModule>"]:
+        group = next((i for i, rules in enumerate(LARAVEL_RULES)
+                      if lines[cursor:cursor + len(rules)] == rules), None)
+        if group is None or group in seen or (slashes and group in LARAVEL_SLASHES):
+            raise hold(cursor)
+        seen.add(group)
+        slashes = slashes or LARAVEL_SLASHES.get(group, "")
+        cursor += len(LARAVEL_RULES[group])
+    if 0 not in seen:
+        raise hold(cursor)
+    return cursor + 1, listings_off, slashes
+
+
 @dataclass(frozen=True)
 class HtaccessPlan:
     server: str
@@ -56,8 +123,12 @@ def htaccess_plan(source):
     indexes = []
     listings_off = False
     wordpress = False
-    entries = directives(source)
-    for number, line in entries:
+    laravel = None
+    lines_in = list(directives(source))
+    cursor = 0
+    while cursor < len(lines_in):
+        number, line = lines_in[cursor]
+        cursor += 1
         words = line.split(b" ")
         name, args = words[0].lower(), words[1:]
         if name == b"options" and args == [b"-Indexes"]:
@@ -67,13 +138,19 @@ def htaccess_plan(source):
             and arg.lower() != b"disabled" for arg in args
         ):
             indexes.extend(arg.decode("ascii") for arg in args)
-        elif not wordpress and line in (b"<IfModule mod_rewrite.c>", b"RewriteEngine On"):
-            wordpress_block((number, line), entries)
+        elif not wordpress and laravel is None and line == b"<IfModule mod_rewrite.c>" and (
+                starts_laravel_block([entry for _, entry in lines_in[cursor:]])):
+            cursor, off, laravel = laravel_block(number, lines_in, cursor)
+            listings_off = listings_off or off
+        elif not wordpress and laravel is None and line in (b"<IfModule mod_rewrite.c>", b"RewriteEngine On"):
+            rest = iter(lines_in[cursor:])
+            wordpress_block((number, line), rest)
+            cursor = len(lines_in) - len(list(rest))
             wordpress = True
         else:
             raise ValueError(f"line {number}: unsupported .htaccess rule; hold migration")
     lines = ["autoindex off;"] if listings_off else []
-    if wordpress and not indexes:
+    if (wordpress or laravel is not None) and not indexes:
         indexes = ["index.php", "index.html"]
     if indexes:
         lines.append("index " + " ".join(indexes) + ";")
@@ -87,6 +164,16 @@ def htaccess_plan(source):
                       "    rewrite ^ /index.php last;",
                       "}"])
         php_try_files = "try_files $uri @adios_wordpress;"
+    if laravel is not None:
+        lines.extend(["# The PHP location must use the try_files directive from htaccess --context php.",
+                      "fastcgi_pass_request_headers on;",
+                      "location / { try_files $uri $uri/ @adios_laravel; }",
+                      "location @adios_laravel {",
+                      "    if (!-f $document_root/index.php) { return 404; }"])
+        if laravel:
+            lines.append("    " + laravel)
+        lines.extend(["    rewrite ^ /index.php last;", "}"])
+        php_try_files = "try_files $uri @adios_laravel;"
     return HtaccessPlan("\n".join(lines), php_try_files)
 
 

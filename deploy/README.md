@@ -1,0 +1,80 @@
+# Installing and updating AdiosPanel
+
+For a fresh Debian 13 (trixie) server: 2 GB of memory (1 GB for `--profile web-only`), and its own full hostname, such as `server.example.com`. The installer stops before it changes anything if something is missing, and says what.
+
+## 1. Get the files onto the server
+
+Clone the repository on the server, or copy it there.
+
+The installer builds the programs, which takes about 5 minutes and 1.5 GB of free memory. For a small server, build them on another Debian 13 computer first and copy the repository with the new `bin/` folder:
+
+```sh
+bash deploy/build.sh
+```
+
+## 2. Prepare /home
+
+Each account gets a share of the disk, which needs ext4 with project quotas. One command sets that up, if `/home` is still empty:
+
+```sh
+sudo bash deploy/home-volume.sh disk /dev/sdb    # an empty disk or partition: the better choice
+sudo bash deploy/home-volume.sh image 50         # or 50 GiB of the system disk
+```
+
+It refuses a disk that is not blank. Debian's *cloud* kernels have no project quotas; the command then says which kernel to install.
+
+## 3. Install
+
+```sh
+sudo bash deploy/install.sh
+```
+
+| Option | What |
+|---|---|
+| `--profile web-only` | Sites only: no mail, DNS, databases, FTP and containers |
+| `--public-ip 203.0.113.7` | The address the Internet sees, for a server behind NAT |
+| `--home-base /srv/home` | Another place for the homes (`HOME_BASE=/srv/home` for `home-volume.sh`) |
+| `--admin-user name` | The first login; `admin` by default |
+| `--scheduled-reboots` | Restart by itself at night when an update needs it |
+| `--fast-reboots` | The same without the start of the hardware, so the server is back sooner ([how](upgrades/README.md#fast-reboots)) |
+
+At the end it shows the addresses, the login and its password, once. The first sign-in asks for two-factor authentication.
+
+## 4. First steps in the panel
+
+1. Turn automatic certificates on. The server gets one as soon as its hostname points to it.
+2. Name your name servers.
+3. Turn the firewall on. It opens the ports of every service by itself:
+
+| Port | For |
+|---|---|
+| 80, 443 | Sites |
+| 2083, 2087 | The panel, for account owners and for admins |
+| 2082, 2086 | Only lead to 2083 and 2087, as on cPanel |
+| 2078, 2080, 2096 | Web Disk, calendars and contacts, webmail |
+| 21 and 49152 to 65534 | FTP |
+| 22 | SSH and SFTP |
+| 25, 465, 587, 143, 993, 110, 995, 4190 | Mail |
+| 53 | DNS |
+| 2222 | DirectAdmin's API, for billing systems; browsers go on to 2083 |
+
+4. Add the first account.
+
+Coming from cPanel, WHM or DirectAdmin? [FAMILIAR.md](../FAMILIAR.md) lists the addresses, commands and files you know and what they are here.
+
+## Updating
+
+```sh
+git pull
+sudo bash deploy/update.sh
+```
+
+It installs the Debian packages a newer version needs, replaces the programs and the panel's own configuration, and leaves accounts, files, mail and settings alone. At the end it writes each account's web server files as the new version has them; what stays the same is not restarted. If the panel does not answer afterwards, the old version comes back by itself. Debian's own updates come every night ([upgrades](upgrades/README.md)).
+
+## Checking an installation
+
+On a server without customers yet, this makes an account, uses every service with it, and deletes it again:
+
+```sh
+sudo python3 lab/installed_smoke.py 'the admin password'
+```

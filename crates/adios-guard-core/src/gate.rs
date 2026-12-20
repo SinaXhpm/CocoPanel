@@ -276,6 +276,8 @@ pub fn render_nginx_locations(gate_socket: &str, backend: &str) -> crate::Result
     if !ok {
         return Err("invalid gate socket path".into());
     }
+    // nginx refuses a path after the socket in named locations, so those
+    // change the address first.
     let common = "proxy_set_header X-Adios-IP $remote_addr;\n        proxy_set_header X-Adios-Host $host;\n        proxy_set_header X-Adios-Proto $scheme;";
     Ok(format!(
         "    location = /__adios/challenge.js {{\n\
@@ -299,7 +301,8 @@ pub fn render_nginx_locations(gate_socket: &str, backend: &str) -> crate::Result
         proxy_pass_request_body off;\n\
         proxy_set_header Content-Length \"\";\n\
         {common}\n\
-        proxy_pass http://unix:{gate_socket}:/challenge;\n\
+        rewrite ^ /challenge break;\n\
+        proxy_pass http://unix:{gate_socket};\n\
     }}\n\
     location @adios_denied {{\n\
         proxy_method GET;\n\
@@ -308,7 +311,8 @@ pub fn render_nginx_locations(gate_socket: &str, backend: &str) -> crate::Result
         proxy_set_header X-Adios-Verdict $adios_verdict;\n\
         proxy_set_header X-Adios-Retry $adios_retry;\n\
         {common}\n\
-        proxy_pass http://unix:{gate_socket}:/denied;\n\
+        rewrite ^ /denied break;\n\
+        proxy_pass http://unix:{gate_socket};\n\
     }}\n\
     location {LOGIN_LOCATION} {{\n\
         auth_request /__adios_gate;\n\
@@ -455,6 +459,16 @@ mod tests {
         assert!(n.contains(
             "location @adios_open {\n        proxy_pass http://unix:/run/a.sock;\n    }\n"
         ));
+        // nginx takes no path behind the socket in a named location.
+        for named in n.split("    location @").skip(1) {
+            let body = named.split("\n    }").next().unwrap();
+            assert!(
+                body.lines()
+                    .filter(|l| l.contains("proxy_pass http://unix:"))
+                    .all(|l| !l.contains(".sock:")),
+                "{body}"
+            );
+        }
         assert!(render_nginx_locations("/run/x sock", "").is_err());
     }
 }

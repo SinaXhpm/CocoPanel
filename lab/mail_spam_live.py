@@ -56,6 +56,10 @@ os.makedirs("/home/bob", exist_ok=True)
 with open("/etc/dovecot/adios-users", "w") as f:
     f.write(f"info@example.com:{pw}:{UID}:{UID}::/home/bob::userdb_mail_driver=maildir userdb_mail_path=/home/bob/mail/example.com/info userdb_mail_inbox_path=/home/bob/mail/example.com/info\n")
     f.write(f"info@junky.example:{pw}:{UID + 1}:{UID + 1}::/home/carol::userdb_mail_driver=maildir userdb_mail_path=/home/carol/mail/junky.example/info userdb_mail_inbox_path=/home/carol/mail/junky.example/info\n")
+# Exactly as adios-agent leaves it. Python would write it world-readable,
+# which hid for a while that Dovecot's own user could not read it at all.
+sh("chown", "root:dovecot", "/etc/dovecot/adios-users")
+sh("chmod", "0640", "/etc/dovecot/adios-users")
 subprocess.run(["rm", "-rf", "/home/carol"])
 os.makedirs("/home/carol/mail/junky.example/info", exist_ok=True)
 sh("chown", "-R", f"{UID + 1}:{UID + 1}", "/home/carol")

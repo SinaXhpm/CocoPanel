@@ -23,6 +23,7 @@ type uploadEnv struct {
 	incoming   string
 	free       int64
 	rootSecret string
+	homes      *fileHomes
 	mu         sync.Mutex
 	sent       []map[string]any
 }
@@ -49,8 +50,9 @@ func newUploadEnv(t *testing.T) *uploadEnv {
 		a.Domain, a.Plan, a.Shell, a.Gen, a.Domains = a.Account+".example.test", "starter", "sftp", 4, "[]"
 		_ = auth.UpsertManagedAccount(ctx, a)
 	}
+	e.homes = newFileHomes(t)
 	srv, _ := NewServer(Config{
-		Auth: auth, AgentSocket: "/run/adios-agent.sock", IncomingDir: e.incoming,
+		Auth: auth, AgentSocket: "/run/adios-agent.sock", IncomingDir: e.incoming, FilesDial: e.homes.dial,
 		FreeBytes: func(string) int64 { return e.free },
 		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 			b, _ := json.Marshal(req)
@@ -225,7 +227,8 @@ func TestFileManagerUploads(t *testing.T) {
 	alice := login(t, e.h, "alice", "Password-1234!", "")
 	data := bytes.Repeat([]byte("0123456789abcdef"), 1<<16) // 1 MiB
 	// Account owners may upload files even where backup uploads are off.
-	code, out := alice.do("POST", "/api/v1/files/uploads", map[string]any{"account": "alice", "dest": "/public_html/video.bin", "size": len(data)})
+	start := map[string]any{"account": "alice", "dest": "/public_html/video.bin", "size": len(data)}
+	code, out := alice.do("POST", "/api/v1/files/uploads", start)
 	if code != http.StatusCreated {
 		t.Fatalf("start: %d %v", code, out)
 	}
@@ -233,8 +236,8 @@ func TestFileManagerUploads(t *testing.T) {
 	if code, _ := alice.do("POST", "/api/v1/files/uploads", map[string]any{"account": "alice", "dest": "public_html/", "size": 10}); code != 400 {
 		t.Fatal("a folder as the destination")
 	}
-	if code, _ := alice.do("POST", "/api/v1/files/uploads", map[string]any{"account": "alice", "dest": "big.iso", "size": 2 << 30}); code != http.StatusRequestEntityTooLarge {
-		t.Fatal("a file over 1 GiB")
+	if code, out := alice.do("POST", "/api/v1/files/uploads", map[string]any{"account": "alice", "dest": "big.iso", "size": int64(1) << 60}); code != http.StatusInsufficientStorage {
+		t.Fatalf("more than the account has room for: %d %v", code, out)
 	}
 	// The backup endpoints do not see file uploads, nor the other way round.
 	if code, _ := put(alice, "/api/v1/backups/uploads/"+id+"?offset=0", data); code != 404 {
@@ -243,31 +246,53 @@ func TestFileManagerUploads(t *testing.T) {
 	if _, out := alice.do("GET", "/api/v1/backups/uploads?account=alice", nil); len(out["uploads"].([]any)) != 0 {
 		t.Fatalf("listed as a backup: %v", out)
 	}
-	if code, out := put(alice, "/api/v1/files/uploads/"+id+"?offset=0", data); code != 200 || out["received"] != float64(len(data)) {
+	half := len(data) / 2
+	if code, out := put(alice, "/api/v1/files/uploads/"+id+"?offset=0", data[:half]); code != 200 || out["received"] != float64(half) {
 		t.Fatalf("chunk: %d %v", code, out)
+	}
+	// Starting the same file again continues it, where it stopped.
+	if code, out := alice.do("POST", "/api/v1/files/uploads", start); code != 200 || out["resumed"] != true || out["received"] != float64(half) || out["id"] != id {
+		t.Fatalf("again: %d %v", code, out)
+	}
+	if code, out := put(alice, "/api/v1/files/uploads/"+id+"?offset=0", data[:10]); code != 409 || out["received"] != float64(half) {
+		t.Fatalf("a chunk at the wrong place: %d %v", code, out)
+	}
+	if code, out := alice.do("POST", "/api/v1/files/uploads/"+id+"/finish", nil); code == 200 {
+		t.Fatalf("half a file was finished: %v", out)
+	}
+	if code, out := put(alice, "/api/v1/files/uploads/"+id+"?offset="+strconv.Itoa(half), data[half:]); code != 200 || out["received"] != float64(len(data)) {
+		t.Fatalf("second chunk: %d %v", code, out)
 	}
 	_, list := alice.do("GET", "/api/v1/files/uploads?account=alice", nil)
 	if ups := list["uploads"].([]any); len(ups) != 1 || ups[0].(map[string]any)["dest"] != "public_html/video.bin" {
 		t.Fatalf("list: %v", list)
 	}
-	code, out = alice.do("POST", "/api/v1/files/uploads/"+id+"/finish", nil)
-	if code != 200 {
+	// Something got there first: the owner decides, and nothing is sent again.
+	e.homes.write("alice", "public_html/video.bin", "old")
+	if code, out := alice.do("POST", "/api/v1/files/uploads/"+id+"/finish", nil); code != 409 || out["code"] != "exists" {
+		t.Fatalf("a file in the way: %d %v", code, out)
+	}
+	code, out = alice.do("POST", "/api/v1/files/uploads/"+id+"/finish", map[string]any{"conflict": "overwrite"})
+	if code != 200 || e.homes.read("alice", "public_html/video.bin") != string(data) {
 		t.Fatalf("finish: %d %v", code, out)
 	}
-	e.mu.Lock()
-	last := e.sent[len(e.sent)-1]
-	e.mu.Unlock()
-	if last["Action"] != "file-op" || last["Op"] != "import" || last["Path"] != "public_html/video.bin" || last["To"] != "up-"+id+".file" || last["Owner"] != "seller1" {
-		t.Fatalf("agent request: %v", last)
-	}
-	// The staged file and the record are gone.
+	// Nothing was stored in the panel's own folder, and the record is gone.
 	if entries, _ := os.ReadDir(e.incoming); len(entries) != 0 {
-		t.Fatalf("left in the incoming folder: %v", entries)
+		t.Fatalf("in the incoming folder: %v", entries)
 	}
 	if _, out := alice.do("GET", "/api/v1/files/uploads?account=alice", nil); len(out["uploads"].([]any)) != 0 {
 		t.Fatalf("after finish: %v", out)
 	}
 	if code, _ := alice.do("POST", "/api/v1/files/uploads", map[string]any{"account": "bob", "dest": "x.bin", "size": 1}); code != 403 {
 		t.Fatal("an upload into another account")
+	}
+	// A cancelled upload leaves nothing in the home.
+	_, out = alice.do("POST", "/api/v1/files/uploads", map[string]any{"account": "alice", "dest": "x.bin", "size": 5})
+	id = out["id"].(string)
+	if code, _ := alice.do("DELETE", "/api/v1/files/uploads/"+id, nil); code != 200 {
+		t.Fatal("cancel")
+	}
+	if left, _ := filepath.Glob(e.homes.path("alice", ".adios-uploads", "*")); len(left) != 0 {
+		t.Fatalf("left after cancelling: %v", left)
 	}
 }

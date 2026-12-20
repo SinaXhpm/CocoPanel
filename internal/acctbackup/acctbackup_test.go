@@ -10,11 +10,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -180,6 +183,11 @@ func sampleAccount(t *testing.T) (*Bundle, string, string) {
 		Cron:       []string{"*/15 * * * * /usr/bin/php8.3 /home/alice/public_html/cron.php"},
 		FTP:        []FTPAccount{{Login: "deploy", PasswordHash: sha512Hash, DirRel: "public_html"}},
 		SSHKeys:    []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample deploy@laptop"},
+		Apps: []App{
+			{Name: "site", Kind: "laravel", Root: "apps/site", Domain: "example.com", Path: "/", Env: map[string]string{}, Enabled: true,
+				Workers: []AppWorker{{Name: "queue", Run: []string{"queue:work"}, Processes: 2}}, PHP: "8.3", Scheduler: true},
+			{Name: "api", Kind: "rust", Root: "apps/api", Startup: "shop-api", Domain: "shop.example.net", Path: "/api", Env: map[string]string{"API_KEY": "k-123"}, Listen: "socket"},
+		},
 	}
 	return b, home, dumps
 }
@@ -339,6 +347,87 @@ func TestConvertBetweenPanels(t *testing.T) {
 	}
 	if readTree(t, h3)["domains/example.com/public_html/index.php"] != "<?php echo 'main';" {
 		t.Fatal("files lost across conversions")
+	}
+}
+
+// A restored file takes the old one's place. Writing into it would also change
+// its other name, and fail when the file is a program that runs.
+func TestRestoredFilesReplaceOldOnes(t *testing.T) {
+	home := t.TempDir()
+	writeTree(t, home, map[string]string{"bin/app": "older and longer", "bin/app-1": ""})
+	if err := os.Remove(filepath.Join(home, "bin", "app-1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(home, "bin", "app"), filepath.Join(home, "bin", "app-1")); err != nil {
+		t.Skip("no hard links here:", err)
+	}
+	restore := func(body string) {
+		t.Helper()
+		sink, err := NewSink(home, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sink.Close()
+		arc := mkTar(t, file("eve/account.json", `{"format_version":1,"account":"eve","primary_domain":"example.com","domains":[{"name":"example.com","kind":"main"}]}`),
+			ent{name: "eve/home/bin/app", body: body, typ: tar.TypeReg, mode: 0o755})
+		if _, err := Read(bytes.NewReader(arc), ReadOptions{Sink: sink}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restore("new")
+	if got := readTree(t, home); got["bin/app"] != "new" || got["bin/app-1"] != "older and longer" {
+		t.Fatalf("files: %v", got)
+	}
+	if runtime.GOOS != "linux" {
+		return
+	}
+	program, err := os.ReadFile("/bin/sleep")
+	if err != nil {
+		t.Skip(err)
+	}
+	restore(string(program))
+	run := exec.Command(filepath.Join(home, "bin", "app"), "30")
+	if err := run.Start(); err != nil {
+		t.Skip("programs do not start in this folder:", err)
+	}
+	defer func() { _ = run.Process.Kill(); _ = run.Wait() }()
+	restore("while it runs")
+	if got := readTree(t, home)["bin/app"]; got != "while it runs" {
+		t.Fatalf("a running program: %q", got)
+	}
+}
+
+// Only AdiosPanel's own format keeps apps; the others say what they leave out.
+func TestAppsInEveryFormat(t *testing.T) {
+	b, home, dumps := sampleAccount(t)
+	res, _, _ := readInto(t, write(t, ProductNative, b, home, dumps), ProductAuto)
+	in := PlannerInputs(res)
+	if len(in.Apps) != 2 || in.Apps[1].Name != "api" || in.Apps[1].Root != "apps/api" || in.Apps[1].Enabled {
+		t.Fatalf("for the report: %+v", in.Apps)
+	}
+	if all, _ := json.Marshal(in); strings.Contains(string(all), "k-123") {
+		t.Fatal("an app's variables in the planner's inputs")
+	}
+	for _, p := range []Product{ProductCPanel, ProductDirectAdmin} {
+		var buf bytes.Buffer
+		stats, err := Write(&buf, WriteOptions{Product: p, Bundle: b, HomeDir: home, DumpDir: dumps})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(stats.Warnings, func(w string) bool {
+			return strings.Contains(w, "no place for apps") && strings.HasSuffix(w, ": site, api")
+		}) {
+			t.Fatalf("%s: %v", p, stats.Warnings)
+		}
+	}
+	// One entry that is no app does not stand in the way of the others.
+	b.Apps = append(b.Apps, App{Name: "../x"}, App{Name: "api", Kind: "node"})
+	for i := 0; i < MaxApps; i++ {
+		b.Apps = append(b.Apps, App{Name: fmt.Sprintf("more-%d", i)})
+	}
+	res, _, _ = readInto(t, write(t, ProductNative, b, home, dumps), ProductAuto)
+	if got := res.Bundle.Apps; len(got) != MaxApps || got[1].Kind != "rust" || got[2].Name != "more-0" || len(res.Bundle.Warnings) != 4 {
+		t.Fatalf("%d apps, warnings %v", len(got), res.Bundle.Warnings)
 	}
 }
 

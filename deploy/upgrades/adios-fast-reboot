@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Restarts the server into its newest kernel without the start of the hardware
+# (firmware and boot menu), which on many servers is most of the wait. Services
+# stop and start as at every restart, so sites are away for that long.
+#
+#   adios-fast-reboot          restart now
+#   adios-fast-reboot --check  only say what a restart would do
+#
+# Whatever speaks against it leads to a usual restart instead.
+set -euo pipefail
+
+check=false
+case "${1:-}" in
+  "") ;;
+  --check) check=true ;;
+  *) echo "Usage: adios-fast-reboot [--check]" >&2; exit 2 ;;
+esac
+(( EUID == 0 )) || { echo "Run as root." >&2; exit 1; }
+if systemd-detect-virt --quiet --container; then
+  echo "This is a container; its host has the kernel." >&2
+  exit 1
+fi
+
+usual() {
+  if $check; then
+    echo "No fast restart here, only a usual one: $1."
+    exit 1
+  fi
+  echo "A usual restart instead of a fast one: $1."
+  exec systemctl --no-block reboot
+}
+
+[[ -x /usr/sbin/kexec ]] || usual "the package kexec-tools is missing"
+[[ "$(cat /sys/kernel/kexec_loaded 2>/dev/null)" != 1 ]] || usual "another program has prepared a kernel of its own"
+
+# The boot menu may be set to something else than the newest kernel.
+if [[ -r /etc/default/grub ]]; then
+  choice="$(set +eu; for f in /etc/default/grub /etc/default/grub.d/*.cfg; do [ ! -r "$f" ] || . "$f" >/dev/null 2>&1; done; echo "${GRUB_DEFAULT:-0}")"
+  [[ "$choice" == 0 ]] || usual "the boot menu starts '$choice' by default"
+  ! grub-editenv - list 2>/dev/null | grep -q '^next_entry=.' || usual "the boot menu has a choice for the next start"
+fi
+
+# The newest kernel of the same kind that is completely installed.
+debian_kernel='^[0-9]+(\.[0-9]+)+(\+deb[0-9]+(\.[0-9]+)?|-[0-9]+)-([a-z][a-z0-9-]*)$'
+running="$(uname -r)"
+[[ "$running" =~ $debian_kernel ]] || usual "$running is not a kernel of Debian"
+kind="${BASH_REMATCH[4]}"
+newest="$(
+  for image in /boot/vmlinuz-*; do
+    v="${image#/boot/vmlinuz-}"
+    [[ "$v" =~ $debian_kernel && "${BASH_REMATCH[4]}" == "$kind" && -s "/boot/initrd.img-$v" ]] || continue
+    [[ "$(dpkg-query -W -f='${db:Status-Status}' "linux-image-$v" 2>/dev/null)" == installed ]] || continue
+    echo "$v"
+  done | linux-version sort | tail -n 1
+)" || true
+[[ -n "$newest" ]] || usual "no installed kernel was found in /boot"
+
+# The options this start had. With panic=, a kernel that does not find its disk
+# without a hardware start does not wait for a keyboard: after 30 seconds it
+# starts the server the usual way.
+options="$(sed -E 's/(^| )(BOOT_IMAGE|initrd)=[^ ]*//g; s/^ +//' /proc/cmdline)"
+[[ " $options" == *" panic="* ]] || options+=" panic=30"
+load=(kexec --load "/boot/vmlinuz-$newest" --initrd="/boot/initrd.img-$newest" --append="$options" --kexec-syscall-auto)
+if ! said="$("${load[@]}" 2>&1)"; then
+  usual "the kernel could not be prepared (${said//$'\n'/ })"
+fi
+
+if $check; then
+  kexec --unload --kexec-syscall-auto
+  echo "A fast restart would start $newest; $running runs now."
+  exit
+fi
+echo "Restarting without a hardware start: $running to $newest."
+exec systemctl --no-block kexec

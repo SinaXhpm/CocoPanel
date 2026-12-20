@@ -29,8 +29,12 @@ def exercise(assets, binaries):
     for name in ("adios-panel", "adios-billing", "adios-account-id"):
         command("install", "-m", "0755", binaries / name, "/usr/local/bin/" + name)
     command("install", "-d", "-m", "0755", "/etc/adios")
-    for unit in (assets / "systemd").iterdir():
-        command("install", "-m", "0644", unit, "/etc/systemd/system")
+    # Units only, as the installer does: deploy/systemd also holds drop-in
+    # directories for services the panel does not ship itself, and `install`
+    # refuses a directory.
+    for unit in sorted((assets / "systemd").iterdir()):
+        if unit.suffix in (".slice", ".socket", ".service", ".timer"):
+            command("install", "-m", "0644", unit, "/etc/systemd/system")
     command("install", "-m", "0644", assets / "nginx/adios-management.conf", "/etc/adios/management-nginx.conf")
     command("install", "-d", "-m", "0755", "/etc/nginx/adios-sites.d")
     command("install", "-m", "0644", assets / "nginx/adios-customer-routes.conf",

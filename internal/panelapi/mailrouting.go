@@ -24,8 +24,8 @@ import (
 // hours; it changes nothing while DNS cannot tell.
 
 // applyAccountChange sends an account-scoped agent request built for the
-// account's next generation. A user action may take that generation at the
-// same moment, so one conflict is retried with fresh state.
+// account's next generation. When a user action takes that generation at
+// the same moment, the request goes out again under the next (see numbered).
 func (s *Server) applyAccountChange(ctx context.Context, account string, build func(acct panelauth.ManagedAccount, gen int64) any) error {
 	return s.applyAccountChangeDetails(ctx, account, build, nil)
 }
@@ -33,23 +33,19 @@ func (s *Server) applyAccountChange(ctx context.Context, account string, build f
 // applyAccountChangeDetails is applyAccountChange that also returns the
 // agent's details.
 func (s *Server) applyAccountChangeDetails(ctx context.Context, account string, build func(acct panelauth.ManagedAccount, gen int64) any, details *json.RawMessage) error {
-	var err error
-	for range 2 {
-		var acct panelauth.ManagedAccount
-		if acct, err = s.cfg.Auth.GetManagedAccount(ctx, account); err != nil {
-			return err
-		}
-		gen := acct.Gen + 1
-		var resp agentclient.Response
-		if resp, err = s.cfg.ApplyAgent(ctx, s.cfg.AgentSocket, build(acct, gen)); err == nil {
-			if details != nil {
-				*details = resp.Details
-			}
-			acct.Gen = gen
-			return s.cfg.Auth.UpsertManagedAccount(ctx, acct)
-		}
+	acct, err := s.cfg.Auth.GetManagedAccount(ctx, account)
+	if err != nil {
+		return err
 	}
-	return err
+	gen := acct.Gen + 1
+	resp, err := s.cfg.ApplyAgent(ctx, s.cfg.AgentSocket, build(acct, gen))
+	if err != nil {
+		return err
+	}
+	if details != nil {
+		*details = resp.Details
+	}
+	return s.cfg.Auth.UseGeneration(ctx, account, gen)
 }
 
 // accountDomainList returns an account's domains, main first.

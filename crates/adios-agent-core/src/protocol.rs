@@ -6,6 +6,7 @@ use crate::dns::{DnsZone, IpRewritePlan};
 use crate::firewall::FirewallSpec;
 use crate::ftp::FtpAccountSpec;
 use crate::mail::{MailForwarderSpec, MailSecurityPolicy, MailboxSpec};
+use crate::mailimport::MailImportSpec;
 use crate::offsite::OffsiteSpec;
 use crate::policy::ShellMode;
 use crate::quota::Billing;
@@ -198,6 +199,9 @@ pub enum AgentRequest {
         ssh_keys: Vec<String>,
         #[serde(default)]
         keys_only: bool,
+        /// Leaves the keys as they are and ignores `SSHKeys`.
+        #[serde(default)]
+        keep_keys: bool,
         generation: i64,
     },
     #[serde(rename_all = "PascalCase")]
@@ -293,6 +297,38 @@ pub enum AgentRequest {
         quota_mib: u32,
         #[serde(default)]
         forwarders: Vec<MailForwarderSpec>,
+        generation: i64,
+    },
+    /// A one-time ticket that lets webmail open `email` without the
+    /// mailbox's password. Answered with the ticket's name; the password
+    /// itself goes into a file only webmail can read.
+    #[serde(rename_all = "PascalCase")]
+    WebmailSsoTicket {
+        account: String,
+        owner: String,
+        email: String,
+        generation: i64,
+    },
+    /// Copies a mailbox from another provider into `email` with `doveadm
+    /// backup`. Starts a background job and is answered with its name; the
+    /// old server's password goes into a root-only file, never a command
+    /// line. The local mailbox becomes a copy of the old one, so an import
+    /// into a mailbox that already holds mail needs `Force`.
+    #[serde(rename_all = "PascalCase")]
+    ImportMail {
+        account: String,
+        owner: String,
+        email: String,
+        spec: MailImportSpec,
+        #[serde(default)]
+        force: bool,
+        generation: i64,
+    },
+    /// How this account's mail imports are going. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    MailImportStatus {
+        account: String,
+        owner: String,
         generation: i64,
     },
     #[serde(rename_all = "PascalCase")]
@@ -547,7 +583,7 @@ pub enum AgentRequest {
         public_key: String,
         generation: i64,
     },
-    /// Replaces an account's Node.js and Python apps.
+    /// Replaces an account's apps (Node.js, Python, Rust and Laravel).
     #[serde(rename_all = "PascalCase")]
     ConfigureApps {
         account: String,
@@ -556,13 +592,17 @@ pub enum AgentRequest {
         generation: i64,
     },
     /// Runs one of an account's apps: start, stop, restart, status, logs,
-    /// install (its dependencies, in the background) or install-status.
+    /// install (its dependencies and build) or run (`args`: one command of
+    /// the app). The last two work in the background; install-status and
+    /// run-status say how they went.
     #[serde(rename_all = "PascalCase")]
     AppAction {
         account: String,
         owner: String,
         name: String,
         verb: String,
+        #[serde(default)]
+        args: Vec<String>,
         generation: i64,
     },
     /// One Git deployment step in the account's home, run as the account's
@@ -583,26 +623,63 @@ pub enum AgentRequest {
         target: Option<String>,
         generation: i64,
     },
-    /// One file manager operation in the account's home, run as the
-    /// account's user: list, read, write, mkdir, rename, delete, chmod,
-    /// extract or compress. Changes only the customer's own files.
+    /// Makes sure the account's file manager answers: writes its socket and
+    /// service units again and opens the socket. The panel asks for it when
+    /// it cannot connect. Changes nothing in the account.
     #[serde(rename_all = "PascalCase")]
-    FileOp {
+    OpenFiles {
         account: String,
         owner: String,
-        op: String,
-        path: String,
+        generation: i64,
+    },
+    /// Everything the owner can see and set for the account: domains with
+    /// their settings, databases, cron jobs, FTP logins, limits. Read-only,
+    /// and without passwords or keys.
+    #[serde(rename_all = "PascalCase")]
+    AccountDetails {
+        account: String,
+        owner: String,
+        generation: i64,
+    },
+    /// Changes what a site's owner can set for one domain: its folder, PHP
+    /// version and settings, HTTPS and `www` redirects, upload size and so
+    /// on. What is left out stays as it is.
+    #[serde(rename_all = "PascalCase")]
+    ConfigureSite {
+        account: String,
+        owner: String,
+        domain: String,
+        changes: crate::sitesettings::SiteChanges,
+        generation: i64,
+    },
+    /// The account's cron jobs on the running system. `status`: when each
+    /// last ran, how it ended, and when it runs next. `run`: starts one
+    /// now. `log`: what one printed lately. Changes no settings.
+    #[serde(rename_all = "PascalCase")]
+    CronAction {
+        account: String,
+        owner: String,
+        verb: String,
         #[serde(default)]
-        to: Option<String>,
-        #[serde(default)]
-        mode: Option<String>,
-        #[serde(default)]
-        offset: u64,
-        #[serde(default)]
-        append: bool,
-        /// Base64 data for write (at most 256 KiB once decoded).
-        #[serde(default)]
-        content_b64: Option<String>,
+        name: Option<String>,
+        generation: i64,
+    },
+    /// The records of one of the account's DNS zones, as the name server
+    /// has them now. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    DnsZoneRecords {
+        account: String,
+        owner: String,
+        domain: String,
+        generation: i64,
+    },
+    /// Adds, changes or deletes one FTP login; the others keep their
+    /// passwords.
+    #[serde(rename_all = "PascalCase")]
+    ManageFtp {
+        account: String,
+        owner: String,
+        change: crate::ftp::FtpChange,
         generation: i64,
     },
     /// The last lines of one of the account's web logs. Read-only.
@@ -765,6 +842,9 @@ impl AgentRequest {
             | AgentRequest::EnforceDbQuota { account, .. }
             | AgentRequest::ConfigureMailPolicy { account, .. }
             | AgentRequest::ManageMailEntry { account, .. }
+            | AgentRequest::WebmailSsoTicket { account, .. }
+            | AgentRequest::ImportMail { account, .. }
+            | AgentRequest::MailImportStatus { account, .. }
             | AgentRequest::DiagnoseMail { account, .. }
             | AgentRequest::MailQueueAction { account, .. }
             | AgentRequest::ConfigurePhpGuard { account, .. }
@@ -781,7 +861,12 @@ impl AgentRequest {
             | AgentRequest::ConfigureMailRouting { account, .. }
             | AgentRequest::ConfigureWebProtection { account, .. }
             | AgentRequest::AccountLogs { account, .. }
-            | AgentRequest::FileOp { account, .. }
+            | AgentRequest::OpenFiles { account, .. }
+            | AgentRequest::AccountDetails { account, .. }
+            | AgentRequest::CronAction { account, .. }
+            | AgentRequest::DnsZoneRecords { account, .. }
+            | AgentRequest::ConfigureSite { account, .. }
+            | AgentRequest::ManageFtp { account, .. }
             | AgentRequest::GitOp { account, .. }
             | AgentRequest::ConfigureApps { account, .. }
             | AgentRequest::AppAction { account, .. }
@@ -846,6 +931,9 @@ impl AgentRequest {
             | AgentRequest::EnforceDbQuota { owner, .. }
             | AgentRequest::ConfigureMailPolicy { owner, .. }
             | AgentRequest::ManageMailEntry { owner, .. }
+            | AgentRequest::WebmailSsoTicket { owner, .. }
+            | AgentRequest::ImportMail { owner, .. }
+            | AgentRequest::MailImportStatus { owner, .. }
             | AgentRequest::DiagnoseMail { owner, .. }
             | AgentRequest::MailQueueAction { owner, .. }
             | AgentRequest::ApplyHostTuning { owner, .. }
@@ -875,7 +963,12 @@ impl AgentRequest {
             | AgentRequest::ConfigureMailRouting { owner, .. }
             | AgentRequest::ConfigureWebProtection { owner, .. }
             | AgentRequest::AccountLogs { owner, .. }
-            | AgentRequest::FileOp { owner, .. }
+            | AgentRequest::OpenFiles { owner, .. }
+            | AgentRequest::AccountDetails { owner, .. }
+            | AgentRequest::CronAction { owner, .. }
+            | AgentRequest::DnsZoneRecords { owner, .. }
+            | AgentRequest::ConfigureSite { owner, .. }
+            | AgentRequest::ManageFtp { owner, .. }
             | AgentRequest::GitOp { owner, .. }
             | AgentRequest::ConfigureApps { owner, .. }
             | AgentRequest::AppAction { owner, .. }
@@ -920,6 +1013,9 @@ impl AgentRequest {
             | AgentRequest::EnforceDbQuota { generation, .. }
             | AgentRequest::ConfigureMailPolicy { generation, .. }
             | AgentRequest::ManageMailEntry { generation, .. }
+            | AgentRequest::WebmailSsoTicket { generation, .. }
+            | AgentRequest::ImportMail { generation, .. }
+            | AgentRequest::MailImportStatus { generation, .. }
             | AgentRequest::DiagnoseMail { generation, .. }
             | AgentRequest::MailQueueAction { generation, .. }
             | AgentRequest::ApplyHostTuning { generation, .. }
@@ -949,7 +1045,12 @@ impl AgentRequest {
             | AgentRequest::ConfigureMailRouting { generation, .. }
             | AgentRequest::ConfigureWebProtection { generation, .. }
             | AgentRequest::AccountLogs { generation, .. }
-            | AgentRequest::FileOp { generation, .. }
+            | AgentRequest::OpenFiles { generation, .. }
+            | AgentRequest::AccountDetails { generation, .. }
+            | AgentRequest::CronAction { generation, .. }
+            | AgentRequest::DnsZoneRecords { generation, .. }
+            | AgentRequest::ConfigureSite { generation, .. }
+            | AgentRequest::ManageFtp { generation, .. }
             | AgentRequest::GitOp { generation, .. }
             | AgentRequest::ConfigureApps { generation, .. }
             | AgentRequest::AppAction { generation, .. }
@@ -994,6 +1095,9 @@ impl AgentRequest {
             AgentRequest::EnforceDbQuota { .. } => "enforce-db-quota",
             AgentRequest::ConfigureMailPolicy { .. } => "configure-mail-policy",
             AgentRequest::ManageMailEntry { .. } => "manage-mail-entry",
+            AgentRequest::WebmailSsoTicket { .. } => "webmail-sso-ticket",
+            AgentRequest::ImportMail { .. } => "import-mail",
+            AgentRequest::MailImportStatus { .. } => "mail-import-status",
             AgentRequest::DiagnoseMail { .. } => "diagnose-mail",
             AgentRequest::MailQueueAction { .. } => "mail-queue-action",
             AgentRequest::ApplyHostTuning { .. } => "apply-host-tuning",
@@ -1023,7 +1127,12 @@ impl AgentRequest {
             AgentRequest::ConfigureMailRouting { .. } => "configure-mail-routing",
             AgentRequest::ConfigureWebProtection { .. } => "configure-web-protection",
             AgentRequest::AccountLogs { .. } => "account-logs",
-            AgentRequest::FileOp { .. } => "file-op",
+            AgentRequest::OpenFiles { .. } => "open-files",
+            AgentRequest::AccountDetails { .. } => "account-details",
+            AgentRequest::CronAction { .. } => "cron-action",
+            AgentRequest::DnsZoneRecords { .. } => "dns-zone-records",
+            AgentRequest::ConfigureSite { .. } => "configure-site",
+            AgentRequest::ManageFtp { .. } => "manage-ftp",
             AgentRequest::GitOp { .. } => "git-op",
             AgentRequest::ConfigureApps { .. } => "configure-apps",
             AgentRequest::AppAction { .. } => "app-action",

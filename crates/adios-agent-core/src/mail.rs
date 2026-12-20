@@ -814,7 +814,8 @@ pub fn build_deliverability_autofix_zone(
     }
 
     if let Some(dkim_txt) = input.dkim_public_txt.as_deref() {
-        let dkim_trim = dkim_txt.trim();
+        // Newer versions of rspamadm print the record over several lines.
+        let dkim_trim = &dkim_txt.split_whitespace().collect::<Vec<_>>().join(" ");
         if !dkim_trim.is_empty() {
             if dkim_trim.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 return Err("DKIM TXT contains control characters".into());
@@ -1909,7 +1910,11 @@ mod tests {
                     .to_string(),
             ),
             dkim_selector: Some("default".to_string()),
-            dkim_public_txt: Some("v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A".to_string()),
+            // As rspamadm 4.3 prints it.
+            dkim_public_txt: Some(
+                "default._domainkey IN TXT ( \"v=DKIM1; k=rsa; \"\n\t\"p=MIIBIjANBgkqhkiG9w0B\"\n\t\"AQEFAAOCAQ8A\"\n) ;"
+                    .to_string(),
+            ),
             ptr_hostname: Some("wrong.example.org".to_string()),
             ..DeliverabilityInput::default()
         })
@@ -1922,6 +1927,10 @@ mod tests {
         assert!(fixed.contains("ip4:203.0.113.25"));
         assert!(fixed.contains("_dmarc.alice.example.test."));
         assert!(fixed.contains("default._domainkey.alice.example.test."));
+        assert!(
+            fixed.contains("\"v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\""),
+            "{fixed}"
+        );
         assert!(fixed.contains("_mta-sts.alice.example.test."));
 
         let diag_after = diagnose_mail_deliverability(&DeliverabilityInput {

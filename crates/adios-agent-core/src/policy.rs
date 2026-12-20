@@ -194,6 +194,7 @@ pub struct PlanPolicy {
 /// (`internal/panelapi/features.go`) has the same names.
 pub const PLAN_FEATURES: &[&str] = &[
     "files",
+    "web-disk",
     "git",
     "apps",
     "backups",
@@ -361,20 +362,29 @@ fn default_host_slice_dropin_path() -> String {
 fn default_files_bin() -> String {
     "/usr/local/bin/adios-files".to_string()
 }
+fn default_files_run_dir() -> String {
+    "/run/adios-files".to_string()
+}
 fn default_htpasswd_dir() -> String {
     "/etc/adios/htpasswd".to_string()
 }
 fn default_plans_file() -> String {
     "/etc/adios/plans.json".to_string()
 }
-fn default_dav_users_file() -> String {
-    "/etc/radicale/adios-users".to_string()
-}
 fn default_web_stats_dir() -> String {
     "/var/lib/adios/web-stats".to_string()
 }
 fn default_apps_env_dir() -> String {
     "/etc/adios/apps".to_string()
+}
+fn default_app_ports_file() -> String {
+    "/etc/adios/app-ports.nft".to_string()
+}
+const fn default_app_port_range() -> IdRange {
+    IdRange {
+        first: 12000,
+        last: 14999,
+    }
 }
 fn default_dns_transfers_file() -> String {
     "/etc/adios/dns-transfers.json".to_string()
@@ -451,11 +461,38 @@ fn default_host_cert_file() -> String {
 fn default_host_key_file() -> String {
     "/etc/adios/management-key.pem".to_string()
 }
+fn default_ftp_cert_file() -> String {
+    "/etc/ssl/private/pure-ftpd.pem".to_string()
+}
 fn default_management_nginx_conf() -> String {
     "/etc/adios/management-nginx.conf".to_string()
 }
 fn default_management_nginx_unit() -> String {
     "adios-management-nginx.service".to_string()
+}
+fn default_webmail_php_unit() -> String {
+    "php8.4-fpm.service".to_string()
+}
+fn default_dovecot_group() -> String {
+    "dovecot".to_string()
+}
+fn default_dovecot_master_file() -> String {
+    "/etc/dovecot/adios-master".to_string()
+}
+const fn default_webmail_http_port() -> u16 {
+    2095
+}
+fn default_webmail_group() -> String {
+    "adios-webmail".to_string()
+}
+fn default_webmail_sso_dir() -> String {
+    "/run/adios-webmail-sso".to_string()
+}
+fn default_dovecot_conf() -> String {
+    "/etc/dovecot/dovecot.conf".to_string()
+}
+fn default_mail_import_dir() -> String {
+    "/run/adios-mail-import".to_string()
 }
 fn default_panel_state_dir() -> String {
     "/var/lib/adios-panel".into()
@@ -500,6 +537,33 @@ pub struct AgentPolicy {
     pub pureftpd_passwd_file: String,
     #[serde(default = "default_dovecot_passwd_file")]
     pub dovecot_passwd_file: String,
+    /// Dovecot's own group. Its authentication process runs as that user,
+    /// not as root, so the mailbox file above has to be readable by the
+    /// group or no mailbox can log in at all.
+    #[serde(default = "default_dovecot_group")]
+    pub dovecot_group: String,
+    /// The master login that lets webmail open a mailbox without its own
+    /// password, for single sign-on from the panel. Made by the agent on
+    /// first use and given to Dovecot's group; no account can read it.
+    #[serde(default = "default_dovecot_master_file")]
+    pub dovecot_master_file: String,
+    /// The user webmail's PHP pool runs as. Single sign-on tickets are
+    /// given to its group, so that webmail and nothing else can redeem one.
+    #[serde(default = "default_webmail_group")]
+    pub webmail_group: String,
+    /// Where single sign-on tickets are left for webmail to pick up. On
+    /// tmpfs, so a reboot cannot leave an old ticket behind.
+    #[serde(default = "default_webmail_sso_dir")]
+    pub webmail_sso_dir: String,
+    /// Dovecot's own configuration, which a mail import includes before
+    /// adding where to fetch from, so the mailbox keeps its usual settings.
+    #[serde(default = "default_dovecot_conf")]
+    pub dovecot_conf: String,
+    /// Where a running mail import keeps its settings and progress. It holds
+    /// the old mailbox's password, so it is root-only and on tmpfs: an
+    /// import does not survive a reboot, and neither should the password.
+    #[serde(default = "default_mail_import_dir")]
+    pub mail_import_dir: String,
     #[serde(default = "default_postfix_virtual_dir")]
     pub postfix_virtual_dir: String,
     #[serde(default = "default_postfix_sender_access_file")]
@@ -532,17 +596,21 @@ pub struct AgentPolicy {
     /// replaces this file's `Plans`.
     #[serde(default = "default_plans_file")]
     pub plans_file: String,
-    /// Radicale's users (CalDAV/CardDAV), made from Dovecot's; written only
-    /// where Radicale is installed.
-    #[serde(default = "default_dav_users_file")]
-    pub dav_users_file: String,
     /// Each account's visitor statistics history (root only).
     #[serde(default = "default_web_stats_dir")]
     pub web_stats_dir: String,
-    /// Environment files of accounts' Node.js and Python apps (root only:
-    /// they may hold secrets; systemd reads them).
+    /// Environment files of accounts' apps (root only: they may hold
+    /// secrets; systemd reads them).
     #[serde(default = "default_apps_env_dir")]
     pub apps_env_dir: String,
+    /// TCP ports on 127.0.0.1 for apps that cannot listen on a socket, one
+    /// each. Nothing else on the server may use them.
+    #[serde(default = "default_app_port_range")]
+    pub app_port_range: IdRange,
+    /// nftables rules that keep each of those ports to its own account,
+    /// written by the agent.
+    #[serde(default = "default_app_ports_file")]
+    pub app_ports_file: String,
     /// Zone transfer settings (secondary name servers), written by the agent.
     #[serde(default = "default_dns_transfers_file")]
     pub dns_transfers_file: String,
@@ -553,9 +621,13 @@ pub struct AgentPolicy {
     /// front web server's group only.
     #[serde(default = "default_htpasswd_dir")]
     pub htpasswd_dir: String,
-    /// The file manager's helper, run as the account's user.
+    /// The file manager's program, run as the account's user.
     #[serde(default = "default_files_bin")]
     pub files_bin: String,
+    /// The file manager's sockets, one per account; only root writes here
+    /// and only the panel's user may connect.
+    #[serde(default = "default_files_run_dir")]
+    pub files_run_dir: String,
     /// udev rule that puts BFQ on rotational disks, where `IOWeight` applies.
     #[serde(default = "default_io_scheduler_rule_path")]
     pub io_scheduler_rule_path: String,
@@ -569,6 +641,11 @@ pub struct AgentPolicy {
     pub customer_http_port: u16,
     #[serde(default = "default_https_port")]
     pub customer_https_port: u16,
+    /// Webmail without TLS on loopback, which the sites' web server
+    /// proxies for `webmail.<domain>`. Only the management web server
+    /// listens on it, and only on 127.0.0.1.
+    #[serde(default = "default_webmail_http_port")]
+    pub webmail_http_port: u16,
     /// Sites also listen on IPv6. Off only on servers whose kernel has no
     /// IPv6 at all, where nginx could not open `[::]` sockets.
     #[serde(default = "default_true", rename = "CustomerIPv6")]
@@ -652,10 +729,20 @@ pub struct AgentPolicy {
     pub host_cert_file: String,
     #[serde(default = "default_host_key_file")]
     pub host_key_file: String,
+    /// The server's certificate and key in one file, where Pure-FTPd looks
+    /// for them.
+    #[serde(default = "default_ftp_cert_file")]
+    pub ftp_cert_file: String,
     #[serde(default = "default_management_nginx_conf")]
     pub management_nginx_conf: String,
     #[serde(default = "default_management_nginx_unit")]
     pub management_nginx_unit: String,
+    /// The shared PHP-FPM service that runs the webmail pool. Hosting
+    /// accounts get a pool and a unit of their own instead, so this is the
+    /// only PHP service the panel shows. An empty name leaves it off the
+    /// list, for a server installed without webmail.
+    #[serde(default = "default_webmail_php_unit")]
+    pub webmail_php_unit: String,
     /// Sender and IP maps read by the AdiosPanel Rspamd rule
     /// (`lua.local.d/adios_senders.lua` expects `$LOCAL_CONFDIR/adios`).
     #[serde(default = "default_rspamd_maps_dir")]
@@ -723,6 +810,16 @@ impl AgentPolicy {
         validate_abs_clean_path(&policy.firewall_path)?;
         validate_abs_clean_path(&policy.pureftpd_passwd_file)?;
         validate_abs_clean_path(&policy.dovecot_passwd_file)?;
+        validate_abs_clean_path(&policy.dovecot_master_file)?;
+        if !is_valid_name(&policy.dovecot_group) {
+            return Err("invalid Dovecot group".into());
+        }
+        validate_abs_clean_path(&policy.webmail_sso_dir)?;
+        if !is_valid_name(&policy.webmail_group) {
+            return Err("invalid webmail group".into());
+        }
+        validate_abs_clean_path(&policy.dovecot_conf)?;
+        validate_abs_clean_path(&policy.mail_import_dir)?;
         validate_abs_clean_path(&policy.postfix_sender_access_file)?;
         for tpath in [
             &policy.mariadb_tuning_path,
@@ -753,6 +850,7 @@ impl AgentPolicy {
             (&policy.panel_state_dir, "panel state directory"),
             (&policy.host_cert_file, "server certificate"),
             (&policy.host_key_file, "server certificate key"),
+            (&policy.ftp_cert_file, "FTP server certificate"),
             (
                 &policy.management_nginx_conf,
                 "management web server configuration",
@@ -764,14 +862,15 @@ impl AgentPolicy {
             (&policy.plans_file, "plans file"),
             (&policy.dns_transfers_file, "zone transfer settings"),
             (&policy.apps_env_dir, "app environment directory"),
+            (&policy.app_ports_file, "app port rules"),
             (&policy.web_stats_dir, "visitor statistics directory"),
-            (&policy.dav_users_file, "calendar and contacts users file"),
             (
                 &policy.pdns_transfers_conf,
                 "PowerDNS zone transfer settings",
             ),
             (&policy.htpasswd_dir, "password folder directory"),
-            (&policy.files_bin, "file manager helper"),
+            (&policy.files_bin, "file manager program"),
+            (&policy.files_run_dir, "file manager socket directory"),
             (&policy.io_scheduler_rule_path, "I/O scheduler udev rule"),
         ] {
             validate_abs_clean_path(p).map_err(|e| format!("{what}: {e}"))?;
@@ -787,12 +886,16 @@ impl AgentPolicy {
         }
         if policy.customer_http_port == 0
             || policy.customer_https_port == 0
+            || policy.webmail_http_port == 0
             || policy.customer_http_port == policy.customer_https_port
         {
             return Err("invalid customer HTTP/HTTPS ports".into());
         }
         validate_unit_name(&policy.customer_nginx_unit)?;
         validate_unit_name(&policy.management_nginx_unit)?;
+        if !policy.webmail_php_unit.is_empty() {
+            validate_unit_name(&policy.webmail_php_unit)?;
+        }
         validate_abs_clean_path(&policy.customer_nginx_conf)?;
         if !is_valid_name(&policy.customer_nginx_group) {
             return Err("invalid customer nginx group".into());
@@ -808,6 +911,12 @@ impl AgentPolicy {
             || policy.project_range.last > i32::MAX as u32
         {
             return Err("ProjectRange must be an inclusive range within 1..=i32::MAX".into());
+        }
+        if policy.app_port_range.first < 1024
+            || policy.app_port_range.last < policy.app_port_range.first
+            || policy.app_port_range.last > u32::from(u16::MAX)
+        {
+            return Err("AppPortRange must be an inclusive range within 1024..=65535".into());
         }
         let mut seen_php = HashSet::new();
         for ver in &policy.php_versions {

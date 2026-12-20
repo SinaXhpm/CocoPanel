@@ -30,6 +30,7 @@ type ArchiveInputs struct {
 	VersionHint string            `json:"version_hint,omitempty"`
 	Files       map[string]string `json:"files,omitempty"`
 	TreePaths   []string          `json:"tree_paths,omitempty"`
+	Apps        []MigratedApp     `json:"apps,omitempty"`
 	EntriesRead int               `json:"entries_read"`
 	TotalBytes  int64             `json:"total_bytes"`
 }

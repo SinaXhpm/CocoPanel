@@ -1,3 +1,6 @@
 /target/
+/bin/
 web-lab-serial.log
 debian.qcow2
+# Packages downloaded for a lab run belong to the guest, not to the tree.
+*.deb

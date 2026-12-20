@@ -129,11 +129,11 @@ func (s *Server) pointsHere(ctx context.Context, name string) error {
 	}
 }
 
-// certNames returns the domain, www and mail names that point to this
-// server; www and mail are optional.
+// certNames returns the domain and its www and service names that point to
+// this server; all but the domain itself are optional.
 func (s *Server) certNames(ctx context.Context, domain string) ([]string, error) {
 	var out []string
-	for i, name := range []string{domain, "www." + domain, "mail." + domain} {
+	for i, name := range []string{domain, "www." + domain, "mail." + domain, "webmail." + domain, "cpanel." + domain, "whm." + domain} {
 		if err := s.pointsHere(ctx, name); err != nil {
 			if i == 0 {
 				return nil, err

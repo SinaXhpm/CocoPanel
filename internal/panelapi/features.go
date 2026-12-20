@@ -23,8 +23,9 @@ type planFeature struct {
 
 var planFeatures = []planFeature{
 	{"files", "File manager", []string{"/api/v1/files"}},
+	{"web-disk", "Web Disk (the files as a network drive)", []string{"/api/v1/webdisk"}},
 	{"git", "Git deployment", []string{"/api/v1/git"}},
-	{"apps", "Node.js and Python apps", []string{"/api/v1/apps"}},
+	{"apps", "Node.js, Python, Rust and Laravel apps", []string{"/api/v1/apps"}},
 	{"backups", "Backups and restores", []string{"/api/v1/backups"}},
 	{"logs", "Logs and statistics", []string{"/api/v1/logs", "/api/v1/stats"}},
 	{"web-settings", "Protected folders, hotlink protection, IP blocker and error pages", []string{"/api/v1/web/settings"}},

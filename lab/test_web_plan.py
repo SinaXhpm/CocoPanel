@@ -18,7 +18,60 @@ RewriteRule . /index.php [L]
 """
 
 
+LARAVEL = rb"""<IfModule mod_rewrite.c>
+    <IfModule mod_negotiation.c>
+        Options -MultiViews -Indexes
+    </IfModule>
+
+    RewriteEngine On
+
+    # Handle Authorization Header
+    RewriteCond %{HTTP:Authorization} .
+    RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+    # Handle X-XSRF-Token Header
+    RewriteCond %{HTTP:x-xsrf-token} .
+    RewriteRule .* - [E=HTTP_X_XSRF_TOKEN:%{HTTP:X-XSRF-Token}]
+
+    # Redirect Trailing Slashes If Not A Folder...
+    RewriteCond %{REQUEST_FILENAME} !-d
+    RewriteCond %{REQUEST_URI} (.+)/$
+    RewriteRule ^ %1 [L,R=301]
+
+    # Send Requests To Front Controller...
+    RewriteCond %{REQUEST_FILENAME} !-d
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteRule ^ index.php [L]
+</IfModule>
+"""
+
+
 class PreviewTests(unittest.TestCase):
+    def test_laravel(self):
+        plan = htaccess_plan(LARAVEL)
+        for line in ("autoindex off;", "index index.php index.html;",
+                     "location / { try_files $uri $uri/ @adios_laravel; }",
+                     "    rewrite ^(.+)/$ $1 permanent;", "    rewrite ^ /index.php last;"):
+            self.assertIn(line, plan.server.splitlines())
+        self.assertEqual(plan.php_try_files, "try_files $uri @adios_laravel;")
+        newest = htaccess_plan(LARAVEL.replace(b"%1 [L,R=301]", b"%1 [L,R=308,NE]"))
+        self.assertEqual(newest.server, plan.server.replace(
+            "rewrite ^(.+)/$ $1 permanent;",
+            r"if ($request_uri ~ ^(/[^/?\x5c][^?]*)/(\?.*)?$) { return 308 $1$2; }"))
+
+    def test_holds_changed_laravel_rules(self):
+        front = b"    RewriteRule ^ index.php [L]\n"
+        for source in (LARAVEL.replace(front, b""),
+                       LARAVEL.replace(front, b"    RewriteRule ^ app.php [L]\n"),
+                       LARAVEL.replace(b"-MultiViews -Indexes", b"+Indexes"),
+                       LARAVEL.replace(front, front + b"    RewriteRule ^old$ /new [R=301]\n"),
+                       LARAVEL.replace(front, front + rb"    RewriteRule ^(.*)/$ /$1 [L,R=301]" + b"\n"),
+                       LARAVEL.replace(b"%1 [L,R=301]", b"%1 [L,R=308]"),
+                       LARAVEL.rstrip().removesuffix(b"</IfModule>"),
+                       LARAVEL + b"Require valid-user\n", LARAVEL + LARAVEL):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "line [0-9]+"):
+                htaccess_plan(source)
+
     def test_wordpress_contexts(self):
         source = b"Options -Indexes\n<IfModule mod_rewrite.c>\n" + WORDPRESS + b"</IfModule>"
         plan = htaccess_plan(source.replace(b"RewriteBase /", b"# comment\r\nRewriteBase\t/"))

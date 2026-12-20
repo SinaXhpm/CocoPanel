@@ -116,6 +116,10 @@ func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, 
 	if s.dnssecAlerts(ctx, now, add) {
 		unknown = append(unknown, "dnssec:")
 	}
+	if s.guardAlerts(ctx, now, add) {
+		unknown = append(unknown, "guard")
+	}
+	unknown = append(unknown, s.blocklistAlerts(ctx, now, add)...)
 	if raw, err := s.cfg.ReadUsage(ctx); err == nil {
 		s.usageAlerts(raw, add)
 		_ = s.recordUsage(ctx, raw, now)
@@ -476,14 +480,18 @@ func (s *Server) RunAlerts(ctx context.Context) {
 		if _, err := s.checkAlerts(ctx, time.Now()); err != nil {
 			fmt.Fprintln(os.Stderr, "alerts:", err)
 		}
+		s.fileChores(ctx, time.Now())
 		t.Reset(alertInterval)
 	}
 }
 
 // GET /api/v1/alerts (admin): open problems, those solved in the last
-// week, and how the last report was delivered.
+// week, and how the last report was delivered. A reseller or an account, and
+// an admin who names an account, get that account's own problems instead.
 func (s *Server) handleListAlerts(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
-	if !requireAdmin(w, sess) {
+	account := r.URL.Query().Get("account")
+	if account != "" || sess.Role != panelauth.RoleAdmin {
+		s.accountAlerts(w, r, sess, account)
 		return
 	}
 	open, err := s.cfg.Auth.OpenAlerts(r.Context())

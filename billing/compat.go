@@ -72,6 +72,12 @@ type listener struct {
 func WHM(authorize Authorize) http.Handler         { return listener{true, authorize} }
 func DirectAdmin(authorize Authorize) http.Handler { return listener{false, authorize} }
 
+// PublicError is a reason the caller may read as it is. All others stay
+// behind "Account operation failed".
+type PublicError string
+
+func (e PublicError) Error() string { return string(e) }
+
 var invalid = errors.New("Invalid or unsupported parameters")
 var unsupported = errors.New("Unsupported command")
 
@@ -130,8 +136,11 @@ func (l listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reason := "OK"
 	if err != nil {
 		reason = "Account operation failed"
+		var public PublicError
 		if err == invalid || err == unsupported {
 			reason = err.Error()
+		} else if errors.As(err, &public) {
+			reason = public.Error()
 		}
 	}
 	if l.whm {

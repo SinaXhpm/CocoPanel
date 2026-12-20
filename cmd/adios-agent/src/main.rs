@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod cli;
+mod cronjobs;
 
 #[cfg(unix)]
 mod agent;
@@ -23,6 +24,8 @@ mod hosttls;
 #[cfg(unix)]
 mod mailhost;
 #[cfg(unix)]
+mod mailimportjob;
+#[cfg(unix)]
 mod mailtrace;
 #[cfg(unix)]
 mod offsite;
@@ -41,6 +44,8 @@ mod training;
 #[cfg(unix)]
 mod tx;
 #[cfg(unix)]
+mod userdomains;
+#[cfg(unix)]
 mod weblogs;
 
 #[cfg(unix)]
@@ -55,7 +60,12 @@ fn main() {
         }
         Err(e) => {
             eprintln!("{e}");
-            let reply = AgentResponse::err("provisioning operation rejected or failed");
+            // What a customer did wrong is told; what went wrong on the
+            // server may name files and programs, and stays in its log.
+            let reply = AgentResponse::err(match e.downcast_ref::<exec::Shown>() {
+                Some(shown) => shown.to_string(),
+                None => "the server could not do this; the reason is in its log".to_string(),
+            });
             println!(
                 "{}",
                 serde_json::to_string(&reply).unwrap_or_else(|_| "{\"ok\":false}".to_string())

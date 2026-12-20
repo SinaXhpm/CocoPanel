@@ -9,6 +9,7 @@ use adios_agent_core::state::AccountRecord;
 use adios_agent_core::validate::normalize_domain;
 use adios_agent_core::Result;
 use serde_json::json;
+use std::path::Path;
 use std::time::Duration;
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -16,12 +17,18 @@ const LIMIT: Duration = Duration::from_secs(20);
 /// Installs the server's certificate. The management web server checks the
 /// pair first (`nginx -t` refuses a key that does not match), and the old
 /// files come back if it fails. Postfix and Dovecot read the same files for
-/// mail hostnames without a certificate of their own.
+/// mail hostnames without a certificate of their own; the FTP server wants
+/// key and certificate in one file.
 pub fn install(policy: &AgentPolicy, cert_pem: &str, key_pem: &str) -> Result<serde_json::Value> {
+    let ftp = policy.manage_ftp && Path::new("/usr/sbin/pure-ftpd").exists();
     let mut tx = ConfigTransaction::default();
     let checked = (|| -> Result<()> {
         tx.write_atomic(&policy.host_key_file, key_pem.as_bytes(), 0o600)?;
         tx.write_atomic(&policy.host_cert_file, cert_pem.as_bytes(), 0o644)?;
+        if ftp {
+            let both = format!("{}\n{}\n", key_pem.trim_end(), cert_pem.trim_end());
+            tx.write_atomic(&policy.ftp_cert_file, both.as_bytes(), 0o600)?;
+        }
         if policy.manage_services {
             run_with_error(
                 "/usr/sbin/nginx",
@@ -41,6 +48,9 @@ pub fn install(policy: &AgentPolicy, cert_pem: &str, key_pem: &str) -> Result<se
         let mut units = vec![policy.management_nginx_unit.as_str()];
         if policy.manage_mail {
             units.extend(["postfix.service", "dovecot.service"]);
+        }
+        if ftp {
+            units.push("pure-ftpd.service");
         }
         // Units that are not running are left alone.
         for unit in units {

@@ -223,6 +223,11 @@ func Open(dir string) (*Store, error) {
 	  resolved_at INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX IF NOT EXISTS alerts_open ON alerts(key) WHERE resolved_at = 0;
+	CREATE TABLE IF NOT EXISTS web_disks (
+	  username TEXT PRIMARY KEY, account TEXT NOT NULL, name TEXT NOT NULL,
+	  digest BLOB NOT NULL, folder TEXT NOT NULL, read_only INTEGER NOT NULL,
+	  created_at INTEGER NOT NULL, last_used INTEGER NOT NULL DEFAULT 0
+	);
 	CREATE TABLE IF NOT EXISTS backup_uploads (
 	  id TEXT PRIMARY KEY, account TEXT NOT NULL, username TEXT NOT NULL,
 	  name TEXT NOT NULL, size INTEGER NOT NULL,
@@ -728,10 +733,16 @@ func (s *Store) UpsertManagedAccount(ctx context.Context, acct ManagedAccount) e
 			owner=excluded.owner, domain=excluded.domain, plan=excluded.plan, shell=excluded.shell,
 			suspended=excluded.suspended, domains_json=excluded.domains_json,
 			databases_json=excluded.databases_json, dns_zones_json=excluded.dns_zones_json,
-			generation=excluded.generation`,
+			generation=max(managed_accounts.generation, excluded.generation)`,
 		acct.Account, acct.Owner, acct.Domain, acct.Plan, acct.Shell, boolToInt(acct.Suspended),
 		acct.Domains, acct.Databases, acct.DNSZones, acct.Gen,
 	)
+	return err
+}
+
+// UseGeneration notes that a request number is used up; numbers only grow.
+func (s *Store) UseGeneration(ctx context.Context, account string, gen int64) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE managed_accounts SET generation=? WHERE account=? AND generation<?", gen, account, gen)
 	return err
 }
 

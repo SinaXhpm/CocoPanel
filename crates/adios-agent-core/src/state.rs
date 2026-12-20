@@ -10,14 +10,17 @@ use crate::db::{
     validate_db_identifier, DbAuth, DbEngine, DbResourceLimits,
 };
 use crate::dns::{parse_bind_zone, render_bind_zone, rewrite_zone_for_migration};
+use crate::filesvc::{render_files_service, render_files_socket};
 use crate::firewall::validate_and_render;
-use crate::ftp::render_pureftpd_passwd;
+use crate::ftp::{render_pureftpd_passwd, validate_ftp_login, FtpChange};
 use crate::htaccess::plan_htaccess;
 use crate::mail::{
     normalize_and_split_email, render_dovecot_passwd, render_dovecot_passwd_line,
     render_postfix_domains_and_vmailbox, render_postfix_sender_policy, render_postfix_valias_map,
     render_postfix_virtual_maps, render_rspamd_account_conf, MailSecurityPolicy, MailboxSpec,
 };
+use crate::mailimport::{validate_import, MailImportSpec};
+use crate::mailsso::validate_sso_address;
 use crate::offsite::{
     render as render_offsite, validate_snapshot_id as validate_restic_id, OffsiteSpec,
 };
@@ -32,6 +35,7 @@ use crate::render::{
     render_systemd_slice, render_user_slice_dropin, AccountPaths, CronUnitPaths, PhpPoolPaths,
 };
 use crate::sieve::render_sieve;
+use crate::sitesettings::SiteSettings;
 use crate::snapshot::{plan_snapshot_paths, SnapshotScope};
 use crate::spamfilter::{render_spam_filter, RenderedSpamFilter};
 use crate::ssh::render_authorized_keys;
@@ -124,9 +128,12 @@ pub struct AccountRecord {
     pub databases: Vec<DatabaseBinding>,
     #[serde(default)]
     pub cron_jobs: Vec<CronJobSpec>,
-    /// Node.js and Python apps.
+    /// Node.js, Python, Rust and Laravel apps.
     #[serde(default)]
     pub apps: Vec<crate::apps::AppSpec>,
+    /// The TCP port on 127.0.0.1 of each app that has one, by app name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub app_ports: std::collections::BTreeMap<String, u16>,
     #[serde(default)]
     pub ssh_keys_only: bool,
     #[serde(default)]
@@ -148,6 +155,10 @@ pub struct AccountRecord {
     /// Per-domain protection and error pages, without passwords.
     #[serde(default)]
     pub web_settings: std::collections::BTreeMap<String, crate::webprotect::DomainWebSettings>,
+    /// What the owner set for each site: redirects, upload size, PHP
+    /// settings and so on. A domain that is missing has the defaults.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub site_settings: std::collections::BTreeMap<String, SiteSettings>,
     #[serde(default)]
     pub db_read_only: bool,
     #[serde(default)]
@@ -227,6 +238,17 @@ pub struct StoreSnapshot {
     pub domains: HashMap<String, String>,
 }
 
+impl StoreSnapshot {
+    /// Every app port in use, with the UID of the account that owns it.
+    pub fn app_port_owners(&self) -> Vec<(u16, u32)> {
+        self.accounts
+            .values()
+            .filter(|r| r.status != AccountStatus::Terminated)
+            .flat_map(|r| r.app_ports.values().map(|port| (*port, r.uid)))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedPhpPool {
     pub paths: PhpPoolPaths,
@@ -258,8 +280,11 @@ pub struct RenderedConfigs {
     pub sandbox_manifest: String,
     /// Snuffleupagus rules, when PHP protection is on.
     pub php_guard_rules: Option<String>,
-    /// Each app's paths, systemd unit, environment file and whether it runs.
-    pub apps: Vec<(crate::render::AppUnitPaths, String, String, bool)>,
+    /// The file manager's socket and service units.
+    pub files_socket_unit: String,
+    pub files_service_unit: String,
+    /// Each app's settings file and units.
+    pub apps: Vec<crate::apps::RenderedApp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +302,7 @@ pub enum MutationKind {
     },
     SetPassword,
     ConfigureWeb,
+    ConfigureSite,
     AddDomain,
     RemoveDomain {
         removed_domain: String,
@@ -296,13 +322,19 @@ pub enum MutationKind {
         removed_units: Vec<CronUnitPaths>,
     },
     ConfigureSsh {
-        authorized_keys_body: String,
+        /// `None` leaves the keys as they are.
+        authorized_keys_body: Option<String>,
     },
     ApplyFirewall {
         ruleset: String,
     },
     ConfigureFtp {
         passwd_lines: String,
+    },
+    /// Merged into the server's password file by the executor, the only one
+    /// that can read the other logins' passwords.
+    ManageFtp {
+        change: FtpChange,
     },
     ConfigureMail {
         dovecot_lines: String,
@@ -341,6 +373,14 @@ pub enum MutationKind {
         domains_map: Option<String>,
         vmailbox_map: Option<String>,
         valias_map: Option<String>,
+    },
+    WebmailSsoTicket {
+        email: String,
+    },
+    ImportMail {
+        email: String,
+        spec: MailImportSpec,
+        force: bool,
     },
     DiagnoseMail {
         domain: String,
@@ -483,16 +523,8 @@ pub fn render_configs(
     let apps = rec
         .apps
         .iter()
-        .zip(&paths.app_units)
-        .map(|(app, unit)| {
-            (
-                unit.clone(),
-                crate::apps::render_app_service(&paths, rec, app, &unit.env_path),
-                crate::apps::render_env_file(app),
-                app.enabled,
-            )
-        })
-        .collect();
+        .map(|app| crate::apps::render_app(policy, &paths, rec, app))
+        .collect::<Result<_>>()?;
     Ok(RenderedConfigs {
         slice_unit: render_systemd_slice(&paths, rec, plan),
         user_slice_dropin: render_user_slice_dropin(&paths, rec, plan),
@@ -503,6 +535,8 @@ pub fn render_configs(
         cron_units,
         sshd_dropin,
         sandbox_manifest: render_sandbox_manifest(&paths, rec),
+        files_socket_unit: render_files_socket(&paths, rec, policy.panel_uid),
+        files_service_unit: render_files_service(&paths, rec, &policy.files_bin),
         php_guard_rules: match &rec.php_guard {
             Some(p) => adios_guard_core::phpguard::render_rules(&rec.account, p)?,
             None => None,
@@ -576,9 +610,55 @@ fn check_domain_ownership(
     Ok(())
 }
 
+/// The PHP version of a new site when none is named: the one its account
+/// uses, else the newest of the server, so that a site works without being
+/// set up first. `none` is a site without PHP.
+fn php_for_new_site(
+    policy: &AgentPolicy,
+    wanted: Option<&str>,
+    account: Option<&AccountRecord>,
+) -> Result<Option<String>> {
+    if wanted.is_some() {
+        return validate_php_choice(policy, wanted);
+    }
+    let key = |v: &String| -> (u32, u32) {
+        let (a, b) = v.split_once('.').unwrap_or((v, "0"));
+        (a.parse().unwrap_or(0), b.parse().unwrap_or(0))
+    };
+    Ok(account
+        .and_then(|a| a.php_version.clone())
+        .or_else(|| policy.php_versions.iter().max_by_key(|v| key(v)).cloned()))
+}
+
+/// A folder a site may be served from: never one that holds mail, logs,
+/// temporary files or keys.
+fn validate_docroot(dir: &str) -> Result<()> {
+    validate_rel_clean_path(dir)?;
+    let top = dir.split('/').next().unwrap_or("");
+    if ["mail", "logs", "tmp"].contains(&top) || dir.split('/').any(|s| s.starts_with('.')) {
+        return Err(format!("{dir} holds private files and cannot be a site's folder").into());
+    }
+    Ok(())
+}
+
+/// Refuses an FTP login name another account has: the FTP server knows one
+/// password per name, so one account could lock another's customers out.
+fn check_ftp_login_free(store: &StoreSnapshot, account: &str, login: &str) -> Result<()> {
+    let taken = store.accounts.values().any(|r| {
+        r.account != account
+            && r.status != AccountStatus::Terminated
+            && (r.account.eq_ignore_ascii_case(login)
+                || r.ftp_logins.iter().any(|l| l.eq_ignore_ascii_case(login)))
+    });
+    if taken {
+        return Err(format!("the FTP login {login} is already taken").into());
+    }
+    Ok(())
+}
+
 fn validate_php_choice(policy: &AgentPolicy, php_version: Option<&str>) -> Result<Option<String>> {
     match php_version {
-        None => Ok(None),
+        None | Some("none") => Ok(None),
         Some(ver) => {
             validate_php_version(ver)?;
             if !policy.php_versions.iter().any(|v| v == ver) {
@@ -601,7 +681,8 @@ fn check_generation(
     }
     if let Some(prev) = store.last_ops.get(key) {
         if prev.generation > generation {
-            return Err("stale generation".into());
+            // The panel goes on from the number named here.
+            return Err(format!("stale generation; the last one was {}", prev.generation).into());
         }
         if prev.generation == generation {
             if prev.op != op_name || prev.fingerprint != fingerprint {
@@ -647,6 +728,7 @@ fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
         databases: Vec::new(),
         cron_jobs: Vec::new(),
         apps: Vec::new(),
+        app_ports: Default::default(),
         ssh_keys_only: false,
         ftp_logins: Vec::new(),
         mailbox_addresses: Vec::new(),
@@ -655,6 +737,7 @@ fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
         remote_mail_domains: Vec::new(),
         dnssec_zones: Vec::new(),
         web_settings: Default::default(),
+        site_settings: Default::default(),
         db_read_only: false,
         mail_policy: MailSecurityPolicy::default(),
         php_guard: None,
@@ -679,7 +762,11 @@ pub fn plan_mutation(
     let generation = req.generation();
 
     if let AgentRequest::ApplyFirewall { owner, spec, .. } = req {
-        let ruleset = validate_and_render(spec, policy.postfix_uid)?;
+        let ruleset = validate_and_render(
+            spec,
+            policy.postfix_uid,
+            Some((policy.uid_range.first, policy.uid_range.last)),
+        )?;
         let fp = build_fingerprint(&[owner, &ruleset]);
         let completed = check_generation(store, "__host_firewall__", generation, op_name, &fp)?;
         return Ok(PlannedMutation {
@@ -749,7 +836,7 @@ pub fn plan_mutation(
             None
         };
         let sysctl_conf = if *apply_sysctl {
-            Some(render_tuned_sysctl_conf(&tuned))
+            Some(render_tuned_sysctl_conf(&tuned, policy.app_port_range))
         } else {
             None
         };
@@ -1026,7 +1113,10 @@ pub fn plan_mutation(
     | AgentRequest::KillProcess { .. }
     | AgentRequest::AccountLogs { .. }
     | AgentRequest::AccountStats { .. }
-    | AgentRequest::FileOp { .. }
+    | AgentRequest::OpenFiles { .. }
+    | AgentRequest::AccountDetails { .. }
+    | AgentRequest::CronAction { .. }
+    | AgentRequest::DnsZoneRecords { .. }
     | AgentRequest::GitOp { .. }
     | AgentRequest::AppAction { .. }
     | AgentRequest::TerminalKey { .. } = req
@@ -1047,6 +1137,12 @@ pub fn plan_mutation(
     if let AgentRequest::OffsiteStatus { .. } | AgentRequest::ListOffsiteSnapshots { .. } = req {
         // Read-only: the agent answers them without a mutation.
         return Err("off-server backup status and lists are answered without planning".into());
+    }
+
+    if let AgentRequest::MailImportStatus { .. } = req {
+        // Read-only, and asked again every few seconds while an import runs:
+        // planning it would spend a generation on every look.
+        return Err("mail import status is answered without planning".into());
     }
 
     if let AgentRequest::CreateSnapshot {
@@ -1140,7 +1236,7 @@ pub fn plan_mutation(
             }
             let normalized_domain = normalize_domain(domain)?;
             validate_rel_clean_path(docroot_rel)?;
-            let php = validate_php_choice(policy, php_version.as_deref())?;
+            let php = php_for_new_site(policy, php_version.as_deref(), None)?;
             if ssh_keys.len() > 32 {
                 return Err("too many SSH keys".into());
             }
@@ -1207,6 +1303,7 @@ pub fn plan_mutation(
                 databases: Vec::new(),
                 cron_jobs: Vec::new(),
                 apps: Vec::new(),
+                app_ports: Default::default(),
                 ssh_keys_only: false,
                 ftp_logins: Vec::new(),
                 mailbox_addresses: Vec::new(),
@@ -1215,6 +1312,7 @@ pub fn plan_mutation(
                 remote_mail_domains: Vec::new(),
                 dnssec_zones: Vec::new(),
                 web_settings: Default::default(),
+                site_settings: Default::default(),
                 db_read_only: false,
                 mail_policy: MailSecurityPolicy::default(),
                 php_guard: None,
@@ -1448,6 +1546,11 @@ pub fn plan_mutation(
             if next_record.domain != normalized_domain {
                 next_record.has_tls = false;
                 next_record.force_https = false;
+                if let Some(s) = next_record.site_settings.remove(&existing.domain) {
+                    next_record
+                        .site_settings
+                        .insert(normalized_domain.clone(), s);
+                }
             }
             next_record.domain = normalized_domain;
             next_record.docroot_rel = docroot_rel.clone();
@@ -1525,7 +1628,7 @@ pub fn plan_mutation(
             } else {
                 validate_rel_clean_path(docroot_rel)?;
                 let _ = plan_htaccess(htaccess.as_deref().unwrap_or("").as_bytes())?;
-                validate_php_choice(policy, php_version.as_deref())?
+                php_for_new_site(policy, php_version.as_deref(), Some(existing))?
             };
 
             let mut next_record = existing.clone();
@@ -1578,8 +1681,13 @@ pub fn plan_mutation(
             let before = next_record.extra_domains.len();
             next_record.extra_domains.retain(|d| d.domain != normalized);
             next_record.web_settings.remove(&normalized);
-            // Its apps go with it.
+            next_record.site_settings.remove(&normalized);
+            // Its apps go with it, and their ports become free.
             next_record.apps.retain(|a| a.domain != normalized);
+            let kept = &next_record.apps;
+            next_record
+                .app_ports
+                .retain(|name, _| kept.iter().any(|a| &a.name == name));
             if !completed && next_record.extra_domains.len() == before {
                 return Err("domain not found on account".into());
             }
@@ -1611,10 +1719,21 @@ pub fn plan_mutation(
                 .plans
                 .get(&existing.plan)
                 .ok_or("account plan missing from policy")?;
-            crate::apps::validate_apps(existing, apps)?;
+            crate::apps::validate_apps(policy, existing, apps)?;
             let fp = build_fingerprint(&[owner, &serde_json::to_string(apps)?]);
             let completed = check_generation(store, account, generation, op_name, &fp)?;
             let mut next_record = existing.clone();
+            next_record.app_ports = crate::apps::assign_ports(
+                policy.app_port_range,
+                &existing.app_ports,
+                &store
+                    .app_port_owners()
+                    .into_iter()
+                    .filter(|(_, uid)| *uid != existing.uid)
+                    .map(|(port, _)| port)
+                    .collect(),
+                apps,
+            )?;
             next_record.apps = apps.clone();
             next_record.generation = generation;
             let configs = render_configs(policy, &next_record, plan_policy)?;
@@ -1628,6 +1747,163 @@ pub fn plan_mutation(
                 next_record,
                 configs: Some(configs),
                 web_enabled: true,
+            })
+        }
+
+        AgentRequest::ConfigureSite {
+            account,
+            owner,
+            domain,
+            changes,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let normalized = normalize_domain(domain)?;
+            let mut entry = existing
+                .all_domains()
+                .into_iter()
+                .find(|d| d.domain == normalized)
+                .ok_or("domain does not belong to account")?;
+            if entry.kind == DomainKind::Redirect {
+                if changes.touches_site() {
+                    return Err("this domain only sends visitors elsewhere; it has no site".into());
+                }
+                if let Some(target) = &changes.redirect_target {
+                    validate_redirect_url(target)?;
+                    entry.redirect_target = Some(target.clone());
+                }
+                if let Some(status) = changes.redirect_status {
+                    if status != 301 && status != 302 {
+                        return Err("redirect status must be 301 or 302".into());
+                    }
+                    entry.redirect_status = status;
+                }
+            } else if changes.redirect_target.is_some() || changes.redirect_status.is_some() {
+                return Err("only a redirect domain has a target".into());
+            }
+            let mut settings = SiteSettings::of(existing, &entry);
+            changes.apply(&mut settings);
+            settings.validate(plan_policy)?;
+            if let Some(dir) = &changes.docroot_rel {
+                validate_docroot(dir)?;
+                entry.docroot_rel = dir.clone();
+            }
+            if let Some(v) = &changes.php_version {
+                entry.php_version = validate_php_choice(policy, Some(v))?;
+            }
+            if let Some(on) = changes.force_https {
+                entry.force_https = on;
+            }
+            let fp = build_fingerprint(&[owner, &normalized, &serde_json::to_string(changes)?]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+
+            let mut next_record = existing.clone();
+            if next_record.domain == normalized {
+                next_record.docroot_rel = entry.docroot_rel.clone();
+                next_record.php_version = entry.php_version.clone();
+                next_record.force_https = entry.force_https;
+            } else if let Some(d) = next_record
+                .extra_domains
+                .iter_mut()
+                .find(|d| d.domain == normalized)
+            {
+                *d = entry.clone();
+            }
+            // Only what differs from the defaults is kept, so later defaults
+            // reach everybody who did not choose.
+            next_record.site_settings.remove(&normalized);
+            if settings != SiteSettings::of(&next_record, &entry) {
+                next_record.site_settings.insert(normalized, settings);
+            }
+            next_record.generation = generation;
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureSite,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: Some(configs),
+            })
+        }
+
+        AgentRequest::ManageFtp {
+            account,
+            owner,
+            change,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            change.validate()?;
+            let login = &change.username;
+            if login == account {
+                return Err(
+                    "this is the account's own login; it has the account's password and folder"
+                        .into(),
+                );
+            }
+            let known = existing.ftp_logins.contains(login);
+            // The password stays out of the journal.
+            let fp = build_fingerprint(&[
+                owner,
+                login,
+                if change.delete { "delete" } else { "set" },
+                if change.password_hash.is_some() {
+                    "password"
+                } else {
+                    ""
+                },
+                change.rel_home.as_deref().unwrap_or(""),
+                &change.quota_mib.map_or(String::new(), |q| q.to_string()),
+            ]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            if change.delete {
+                if !known && !completed {
+                    return Err("no such FTP login".into());
+                }
+                next_record.ftp_logins.retain(|l| l != login);
+            } else if !known {
+                validate_ftp_login(login)?;
+                let own = login
+                    .rsplit_once('@')
+                    .is_some_and(|(_, d)| existing.all_domains().iter().any(|o| o.domain == d));
+                if !own {
+                    return Err("an FTP login ends with @ and one of the account's domains".into());
+                }
+                check_ftp_login_free(store, account, login)?;
+                if existing.ftp_logins.len() >= plan_policy.max_ftp_accounts as usize {
+                    return Err("account exceeds plan MaxFtpAccounts".into());
+                }
+                if change.password_hash.is_none() {
+                    return Err("a new FTP login needs a password".into());
+                }
+                next_record.ftp_logins.push(login.clone());
+            }
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ManageFtp {
+                    change: change.clone(),
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
             })
         }
 
@@ -2069,6 +2345,7 @@ pub fn plan_mutation(
             shell,
             ssh_keys,
             keys_only,
+            keep_keys,
             ..
         } => {
             let existing = active_account(store, account, owner)?;
@@ -2079,9 +2356,19 @@ pub fn plan_mutation(
             if *shell > plan_policy.max_shell {
                 return Err("requested shell exceeds plan MaxShell policy".into());
             }
-            let authorized_keys_body =
-                render_authorized_keys(ssh_keys, *shell != ShellMode::Jailed)?;
-            let keys_marker = ssh_keys.join("\n");
+            let authorized_keys_body = if *keep_keys {
+                None
+            } else {
+                Some(render_authorized_keys(
+                    ssh_keys,
+                    *shell != ShellMode::Jailed,
+                )?)
+            };
+            let keys_marker = if *keep_keys {
+                "keep".to_string()
+            } else {
+                ssh_keys.join("\n")
+            };
             let fp = build_fingerprint(&[
                 owner,
                 &format!("{shell:?}"),
@@ -2325,11 +2612,15 @@ pub fn plan_mutation(
         | AgentRequest::KillProcess { .. }
         | AgentRequest::AccountLogs { .. }
         | AgentRequest::AccountStats { .. }
-        | AgentRequest::FileOp { .. }
+        | AgentRequest::OpenFiles { .. }
+        | AgentRequest::AccountDetails { .. }
+        | AgentRequest::CronAction { .. }
+        | AgentRequest::DnsZoneRecords { .. }
         | AgentRequest::GitOp { .. }
         | AgentRequest::AppAction { .. }
         | AgentRequest::TerminalKey { .. }
         | AgentRequest::TraceMail { .. }
+        | AgentRequest::MailImportStatus { .. }
         | AgentRequest::CreateSnapshot { .. } => unreachable!(),
         AgentRequest::ConfigureFtp {
             account,
@@ -2342,11 +2633,16 @@ pub fn plan_mutation(
                 .plans
                 .get(&existing.plan)
                 .ok_or("account plan missing from policy")?;
-            if accounts.len() > plan_policy.max_ftp_accounts as usize {
+            // The account's own login comes with the account.
+            let extra = accounts.iter().filter(|a| a.username != *account);
+            if extra.clone().count() > plan_policy.max_ftp_accounts as usize {
                 return Err("FTP account count exceeds plan MaxFtpAccounts".into());
             }
+            for a in accounts {
+                check_ftp_login_free(store, account, &a.username)?;
+            }
             let passwd_lines =
-                render_pureftpd_passwd(account, existing.uid, &policy.home_base, accounts)?;
+                render_pureftpd_passwd(account, existing.uid, &policy.home_base, accounts, false)?;
             let login_list: Vec<String> = accounts
                 .iter()
                 .map(|a| format!("{}:{}", a.username, a.rel_home))
@@ -2356,7 +2652,7 @@ pub fn plan_mutation(
             let completed = check_generation(store, account, generation, op_name, &fp)?;
 
             let mut next_record = existing.clone();
-            next_record.ftp_logins = accounts.iter().map(|a| a.username.clone()).collect();
+            next_record.ftp_logins = extra.map(|a| a.username.clone()).collect();
             next_record.generation = generation;
             Ok(PlannedMutation {
                 kind: MutationKind::ConfigureFtp { passwd_lines },
@@ -2502,6 +2798,17 @@ pub fn plan_mutation(
                 .get(&existing.plan)
                 .ok_or("account plan missing from policy")?;
             validate_container_workloads(workloads, plan_policy)?;
+            if workloads
+                .iter()
+                .flat_map(|w| &w.ports)
+                .any(|p| policy.app_port_range.contains(u32::from(p.host_port)))
+            {
+                return Err(format!(
+                    "host ports {} to {} are kept for apps",
+                    policy.app_port_range.first, policy.app_port_range.last
+                )
+                .into());
+            }
             // Never embed container Env values in SQLite fingerprints.
             let non_secret_summary: Vec<String> = workloads
                 .iter()
@@ -2801,6 +3108,93 @@ pub fn plan_mutation(
                 configs: None,
             })
         }
+        AgentRequest::WebmailSsoTicket {
+            account,
+            owner,
+            email,
+            generation,
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            if !policy.manage_mail {
+                return Err("mail is not managed on this server".into());
+            }
+            // Only a mailbox of this account, and only one Dovecot holds a
+            // password for: the master login opens an address it is given,
+            // so an unknown one would open an empty session instead.
+            let addr = validate_sso_address(email)?;
+            if !existing.mailbox_addresses.iter().any(|m| m == &addr) {
+                return Err("mailbox does not belong to account".into());
+            }
+            let fp = build_fingerprint(&[owner, &addr]);
+            let completed = check_generation(store, account, *generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.generation = *generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::WebmailSsoTicket { email: addr },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+        AgentRequest::ImportMail {
+            account,
+            owner,
+            email,
+            spec,
+            force,
+            generation,
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            if !policy.manage_mail {
+                return Err("mail is not managed on this server".into());
+            }
+            let addr = email.trim().to_ascii_lowercase();
+            if !existing.mailbox_addresses.iter().any(|m| m == &addr) {
+                return Err("mailbox does not belong to account".into());
+            }
+            validate_import(spec)?;
+            // The password is left out of the fingerprint: asking again with
+            // the same generation must mean the same job, and a password is
+            // not something to keep in the state database.
+            let fp = build_fingerprint(&[
+                owner,
+                &addr,
+                &spec.host,
+                &spec.user,
+                &spec.effective_port().to_string(),
+            ]);
+            let completed = check_generation(store, account, *generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.generation = *generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ImportMail {
+                    email: addr,
+                    spec: spec.clone(),
+                    force: *force,
+                },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
         AgentRequest::DiagnoseMail {
             account,
             owner,
@@ -3037,10 +3431,13 @@ mod tests {
         assert!(matches!(planned.kind, MutationKind::ConfigureApps));
         let cfg = planned.configs.as_ref().unwrap();
         assert_eq!(cfg.apps.len(), 1);
-        assert!(cfg.apps[0]
-            .1
+        assert!(cfg.apps[0].units[0]
+            .service
             .contains("ExecStart=/usr/bin/node /home/alice/apps/shop/server.js\n"));
-        assert_eq!(cfg.apps[0].2, "NODE_OPTIONS=\"--max-old-space-size=256\"\n");
+        assert_eq!(
+            cfg.apps[0].env.as_ref().unwrap().1,
+            "NODE_OPTIONS=\"--max-old-space-size=256\"\n"
+        );
         assert!(cfg.account_nginx_conf.contains("app-shop.sock"));
         apply_to_snapshot(&mut store, &planned);
         assert_eq!(store.accounts["alice"].apps.len(), 1);

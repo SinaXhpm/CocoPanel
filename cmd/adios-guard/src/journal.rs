@@ -8,9 +8,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// Words that appear in every line the guard cares about.
-const PREFILTER: [&str; 7] = [
+const PREFILTER: [&str; 8] = [
     "sshd",
     "dovecot",
+    "radicale",
     "postfix/",
     "pure-ftpd",
     "roundcube",
@@ -115,6 +116,9 @@ mod tests {
         assert_eq!(e.ident, "sshd-session");
         assert_eq!(e.unit.as_deref(), Some("ssh.service"));
         assert_eq!(e.uid, Some(0));
+        let dav = r#"{ "MESSAGE" : "Failed login attempt from 127.0.0.1 (forwarded for '203.0.113.5'): 'a@b.c' (imap)", "SYSLOG_IDENTIFIER" : "radicale", "_SYSTEMD_UNIT" : "radicale.service", "_UID" : "110" }"#;
+        assert!(f.wants(dav.as_bytes()));
+        assert_eq!(parse_line(dav).unwrap().ident, "radicale");
         let bytes =
             r#"{ "MESSAGE" : [91, 115, 110, 117, 255], "SYSLOG_IDENTIFIER" : "php-fpm8.4" }"#;
         assert_eq!(parse_line(bytes).unwrap().message, "[snu\u{fffd}");
