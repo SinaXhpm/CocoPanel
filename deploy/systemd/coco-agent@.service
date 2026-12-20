@@ -1,0 +1,14 @@
+[Unit]
+Description=CocoPanel Root Provisioning Agent Instance
+After=local-fs.target coco-system.slice
+
+[Service]
+ExecStart=/usr/local/sbin/coco-agent -policy /etc/coco/agent.json -state /var/lib/coco-agent
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+StateDirectory=coco-agent
+StateDirectoryMode=0700
+UMask=0077
+RuntimeMaxSec=60
+Slice=coco-system.slice

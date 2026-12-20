@@ -1,0 +1,14 @@
+[Unit]
+Description=CocoPanel usage counters (disk, traffic, cgroup)
+After=local-fs.target
+
+# Keeps the monthly traffic counters current, so log rotation never drops
+# traffic that was not counted yet. The report itself is not kept here.
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/coco-agent -policy /etc/coco/agent.json -state /var/lib/coco-agent -usage
+StandardOutput=null
+Slice=coco-system.slice
+Nice=10
+IOSchedulingClass=idle
+UMask=0077

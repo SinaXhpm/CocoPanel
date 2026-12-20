@@ -1,0 +1,11 @@
+[Unit]
+Description=CocoPanel %i management proxy socket
+
+[Socket]
+ListenStream=/run/coco-billing-%i.sock
+SocketUser=coco-management
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

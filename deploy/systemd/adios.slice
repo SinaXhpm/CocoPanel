@@ -1,8 +1,0 @@
-[Unit]
-Description=AdiosPanel Services and Accounts
-Before=slices.target
-
-[Slice]
-CPUWeight=100
-IOWeight=100
-MemoryLow=256M

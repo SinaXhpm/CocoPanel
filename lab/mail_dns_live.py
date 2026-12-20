@@ -42,7 +42,7 @@ def query(port, name, kind):
 @contextmanager
 def serve(zone):
     # Debian's Unbound AppArmor profile permits private state below this directory.
-    with tempfile.TemporaryDirectory(dir="/var/lib/unbound", prefix="adios-mail-dns-") as directory, ExitStack() as stack:
+    with tempfile.TemporaryDirectory(dir="/var/lib/unbound", prefix="coco-mail-dns-") as directory, ExitStack() as stack:
         root = Path(directory)
         with socket.socket() as first, socket.socket() as second:
             for sock in (first, second):

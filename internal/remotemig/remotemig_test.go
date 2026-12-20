@@ -22,9 +22,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/acctbackup"
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/acctbackup"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 	"github.com/klauspost/compress/gzip"
 	"golang.org/x/crypto/ssh"
 )
@@ -32,7 +32,7 @@ import (
 const (
 	sha512Hash = "$6$rounds=5000$saltsaltsaltsalt$Qz1DlU2sYc3bZy4rZ7cQ4k6n0c1oYQm1gk8yJp9lB2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4"
 	mysqlHash  = "*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19"
-	tmpDir     = "/home/.adios-migrate.Ab12Cd34"
+	tmpDir     = "/home/.coco-migrate.Ab12Cd34"
 )
 
 // Maildir names carry ":2,S" on Linux; Windows cannot store ':' in names.
@@ -632,7 +632,7 @@ func TestLocalImportKeepsTheOriginal(t *testing.T) {
 	}
 }
 
-// The apps of an AdiosPanel backup are set up when their files are there,
+// The apps of an CocoPanel backup are set up when their files are there,
 // once: a later sync keeps what changed on this server.
 func TestAppsFollowTheirFiles(t *testing.T) {
 	home := t.TempDir()

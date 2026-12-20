@@ -1,4 +1,4 @@
-// Package agentclient submits typed provisioning requests to the root adios-agent Unix socket.
+// Package agentclient submits typed provisioning requests to the root coco-agent Unix socket.
 package agentclient
 
 import (
@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/quotaclient"
+	"github.com/coco-panel/cocopanel/internal/quotaclient"
 )
 
 const (

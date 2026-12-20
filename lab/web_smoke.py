@@ -97,7 +97,7 @@ RewriteRule . /index.php [L]
 
         pool = self.root / "fpm.conf"
         sizing = pool_settings(256, 64, 64, 2)
-        if planner := os.environ.get("ADIOS_FPM_PLAN"):
+        if planner := os.environ.get("COCO_FPM_PLAN"):
             budgets = {"hostMiB": 1024, "reserveMiB": 512, "accounts": [
                 {"name": "customer", "limitMiB": 384, "reserveMiB": 128, "pools": [
                     {"phpVersion": "8.4", "budgetMiB": 256, "reserveMiB": 64,
@@ -145,7 +145,7 @@ listen.mode = 0600
                 fastcgi_pass unix:{self.root}/php.sock;
             }}
         """
-        gate = os.environ.get("ADIOS_WEB_ACCESS")
+        gate = os.environ.get("COCO_WEB_ACCESS")
         neighbor = ""
         if gate:
             state = self.root / "access"

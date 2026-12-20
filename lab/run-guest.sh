@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-exec > >(tee /dev/console >/var/log/adios-web-lab.log) 2>&1
-trap 'rc=$?; echo ADIOS_LAB_EXIT=$rc' EXIT
+exec > >(tee /dev/console >/var/log/coco-web-lab.log) 2>&1
+trap 'rc=$?; echo COCO_LAB_EXIT=$rc' EXIT
 cd /opt/web-lab
 runuser -u nobody -- python3 -m unittest discover -v -s .
 export DEBIAN_FRONTEND=noninteractive
@@ -15,35 +15,35 @@ if [[ -f mail-maps.json ]]; then
     runuser -u unbound -- python3 mail_dns_live.py mail-maps.json
 fi
 if (( $# )); then
-    mkdir -p /run/adios-agent-media
-    mount -o ro LABEL=ADIOS_AGENT /run/adios-agent-media
+    mkdir -p /run/coco-agent-media
+    mount -o ro LABEL=COCO_AGENT /run/coco-agent-media
     for binary in "$@"; do
-        install -m 0755 "/run/adios-agent-media/$binary" "./$binary"
+        install -m 0755 "/run/coco-agent-media/$binary" "./$binary"
     done
-    if [[ -x ./adios-panel ]]; then
+    if [[ -x ./coco-panel ]]; then
         apt-get install -y --no-install-recommends nginx openssl
-        python3 management_systemd_live.py /run/adios-agent-media/deploy "$PWD"
-        umount /run/adios-agent-media
+        python3 management_systemd_live.py /run/coco-agent-media/deploy "$PWD"
+        umount /run/coco-agent-media
         exit 0
     fi
-    umount /run/adios-agent-media
+    umount /run/coco-agent-media
 fi
 apt-get install -y --no-install-recommends nginx php8.4-fpm openssl acl quota xfsprogs e2fsprogs libsqlite3-0
 dpkg-query -W nginx php8.4-fpm
-if [[ -x ./adios-web-access ]]; then
-    export ADIOS_WEB_ACCESS="$PWD/adios-web-access"
+if [[ -x ./coco-web-access ]]; then
+    export COCO_WEB_ACCESS="$PWD/coco-web-access"
 fi
-if [[ -x ./adios-fpm-plan ]]; then
-    export ADIOS_FPM_PLAN="$PWD/adios-fpm-plan"
+if [[ -x ./coco-fpm-plan ]]; then
+    export COCO_FPM_PLAN="$PWD/coco-fpm-plan"
 fi
 python3 web_smoke.py -v
 python3 quota_smoke.py
-if [[ -x ./adios-quota-agent ]]; then
+if [[ -x ./coco-quota-agent ]]; then
     panel=()
-    if [[ -x ./adios-billing ]]; then panel=(./adios-billing); fi
-    python3 quota_agent_live.py ./adios-quota-agent "${panel[@]}"
+    if [[ -x ./coco-billing ]]; then panel=(./coco-billing); fi
+    python3 quota_agent_live.py ./coco-quota-agent "${panel[@]}"
 fi
-if [[ -x ./adios-agent ]]; then
-    python3 agent_live.py ./adios-agent
-    python3 agent_systemd_live.py ./adios-agent
+if [[ -x ./coco-agent ]]; then
+    python3 agent_live.py ./coco-agent
+    python3 agent_systemd_live.py ./coco-agent
 fi

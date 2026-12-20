@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // compatEnv is a panel with the account alice, whose agent keeps databases
@@ -58,7 +58,7 @@ func newCompatEnv(t *testing.T) *compatEnv {
 		}
 	}
 	srv, err := NewServer(Config{
-		Auth: auth, AgentSocket: "/run/adios-agent.sock", ApplyAgent: e.agent,
+		Auth: auth, AgentSocket: "/run/coco-agent.sock", ApplyAgent: e.agent,
 		LocalIPs:  func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("203.0.113.10")} },
 		ReserveID: func(context.Context, string, string, string) (uint32, uint32, error) { return 40030, 100030, nil },
 		ReadUsage: func(context.Context) ([]byte, error) {
@@ -303,11 +303,11 @@ func TestUAPICredentials(t *testing.T) {
 	_, token, _ := strings.Cut(pair, ":")
 	for name, c := range map[string]struct{ auth, as string }{
 		"no credential":                           {"", ""},
-		"a wrong token":                           {"cpanel alice:adios_wrong", ""},
+		"a wrong token":                           {"cpanel alice:coco_wrong", ""},
 		"a token under another name":              {"cpanel bob:" + token, ""},
 		"the header that only root may use":       {"", "alice"},
 		"root's own words from the network":       {"whm root:local", "alice"},
-		"a suspended account":                     {"cpanel bob:adios_x", ""},
+		"a suspended account":                     {"cpanel bob:coco_x", ""},
 		"a reseller's token":                      {"cpanel " + e.token("seller1", false), ""},
 		"a reseller naming one of their accounts": {"cpanel " + e.token("seller1", false), "alice"},
 	} {

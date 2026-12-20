@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/adios-panel/adiospanel/internal/fileclient"
-	"github.com/adios-panel/adiospanel/internal/filemgr"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/fileclient"
+	"github.com/coco-panel/cocopanel/internal/filemgr"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // The file manager's resumable uploads: the same requests as for backups

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // blDNS answers blocklist queries and records which names were asked.

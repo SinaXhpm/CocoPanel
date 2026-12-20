@@ -1,8 +1,8 @@
-# Build brief: AdiosPanel, an open-source hosting control panel
+# Build brief: CocoPanel, an open-source hosting control panel
 
 ## 1. Mission
 
-You are building AdiosPanel: a free, open-source web hosting control panel. It lets a hosting company leave cPanel/WHM or DirectAdmin without losing features, data or customers. It serves three account levels (admin, reseller, user) on one Linux server.
+You are building CocoPanel: a free, open-source web hosting control panel. It lets a hosting company leave cPanel/WHM or DirectAdmin without losing features, data or customers. It serves three account levels (admin, reseller, user) on one Linux server.
 
 Why it exists: no free panel combines strong per-account isolation, resellers, billing integration, painless migration from cPanel and DirectAdmin, and a serious security suite. The paid stack (cPanel + CloudLinux + Imunify360) does, at a high price.
 
@@ -24,7 +24,7 @@ Priorities, in this order. When two conflict, the earlier one wins:
 
 ## 3. Decisions already made
 
-- **Name:** AdiosPanel. GitHub organisation: `adios-panel`. Command-line tool: `adios`.
+- **Name:** CocoPanel. GitHub organisation: `coco-panel`. Command-line tool: `coco`.
 - **License:** GPL-3.0 for the core, MIT for the plugin SDK. There is no paid edition: every feature is free.
 - **OS:** Debian 13 first. Keep OS-specific code behind one interface, so Ubuntu LTS and then AlmaLinux 10 can be added later.
 - **Scale:** one server per install. Keep the data model and API ready for multi-server, but do not build it now.
@@ -69,7 +69,7 @@ Each part is chosen for its stability and security record, and where possible to
 **Source rules**
 - Vendor repositories allowed today: packages.sury.org (PHP), Rspamd's repository, Oracle's MySQL repository (plugin only), and signed CRS releases. Each one is pinned, signature-checked, limited with `signed-by`, and recorded in a decision record.
 - A new source, or a replaced component, needs a decision record and the owner's approval. Never swap silently.
-- AdiosPanel itself ships as signed `.deb` packages from our own APT repository, so install, upgrade and rollback all use apt.
+- CocoPanel itself ships as signed `.deb` packages from our own APT repository, so install, upgrade and rollback all use apt.
 - For attack detection and banning, compare CrowdSec (from its own repository; Debian's copy is old) with our own engine in Phase 0. Measure RAM use, distributed-attack detection and ease of integration, then pick one.
 
 ## 5. Architecture
@@ -277,7 +277,7 @@ Searchable mail log, delivery tracking, quarantine (view, release, delete), queu
 
 ## 12. Compatibility and migration from cPanel and DirectAdmin
 
-**Goal:** an account moved from cPanel or DirectAdmin works on AdiosPanel with no errors and no manual fixes. It keeps the same passwords, paths, database names and users, ports, mail in the mail app (no re-download), cron jobs and DNS. The move takes a few clicks (12.5) and is checked automatically (12.6).
+**Goal:** an account moved from cPanel or DirectAdmin works on CocoPanel with no errors and no manual fixes. It keeps the same passwords, paths, database names and users, ports, mail in the mail app (no re-download), cron jobs and DNS. The move takes a few clicks (12.5) and is checked automatically (12.6).
 
 ### 12.1 Backup formats: import and export
 
@@ -286,7 +286,7 @@ Searchable mail log, delivery tracking, quarantine (view, release, delete), queu
 | cPanel/WHM | Account; WHM level (packages, resellers, ownership) | `cpmove-<user>.tar.gz`, `backup-<date>_<user>.tar.gz` |
 | DirectAdmin | User, reseller, admin | `user.<creator>.<user>.tar.gz` or `.tar.zst`, and the reseller and admin equivalents |
 
-Export writes the same formats, so cPanel's and DirectAdmin's own restore tools accept them. Customers can leave AdiosPanel as easily as they arrived.
+Export writes the same formats, so cPanel's and DirectAdmin's own restore tools accept them. Customers can leave CocoPanel as easily as they arrived.
 
 ### 12.2 What must carry over
 
@@ -323,17 +323,17 @@ Export writes the same formats, so cPanel's and DirectAdmin's own restore tools 
 - **DirectAdmin:** the API calls billing systems use (the `CMD_API_*` calls for accounts, packages, passwords, suspension and login keys, plus the JSON API where billing modules use it).
 - **Goal:** the existing cPanel and DirectAdmin modules in WHMCS, Blesta, HostBill, Paymenter and FOSSBilling work unchanged. Test with the real modules.
 - These APIs are off by default, limited to allow-listed IPs, and use their own scoped tokens.
-- Also write native AdiosPanel modules for Paymenter and FOSSBilling.
+- Also write native CocoPanel modules for Paymenter and FOSSBilling.
 
 ### 12.5 Migration wizard (the main path)
 
-Moving from cPanel or DirectAdmin must be the easiest thing AdiosPanel does. An admin with no command-line skills can move one account or a whole server from the browser:
+Moving from cPanel or DirectAdmin must be the easiest thing CocoPanel does. An admin with no command-line skills can move one account or a whole server from the browser:
 
 1. **Connect:** enter the old server's address and a WHM API token (cPanel) or a login key (DirectAdmin). Nothing is installed on the old server. Uploading backup files is the alternative.
 2. **Check:** the pre-flight check (12.6) runs and shows the dry-run report before anything moves.
 3. **Choose:** pick accounts, packages and resellers, or "everything".
 4. **Copy:** files, databases and mail copy while the old server keeps serving visitors. Progress is shown per account. The queue runs several accounts in parallel within set limits and resumes after an interruption.
-5. **Cut over:** TTLs are lowered in advance. Coordinate a temporary pause of all source application writers, including scheduled jobs, before the final delta sync of files, databases and mail (dsync or IMAP), then the DNS switch: automatic when AdiosPanel holds the zone, through the old server's API when it holds the zone (with the admin's approval), or a checklist of the exact records or nameservers to change.
+5. **Cut over:** TTLs are lowered in advance. Coordinate a temporary pause of all source application writers, including scheduled jobs, before the final delta sync of files, databases and mail (dsync or IMAP), then the DNS switch: automatic when CocoPanel holds the zone, through the old server's API when it holds the zone (with the admin's approval), or a checklist of the exact records or nameservers to change.
 6. **Confirm or undo:** the old server's accounts, files and mail are never changed or deleted. DNS records are the only thing changed there. Keep source application writes paused through the switch. Before destination writes begin, DNS can be pointed back to the source. After writes begin, rollback requires pausing and reconciling changes first, including newly delivered mail.
 
 - Downtime is limited to the final sync. Measure and report it per account.
@@ -356,7 +356,7 @@ Moving from cPanel or DirectAdmin must be the easiest thing AdiosPanel does. An 
   - where each zone's DNS is hosted
 - **Prepare the target automatically.** Install missing PHP versions and extensions, create the plans, set limits from the old packages, and tune for the new load (section 13).
 - **Change only what must change:** the old server's IPs and hostnames in DNS zones (A, AAAA, SPF and so on) and in panel settings, mapped as the admin confirms. Never edit website files or database content. List old IPs found hard-coded there as warnings.
-- **SSL without gaps:** keep imported certificates until DNS points to the new server, then replace them with free ones automatically. Issue earlier through DNS-01 when AdiosPanel controls the zone.
+- **SSL without gaps:** keep imported certificates until DNS points to the new server, then replace them with free ones automatically. Issue earlier through DNS-01 when CocoPanel controls the zone.
 - **No lost mail:** keep syncing mail from the old server until DNS has fully moved (TTL plus a safety margin).
 - **Verify every account automatically,** comparing old and new:
   - HTTP status, page title and size for each domain (fetched from the new server before the DNS switch)

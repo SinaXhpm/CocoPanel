@@ -1,0 +1,5 @@
+#!/bin/sh
+# Login shell of jailed-shell CocoPanel accounts. sshd runs ForceCommand
+# through it; the command a client asked for arrives in SSH_ORIGINAL_COMMAND
+# and runs inside the account jail. Arguments from sshd are ignored on purpose.
+exec /usr/local/lib/coco/coco-jail shell

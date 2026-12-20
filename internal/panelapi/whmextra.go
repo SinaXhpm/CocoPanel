@@ -10,8 +10,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // WHM API 1 functions for administrators' own scripts and the command line
@@ -214,8 +214,8 @@ var whmServices = map[string]string{
 	"ftp": "pure-ftpd", "ftpd": "pure-ftpd", "ftpserver": "pure-ftpd", "pure-ftpd": "pure-ftpd", "pureftpd": "pure-ftpd",
 	"rspamd": "rspamd", "spamassassin": "rspamd", "spamd": "rspamd",
 	"cpdavd": "radicale", "radicale": "radicale",
-	"cpsrvd": "adios-management-nginx", "directadmin": "adios-management-nginx",
-	"cphulkd": "adios-guard", "brute_force_monitor": "adios-guard", "adios-guard": "adios-guard",
+	"cpsrvd": "coco-management-nginx", "directadmin": "coco-management-nginx",
+	"cphulkd": "coco-guard", "brute_force_monitor": "coco-guard", "coco-guard": "coco-guard",
 	"cron": "cron", "crond": "cron", "ssh": "ssh", "sshd": "ssh",
 }
 

@@ -18,7 +18,7 @@ func whmRequest(ctx context.Context, svc Service, cmd string, f url.Values) (any
 		if !only(f) {
 			return nil, invalid
 		}
-		return map[string]any{"version": "11.122.0.99", "panel": "adios"}, nil
+		return map[string]any{"version": "11.122.0.99", "panel": "coco"}, nil
 	case "showbw":
 		return showBandwidth(ctx, svc, f)
 	case "listpkgs":
@@ -48,10 +48,10 @@ func whmRequest(ctx context.Context, svc Service, cmd string, f url.Values) (any
 		}
 		return map[string]any{
 			"reseller": map[string]any{
-				"user":             targetOwner,
-				"acct_count":       acctCount,
-				"diskused":         strconv.FormatUint(diskUsedBytes>>20, 10) + "M",
-				"totalbwused":      strconv.FormatUint(bwBytes>>20, 10) + "M",
+				"user":        targetOwner,
+				"acct_count":  acctCount,
+				"diskused":    strconv.FormatUint(diskUsedBytes>>20, 10) + "M",
+				"totalbwused": strconv.FormatUint(bwBytes>>20, 10) + "M",
 			},
 		}, nil
 	case "domainuserdata":

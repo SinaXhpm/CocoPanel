@@ -6,8 +6,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // A domain's web settings, as cPanel's Directory Privacy, Hotlink

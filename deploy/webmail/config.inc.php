@@ -1,5 +1,5 @@
 <?php
-// AdiosPanel webmail (Roundcube) settings, installed as
+// CocoPanel webmail (Roundcube) settings, installed as
 // /etc/roundcube/config.inc.php. Mail is read over IMAP and sent through
 // Postfix's submission port with the mailbox's own login, as any mail app.
 
@@ -17,9 +17,9 @@ $config['smtp_pass'] = '%p';
 // server's hostname, not localhost.
 $config['smtp_conn_options'] = ['ssl' => ['verify_peer' => false, 'verify_peer_name' => false]];
 
-// adios_sso lets the panel open a mailbox without asking for its password
-// again; it does nothing unless adios-agent has left a ticket for it.
-$config['plugins'] = ['managesieve', 'archive', 'zipdownload', 'adios_sso'];
+// coco_sso lets the panel open a mailbox without asking for its password
+// again; it does nothing unless coco-agent has left a ticket for it.
+$config['plugins'] = ['managesieve', 'archive', 'zipdownload', 'coco_sso'];
 $config['managesieve_host'] = 'tls://localhost';
 $config['managesieve_port'] = 4190;
 $config['managesieve_conn_options'] = ['ssl' => ['verify_peer' => false, 'verify_peer_name' => false]];

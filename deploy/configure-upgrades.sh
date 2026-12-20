@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install AdiosPanel's Debian package and kernel maintenance policy.
+# Install CocoPanel's Debian package and kernel maintenance policy.
 set -euo pipefail
 
 check=false
@@ -34,13 +34,13 @@ if systemd-detect-virt --quiet --container; then
   fi
 else
   release="$(uname -r)"
-  kernel="${ADIOS_KERNEL_METAPACKAGE:-}"
+  kernel="${COCO_KERNEL_METAPACKAGE:-}"
   if [[ -z "$kernel" ]]; then
     if [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\+deb[0-9]+(\.[0-9]+)?|-[0-9]+)-([a-z][a-z0-9-]*)$ ]] &&
        [[ "$(dpkg-query -W -f='${db:Status-Status}' "linux-image-$release" 2>/dev/null)" == installed ]]; then
       kernel="linux-image-${BASH_REMATCH[3]}"
     else
-      echo "Could not identify the Debian kernel flavor. Set ADIOS_KERNEL_METAPACKAGE to its tracking package." >&2
+      echo "Could not identify the Debian kernel flavor. Set COCO_KERNEL_METAPACKAGE to its tracking package." >&2
       exit 1
     fi
   fi
@@ -53,7 +53,7 @@ else
 fi
 
 if $check; then
-  apt-config -c "$assets/90adios-upgrades" dump >/dev/null
+  apt-config -c "$assets/90coco-upgrades" dump >/dev/null
   apt-get --simulate install --no-upgrade --no-install-recommends "${packages[@]}"
   exit
 fi
@@ -61,15 +61,15 @@ fi
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=2 update
 apt-get install -y --no-upgrade --no-install-recommends "${packages[@]}"
-install -m 0644 "$assets/90adios-upgrades" /etc/apt/apt.conf.d/
+install -m 0644 "$assets/90coco-upgrades" /etc/apt/apt.conf.d/
 for unit in apt-daily.timer apt-daily-upgrade.timer apt-daily-upgrade.service; do
-  install -D -m 0644 "$assets/$unit.conf" "/etc/systemd/system/$unit.d/50-adios.conf"
+  install -D -m 0644 "$assets/$unit.conf" "/etc/systemd/system/$unit.d/50-coco.conf"
 done
-install -m 0644 "$assets"/adios-maintenance-reboot.{service,timer} /etc/systemd/system/
-install -m 0755 "$assets/adios-fast-reboot" /usr/local/sbin/adios-fast-reboot
-fast=/etc/systemd/system/adios-maintenance-reboot.service.d/50-fast.conf
+install -m 0644 "$assets"/coco-maintenance-reboot.{service,timer} /etc/systemd/system/
+install -m 0755 "$assets/coco-fast-reboot" /usr/local/sbin/coco-fast-reboot
+fast=/etc/systemd/system/coco-maintenance-reboot.service.d/50-fast.conf
 if [[ "$reboots" == fast ]]; then
-  install -D -m 0644 "$assets/adios-maintenance-reboot.fast.conf" "$fast"
+  install -D -m 0644 "$assets/coco-maintenance-reboot.fast.conf" "$fast"
 else
   rm -f "$fast"
 fi
@@ -77,7 +77,7 @@ systemctl daemon-reload
 systemctl enable apt-daily.timer apt-daily-upgrade.timer
 systemctl restart apt-daily.timer apt-daily-upgrade.timer
 if [[ "$reboots" != manual ]]; then
-  systemctl enable --now adios-maintenance-reboot.timer
+  systemctl enable --now coco-maintenance-reboot.timer
 else
-  systemctl disable --now adios-maintenance-reboot.timer
+  systemctl disable --now coco-maintenance-reboot.timer
 fi

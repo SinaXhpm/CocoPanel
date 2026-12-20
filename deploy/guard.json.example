@@ -3,6 +3,6 @@
   "deny": [],
   "deny-lists": [],
   "panel-ports": [2083, 2087, 2096],
-  "waf-audit-log": "/var/log/adios/waf/audit.log",
+  "waf-audit-log": "/var/log/coco/waf/audit.log",
   "challenge-wait-secs": 3
 }

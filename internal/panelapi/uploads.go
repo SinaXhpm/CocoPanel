@@ -15,12 +15,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
-// Backup uploads. A browser sends a backup file (AdiosPanel, cPanel,
-// DirectAdmin and the other formats adios-backup reads) in chunks, so a
+// Backup uploads. A browser sends a backup file (CocoPanel, cPanel,
+// DirectAdmin and the other formats coco-backup reads) in chunks, so a
 // large file survives a dropped connection: the next attempt continues where
 // the last one stopped. The file grows in the agent's incoming folder; when
 // it is complete the agent takes it over as a new backup of the account, and
@@ -42,7 +42,7 @@ const (
 var uploadIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // uploadSuffixes are the archive endings the agent takes
-// (adios_agent_core::account_backup::ARCHIVE_SUFFIXES).
+// (coco_agent_core::account_backup::ARCHIVE_SUFFIXES).
 var uploadSuffixes = []string{".tar.zst", ".tar.gz", ".tgz", ".tar.bz2", ".tar", ".zst"}
 
 func uploadSuffix(name string) (string, bool) {

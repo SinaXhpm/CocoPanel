@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 type loginEnv struct {
@@ -50,7 +50,7 @@ func newLoginEnv(t *testing.T) *loginEnv {
 		_ = auth.UpsertManagedAccount(ctx, a)
 	}
 	srv, err := NewServer(Config{
-		Auth: auth, AgentSocket: "/run/adios-agent.sock",
+		Auth: auth, AgentSocket: "/run/coco-agent.sock",
 		ReserveID: func(context.Context, string, string, string) (uint32, uint32, error) { return 40020, 100020, nil },
 		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 			b, _ := json.Marshal(req)
@@ -394,7 +394,7 @@ func TestAPITokens(t *testing.T) {
 
 	code, out := seller.do("POST", "/api/v1/tokens", map[string]any{"name": "billing"})
 	tok, _ := out["token"].(string)
-	if code != 201 || !strings.HasPrefix(tok, "adios_") {
+	if code != 201 || !strings.HasPrefix(tok, "coco_") {
 		t.Fatalf("create: %d %v", code, out)
 	}
 	if code, _ := seller.do("POST", "/api/v1/tokens", map[string]any{"name": "billing"}); code != 400 {
@@ -466,7 +466,7 @@ func TestAPITokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{expired, "adios_madeup", "nope"} {
+	for _, bad := range []string{expired, "coco_madeup", "nope"} {
 		if code, _ := e.bearer(bad, "GET", "/api/v1/accounts", nil, here); code != 401 {
 			t.Fatalf("token %q: %d", bad, code)
 		}

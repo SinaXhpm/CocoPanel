@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/filemgr"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/filemgr"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Web Disk (cPanel's): an account's files as a network drive in Windows,
@@ -26,7 +26,7 @@ import (
 const (
 	// webDiskHeader is set by the management web server on every request,
 	// and empty except on the Web Disk's port.
-	webDiskHeader  = "X-Adios-Service"
+	webDiskHeader  = "X-Coco-Service"
 	webDiskService = "webdisk"
 	webDiskPort    = "2078"
 	// maxDavBody limits the XML of a WebDAV request; files have no limit.

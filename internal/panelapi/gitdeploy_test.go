@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 func gitDetails(s string) (agentclient.Response, error) {
@@ -38,7 +38,7 @@ func TestGitDeployment(t *testing.T) {
 		}
 		switch req["Op"] {
 		case "key":
-			return gitDetails(`{"public_key":"ssh-ed25519 AAAAC3Nza adios-deploy"}`)
+			return gitDetails(`{"public_key":"ssh-ed25519 AAAAC3Nza coco-deploy"}`)
 		case "clone":
 			if !strings.HasPrefix(req["Url"].(string), "https://") {
 				return agentclient.Response{}, errors.New("use an https://, ssh:// or git@host:path address")

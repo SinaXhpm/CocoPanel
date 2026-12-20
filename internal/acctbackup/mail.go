@@ -111,7 +111,7 @@ func (m *mailTracker) summary() MailSummary {
 // MailFix reports what NormalizeMail changed.
 type MailFix struct {
 	// JunkRenamed lists mailboxes whose spam folder became "Junk", the folder
-	// AdiosPanel's spam filter delivers to.
+	// CocoPanel's spam filter delivers to.
 	JunkRenamed []string `json:"junk_renamed,omitempty"`
 	// DirsCreated counts missing cur, new or tmp folders added.
 	DirsCreated int `json:"dirs_created,omitempty"`
@@ -121,7 +121,7 @@ type MailFix struct {
 // ("spam"), DirectAdmin ("INBOX.spam") and Hestia ("Spam").
 var spamFolders = []string{".spam", ".INBOX.spam", ".Spam"}
 
-// NormalizeMail prepares unpacked mailboxes for AdiosPanel's Dovecot. It
+// NormalizeMail prepares unpacked mailboxes for CocoPanel's Dovecot. It
 // works inside the home through os.Root and runs as the account's user.
 func (s *Sink) NormalizeMail() (MailFix, error) {
 	var fix MailFix
@@ -330,7 +330,7 @@ func parseSpamAssassinPrefs(text string, b *Bundle) {
 		case "unblacklist_from", "unblocklist_from":
 			into, remove = block, true
 		case "required_score", "required_hits":
-			b.warn("SpamAssassin required score %s was not carried over; AdiosPanel uses its spam slider", f[1])
+			b.warn("SpamAssassin required score %s was not carried over; CocoPanel uses its spam slider", f[1])
 			continue
 		default:
 			continue

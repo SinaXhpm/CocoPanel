@@ -27,7 +27,7 @@ def client(path, payload):
 
 
 def check(executable):
-    with tempfile.TemporaryDirectory(prefix="adios-unified-agent-", dir="/run") as temp:
+    with tempfile.TemporaryDirectory(prefix="coco-unified-agent-", dir="/run") as temp:
         work = Path(temp)
         work.chmod(0o711)
         mount = work / "home"
@@ -52,7 +52,7 @@ def check(executable):
             php_fpm = work / "php-fpm"
             web_access = work / "web-access"
             tls_dir = work / "tls"
-            firewall_path = work / "adios.nft"
+            firewall_path = work / "coco.nft"
             sshd_dropin_dir = work / "sshd.d"
             web_log_dir = work / "web-log"
             web_log_dir.mkdir(mode=0o750)
@@ -116,7 +116,7 @@ def check(executable):
             agent_args = [executable, "-policy", str(policy), "-state", str(state)]
 
             password_hash = subprocess.check_output(
-                ["openssl", "passwd", "-6", "-salt", "adiossalt", "synthetic-secret"],
+                ["openssl", "passwd", "-6", "-salt", "cocosalt", "synthetic-secret"],
                 text=True,
             ).strip()
             ssh_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyMaterialForTestingOnly test@lab"
@@ -293,7 +293,7 @@ def check(executable):
                     expect_ok=True,
                 )
                 as_user(44000, "space", alice_home / "public_html" / "ok")
-                assert "MemoryMax=512M" in (systemd_dir / "adios-acct-alice.slice").read_text()
+                assert "MemoryMax=512M" in (systemd_dir / "coco-acct-alice.slice").read_text()
                 assert "pm.max_children = 4" in (php_fpm / "alice-php84.conf").read_text()
 
                 # Addon domain, TLS cert installation (no private key in SQLite), cron timers, DB limits, and firewall ruleset.
@@ -350,12 +350,12 @@ def check(executable):
                     },
                     expect_ok=True,
                 )
-                assert (systemd_dir / "adios-cron-alice-wp.timer").exists()
+                assert (systemd_dir / "coco-cron-alice-wp.timer").exists()
                 submit(
                     {"Action": "configure-cron", "Account": "alice", "Owner": "seller", "Jobs": [], "Generation": 9},
                     expect_ok=True,
                 )
-                assert not (systemd_dir / "adios-cron-alice-wp.timer").exists()
+                assert not (systemd_dir / "coco-cron-alice-wp.timer").exists()
 
                 submit(
                     {
@@ -419,7 +419,7 @@ def check(executable):
                     },
                     expect_ok=True,
                 )
-                assert "ForceCommand /usr/local/bin/adios-sftp-shell" in (sshd_dropin_dir / "50-adios-alice.conf").read_text()
+                assert "ForceCommand /usr/local/bin/coco-sftp-shell" in (sshd_dropin_dir / "50-coco-alice.conf").read_text()
                 assert "no-port-forwarding" in (alice_home / ".ssh" / "authorized_keys").read_text()
 
                 # Verify Rust document-root security scanner on clean vs symlinked docroots.

@@ -1,0 +1,16 @@
+# Front web server traffic log (per-account monthly bandwidth).
+# delaycompress keeps last week's file readable as traffic.log.1, so
+# `coco-agent -usage` can finish counting it after a rotation.
+/var/log/coco-web/traffic.log {
+	weekly
+	rotate 8
+	missingok
+	notifempty
+	compress
+	delaycompress
+	create 0640 www-data adm
+	sharedscripts
+	postrotate
+		invoke-rc.d nginx rotate >/dev/null 2>&1 || true
+	endscript
+}

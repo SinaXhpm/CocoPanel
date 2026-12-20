@@ -108,7 +108,7 @@ func TestWHMCSConnectorSyncsAndRedactsSecrets(t *testing.T) {
 	}
 
 	res, err := conn.SyncServerConnection(context.Background(), WHMCSSyncRequest{
-		ServerName: "AdiosNode",
+		ServerName: "CocoNode",
 		Hostname:   "panel.example.test",
 		IPAddress:  "203.0.113.50",
 		Protocol:   "whm",

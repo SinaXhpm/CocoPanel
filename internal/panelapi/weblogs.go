@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // An account's web logs and visitor statistics, for its owner, reseller

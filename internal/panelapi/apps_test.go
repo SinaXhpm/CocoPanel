@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 func TestApps(t *testing.T) {
@@ -92,14 +92,14 @@ func TestApps(t *testing.T) {
 	}
 }
 
-// The exact JSON the agent reads (crates/adios-agent-core/src/apps.rs,
+// The exact JSON the agent reads (crates/coco-agent-core/src/apps.rs,
 // reads_old_and_new_lists).
 const (
 	laravelForAgent = `{"Name":"site","Kind":"laravel","Root":"apps/site","Startup":"","Domain":"alice.example.test","Path":"/","Env":{},"Enabled":true,"Workers":[{"Name":"queue","Run":["queue:work","--tries=3"],"Processes":2}],"Php":"8.4","Scheduler":true,"Websockets":true,"Migrate":true}`
 	rustForAgent    = `{"Name":"api","Kind":"rust","Root":"apps/api","Startup":"shop-api","Domain":"alice.example.test","Path":"/api","Env":{},"Enabled":true,"Listen":"socket","Args":["start"]}`
 )
 
-// The lines the agent writes into a backup (crates/adios-agent-core/src/
+// The lines the agent writes into a backup (crates/coco-agent-core/src/
 // account_backup.rs, bundle_has_the_apps_in_the_panels_form).
 const appsInBackup = `[{"name":"site","kind":"laravel","root":"apps/site","startup":"","domain":"alice.example.test","path":"/","env":{},"enabled":true,"listen":null,"args":[],"workers":[{"name":"queue","run":["queue:work","--tries=3"],"processes":2}],"php":"8.4","scheduler":true,"websockets":true,"migrate":true},
 	{"name":"api","kind":"rust","root":"apps/api","startup":"shop-api","domain":"alice.example.test","path":"/api","env":{"KEY":"k-123"},"enabled":false,"listen":"socket","args":["start"],"workers":[],"php":null,"scheduler":false,"websockets":false,"migrate":false}]`
@@ -108,7 +108,7 @@ func TestAppsComeBackFromABackup(t *testing.T) {
 	e := newCertEnv(t, Config{})
 	const id = "20261219-230000"
 	restore, refuse := `null`, ""
-	inspect := `{"state":"done","result":{"product":"adios","bundle":{"password_hash":"$6$x","apps":` + appsInBackup + `}}}`
+	inspect := `{"state":"done","result":{"product":"coco","bundle":{"password_hash":"$6$x","apps":` + appsInBackup + `}}}`
 	e.hook = func(req map[string]any) (agentclient.Response, error) {
 		switch req["Action"] {
 		case "list-backups":

@@ -1,12 +1,12 @@
-"""Live check of adios-guard scan-tree and file-action on a throwaway tree.
+"""Live check of coco-guard scan-tree and file-action on a throwaway tree.
 
-Usage: python3 guard_files_live.py PATH_TO_ADIOS_GUARD
+Usage: python3 guard_files_live.py PATH_TO_COCO_GUARD
 """
 import json, os, subprocess, sys, tempfile
 
 BIN = sys.argv[1]
 E, B, P = "ev" + "al", "base" + "64_decode", "$_PO" + "ST"
-H = tempfile.mkdtemp(prefix="adios-home-")
+H = tempfile.mkdtemp(prefix="coco-home-")
 ok = []
 
 def check(name, cond, detail=""):
@@ -49,7 +49,7 @@ qid_clean = out.get("quarantine_id")
 code, out, err = run("file-action", "quarantine", H, "public_html/shell.php")
 check("quarantine moves the shell", out.get("action") == "quarantined" and not os.path.exists(f"{H}/public_html/shell.php"), (out, err))
 qid = out.get("quarantine_id")
-qfile = f"{H}/.adios-quarantine/{qid}.q"
+qfile = f"{H}/.coco-quarantine/{qid}.q"
 check("quarantined copy has no permissions", oct(os.stat(qfile).st_mode & 0o777) == "0o0")
 
 code, out, err = run("file-action", "quarantine", H, "public_html/link.php")

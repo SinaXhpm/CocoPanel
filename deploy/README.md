@@ -1,4 +1,4 @@
-# Installing and updating AdiosPanel
+# Installing and updating CocoPanel
 
 For a fresh Debian 13 (trixie) server: 2 GB of memory (1 GB for `--profile web-only`), and its own full hostname, such as `server.example.com`. The installer stops before it changes anything if something is missing, and says what.
 

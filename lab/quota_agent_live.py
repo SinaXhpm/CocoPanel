@@ -24,7 +24,7 @@ def client(path, payload):
 
 
 def check(executable, panel_client=None):
-    with tempfile.TemporaryDirectory(prefix="adios-agent-", dir="/run") as temp:
+    with tempfile.TemporaryDirectory(prefix="coco-agent-", dir="/run") as temp:
         work = Path(temp)
         work.chmod(0o711)
         mount = work / "volume"
@@ -84,8 +84,8 @@ def check(executable, panel_client=None):
 
                 submit("small", 1, False, uid=10004)
                 submit("small", 1, False, account="unknown")
-                submit("small", 1, agent=os.environ.get("ADIOS_PRE_UPGRADE_AGENT", executable))
-                if "ADIOS_PRE_UPGRADE_AGENT" in os.environ:
+                submit("small", 1, agent=os.environ.get("COCO_PRE_UPGRADE_AGENT", executable))
+                if "COCO_PRE_UPGRADE_AGENT" in os.environ:
                     command(*args, "-reconcile")
                 submit("small", 1)
                 as_user(10001, "inode", home / "site")
@@ -104,7 +104,7 @@ def check(executable, panel_client=None):
             as_user(10001, "inode", home / "after-replay")
             with sqlite3.connect(state / "quota.sqlite3") as db:
                 assert db.execute("SELECT generation FROM desired WHERE account='alice'").fetchone() == (2,)
-                expected = 5 if "ADIOS_PRE_UPGRADE_AGENT" in os.environ else 4
+                expected = 5 if "COCO_PRE_UPGRADE_AGENT" in os.environ else 4
                 assert db.execute("SELECT COUNT(*) FROM audit WHERE event='applied'").fetchone() == (expected,)
             print("PASS: real quotas, peer identity, isolation, retries, ordering, replay and audit")
             if panel_client:

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 func TestAdminMustEnrollTOTPAndLoginsAreReported(t *testing.T) {
@@ -25,7 +25,7 @@ func TestAdminMustEnrollTOTPAndLoginsAreReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	var events bytes.Buffer
-	srv, err := NewServer(Config{Auth: auth, AgentSocket: "/run/adios-agent.sock", AuthEvents: &events})
+	srv, err := NewServer(Config{Auth: auth, AgentSocket: "/run/coco-agent.sock", AuthEvents: &events})
 	if err != nil {
 		t.Fatal(err)
 	}

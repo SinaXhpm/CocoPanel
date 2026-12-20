@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/acctbackup"
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/acctbackup"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Mail Doctor: "I can't send" or "I can't receive" for one address. Quick
@@ -97,7 +97,7 @@ type DoctorCheck struct {
 	ActionValue string `json:"action_value,omitempty"`
 }
 
-// doctorTrace is the agent's report (adios_agent_core::mailtrace::TraceReport).
+// doctorTrace is the agent's report (coco_agent_core::mailtrace::TraceReport).
 type doctorTrace struct {
 	Messages []struct {
 		TS          int64    `json:"ts"`
@@ -271,7 +271,7 @@ func (s *Server) handleMailDoctor(w http.ResponseWriter, r *http.Request, sess p
 			case len(myIPs) == 0:
 				add(DoctorCheck{ID: "mx", Level: "info", Title: "Mail for " + domain + " goes to " + strings.Join(hosts, ", "),
 					Detail: "This server cannot see its own public address (it is probably behind NAT), so it cannot tell whether that is here.",
-					Fix:    "The server admin can set the public address: ADIOS_PUBLIC_IPS in /etc/adios/panel.env, or install.sh --public-ip."})
+					Fix:    "The server admin can set the public address: COCO_PUBLIC_IPS in /etc/coco/panel.env, or install.sh --public-ip."})
 			default:
 				add(DoctorCheck{ID: "mx", Level: "fail", Title: "Mail for " + domain + " goes to another server",
 					Detail: "MX: " + strings.Join(hosts, ", ") + ". None of them is this server.",

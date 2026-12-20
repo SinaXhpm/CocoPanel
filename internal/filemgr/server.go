@@ -26,7 +26,7 @@ import (
 //	PUT  /part?id=&offset=            one piece of an upload
 //	GET  /zip?path=&path=...          files and folders as one zip
 //
-// Requests with the X-Adios-Dav header are WebDAV (see dav.go).
+// Requests with the X-Coco-Dav header are WebDAV (see dav.go).
 type Server struct {
 	m       *Manager
 	jobs    jobs

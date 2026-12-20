@@ -8,7 +8,7 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // The server's root on its command line (whmapi1, uapi, /scripts). Such a
@@ -32,7 +32,7 @@ func isLocalRoot(ctx context.Context) bool {
 
 // ActAsHeader names the account root acts for, as "uapi --user" does. It
 // means nothing in a request from anybody else.
-const ActAsHeader = "X-Adios-User"
+const ActAsHeader = "X-Coco-User"
 
 // localRootName is how root shows up in the audit log.
 const localRootName = "root"

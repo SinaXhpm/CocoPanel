@@ -15,9 +15,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/acmeissue"
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/acmeissue"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Automatic certificates: the panel runs the ACME client as its own

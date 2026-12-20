@@ -1,8 +1,8 @@
 """Live test of Rust and Laravel apps through the root agent on Debian 13.
 
-Run as root in a disposable guest: python3 apps_live.py PATH_TO_ADIOS_AGENT.
+Run as root in a disposable guest: python3 apps_live.py PATH_TO_COCO_AGENT.
 Needs nginx, php8.4-fpm, cargo, nftables and quota, and works offline. With
---backup=PATH_TO_ADIOS_BACKUP it also takes the apps through an account backup
+--backup=PATH_TO_COCO_BACKUP it also takes the apps through an account backup
 and back. With --laravel it installs a real Laravel project from Packagist
 instead.
 
@@ -174,7 +174,7 @@ class Lab:
         conf = work / "customer.conf"
         conf.write_text(f"user www-data;\npid {work}/customer-nginx.pid;\nerror_log {work}/customer-error.log warn;\n"
                         f"events {{}}\nhttp {{ access_log off; include {work}/customer-sites/*.conf; }}\n")
-        self.unit("/etc/systemd/system/adios-test-customer-nginx.service",
+        self.unit("/etc/systemd/system/coco-test-customer-nginx.service",
                   f"[Service]\nExecStart=/usr/sbin/nginx -g \"daemon off;\" -c {conf}\nExecReload=/bin/kill -HUP $MAINPID\n")
         policy = work / "agent.json"
         policy.write_text(json.dumps({
@@ -183,8 +183,8 @@ class Lab:
             "PhpFpmDir": str(work / "php-fpm"), "WebAccessDir": str(web_access), "TlsDir": str(work / "tls"),
             "SshdDropinDir": str(work / "sshd.d"), "AppsEnvDir": str(work / "apps-env"),
             "BackupDir": str(work / "backups"), "BackupStagingDir": str(work / "backup-staging"),
-            "BackupBin": self.backup_bin or "/usr/local/bin/adios-backup",
-            "AppPortsFile": str(work / "app-ports.nft"), "CustomerNginxUnit": "adios-test-customer-nginx.service",
+            "BackupBin": self.backup_bin or "/usr/local/bin/coco-backup",
+            "AppPortsFile": str(work / "app-ports.nft"), "CustomerNginxUnit": "coco-test-customer-nginx.service",
             "CustomerNginxConf": str(conf), "CustomerHttpPort": 18080, "CustomerHttpsPort": 18443, "ManageServices": True,
             "UIDRange": {"First": ALICE, "Last": ALICE + 99}, "ProjectRange": {"First": 105000, "Last": 105099},
             "PhpVersions": ["8.4"], "Plans": {"starter": {
@@ -193,13 +193,13 @@ class Lab:
                 "IOWriteMiBps": 0, "IOReadMiBps": 0, "IOReadIOPS": 0, "IOWriteIOPS": 0, "MaxShell": "sftp"}},
         }))
         policy.chmod(0o600)
-        self.unit("/run/systemd/system/adios-lab-agent.socket",
+        self.unit("/run/systemd/system/coco-lab-agent.socket",
                   f"[Socket]\nListenStream={self.sock}\nSocketUser={self.panel.pw_name}\nSocketMode=0600\nAccept=yes\n")
-        self.unit("/run/systemd/system/adios-lab-agent@.service",
+        self.unit("/run/systemd/system/coco-lab-agent@.service",
                   f"[Service]\nExecStart={self.executable} -policy {policy} -state {work}/state\n"
                   "StandardInput=socket\nStandardOutput=socket\nStandardError=journal\nUMask=0077\n")
         command("systemctl", "daemon-reload")
-        command("systemctl", "start", "adios-test-customer-nginx.service", "adios-lab-agent.socket")
+        command("systemctl", "start", "coco-test-customer-nginx.service", "coco-lab-agent.socket")
         for name, uid in (("alice", ALICE), ("bob", BOB)):
             self.ok({"Action": "create-account", "Account": name, "Owner": "seller", "UID": uid, "Project": uid + 60000,
                      "Domain": f"{name}.example.test", "Plan": "starter", "PhpVersion": "8.4", "Generation": 1})
@@ -263,10 +263,10 @@ class Lab:
         for name in ("alice", "bob"):
             if self.gen.get(name):
                 self.call({"Action": "terminate-account", "Account": name, "Owner": "seller", "Generation": 999})
-        subprocess.run(["systemctl", "stop", "adios-lab-agent.socket", "adios-test-customer-nginx.service"], check=False)
-        subprocess.run(["systemctl", "disable", "--now", "adios-app-ports.service"], check=False, capture_output=True)
-        subprocess.run(["nft", "delete", "table", "inet", "adios_apps"], check=False, capture_output=True)
-        Path("/etc/systemd/system/adios-app-ports.service").unlink(missing_ok=True)
+        subprocess.run(["systemctl", "stop", "coco-lab-agent.socket", "coco-test-customer-nginx.service"], check=False)
+        subprocess.run(["systemctl", "disable", "--now", "coco-app-ports.service"], check=False, capture_output=True)
+        subprocess.run(["nft", "delete", "table", "inet", "coco_apps"], check=False, capture_output=True)
+        Path("/etc/systemd/system/coco-app-ports.service").unlink(missing_ok=True)
         for u in self.units:
             u.unlink(missing_ok=True)
         subprocess.run(["systemctl", "daemon-reload"], check=False)
@@ -311,7 +311,7 @@ def check_rust(lab):
     # Only alice (and root) reach the port.
     assert python_as(ALICE, CONNECT, port).stdout.strip() == "connected"
     assert python_as(BOB, CONNECT, port).stdout.strip() == "ConnectionRefusedError"
-    rules = subprocess.check_output(["nft", "list", "table", "inet", "adios_apps"], text=True)
+    rules = subprocess.check_output(["nft", "list", "table", "inet", "coco_apps"], text=True)
     assert f"{port} . {ALICE}" in rules and 'iifname != "lo"' in rules, rules
 
     def squat(how):
@@ -323,19 +323,19 @@ def check_rust(lab):
     # and loses the port when the app starts again.
     for how in ("listen", "bind"):
         lab.act("alice", "api", "stop")
-        wait_for("the app to stop", lambda: unit_state("adios-app-alice-api.service") == "inactive")
+        wait_for("the app to stop", lambda: unit_state("coco-app-alice-api.service") == "inactive")
         p = squat(how)
         assert python_as(ALICE, CONNECT, port).stdout.strip() != "connected"
         lab.act("alice", "api", "start")
         wait_for(f"the app after bob's process ({how})", lambda: page("/api/"), 15)
         assert p.wait(5) == -9, "bob's process was not ended"
-    ended = subprocess.check_output(["journalctl", "-t", "adios-app-ports", "-o", "cat", "--no-pager"], text=True)
+    ended = subprocess.check_output(["journalctl", "-t", "coco-app-ports", "-o", "cat", "--no-pager"], text=True)
     assert f"uid {BOB} occupied port {port} of uid {ALICE}" in ended, ended
     # Without its rules an app does not open its port; they come back with the service.
-    command("nft", "delete", "table", "inet", "adios_apps")
-    subprocess.run(["systemctl", "restart", "adios-app-alice-api.service"], capture_output=True)
+    command("nft", "delete", "table", "inet", "coco_apps")
+    subprocess.run(["systemctl", "restart", "coco-app-alice-api.service"], capture_output=True)
     assert python_as(ALICE, CONNECT, port).stdout.strip() != "connected"
-    command("systemctl", "restart", "adios-app-ports.service")
+    command("systemctl", "restart", "coco-app-ports.service")
     wait_for("the app with its rules back", lambda: page("/api/"))
     print("PASS: nobody else connects to the app's port or answers on it, and it frees itself at a start", flush=True)
 
@@ -345,7 +345,7 @@ def check_rust(lab):
     assert code not in (0, None) and "broken" in log and get("/api/")[1].endswith("version=1"), log
     lab.put(ALICE, "apps/api/src/api.rs", RUST_MAIN.replace("VERSION", "2"))
     # The project's own steps replace the usual ones.
-    lab.put(ALICE, "apps/api/adios-build.sh", "echo own steps; cargo build --release --locked\n")
+    lab.put(ALICE, "apps/api/coco-build.sh", "echo own steps; cargo build --release --locked\n")
     code, log = lab.job("alice", "api", "install")
     assert code == 0 and log.startswith("own steps\n"), log
     wait_for("version 2", lambda: get("/api/")[1].endswith("version=2"))
@@ -396,7 +396,7 @@ def check_laravel(lab, rust):
     assert parts == {"queue-1": "active", "queue-2": "active", "websockets": "active", "schedule": "active"}, parts
     log = root / "storage/schedule.log"
     if not log.exists():
-        command("systemctl", "start", "adios-app-alice-site_schedule.service")
+        command("systemctl", "start", "coco-app-alice-site_schedule.service")
     # schedule:run ends at once; the task it left in the background does not die with it.
     wait_for("the scheduler and its background task", lambda: {"run", "background"} <= set(log.read_text().split()))
     code, text = lab.job("alice", "site", "run", "about", "a b", "$HOME", "100%")
@@ -409,8 +409,8 @@ def check_laravel(lab, rust):
     # One worker fewer and no scheduler: only those units go.
     lab.apps("alice", [rust, {**site, "Scheduler": False, "Workers": [{"Name": "queue", "Run": ["queue:work"]}]}])
     units = Path("/etc/systemd/system")
-    left = sorted(p.name for p in units.glob("adios-app-alice-site*"))
-    assert left == ["adios-app-alice-site_queue-1.service", "adios-app-alice-site_websockets.service"], left
+    left = sorted(p.name for p in units.glob("coco-app-alice-site*"))
+    assert left == ["coco-app-alice-site_queue-1.service", "coco-app-alice-site_websockets.service"], left
     wait_for("a worker that stops by itself", lambda: "stopped" in (root / "storage/queue.log").read_text())
 
     def running(uid):
@@ -430,7 +430,7 @@ def check_laravel(lab, rust):
     lab.put(ALICE, "public_html/hello.txt", "own folder")
     lab.apps("alice", [])
     assert get("/hello.txt") == (200, "own folder") and get("/api/")[0] == 404
-    assert not list(units.glob("adios-app-alice-*")) and not list((lab.work / "apps-env").glob("alice-*"))
+    assert not list(units.glob("coco-app-alice-*")) and not list((lab.work / "apps-env").glob("alice-*"))
     assert f". {ALICE}" not in (lab.work / "app-ports.nft").read_text()
     print("PASS: deleting the apps leaves no unit, setting or port behind", flush=True)
 
@@ -450,7 +450,7 @@ def check_backup(lab, rust):
             "Env": {}, "Enabled": True, "Scheduler": True, "Workers": [{"Name": "queue", "Run": ["queue:work", "--tries=3"], "Processes": 1}]}
     # The worker of the last stage still has its job to finish, and takes a
     # minute and a half. Changes to the account do not wait for it.
-    queue = "adios-app-alice-site_queue-1.service"
+    queue = "coco-app-alice-site_queue-1.service"
     assert unit_state(queue) == "deactivating", unit_state(queue)
     started = time.monotonic()
     lab.apps("alice", [rust, site])
@@ -458,14 +458,14 @@ def check_backup(lab, rust):
     command("systemctl", "kill", "--signal=KILL", queue)
     wait_for("the new worker", lambda: unit_state(queue) == "active")
     wait_for("both apps", lambda: page("/api/") and "laravel" in page("/")[1])
-    backup, status = lab.backup_job(None, "status", {"Action": "start-backup", "Format": "adios"})
+    backup, status = lab.backup_job(None, "status", {"Action": "start-backup", "Format": "coco"})
     assert not status.get("warnings"), status
     _, other = lab.backup_job(None, "status", {"Action": "start-backup", "Format": "cpanel"})
     assert any(w.endswith("set these up again after a restore: api, site") for w in other.get("warnings", [])), other
 
     # What deploy/update.sh does at its end leaves apps alone that run as they
     # should, and starts none that its owner turned off.
-    parts = ("adios-app-alice-api.service", "adios-app-alice-api_jobs-1.service", queue)
+    parts = ("coco-app-alice-api.service", "coco-app-alice-api_jobs-1.service", queue)
     pids = lambda: [subprocess.check_output(["systemctl", "show", "-p", "MainPID", "--value", u], text=True).strip() for u in parts]
     had, work = pids(), lab.work
     assert "0" not in had, had
@@ -482,7 +482,7 @@ def check_backup(lab, rust):
     # Newer files on disk and an older program still running: a restore puts
     # the backup's files back and the running app starts again with them.
     before = [subprocess.check_output(["systemctl", "show", "-p", "MainPID", "--value", u], text=True)
-              for u in ("adios-app-alice-api.service", queue)]
+              for u in ("coco-app-alice-api.service", queue)]
     lab.put(ALICE, "apps/site/public/index.php", "<?php echo 'changed';")
     wait_for("the changed page", lambda: page("/")[1] == "changed")
     _, status = lab.backup_job(backup, "restore", {"Action": "start-restore", "BackupId": backup, "Mode": "unpack"})
@@ -490,7 +490,7 @@ def check_backup(lab, rust):
     wait_for("the restored app", lambda: page("/api/"))
     wait_for("a new start of what ran", lambda: unit_state(queue) == "active" and all(
         a != b for a, b in zip(before, [subprocess.check_output(["systemctl", "show", "-p", "MainPID", "--value", u], text=True)
-                                        for u in ("adios-app-alice-api.service", queue)])))
+                                        for u in ("coco-app-alice-api.service", queue)])))
 
     # Everything gone, as on a new server.
     lab.apps("alice", [])
@@ -506,7 +506,7 @@ def check_backup(lab, rust):
     _, body = wait_for("the Rust app from the backup", lambda: page("/api/y"))
     assert body.startswith("rust /api/y ") and 'greeting=hello "lab" $HOME' in body and 'args=["start", "50% $PORT"]' in body, body
     wait_for("the Laravel app from the backup", lambda: "laravel" in page("/")[1])
-    for unit in (queue, "adios-app-alice-api_jobs-1.service", "adios-app-alice-site_schedule.timer"):
+    for unit in (queue, "coco-app-alice-api_jobs-1.service", "coco-app-alice-site_schedule.timer"):
         wait_for(unit, lambda: unit_state(unit) == "active")
     lab.apps("alice", [])
     print("PASS: apps come back from a backup with their files, settings and parts", flush=True)
@@ -537,7 +537,7 @@ def check_real_laravel(lab):
     code, text = lab.job("alice", "new", "run", "down")
     assert code == 0 and get("/")[0] == 503, text
     assert lab.job("alice", "new", "run", "up")[0] == 0 and get("/")[0] == 200
-    assert unit_state("adios-app-alice-new_queue-1.service") == "active"
+    assert unit_state("coco-app-alice-new_queue-1.service") == "active"
     print(f"PASS: a real Laravel project, installed in {time.monotonic() - started:.0f}s, "
           f"{json.loads((lab.mount / 'alice/apps/new/composer.json').read_text())['require']['laravel/framework']}", flush=True)
 
@@ -546,7 +546,7 @@ def main(executable, real, backup_bin):
     if not Path("/run/systemd/system").is_dir():
         print("SKIP: needs systemd as PID 1")
         return
-    with tempfile.TemporaryDirectory(prefix="adios-apps-live-", dir="/run") as temp:
+    with tempfile.TemporaryDirectory(prefix="coco-apps-live-", dir="/run") as temp:
         work = Path(temp)
         work.chmod(0o711)
         lab = Lab(work, executable, backup_bin)

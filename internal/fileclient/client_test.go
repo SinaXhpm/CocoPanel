@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adios-panel/adiospanel/internal/filemgr"
+	"github.com/coco-panel/cocopanel/internal/filemgr"
 )
 
 // endless is a body that never ends by itself.

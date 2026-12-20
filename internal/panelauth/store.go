@@ -316,7 +316,7 @@ func addColumnIfMissing(db *sql.DB, table, column, decl string) error {
 	return err
 }
 
-const keyCheckPlain = "adios-panel-secrets-key-check"
+const keyCheckPlain = "coco-panel-secrets-key-check"
 
 // checkSecretKey makes sure this process holds the key the database was
 // sealed with. A process started with another key (for example a command run
@@ -474,7 +474,7 @@ func (s *Store) SetupTOTP(ctx context.Context, username string) (string, error) 
 	if _, err := s.db.ExecContext(ctx, "UPDATE users SET totp_secret=? WHERE username=? AND totp_enabled=0", sealed, username); err != nil {
 		return "", err
 	}
-	return TOTPURI("AdiosPanel", username, secret), nil
+	return TOTPURI("CocoPanel", username, secret), nil
 }
 
 func ipAllowed(cidrStr string, peer netip.Addr) bool {

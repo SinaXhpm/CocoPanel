@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 const testBotToken = "123456789:AAexampleexampleexampleexample123"
@@ -48,7 +48,7 @@ func newAlertEnv(t *testing.T) *alertEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { auth.Close() })
-	e := &alertEnv{auth: auth, diskUsed: 91, failed: []string{"adios-offsite-backup.service"}, hookSecret: "hook-secret-1"}
+	e := &alertEnv{auth: auth, diskUsed: 91, failed: []string{"coco-offsite-backup.service"}, hookSecret: "hook-secret-1"}
 	ctx := context.Background()
 	e.rootSecret, _ = auth.CreateUser(ctx, "root", panelauth.RoleAdmin, "root", "Password-1234!", "")
 	now, _ := panelauth.ComputeTOTP(e.rootSecret, time.Now())
@@ -68,7 +68,7 @@ func newAlertEnv(t *testing.T) *alertEnv {
 		mac.Write(body)
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		if r.Header.Get("X-Adios-Signature") != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
+		if r.Header.Get("X-Coco-Signature") != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
 			e.badSignatre = true
 		}
 		var m map[string]any
@@ -91,7 +91,7 @@ func newAlertEnv(t *testing.T) *alertEnv {
 	t.Cleanup(tg.Close)
 
 	e.srv, _ = NewServer(Config{
-		Auth: auth, AgentSocket: "/run/adios-agent.sock", TelegramAPI: tg.URL,
+		Auth: auth, AgentSocket: "/run/coco-agent.sock", TelegramAPI: tg.URL,
 		AlertHTTPClient: &http.Client{Timeout: 5 * time.Second},
 		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 			b, _ := json.Marshal(req)
@@ -166,11 +166,11 @@ func TestAlertLifecycle(t *testing.T) {
 	e.mu.Lock()
 	mail, hook, tgText, badSig := e.mails[0], e.hooks[0], e.telegrams[0], e.badSignatre
 	e.mu.Unlock()
-	if mail["Subject"] != "AdiosPanel web1.example.net: 4 new problems" || mail["To"].([]any)[0] != "ops@example.com" {
+	if mail["Subject"] != "CocoPanel web1.example.net: 4 new problems" || mail["To"].([]any)[0] != "ops@example.com" {
 		t.Fatalf("mail: %v", mail)
 	}
 	body := mail["Body"].(string)
-	for _, want := range []string{"[HIGH] Disk / is 91% full", "[CRITICAL] Service adios-offsite-backup.service has failed",
+	for _, want := range []string{"[HIGH] Disk / is 91% full", "[CRITICAL] Service coco-offsite-backup.service has failed",
 		"[CRITICAL] The last nightly backup had 1 problem(s)", "bob: the backup target did not answer in time",
 		"[CRITICAL] The certificate for shop.example expires in 2 days", "no address in DNS"} {
 		if !strings.Contains(body, want) {
@@ -180,7 +180,7 @@ func TestAlertLifecycle(t *testing.T) {
 	if strings.Contains(body, "mail queue") {
 		t.Fatal("3 queued messages are below the alert level")
 	}
-	if badSig || hook["kind"] != "alerts" || len(hook["opened"].([]any)) != 4 || !strings.HasPrefix(tgText, "AdiosPanel web1.example.net: 4 new problems") {
+	if badSig || hook["kind"] != "alerts" || len(hook["opened"].([]any)) != 4 || !strings.HasPrefix(tgText, "CocoPanel web1.example.net: 4 new problems") {
 		t.Fatalf("webhook %v (bad signature %v), telegram %q", hook, badSig, tgText)
 	}
 
@@ -199,7 +199,7 @@ func TestAlertLifecycle(t *testing.T) {
 	if rep := check(now.Add(10 * time.Minute)); len(rep.Worse) != 1 || rep.Worse[0].Severity != "critical" {
 		t.Fatalf("worse: %+v", rep)
 	}
-	if e.mails[len(e.mails)-1]["Subject"] != "AdiosPanel web1.example.net: 1 new problem" {
+	if e.mails[len(e.mails)-1]["Subject"] != "CocoPanel web1.example.net: 1 new problem" {
 		t.Fatalf("subject: %v", e.mails[len(e.mails)-1]["Subject"])
 	}
 
@@ -219,7 +219,7 @@ func TestAlertLifecycle(t *testing.T) {
 	if len(rep.Resolved) != 1 || len(rep.Open) != 3 {
 		t.Fatalf("solved: %+v", rep)
 	}
-	if e.mails[len(e.mails)-1]["Subject"] != "AdiosPanel web1.example.net: 1 problem solved" {
+	if e.mails[len(e.mails)-1]["Subject"] != "CocoPanel web1.example.net: 1 problem solved" {
 		t.Fatalf("subject: %v", e.mails[len(e.mails)-1]["Subject"])
 	}
 
@@ -408,7 +408,7 @@ func TestSMTPDelivery(t *testing.T) {
 	st.SMTPPort, _ = strconv.Atoi(port)
 	s, _ := NewServer(Config{Auth: &panelauth.Store{}})
 	s.alerts.setServer("web1.example.net")
-	if err := s.sendAlertEmail(context.Background(), st, "AdiosPanel web1: 1 new problem\r\nBcc: x@evil.example", "Disk / is 91% full — ünïcode\nsecond line"); err != nil {
+	if err := s.sendAlertEmail(context.Background(), st, "CocoPanel web1: 1 new problem\r\nBcc: x@evil.example", "Disk / is 91% full — ünïcode\nsecond line"); err != nil {
 		t.Fatal(err)
 	}
 	g := <-done
@@ -417,7 +417,7 @@ func TestSMTPDelivery(t *testing.T) {
 		t.Fatalf("login: %q", cred)
 	}
 	head, body, _ := strings.Cut(g.data, "\r\n\r\n")
-	if !strings.Contains(head, "Subject: AdiosPanel web1: 1 new problem??Bcc: x@evil.example\r\n") || strings.Contains(head, "\r\nBcc:") {
+	if !strings.Contains(head, "Subject: CocoPanel web1: 1 new problem??Bcc: x@evil.example\r\n") || strings.Contains(head, "\r\nBcc:") {
 		t.Fatalf("a header was injected:\n%s", head)
 	}
 	if !strings.Contains(head, "Content-Transfer-Encoding: quoted-printable") || !strings.Contains(body, "=C3=BC") {
@@ -428,8 +428,8 @@ func TestSMTPDelivery(t *testing.T) {
 // The exact JSON the agent's protocol test parses.
 func TestSendAlertMailWireFormat(t *testing.T) {
 	got, _ := json.Marshal(agentclient.SendAlertMailRequest{Action: "send-alert-mail", Owner: "root",
-		To: []string{"ops@example.com"}, Subject: "AdiosPanel web1: 1 new problem", Body: "Disk / is 91% full.", Generation: 1})
-	want := `{"Action":"send-alert-mail","Owner":"root","To":["ops@example.com"],"Subject":"AdiosPanel web1: 1 new problem","Body":"Disk / is 91% full.","Generation":1}`
+		To: []string{"ops@example.com"}, Subject: "CocoPanel web1: 1 new problem", Body: "Disk / is 91% full.", Generation: 1})
+	want := `{"Action":"send-alert-mail","Owner":"root","To":["ops@example.com"],"Subject":"CocoPanel web1: 1 new problem","Body":"Disk / is 91% full.","Generation":1}`
 	if string(got) != want {
 		t.Fatalf("wire format changed:\n got %s\nwant %s", got, want)
 	}

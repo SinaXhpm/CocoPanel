@@ -1,6 +1,6 @@
 """Verify panel-rendered maps with private, loopback-only Debian 13 mail services.
 
-Generate the fixture with cargo run --locked -q -p adios-agent-core --example mail-fixture.
+Generate the fixture with cargo run --locked -q -p coco-agent-core --example mail-fixture.
 Pass its JSON file to this script as root in a disposable Debian 13 guest with
 postfix, dovecot-imapd and openssl. No system service configuration is edited.
 For --roundcube, install nginx, php8.4-fpm, php8.4-sqlite3, roundcube-core and
@@ -23,7 +23,7 @@ import sys
 import time
 
 
-ROOT = Path("/run/adios-mail-lab")
+ROOT = Path("/run/coco-mail-lab")
 DOMAIN = "mailbox.example.test"
 UID = 48201
 
@@ -75,7 +75,7 @@ inet_interfaces = 127.0.0.1
 inet_protocols = ipv4
 queue_directory = {ROOT}/queue
 data_directory = {ROOT}/data
-syslog_name = adios-mail-lab
+syslog_name = coco-mail-lab
 mynetworks = 127.0.0.1/32
 smtpd_relay_restrictions = reject_unauth_destination
 default_transport = error:only local lab recipients
@@ -115,7 +115,7 @@ def configure_dovecot(maps, imap_port):
     conf.write_text(f"""
 dovecot_config_version = 2.4.0
 dovecot_storage_version = 2.4.0
-instance_name = adios-mail-lab
+instance_name = coco-mail-lab
 base_dir = {ROOT}/dove-run
 state_dir = {ROOT}/dove-state
 log_path = {ROOT}/dovecot.log
@@ -171,7 +171,7 @@ def check(maps, milter=None, quarantine=False, release_probe=None, roundcube=Fal
         smtp_conf = configure_postfix(maps, smtp_port, home)
         if quarantine:
             rules = smtp_conf / "hold-rules"
-            rules.write_text("/^X-Adios-Quarantine: fixture$/ HOLD quarantine release test\n")
+            rules.write_text("/^X-Coco-Quarantine: fixture$/ HOLD quarantine release test\n")
             with (smtp_conf / "main.cf").open("a") as config:
                 config.write(f"header_checks = regexp:{rules}\nqueue_run_delay = 1s\n")
         if milter:
@@ -189,11 +189,11 @@ def check(maps, milter=None, quarantine=False, release_probe=None, roundcube=Fal
             msg = EmailMessage()
             msg["From"] = f"info@{DOMAIN}"
             msg["To"] = f"alias@{DOMAIN}"
-            msg["Subject"] = "AdiosPanel loopback delivery"
-            msg["Message-ID"] = f"<adios-loopback@{DOMAIN}>"
+            msg["Subject"] = "CocoPanel loopback delivery"
+            msg["Message-ID"] = f"<coco-loopback@{DOMAIN}>"
             msg.set_content("synthetic round-trip marker")
             if quarantine:
-                msg["X-Adios-Quarantine"] = "fixture"
+                msg["X-Coco-Quarantine"] = "fixture"
             with smtplib.SMTP("127.0.0.1", smtp_port, timeout=15) as smtp:
                 refused = smtp.send_message(msg)
                 if refused:
@@ -225,7 +225,7 @@ def check(maps, milter=None, quarantine=False, release_probe=None, roundcube=Fal
                     subprocess.run(["unshare", "--mount", "--propagation", "private", "sh", "-ec",
                                     'mount --bind "$1" /etc/postfix; exec "$2" --ignored --exact agent::confirms_postfix_release',
                                     "release-probe", str(smtp_conf), str(release_probe.resolve())],
-                                   env=dict(os.environ, ADIOS_TEST_RELEASE_ID=target), check=True, timeout=60)
+                                   env=dict(os.environ, COCO_TEST_RELEASE_ID=target), check=True, timeout=60)
                 else:
                     command("postsuper", "-c", smtp_conf, "-H", target)
             wait_for(lambda: inbox.is_dir() and any(inbox.iterdir()), "alias delivery into tenant Maildir")
@@ -261,7 +261,7 @@ if __name__ == "__main__":
     parser.add_argument("maps", type=Path)
     parser.add_argument("--quarantine", action="store_true")
     parser.add_argument("--roundcube", action="store_true")
-    parser.add_argument("--release-probe", type=Path, help="Linux adios-agent Rust test binary")
+    parser.add_argument("--release-probe", type=Path, help="Linux coco-agent Rust test binary")
     args = parser.parse_args()
     check(json.loads(args.maps.read_text()), quarantine=args.quarantine or args.release_probe is not None,
           release_probe=args.release_probe, roundcube=args.roundcube)

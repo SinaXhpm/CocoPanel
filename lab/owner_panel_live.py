@@ -5,7 +5,7 @@ Run as root in a disposable Debian 13 system with systemd, nginx, php8.4-fpm
 (with mysqli and pgsql), mariadb-server, postgresql, pure-ftpd, openssh,
 curl, acl, quota and e2fsprogs, and the binaries built from this tree:
 
-    python3 owner_panel_live.py ADIOS_AGENT ADIOS_FILES ADIOS_PANEL ADIOS_ACCOUNT_ID
+    python3 owner_panel_live.py COCO_AGENT COCO_FILES COCO_PANEL COCO_ACCOUNT_ID
 
 It makes one account named lab_dora, answers on ports 22078 and 22083 next to
 the front web server of sites_files_live.py, sets the FTP server up with
@@ -83,36 +83,36 @@ def start_panel(panel_bin, ids_bin):
         sh("install", "-d", "-m", "0700", "-o", PANEL, "-g", PANEL, WORK / d)
     for d in ("body", "proxy", "fastcgi", "uwsgi", "scgi"):
         (WORK / "mgmt" / d).mkdir(parents=True)
-    for name, src in (("adios-panel", panel_bin), ("adios-account-id", ids_bin)):
+    for name, src in (("coco-panel", panel_bin), ("coco-account-id", ids_bin)):
         sh("install", "-m", "0755", src, WORK / name)
-    sh(WORK / "adios-account-id", "init", "-state", WORK / "ids", "-uid-range", "47000-47999", "-project-range", "470000-470999", user=PANEL)
-    sh("env", f"ADIOS_PANEL_PASSWORD={PASSWORD}", WORK / "adios-panel", "bootstrap", "-state", WORK / "panel", "-username", "boss", "-role", "admin", "-owner", "root", user=PANEL)
+    sh(WORK / "coco-account-id", "init", "-state", WORK / "ids", "-uid-range", "47000-47999", "-project-range", "470000-470999", user=PANEL)
+    sh("env", f"COCO_PANEL_PASSWORD={PASSWORD}", WORK / "coco-panel", "bootstrap", "-state", WORK / "panel", "-username", "boss", "-role", "admin", "-owner", "root", user=PANEL)
     sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2", "-subj", "/CN=panel.lab.example",
        "-keyout", WORK / "host.key", "-out", WORK / "host.pem")
-    conf = (REPO / "deploy/nginx/adios-management.conf").read_text()
+    conf = (REPO / "deploy/nginx/coco-management.conf").read_text()
     for port in ("2078", "2080", "2082", "2083", "2086", "2087", "2095", "2096", "2222"):
         conf = re.sub(rf"\b{port}\b", str(20000 + int(port)), conf)
-    for old, new in {"user adios-management;": "user www-data;", "/run/adios-management-nginx.pid": f"{WORK}/mgmt.pid", "/run/adios-panel.sock": f"{WORK}/panel.sock",
-                     "/etc/adios/management-chain.pem": f"{WORK}/host.pem", "/etc/adios/management-key.pem": f"{WORK}/host.key",
-                     "/var/lib/adios-management-nginx": f"{WORK}/mgmt", "/var/log/nginx/": f"{WORK}/"}.items():
+    for old, new in {"user coco-management;": "user www-data;", "/run/coco-management-nginx.pid": f"{WORK}/mgmt.pid", "/run/coco-panel.sock": f"{WORK}/panel.sock",
+                     "/etc/coco/management-chain.pem": f"{WORK}/host.pem", "/etc/coco/management-key.pem": f"{WORK}/host.key",
+                     "/var/lib/coco-management-nginx": f"{WORK}/mgmt", "/var/log/nginx/": f"{WORK}/"}.items():
         if old not in conf:
             raise SystemExit(f"the shipped configuration has no {old}")
         conf = conf.replace(old, new)
     (WORK / "mgmt.conf").write_text(conf)
     sh("nginx", "-t", "-c", WORK / "mgmt.conf")
-    (UNITS / "adios-labpanel.socket").write_text(f"[Socket]\nListenStream={WORK}/panel.sock\nSocketUser=www-data\nSocketMode=0600\n")
-    (UNITS / "adios-labpanel.service").write_text(
-        f"[Service]\nUser={PANEL}\nExecStart={WORK}/adios-panel serve -systemd-socket -state {WORK}/panel -agent-socket {WORK}/agent.sock "
+    (UNITS / "coco-labpanel.socket").write_text(f"[Socket]\nListenStream={WORK}/panel.sock\nSocketUser=www-data\nSocketMode=0600\n")
+    (UNITS / "coco-labpanel.service").write_text(
+        f"[Service]\nUser={PANEL}\nExecStart={WORK}/coco-panel serve -systemd-socket -state {WORK}/panel -agent-socket {WORK}/agent.sock "
         f"-identity-dir {WORK}/ids -guard-socket=\nProtectSystem=strict\nProtectHome=yes\nReadWritePaths={WORK}/panel {WORK}/ids\nNoNewPrivileges=yes\nMemoryAccounting=yes\n")
-    (UNITS / "adios-labmgmt.service").write_text(f"[Service]\nExecStart=/usr/sbin/nginx -g 'daemon off;' -c {WORK}/mgmt.conf\n")
+    (UNITS / "coco-labmgmt.service").write_text(f"[Service]\nExecStart=/usr/sbin/nginx -g 'daemon off;' -c {WORK}/mgmt.conf\n")
     sh("systemctl", "daemon-reload")
-    sh("systemctl", "start", "adios-labpanel.socket", "adios-labmgmt.service")
+    sh("systemctl", "start", "coco-labpanel.socket", "coco-labmgmt.service")
     for attempt in range(60):
         try:
             return ok("the panel answers behind its web server", https(PANEL_PORT, "GET", "/api/v1/health")[0].status == 200)
         except OSError:
             time.sleep(0.1)
-    raise SystemExit(sh("systemctl", "status", "--no-pager", "adios-labmgmt.service", check=False).stdout)
+    raise SystemExit(sh("systemctl", "status", "--no-pager", "coco-labmgmt.service", check=False).stdout)
 
 
 def settings(dora):
@@ -148,7 +148,7 @@ def panel_files(dora):
     ok("more than the plan's space is refused", r.status == 507 and json.loads(body)["code"] == "no-space", (r.status, body[:200]))
     stored = list((WORK / "mgmt").rglob("*"))
     ok("no part of a file is stored on the way", not [p for p in stored if p.is_file()], stored)
-    peak = int(sh("systemctl", "show", "-P", "MemoryPeak", "adios-labpanel.service").stdout)
+    peak = int(sh("systemctl", "show", "-P", "MemoryPeak", "coco-labpanel.service").stdout)
     ok(f"the panel needed little memory ({peak >> 20} MiB)", peak < 120 << 20)
     dora("POST", "/api/v1/files/action", account=D, op="delete", path="big.bin", permanent=True)
     up = dora("POST", "/api/v1/files/uploads", want=201, account=D, dest="public_html/v/film.bin", size=20 << 20, parents=True)
@@ -176,7 +176,7 @@ def cron(dora):
     log = dora("GET", f"/api/v1/cron/log?account={D}&name=job")["lines"]
     ok("what it printed can be read", any("hello from lab_dora 100%" in line for line in log), log)
     dora("POST", "/api/v1/cron", account=D, op="delete", name="job")
-    ok("a deleted job leaves no units", not list(UNITS.glob(f"adios-cron-{D}-*")))
+    ok("a deleted job leaves no units", not list(UNITS.glob(f"coco-cron-{D}-*")))
     dora("POST", "/api/v1/cron", want=400, account=D, op="add", schedule="61 * * * *", command="php job.php")
 
 
@@ -258,8 +258,8 @@ def ssh_keys(dora):
     key.chmod(0o600)
     # The account's login shells, as the installer puts them, and the rules
     # the agent wrote for the account.
-    sh("install", "-D", "-m", "0755", REPO / "deploy/jail/adios-jail", "/usr/local/lib/adios/adios-jail")
-    sh("install", "-m", "0755", REPO / "deploy/jail/adios-sftp-shell", REPO / "deploy/jail/adios-jail-shell", "/usr/local/bin/")
+    sh("install", "-D", "-m", "0755", REPO / "deploy/jail/coco-jail", "/usr/local/lib/coco/coco-jail")
+    sh("install", "-m", "0755", REPO / "deploy/jail/coco-sftp-shell", REPO / "deploy/jail/coco-jail-shell", "/usr/local/bin/")
     (WORK / "sshd.conf").write_text(f"Port 22022\nListenAddress 127.0.0.1\nHostKey {WORK}/hostkey\nPidFile {WORK}/sshd.pid\n"
                                     f"StrictModes yes\nPasswordAuthentication no\nUsePAM no\nSubsystem sftp /usr/lib/openssh/sftp-server\nInclude {WORK}/sshd/*.conf\n")
     sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", WORK / "hostkey")
@@ -317,7 +317,7 @@ def web_disk(dora):
     dav("UNLOCK", "/disk/c.bin", want=204, Lock_Token=token)
     dav("DELETE", "/disk", want=204)
     ok("a folder is deleted", not (HOME / "disk").exists())
-    r, data = https(PANEL_PORT, "PROPFIND", "/", headers={**basic, "X-Adios-Service": "webdisk"})
+    r, data = https(PANEL_PORT, "PROPFIND", "/", headers={**basic, "X-Coco-Service": "webdisk"})
     ok("a client cannot name the service itself", r.status in (404, 405) and b"DAV:" not in data, (r.status, data[:200]))
     r, data = https(DISK_PORT, "GET", "/api/v1/health", headers={"Host": host})
     ok("the panel does not answer on the Web Disk's port", r.status == 401)
@@ -337,7 +337,7 @@ def web_disk(dora):
 
 
 def cleanup():
-    sh("systemctl", "stop", "adios-labmgmt.service", "adios-labpanel.socket", "adios-labpanel.service", check=False)
+    sh("systemctl", "stop", "coco-labmgmt.service", "coco-labpanel.socket", "coco-labpanel.service", check=False)
     sh("systemctl", "stop", "pure-ftpd.service", check=False)
     sh("systemctl", "mask", "pure-ftpd.service", check=False)
     for d in sh("mariadb", "-N", "-e", "SHOW DATABASES", check=False).stdout.split():
@@ -393,11 +393,11 @@ def main():
         ok("and so does the Web Disk", https(DISK_PORT, "PROPFIND", "/", headers={**auth, "Depth": "0"})[0].status == 207)
         boss("POST", "/api/v1/accounts/action", account=D, action="terminate")
         ok("a terminated account has no FTP", sh(*own, f"{D}:{PASSWORD}2", "ftp://127.0.0.1/", check=False).returncode != 0)
-        ok("and leaves nothing behind", not HOME.exists() and not list(UNITS.glob(f"adios-*{D}*")) and https(DISK_PORT, "PROPFIND", "/", headers=auth)[0].status == 401,
-           list(UNITS.glob(f"adios-*{D}*")))
+        ok("and leaves nothing behind", not HOME.exists() and not list(UNITS.glob(f"coco-*{D}*")) and https(DISK_PORT, "PROPFIND", "/", headers=auth)[0].status == 401,
+           list(UNITS.glob(f"coco-*{D}*")))
         print(f"{len(base.passed)} checks passed")
     except SystemExit:
-        print(sh("journalctl", "-u", "adios-labpanel.service", "-u", "adios-labagent@*", "-n", "30", "--no-pager", "-o", "cat", check=False).stdout)
+        print(sh("journalctl", "-u", "coco-labpanel.service", "-u", "coco-labagent@*", "-n", "30", "--no-pager", "-o", "cat", check=False).stdout)
         raise
     finally:
         if not args.keep:

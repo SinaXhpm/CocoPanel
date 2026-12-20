@@ -158,22 +158,22 @@ def htaccess_plan(source):
     if wordpress:
         lines.extend(["# The PHP location must use the try_files directive from htaccess --context php.",
                       "fastcgi_pass_request_headers on;",
-                      "location / { try_files $uri $uri/ @adios_wordpress; }",
-                      "location @adios_wordpress {",
+                      "location / { try_files $uri $uri/ @coco_wordpress; }",
+                      "location @coco_wordpress {",
                       "    if (!-f $document_root/index.php) { return 404; }",
                       "    rewrite ^ /index.php last;",
                       "}"])
-        php_try_files = "try_files $uri @adios_wordpress;"
+        php_try_files = "try_files $uri @coco_wordpress;"
     if laravel is not None:
         lines.extend(["# The PHP location must use the try_files directive from htaccess --context php.",
                       "fastcgi_pass_request_headers on;",
-                      "location / { try_files $uri $uri/ @adios_laravel; }",
-                      "location @adios_laravel {",
+                      "location / { try_files $uri $uri/ @coco_laravel; }",
+                      "location @coco_laravel {",
                       "    if (!-f $document_root/index.php) { return 404; }"])
         if laravel:
             lines.append("    " + laravel)
         lines.extend(["    rewrite ^ /index.php last;", "}"])
-        php_try_files = "try_files $uri @adios_laravel;"
+        php_try_files = "try_files $uri @coco_laravel;"
     return HtaccessPlan("\n".join(lines), php_try_files)
 
 

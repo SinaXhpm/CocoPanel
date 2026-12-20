@@ -1,0 +1,20 @@
+[Unit]
+Description=CocoPanel nightly off-server backup (restic)
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+# Each account is packed as its own user, without network, and streamed into
+# restic. The panel sets the target and the time (Backups > Off-server
+# backups) and turns the timer on; the agent writes the drop-ins:
+#   coco-offsite-backup.timer.d/coco.conf    start time
+#   coco-offsite-backup.service.d/coco.conf  CPU cap
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/coco-agent -policy /etc/coco/agent.json -state /var/lib/coco-agent -offsite-run
+StandardOutput=null
+Slice=coco-system.slice
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=50%
+UMask=0077
+TimeoutStartSec=20h

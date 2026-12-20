@@ -1,4 +1,4 @@
-// Package panelapi implements the unprivileged AdiosPanel REST API and security middleware.
+// Package panelapi implements the unprivileged CocoPanel REST API and security middleware.
 package panelapi
 
 import (
@@ -12,12 +12,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/billing"
-	"github.com/adios-panel/adiospanel/internal/acmeissue"
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/fileclient"
-	"github.com/adios-panel/adiospanel/internal/guardclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/billing"
+	"github.com/coco-panel/cocopanel/internal/acmeissue"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/fileclient"
+	"github.com/coco-panel/cocopanel/internal/guardclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -30,10 +30,10 @@ type Config struct {
 	ApplyAgent  func(context.Context, string, any) (agentclient.Response, error)
 	ReserveID   func(context.Context, string, string, string) (uint32, uint32, error)
 	ReadUsage   func(context.Context) ([]byte, error)
-	// AuthEvents receives one line per login result for adios-guard
+	// AuthEvents receives one line per login result for coco-guard
 	// ("auth-failure ip=... user=..."). The service sends it to the journal.
 	AuthEvents io.Writer
-	// GuardSocket is the adios-guard control socket; empty turns the
+	// GuardSocket is the coco-guard control socket; empty turns the
 	// security endpoints for bans and incidents off.
 	GuardSocket string
 	GuardCall   func(context.Context, string, any) (json.RawMessage, error)
@@ -57,7 +57,7 @@ type Config struct {
 	// user; uploads grow there. Empty turns uploads off.
 	IncomingDir string
 	// FilesDir holds the sockets of the accounts' file services (the agent's
-	// FilesRunDir); empty uses /run/adios-files. FilesDial replaces them
+	// FilesRunDir); empty uses /run/coco-files. FilesDial replaces them
 	// (tests).
 	FilesDir  string
 	FilesDial func(ctx context.Context, account string) (net.Conn, error)
@@ -368,7 +368,7 @@ var mfaSetupPaths = map[string]bool{
 	"/api/v1/auth/totp/enable": true,
 }
 
-// logAuthEvent writes a login result for adios-guard. The username is reduced
+// logAuthEvent writes a login result for coco-guard. The username is reduced
 // to a safe character set so it cannot inject fields or lines.
 func (s *Server) logAuthEvent(success bool, ip netip.Addr, username string) {
 	if s.cfg.AuthEvents == nil {
@@ -433,7 +433,7 @@ func (s *Server) withSession(requireCSRF bool, next authedHandler) http.HandlerF
 			next(w, r, sess, "")
 			return
 		}
-		cookie, err := r.Cookie("adios_session")
+		cookie, err := r.Cookie("coco_session")
 		if err != nil || cookie.Value == "" {
 			writeErr(w, http.StatusUnauthorized, "authentication required")
 			return

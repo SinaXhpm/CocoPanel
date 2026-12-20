@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Copying a mailbox from another provider into one here, as cPanel's mail

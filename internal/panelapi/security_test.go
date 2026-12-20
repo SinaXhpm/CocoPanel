@@ -11,14 +11,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
-// The agent parses these exact strings in crates/adios-agent-core/src/protocol.rs
+// The agent parses these exact strings in crates/coco-agent-core/src/protocol.rs
 // (parses_go_client_security_requests), so both sides agree on the wire format.
 const (
-	goWafJSON  = `{"Action":"configure-waf","Owner":"root","Spec":{"DefaultMode":"on","CrsDir":"/usr/share/adios/crs/4.10.0","CrsVersion":"4.10.0","Domains":[{"Domain":"blog.example","Mode":"detect-only","Cms":["wordpress"],"Exclusions":[{"RuleId":942100,"PathPrefix":"/wp-admin/post.php","Target":"ARGS:content"}]}]},"Generation":7}`
+	goWafJSON  = `{"Action":"configure-waf","Owner":"root","Spec":{"DefaultMode":"on","CrsDir":"/usr/share/coco/crs/4.10.0","CrsVersion":"4.10.0","Domains":[{"Domain":"blog.example","Mode":"detect-only","Cms":["wordpress"],"Exclusions":[{"RuleId":942100,"PathPrefix":"/wp-admin/post.php","Target":"ARGS:content"}]}]},"Generation":7}`
 	goPhpJSON  = `{"Action":"configure-php-guard","Account":"alice","Owner":"seller1","Policy":{"Mode":"enforce","Profile":"strict","AllowFunctions":["exec"]},"Generation":8}`
 	goScanJSON = `{"Action":"scan-malware","Account":"alice","Owner":"seller1","Generation":9}`
 	goFileJSON = `{"Action":"malware-file-action","Account":"alice","Owner":"seller1","FileAction":"restore","QuarantineId":"1700000000-abcdef012345","Generation":10}`
@@ -32,7 +32,7 @@ func TestSecurityRequestsMatchAgentWireFormat(t *testing.T) {
 		want string
 	}{
 		{agentclient.ConfigureWafRequest{Action: "configure-waf", Owner: "root", Generation: 7, Spec: agentclient.WafSpec{
-			DefaultMode: "on", CRSDir: "/usr/share/adios/crs/4.10.0", CRSVersion: "4.10.0",
+			DefaultMode: "on", CRSDir: "/usr/share/coco/crs/4.10.0", CRSVersion: "4.10.0",
 			Domains: []agentclient.DomainWaf{{Domain: "blog.example", Mode: "detect-only", CMS: []string{"wordpress"},
 				Exclusions: []agentclient.WafExclusion{{RuleID: 942100, PathPrefix: &path, Target: &target}}}},
 		}}, goWafJSON},
@@ -81,7 +81,7 @@ func (f *fakeGuard) call(_ context.Context, _ string, req any) (json.RawMessage,
 			`{"at":1,"reason":"brute-force","family":"ssh","source":"198.51.100.1","target":"alice","response":"ban","count":3}`,
 			`{"at":2,"reason":"brute-force","family":"ssh","source":"198.51.100.2","target":"root","response":"ban","count":9}`,
 			`{"at":3,"reason":"flood","family":"http","source":"198.51.100.3","target":"www.alice.example","response":"throttle","count":1}`,
-			`{"at":4,"reason":"brute-force","family":"imap","source":"198.51.100.4","target":"info@alice.example*adios-sso","response":"ban","count":2}`,
+			`{"at":4,"reason":"brute-force","family":"imap","source":"198.51.100.4","target":"info@alice.example*coco-sso","response":"ban","count":2}`,
 			`{"at":5,"reason":"flood","family":"http","source":"198.51.100.5","target":"bob.example","response":"ban","count":4}`,
 			`{"at":6,"reason":"brute-force","family":"ftp","source":"198.51.100.6","target":"alice_backup","response":"ban","count":5}`,
 			`{"at":7,"reason":"scan","family":"http","source":"198.51.100.7","response":"ban","count":1}`,
@@ -132,7 +132,7 @@ func TestSecurityEndpoints(t *testing.T) {
 	guard := &fakeGuard{decision: `{"scope":"services","reason":"brute-force"}`}
 	var agentReqs []string
 	srv, err := NewServer(Config{
-		Auth: auth, AgentSocket: "/run/adios-agent.sock", GuardSocket: "/run/adios-guard/control.sock",
+		Auth: auth, AgentSocket: "/run/coco-agent.sock", GuardSocket: "/run/coco-guard/control.sock",
 		GuardCall: guard.call,
 		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 			b, _ := json.Marshal(req)
@@ -211,7 +211,7 @@ func TestSecurityEndpoints(t *testing.T) {
 	// the sub-logins made from it, its sites and its mailboxes. An attempt
 	// against root, or against a neighbour whose name only looks like one of
 	// the account's, is none of their business.
-	own := "alice,www.alice.example,info@alice.example*adios-sso,alice_backup"
+	own := "alice,www.alice.example,info@alice.example*coco-sso,alice_backup"
 	for _, c := range []struct {
 		name string
 		cl   client
@@ -314,7 +314,7 @@ func TestSecurityEndpoints(t *testing.T) {
 	if rec := do(alice, "POST", "/api/v1/security/php-guard", map[string]any{"account": "alice", "policy": map[string]string{"Mode": "off"}}); rec.Code != http.StatusForbidden {
 		t.Fatalf("user changed PHP protection: %d", rec.Code)
 	}
-	if rec := do(admin, "POST", "/api/v1/security/waf", map[string]any{"spec": map[string]string{"DefaultMode": "on", "CrsDir": "/usr/share/adios/crs/4.10.0", "CrsVersion": "4.10.0"}}); rec.Code != 200 {
+	if rec := do(admin, "POST", "/api/v1/security/waf", map[string]any{"spec": map[string]string{"DefaultMode": "on", "CrsDir": "/usr/share/coco/crs/4.10.0", "CrsVersion": "4.10.0"}}); rec.Code != 200 {
 		t.Fatalf("waf: %d %s", rec.Code, rec.Body.String())
 	}
 	if len(agentReqs) != 3 || !strings.Contains(agentReqs[1], `"FileAction":"quarantine","Path":"public_html/x.php"`) {

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Contact addresses, password resets by email, and notices to account

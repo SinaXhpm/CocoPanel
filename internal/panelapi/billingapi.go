@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/adios-panel/adiospanel/billing"
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/billing"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // The WHM API 1 and DirectAdmin API calls billing systems use (WHMCS,
@@ -144,7 +144,7 @@ func (b *panelBilling) Apply(ctx context.Context, c billing.Change) (billing.Acc
 }
 
 // CreateSession opens a user's panel once ("single sign-on"). cPanel's
-// service names are accepted; every one opens the AdiosPanel login.
+// service names are accepted; every one opens the CocoPanel login.
 func (b *panelBilling) CreateSession(ctx context.Context, user, service string) (string, error) {
 	switch service {
 	case "cpaneld", "webmaild", "whostmgrd":

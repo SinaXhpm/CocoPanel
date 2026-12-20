@@ -9,11 +9,11 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
-// Security endpoints: bans and incidents through adios-guard, and the WAF,
+// Security endpoints: bans and incidents through coco-guard, and the WAF,
 // PHP protection and malware actions through the root agent.
 
 // Lifts a non-admin may make on their own address per day.

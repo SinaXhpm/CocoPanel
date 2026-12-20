@@ -10,7 +10,7 @@ import (
 )
 
 // unpack reads an archive into a fresh home and prepares its mailboxes, as
-// `adios-backup unpack` does.
+// `coco-backup unpack` does.
 func unpack(t *testing.T, arc []byte) (*ReadResult, MailFix, map[string]string, string) {
 	t.Helper()
 	home, dumps := t.TempDir(), t.TempDir()
@@ -133,17 +133,17 @@ func TestCPanelMailFoldersFlagsAndUIDs(t *testing.T) {
 		}
 	}
 
-	// The lists survive an AdiosPanel backup and restore.
+	// The lists survive an CocoPanel backup and restore.
 	var out bytes.Buffer
 	if _, err := Write(&out, WriteOptions{Product: ProductNative, Bundle: &b, HomeDir: home}); err != nil {
 		t.Fatal(err)
 	}
 	again, _, tree2, _ := unpack(t, out.Bytes())
 	if !reflect.DeepEqual(again.Bundle.MailAllow, wantAllow) || !reflect.DeepEqual(again.Bundle.MailBlock, wantBlock) {
-		t.Fatalf("lists lost in an AdiosPanel backup: %+v", again.Bundle)
+		t.Fatalf("lists lost in an CocoPanel backup: %+v", again.Bundle)
 	}
 	if _, ok := tree2[md+".Junk/new/1700000004.M5.host"]; !ok {
-		t.Fatal("mail lost in an AdiosPanel backup")
+		t.Fatal("mail lost in an CocoPanel backup")
 	}
 }
 

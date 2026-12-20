@@ -5,7 +5,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 var ftpLogin = regexp.MustCompile(`^[a-zA-Z0-9_.@-]{1,64}$`)

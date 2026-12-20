@@ -20,7 +20,7 @@ import (
 // By default the key lives in `<state>/secrets.key` (mode 0600), shared by the
 // service and every panel command. An operator who wants the key outside the
 // state directory can pass it as a systemd credential
-// (`LoadCredential=panel-secrets.key:/etc/adios/panel-secrets.key`) to every
+// (`LoadCredential=panel-secrets.key:/etc/coco/panel-secrets.key`) to every
 // panel process. A sealed check value in the database makes a process with
 // the wrong key refuse to start rather than seal anything.
 

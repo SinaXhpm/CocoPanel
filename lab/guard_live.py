@@ -1,11 +1,11 @@
-"""Live check of the adios-guard daemon on a disposable Debian 13 guest (root, systemd, nftables).
+"""Live check of the coco-guard daemon on a disposable Debian 13 guest (root, systemd, nftables).
 
-Usage: python3 guard_live.py PATH_TO_ADIOS_GUARD
+Usage: python3 guard_live.py PATH_TO_COCO_GUARD
 """
 import json, os, re, socket, subprocess, sys, tempfile, time
 
 BIN = sys.argv[1]
-W = tempfile.mkdtemp(prefix="adios-guard-e2e-")
+W = tempfile.mkdtemp(prefix="coco-guard-e2e-")
 RUN = f"{W}/run"
 for d in ("run", "state", "log"):
     os.makedirs(f"{W}/{d}")
@@ -13,7 +13,7 @@ cfg = {
     "allow": ["192.0.2.0/24"],
     "runtime-dir": RUN, "state-dir": f"{W}/state", "log-dir": f"{W}/log",
     "panel-group": "adm", "web-group": "www-data",
-    "trusted-units": {"ssh": ["adios-guard-e2e.service"]},
+    "trusted-units": {"ssh": ["coco-guard-e2e.service"]},
     "challenge-wait-secs": 2,
 }
 open(f"{W}/guard.json", "w").write(json.dumps(cfg))
@@ -65,7 +65,7 @@ def gate(method, path, headers, body=b""):
     return status, hdrs, body.decode()
 
 def nft_set(name):
-    return subprocess.run(["nft", "list", "set", "inet", "adios_guard", name], capture_output=True, text=True).stdout
+    return subprocess.run(["nft", "list", "set", "inet", "coco_guard", name], capture_output=True, text=True).stdout
 
 def journal_lines(unit, ident, lines, uid=None):
     script = "".join(f"echo '{l}'\n" for l in lines)
@@ -79,10 +79,10 @@ try:
     check("guard table loaded", "flags timeout" in nft_set("ban_v4"))
 
     t0 = time.time()
-    journal_lines("adios-guard-e2e", "sshd-session",
+    journal_lines("coco-guard-e2e", "sshd-session",
                   [f"Failed password for root from 203.0.113.77 port {i} ssh2" for i in range(6)])
     # A customer process (non-system UID) writing sshd-style lines from its own unit.
-    journal_lines("adios-guard-forge", "sshd-session",
+    journal_lines("coco-guard-forge", "sshd-session",
                   [f"Failed password for root from 203.0.113.88 port {i} ssh2" for i in range(10)], uid=65534)
     banned = ""
     for _ in range(50):
@@ -95,7 +95,7 @@ try:
     check("forged lines from another unit were ignored", "203.0.113.88" not in nft_set("ban_v4"))
 
     # The exact line format the Go panel writes for a failed login.
-    journal_lines("adios-panel", "adios-panel", ["auth-failure ip=203.0.113.61 user=admin"] * 10)
+    journal_lines("coco-panel", "coco-panel", ["auth-failure ip=203.0.113.61 user=admin"] * 10)
     panel_ban = ""
     for _ in range(50):
         panel_ban = nft_set("panel_ban_v4")
@@ -120,14 +120,14 @@ try:
 
     # Web logins arrive as nginx syslog datagrams.
     d = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    msg = "<190>Dec 14 10:00:01 adios_guard: 203.0.113.99\tblog.example\tPOST\t/wp-login.php\t\t200"
+    msg = "<190>Dec 14 10:00:01 coco_guard: 203.0.113.99\tblog.example\tPOST\t/wp-login.php\t\t200"
     for _ in range(8):
         d.sendto(msg.encode(), f"{RUN}/weblog.sock")
     time.sleep(0.3)
-    h = {"X-Adios-IP": "203.0.113.99", "X-Adios-Host": "blog.example", "X-Adios-Login": "1", "X-Adios-Proto": "https"}
+    h = {"X-Coco-IP": "203.0.113.99", "X-Coco-Host": "blog.example", "X-Coco-Login": "1", "X-Coco-Proto": "https"}
     st, hd, _ = gate("GET", "/check", h)
-    check("8 failed WordPress logins -> delay", st == 403 and hd.get("X-Adios-Verdict") == "delay", (st, hd))
-    st, hd, body = gate("GET", "/denied", {**h, "X-Adios-Verdict": "delay", "X-Adios-Retry": "60"})
+    check("8 failed WordPress logins -> delay", st == 403 and hd.get("X-Coco-Verdict") == "delay", (st, hd))
+    st, hd, body = gate("GET", "/denied", {**h, "X-Coco-Verdict": "delay", "X-Coco-Retry": "60"})
     check("delay page is 429 with Retry-After", st == 429 and hd.get("Retry-After") == "60", (st, hd))
     time.sleep(1)
     # Push the clock past the delay by lifting it, then offend again to reach the challenge rung.
@@ -146,10 +146,10 @@ try:
     time.sleep(2.2)
     st, hd, _ = gate("POST", "/verify", h, f"token={token}".encode())
     cookie = hd.get("Set-Cookie", "")
-    check("solved challenge sets a pass cookie", st == 204 and cookie.startswith("adios_pass="), (st, hd))
+    check("solved challenge sets a pass cookie", st == 204 and cookie.startswith("coco_pass="), (st, hd))
     st, _, _ = gate("GET", "/check", {**h, "Cookie": cookie.split(";")[0]})
     check("pass cookie lets the login through", st == 204, st)
-    st, _, _ = gate("GET", "/check", {**h, "X-Adios-IP": "203.0.113.100", "Cookie": cookie.split(";")[0]})
+    st, _, _ = gate("GET", "/check", {**h, "X-Coco-IP": "203.0.113.100", "Cookie": cookie.split(";")[0]})
     check("pass is bound to the client address", st == 204, st)  # other IP has no decision at all
     st, _, js = gate("GET", "/challenge.js", {})
     check("challenge script served", st == 200 and "XMLHttpRequest" in js, st)
@@ -170,8 +170,8 @@ try:
 finally:
     daemon.terminate()
     daemon.wait()
-    subprocess.run(["nft", "delete", "table", "inet", "adios_guard"])
-    subprocess.run(["systemctl", "reset-failed", "adios-guard-e2e.service", "adios-guard-forge.service", "adios-panel.service"], capture_output=True)
+    subprocess.run(["nft", "delete", "table", "inet", "coco_guard"])
+    subprocess.run(["systemctl", "reset-failed", "coco-guard-e2e.service", "coco-guard-forge.service", "coco-panel.service"], capture_output=True)
     log = open(f"{W}/daemon.log").read().strip()
     if log:
         print("daemon log:\n" + log)

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 func TestQuarantineReleaseConfirmation(t *testing.T) {

@@ -19,10 +19,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/acmeissue"
-	"github.com/adios-panel/adiospanel/internal/acmeissue/acmetest"
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/acmeissue"
+	"github.com/coco-panel/cocopanel/internal/acmeissue/acmetest"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 type certEnv struct {
@@ -70,7 +70,7 @@ func newCertEnv(t *testing.T, cfg Config) *certEnv {
 		a.Domain, a.Plan, a.Shell, a.Gen, a.Domains = a.Account+".example.test", "starter", "sftp", 4, "[]"
 		_ = auth.UpsertManagedAccount(ctx, a)
 	}
-	cfg.Auth, cfg.AgentSocket = auth, "/run/adios-agent.sock"
+	cfg.Auth, cfg.AgentSocket = auth, "/run/coco-agent.sock"
 	cfg.ApplyAgent = func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 		b, _ := json.Marshal(req)
 		e.mu.Lock()

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Zone transfers to secondary name servers (admins): PowerDNS notifies

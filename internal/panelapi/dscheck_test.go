@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 func TestNormalizeDS(t *testing.T) {
@@ -146,10 +146,10 @@ func TestDSCheckAlerts(t *testing.T) {
 	}
 }
 
-// TestDigDSLive asks real DNS (ADIOS_LIVE_DNS=1, on Linux with dig).
+// TestDigDSLive asks real DNS (COCO_LIVE_DNS=1, on Linux with dig).
 func TestDigDSLive(t *testing.T) {
-	if os.Getenv("ADIOS_LIVE_DNS") != "1" {
-		t.Skip("set ADIOS_LIVE_DNS=1 to ask real DNS")
+	if os.Getenv("COCO_LIVE_DNS") != "1" {
+		t.Skip("set COCO_LIVE_DNS=1 to ask real DNS")
 	}
 	ds, err := digDS(context.Background(), "ietf.org")
 	if err != nil || len(ds) == 0 || len(strings.Fields(ds[0])) != 4 || len(strings.Fields(ds[0])[3]) != 64 {

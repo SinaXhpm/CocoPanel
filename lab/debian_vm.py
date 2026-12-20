@@ -16,7 +16,7 @@ def main():
     parser.add_argument("sha512", help="expected image digest from Debian")
     parser.add_argument("--quota-agent", type=Path, help="Linux amd64 quota agent to test in the guest")
     parser.add_argument("--agent", type=Path, help="Linux amd64 unified provisioning agent to test in the guest")
-    parser.add_argument("--panel-client", type=Path, help="Linux amd64 adios-billing client for quota tests")
+    parser.add_argument("--panel-client", type=Path, help="Linux amd64 coco-billing client for quota tests")
     parser.add_argument("--web-access", type=Path, help="Linux amd64 website suspension CLI")
     parser.add_argument("--fpm-plan", type=Path, help="Linux amd64 PHP-FPM budget planner")
     parser.add_argument("--management-panel", type=Path, help="run only the shipped management service tests in a fresh guest")
@@ -46,11 +46,11 @@ def main():
     if args.mail_maps:
         files.append({"path": "/opt/web-lab/mail-maps.json", "encoding": "b64",
                       "content": base64.b64encode(args.mail_maps.read_bytes()).decode()})
-    binaries = {name: path for name, path in (("adios-quota-agent", args.quota_agent),
-                ("adios-agent", args.agent),
-                ("adios-billing", args.panel_client), ("adios-web-access", args.web_access),
-                ("adios-fpm-plan", args.fpm_plan), ("adios-panel", args.management_panel),
-                ("adios-account-id", args.account_id)) if path}
+    binaries = {name: path for name, path in (("coco-quota-agent", args.quota_agent),
+                ("coco-agent", args.agent),
+                ("coco-billing", args.panel_client), ("coco-web-access", args.web_access),
+                ("coco-fpm-plan", args.fpm_plan), ("coco-panel", args.management_panel),
+                ("coco-account-id", args.account_id)) if path}
     config = {
         "write_files": files,
         "runcmd": [["bash", "/opt/web-lab/run-guest.sh", *binaries]],
@@ -59,7 +59,7 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder)
         (work / "user-data").write_text("#cloud-config\n" + json.dumps(config))
-        (work / "meta-data").write_text("instance-id: adios-web-lab\nlocal-hostname: adios-lab\n")
+        (work / "meta-data").write_text("instance-id: coco-web-lab\nlocal-hostname: coco-lab\n")
         subprocess.run(["cloud-localds", "seed.iso", "user-data", "meta-data"], cwd=work, check=True)
         # A local symlink keeps user-provided filenames out of QEMU's option grammar.
         (work / "base.qcow2").symlink_to(args.image.resolve())
@@ -72,7 +72,7 @@ def main():
             if args.management_panel:
                 for component in ("systemd", "nginx"):
                     shutil.copytree(lab.parent / "deploy" / component, payload / "deploy" / component)
-            subprocess.run(["genisoimage", "-quiet", "-R", "-V", "ADIOS_AGENT", "-o",
+            subprocess.run(["genisoimage", "-quiet", "-R", "-V", "COCO_AGENT", "-o",
                             "agent.iso", str(payload)], cwd=work, check=True)
             drives = ["-drive", "file=agent.iso,format=raw,media=cdrom,readonly=on"]
         try:
@@ -88,7 +88,7 @@ def main():
             if log.exists():
                 with log.open("rb") as source, open("web-lab-serial.log", "wb") as target:
                     shutil.copyfileobj(source, target)
-        if "ADIOS_LAB_EXIT=0" not in log.read_text(errors="replace").splitlines():
+        if "COCO_LAB_EXIT=0" not in log.read_text(errors="replace").splitlines():
             raise SystemExit("Guest checks failed. See web-lab-serial.log")
 
 

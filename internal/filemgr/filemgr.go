@@ -33,7 +33,7 @@ const (
 	maxListed = 5_000
 	// tmpPrefix starts the name of files being written. They are never
 	// listed, and are renamed over their target once they are complete.
-	tmpPrefix = ".adios-upload-"
+	tmpPrefix = ".coco-upload-"
 )
 
 // systemFolders are folders in the home the server itself needs: web server

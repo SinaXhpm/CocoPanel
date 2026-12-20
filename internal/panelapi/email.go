@@ -8,9 +8,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/adios-panel/adiospanel/internal/acctbackup"
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/acctbackup"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 type deliverabilityCheck struct {

@@ -1,11 +1,11 @@
 // Package remotemig moves accounts from a live cPanel or DirectAdmin server
-// to AdiosPanel, or imports backup files already on this server.
+// to CocoPanel, or imports backup files already on this server.
 //
 // The old server keeps serving and is never modified: commands are read-only
 // except one private temporary folder this package creates and removes.
 // Heavy commands run at the lowest CPU and IO priority, disk space on the
 // old server is checked before any backup is written there, and home folders
-// are streamed instead of copied to its disk. Nothing changes on AdiosPanel
+// are streamed instead of copied to its disk. Nothing changes on CocoPanel
 // unless the run is started with Execute.
 package remotemig
 

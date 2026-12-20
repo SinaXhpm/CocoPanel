@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/adios-panel/adiospanel/internal/migration"
+	"github.com/coco-panel/cocopanel/internal/migration"
 )
 
 type cpanelDialect int
@@ -13,7 +13,7 @@ type cpanelDialect int
 const (
 	// cpanelReal is what cPanel's restorepkg reads.
 	cpanelReal cpanelDialect = iota
-	// cpanelPlanner adds the normalized files the AdiosPanel restore planner reads.
+	// cpanelPlanner adds the normalized files the CocoPanel restore planner reads.
 	cpanelPlanner
 )
 

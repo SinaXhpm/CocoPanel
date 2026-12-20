@@ -1,0 +1,11 @@
+[Unit]
+Description=CocoPanel: rotate every account's web logs, as each account's user
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/coco-agent -policy /etc/coco/agent.json -state /var/lib/coco-agent -rotate-logs
+StandardOutput=null
+Slice=coco-system.slice
+Nice=10
+IOSchedulingClass=idle

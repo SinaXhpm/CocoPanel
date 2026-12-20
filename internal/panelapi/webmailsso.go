@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Single sign-on from the panel into webmail.
@@ -83,5 +83,5 @@ func webmailURL(reqHost, ticket string) string {
 	if strings.Contains(host, ":") {
 		host = "[" + host + "]"
 	}
-	return "https://" + host + ":2096/?_adios_sso=" + ticket
+	return "https://" + host + ":2096/?_coco_sso=" + ticket
 }

@@ -1,0 +1,13 @@
+[Unit]
+Description=Reboot the CocoPanel host when maintenance requires it
+ConditionPathExists=/run/reboot-required
+ConditionPathExists=/run/coco-apt-upgrade-start
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/test ! -e /run/coco-defer-reboot
+ExecCondition=/usr/bin/test /var/lib/apt/periodic/upgrade-stamp -nt /run/coco-apt-upgrade-start
+ExecCondition=/bin/sh -c 'test "$$(date -r /run/coco-apt-upgrade-start +%%F)" = "$$(date +%%F)"'
+ExecCondition=/bin/sh -c 'test "$$(systemctl show -p ActiveState --value apt-daily-upgrade.service)" = inactive'
+ExecStartPre=/usr/bin/curl --fail --silent --show-error --insecure --max-time 5 https://127.0.0.1:2087/api/v1/health
+ExecStart=/usr/bin/systemctl --no-block reboot

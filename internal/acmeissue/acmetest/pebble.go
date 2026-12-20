@@ -29,16 +29,16 @@ type Pebble struct {
 // and serves challengeDir on 127.0.0.1:5002 as /.well-known/acme-challenge/.
 // It skips the test unless these are set:
 //
-//	ADIOS_PEBBLE_BIN  folder with the pebble and pebble-challtestsrv binaries
-//	ADIOS_PEBBLE_SRC  Pebble's source folder (for its test certificates)
+//	COCO_PEBBLE_BIN  folder with the pebble and pebble-challtestsrv binaries
+//	COCO_PEBBLE_SRC  Pebble's source folder (for its test certificates)
 //
 // Build them with: go install github.com/letsencrypt/pebble/v2/cmd/...@v2.10.1
 // Pebble uses fixed ports, so run one package at a time: go test -p 1.
 func Start(t testing.TB, challengeDir string) *Pebble {
 	t.Helper()
-	bin, src := os.Getenv("ADIOS_PEBBLE_BIN"), os.Getenv("ADIOS_PEBBLE_SRC")
+	bin, src := os.Getenv("COCO_PEBBLE_BIN"), os.Getenv("COCO_PEBBLE_SRC")
 	if bin == "" || src == "" {
-		t.Skip("set ADIOS_PEBBLE_BIN and ADIOS_PEBBLE_SRC to run against Pebble")
+		t.Skip("set COCO_PEBBLE_BIN and COCO_PEBBLE_SRC to run against Pebble")
 	}
 	p := &Pebble{
 		Directory: "https://127.0.0.1:14000/dir",

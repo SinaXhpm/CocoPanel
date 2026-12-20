@@ -62,7 +62,7 @@ def check(executable):
         print("SKIP: live systemd isolation test requires systemd PID 1")
         return
 
-    with tempfile.TemporaryDirectory(prefix="adios-systemd-live-", dir="/run") as temp:
+    with tempfile.TemporaryDirectory(prefix="coco-systemd-live-", dir="/run") as temp:
         panel = pwd.getpwnam("nobody")
         work = Path(temp)
         work.chmod(0o711)
@@ -77,8 +77,8 @@ def check(executable):
         created = set()
         unit_files = []
         try:
-            for name in ("adios.slice", "adios-system.slice"):
-                dropin = Path("/etc/systemd/system") / (name + ".d") / "50-adios.conf"
+            for name in ("coco.slice", "coco-system.slice"):
+                dropin = Path("/etc/systemd/system") / (name + ".d") / "50-coco.conf"
                 if dropin.exists():
                     raise RuntimeError(f"requires a fresh guest without {dropin}")
                 unit_files.append(dropin)
@@ -124,8 +124,8 @@ def check(executable):
                 f"}}\n"
             )
 
-            cust_unit = Path("/etc/systemd/system/adios-test-customer-nginx.service")
-            mgmt_unit = Path("/etc/systemd/system/adios-test-mgmt-nginx.service")
+            cust_unit = Path("/etc/systemd/system/coco-test-customer-nginx.service")
+            mgmt_unit = Path("/etc/systemd/system/coco-test-mgmt-nginx.service")
             unit_files.extend([cust_unit, mgmt_unit])
             cust_unit.write_text(
                 "[Service]\n"
@@ -135,13 +135,13 @@ def check(executable):
             )
             mgmt_unit.write_text(
                 "[Service]\n"
-                "Slice=adios-system.slice\n"
+                "Slice=coco-system.slice\n"
                 f"ExecStartPre=/usr/sbin/nginx -t -c {mgmt_conf}\n"
                 f"ExecStart=/usr/sbin/nginx -g \"daemon off;\" -c {mgmt_conf}\n"
                 "ExecReload=/bin/kill -HUP $MAINPID\n"
             )
             command("systemctl", "daemon-reload")
-            command("systemctl", "start", "adios-test-customer-nginx.service", "adios-test-mgmt-nginx.service")
+            command("systemctl", "start", "coco-test-customer-nginx.service", "coco-test-mgmt-nginx.service")
 
             web_access = work / "web-access"
             web_access.mkdir(mode=0o711)
@@ -154,16 +154,16 @@ def check(executable):
                         "PanelUID": panel.pw_uid,
                         "VolumeUUID": volume,
                         "HomeBase": str(mount),
-                        "RunBase": "/run/adios-accounts",
+                        "RunBase": "/run/coco-accounts",
                         "SystemdUnitDir": "/etc/systemd/system",
                         "CustomerNginxDir": str(customer_sites),
                         "AccountNginxDir": str(work / "account-nginx"),
                         "PhpFpmDir": str(work / "php-fpm"),
                         "WebAccessDir": str(web_access),
                         "TlsDir": str(work / "tls"),
-                        "FirewallPath": str(work / "adios.nft"),
+                        "FirewallPath": str(work / "coco.nft"),
                         "SshdDropinDir": str(work / "sshd.d"),
-                        "CustomerNginxUnit": "adios-test-customer-nginx.service",
+                        "CustomerNginxUnit": "coco-test-customer-nginx.service",
                         "CustomerNginxConf": str(customer_conf),
                         "CustomerHttpPort": 18080,
                         "CustomerHttpsPort": 18443,
@@ -192,8 +192,8 @@ def check(executable):
             policy.chmod(0o600)
             state = work / "state"
             sock_path = str(work / "agent.sock")
-            sock_unit = Path("/run/systemd/system/adios-lab-agent.socket")
-            service = sock_unit.with_name("adios-lab-agent@.service")
+            sock_unit = Path("/run/systemd/system/coco-lab-agent.socket")
+            service = sock_unit.with_name("coco-lab-agent@.service")
             unit_files.extend([sock_unit, service])
             sock_unit.write_text(f"[Socket]\nListenStream={sock_path}\nSocketUser={panel.pw_name}\nSocketMode=0600\nAccept=yes\n")
             service.write_text(f"[Service]\nExecStart={executable} -policy {policy} -state {state}\n"
@@ -213,7 +213,7 @@ def check(executable):
             management_cg = subprocess.check_output(["systemctl", "show", "-p", "ControlGroup", "--value",
                                                       mgmt_unit.name], text=True).strip()
             system_slice = (Path("/sys/fs/cgroup") / management_cg.lstrip("/")).parent
-            assert system_slice.name == "adios-system.slice" and system_slice.parent.name == "adios.slice"
+            assert system_slice.name == "coco-system.slice" and system_slice.parent.name == "coco.slice"
             for group in (system_slice, system_slice.parent):
                 assert int((group / "memory.min").read_text()) == 128 << 20, group
             print("PASS: live kernel memory.min is 128 MiB at both management slice levels", flush=True)
@@ -236,7 +236,7 @@ def check(executable):
                     }
                 )
                 created.add(name)
-                slice_name = f"adios-acct-{name}.slice"
+                slice_name = f"coco-acct-{name}.slice"
                 cg = subprocess.check_output(
                     ["systemctl", "show", "-p", "ControlGroup", "--value", slice_name], text=True
                 ).strip()
@@ -273,15 +273,15 @@ def check(executable):
             # Place the neighboring nginx workers and CPU-bound process on the same core.
             cpu = min(os.sched_getaffinity(0))
             nginx_cg = subprocess.check_output(["systemctl", "show", "-p", "ControlGroup", "--value",
-                                                "adios-web-bob.service"], text=True).strip()
+                                                "coco-web-bob.service"], text=True).strip()
             for pid in (Path("/sys/fs/cgroup") / nginx_cg.lstrip("/") / "cgroup.procs").read_text().split():
                 os.sched_setaffinity(int(pid), {cpu})
-            stats = Path("/sys/fs/cgroup/adios.slice/adios-acct.slice/adios-acct-alice.slice/cpu.stat")
+            stats = Path("/sys/fs/cgroup/coco.slice/coco-acct.slice/coco-acct-alice.slice/cpu.stat")
             def throttled():
                 return int(dict(line.split() for line in stats.read_text().splitlines())["nr_throttled"])
             before = throttled()
-            unit = "adios-lab-cpu.service"
-            command("systemd-run", "--quiet", "--collect", "--unit", unit, "--slice=adios-acct-alice.slice",
+            unit = "coco-lab-cpu.service"
+            command("systemd-run", "--quiet", "--collect", "--unit", unit, "--slice=coco-acct-alice.slice",
                     "-p", "User=alice", "-p", "RuntimeMaxSec=100", "/usr/bin/taskset", "-c", str(cpu),
                     "/usr/bin/sha256sum", "/dev/zero")
             try:
@@ -306,8 +306,8 @@ def check(executable):
                 return int(dict(line.split() for line in events.read_text().splitlines())["high"])
             before_high = high_events()
             allocator = "import time; block = bytearray(200 << 20); time.sleep(60)"
-            memory_unit = "adios-lab-memory.service"
-            command("systemd-run", "--quiet", "--collect", "--unit", memory_unit, "--slice=adios-acct-alice.slice",
+            memory_unit = "coco-lab-memory.service"
+            command("systemd-run", "--quiet", "--collect", "--unit", memory_unit, "--slice=coco-acct-alice.slice",
                     "-p", "User=alice", "-p", "RuntimeMaxSec=90",
                     sys.executable, "-c", allocator)
             try:
@@ -343,14 +343,14 @@ def check(executable):
             print("PASS: live systemd slice, cgroup, ProtectHome/ProtectProc isolation, suspend/resume and cleanup")
         finally:
             subprocess.run(
-                ["systemctl", "stop", "adios-lab-agent.socket", "adios-test-customer-nginx.service", "adios-test-mgmt-nginx.service"],
+                ["systemctl", "stop", "coco-lab-agent.socket", "coco-test-customer-nginx.service", "coco-test-mgmt-nginx.service"],
                 check=False,
             )
             for u in unit_files:
                 u.unlink(missing_ok=True)
             subprocess.run(["systemctl", "daemon-reload"], check=False)
             for name in list(created):
-                subprocess.run(["systemctl", "stop", f"adios-web-{name}.service", f"adios-fpm-{name}-84.service", f"adios-acct-{name}.slice"], check=False)
+                subprocess.run(["systemctl", "stop", f"coco-web-{name}.service", f"coco-fpm-{name}-84.service", f"coco-acct-{name}.slice"], check=False)
                 subprocess.run(["userdel", name], check=False)
                 subprocess.run(["groupdel", name], check=False)
             command("umount", mount)

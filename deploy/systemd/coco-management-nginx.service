@@ -1,0 +1,21 @@
+[Unit]
+Description=CocoPanel Independent Management Nginx Listener (Ports 2083/2087)
+After=network-online.target coco-panel.socket
+Wants=network-online.target
+
+[Service]
+Type=forking
+PIDFile=/run/coco-management-nginx.pid
+ExecStartPre=/usr/sbin/nginx -t -c /etc/coco/management-nginx.conf
+ExecStart=/usr/sbin/nginx -c /etc/coco/management-nginx.conf
+ExecReload=/usr/sbin/nginx -s reload -c /etc/coco/management-nginx.conf
+ExecStop=/usr/sbin/nginx -s quit -c /etc/coco/management-nginx.conf
+Restart=on-failure
+RestartSec=2s
+Slice=coco-system.slice
+OOMScoreAdjust=-500
+PrivateTmp=yes
+StateDirectory=coco-management-nginx
+
+[Install]
+WantedBy=multi-user.target

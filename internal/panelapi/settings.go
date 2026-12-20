@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/filemgr"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/filemgr"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // The settings an account's owner may change (cPanel's Domains, MultiPHP

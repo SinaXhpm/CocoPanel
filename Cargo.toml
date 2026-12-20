@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/adios-agent-core",
-    "crates/adios-guard-core",
-    "cmd/adios-quota-agent",
-    "cmd/adios-agent",
-    "cmd/adios-guard",
+    "crates/coco-agent-core",
+    "crates/coco-guard-core",
+    "cmd/coco-quota-agent",
+    "cmd/coco-agent",
+    "cmd/coco-guard",
 ]

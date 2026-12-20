@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 type uploadEnv struct {
@@ -52,7 +52,7 @@ func newUploadEnv(t *testing.T) *uploadEnv {
 	}
 	e.homes = newFileHomes(t)
 	srv, _ := NewServer(Config{
-		Auth: auth, AgentSocket: "/run/adios-agent.sock", IncomingDir: e.incoming, FilesDial: e.homes.dial,
+		Auth: auth, AgentSocket: "/run/coco-agent.sock", IncomingDir: e.incoming, FilesDial: e.homes.dial,
 		FreeBytes: func(string) int64 { return e.free },
 		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 			b, _ := json.Marshal(req)
@@ -292,7 +292,7 @@ func TestFileManagerUploads(t *testing.T) {
 	if code, _ := alice.do("DELETE", "/api/v1/files/uploads/"+id, nil); code != 200 {
 		t.Fatal("cancel")
 	}
-	if left, _ := filepath.Glob(e.homes.path("alice", ".adios-uploads", "*")); len(left) != 0 {
+	if left, _ := filepath.Glob(e.homes.path("alice", ".coco-uploads", "*")); len(left) != 0 {
 		t.Fatalf("left after cancelling: %v", left)
 	}
 }

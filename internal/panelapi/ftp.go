@@ -8,9 +8,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/filemgr"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/filemgr"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // FTP logins (cPanel's FTP Accounts). The account's own name and password

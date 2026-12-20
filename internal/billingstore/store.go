@@ -18,8 +18,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/billing"
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/billing"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 	_ "modernc.org/sqlite"
 )
 

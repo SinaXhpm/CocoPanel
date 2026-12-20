@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Alerts from the security guard, and who an alert belongs to.

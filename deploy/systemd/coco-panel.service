@@ -1,0 +1,26 @@
+[Unit]
+Description=CocoPanel Unprivileged Web API & UI
+Requires=coco-panel.socket coco-agent.socket
+After=coco-panel.socket coco-system.slice
+
+[Service]
+User=coco-panel
+Group=coco-panel
+EnvironmentFile=-/etc/coco/panel.env
+ExecStart=/usr/local/bin/coco-panel serve -systemd-socket -state /var/lib/coco-panel -agent-socket /run/coco-agent.sock -identity-dir /var/lib/coco-account-id -public-ip=${COCO_PUBLIC_IPS} -acme-webroot /var/lib/coco-acme -incoming /var/backups/coco-incoming
+Restart=on-failure
+RestartSec=2s
+Slice=coco-system.slice
+OOMScoreAdjust=-500
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/coco-panel /var/lib/coco-account-id /var/lib/coco-acme /var/backups/coco-incoming
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

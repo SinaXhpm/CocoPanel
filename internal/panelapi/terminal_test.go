@@ -19,7 +19,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/net/websocket"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 // fakeSSHD stands in for this server's sshd: it lets in the account only

@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/billing"
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/quotaclient"
+	"github.com/coco-panel/cocopanel/billing"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/quotaclient"
 )
 
 func (s *Store) applyAgentFn() func(context.Context, string, any) (agentclient.Response, error) {

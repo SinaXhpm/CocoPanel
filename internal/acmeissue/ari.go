@@ -89,7 +89,7 @@ func getJSON(ctx context.Context, hc *http.Client, url string, v any) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "adiospanel")
+	req.Header.Set("User-Agent", "cocopanel")
 	resp, err := hc.Do(req)
 	if err != nil {
 		return err

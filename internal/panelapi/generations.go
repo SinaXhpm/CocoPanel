@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 // The agent writes every change down under its number (Generation) before

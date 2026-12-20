@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Feature lists (cPanel's Feature Manager): a plan's DisabledFeatures keep

@@ -16,7 +16,7 @@ import (
 	"net/textproto"
 	"strings"
 
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 var ErrInvalidReportMail = errors.New("invalid mail report or recipient")

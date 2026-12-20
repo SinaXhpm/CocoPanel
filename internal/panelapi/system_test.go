@@ -6,8 +6,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 func TestServiceManagerAndProcesses(t *testing.T) {

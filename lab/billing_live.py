@@ -113,7 +113,7 @@ class BillingLive(unittest.TestCase):
                         ssl_certificate_key {self.key};
                         location = /health {{ return 200 'management'; }}
                         location /json-api/ {{
-                            proxy_set_header X-Adios-Client-IP $remote_addr;
+                            proxy_set_header X-Coco-Client-IP $remote_addr;
                             proxy_pass http://unix:{target};
                         }}
                     }}
@@ -133,7 +133,7 @@ class BillingLive(unittest.TestCase):
             status, body = self.get(port, route, good)
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body)["data"]["pkg"], [{"name": "starter"}])
-            self.assertEqual(self.get(port, route, denied, {"X-Adios-Client-IP": "192.0.2.7"})[0], 401)
+            self.assertEqual(self.get(port, route, denied, {"X-Coco-Client-IP": "192.0.2.7"})[0], 401)
             self.stop(bridge)
             self.assertEqual(self.get(port, "/health", "")[1], "management")
 

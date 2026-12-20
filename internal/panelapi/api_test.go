@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 func TestPanelAPILifecycleCSRFResellerScopeAndAudit(t *testing.T) {
@@ -47,7 +47,7 @@ func TestPanelAPILifecycleCSRFResellerScopeAndAudit(t *testing.T) {
 	var agentCalls int
 	srv, err := NewServer(Config{
 		Auth:        auth,
-		AgentSocket: "/run/adios-agent.sock",
+		AgentSocket: "/run/coco-agent.sock",
 		ReserveID: func(_ context.Context, _, _, _ string) (uint32, uint32, error) {
 			return 40010, 100010, nil
 		},
@@ -158,14 +158,14 @@ func TestPanelAPILifecycleCSRFResellerScopeAndAudit(t *testing.T) {
 		t.Fatalf("expected 200 db-lock, got %d %s", lockRec.Code, lockRec.Body.String())
 	}
 	tuneDenied := doReq("POST", "/api/v1/tuning", map[string]any{
-		"profile": map[string]any{"cpu_cores": 2, "total_ram_mib": 4096, "disk_kind": "nvme", "active_accounts": 10, "host_databases": true},
+		"profile":         map[string]any{"cpu_cores": 2, "total_ram_mib": 4096, "disk_kind": "nvme", "active_accounts": 10, "host_databases": true},
 		"apply_databases": true, "generation": 1,
 	}, s2Cookie, s2Out.CSRF)
 	if tuneDenied.Code != 403 {
 		t.Fatalf("expected 403 reseller tuning deny, got %d", tuneDenied.Code)
 	}
 	tuneOK := doReq("POST", "/api/v1/tuning", map[string]any{
-		"profile": map[string]any{"cpu_cores": 2, "total_ram_mib": 4096, "disk_kind": "nvme", "active_accounts": 10, "host_databases": true},
+		"profile":         map[string]any{"cpu_cores": 2, "total_ram_mib": 4096, "disk_kind": "nvme", "active_accounts": 10, "host_databases": true},
 		"apply_databases": true, "apply_sysctl": true, "generation": 1,
 	}, adminCookie, loginOut.CSRF)
 	if tuneOK.Code != 200 || agentCalls != 5 {

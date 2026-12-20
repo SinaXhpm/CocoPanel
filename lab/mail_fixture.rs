@@ -1,9 +1,9 @@
 //! Emit synthetic inputs for the private Debian SMTP/IMAP fixture.
-use adios_agent_core::mail::{
+use coco_agent_core::mail::{
     build_deliverability_autofix_zone, render_dovecot_passwd, render_postfix_virtual_maps,
     DeliverabilityInput, MailForwarderSpec, MailboxSpec,
 };
-use adios_agent_core::Result;
+use coco_agent_core::Result;
 
 fn main() -> Result<()> {
     let domains = vec!["mailbox.example.test".to_owned()];
@@ -35,7 +35,7 @@ fn main() -> Result<()> {
         destinations: vec![boxes[0].email.clone()],
     }];
     let passwd =
-        render_dovecot_passwd("alice", 48201, "/run/adios-mail-lab/home", &domains, &boxes)?;
+        render_dovecot_passwd("alice", 48201, "/run/coco-mail-lab/home", &domains, &boxes)?;
     let (domains, mailboxes, aliases) = render_postfix_virtual_maps(&domains, &boxes, &aliases)?;
     println!(
         "{}",

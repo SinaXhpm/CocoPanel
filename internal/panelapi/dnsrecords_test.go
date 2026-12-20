@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 // zoneAgent keeps one zone the way the real agent and PowerDNS do.

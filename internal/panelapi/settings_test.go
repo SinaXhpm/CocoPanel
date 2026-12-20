@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 // ownerEnv is a panel with real file services and an agent that remembers
@@ -281,9 +281,9 @@ func TestSettingsAreDescribedAndChanged(t *testing.T) {
 // The agent has the list of PHP settings; each needs its words here.
 func TestEveryPHPSettingIsExplained(t *testing.T) {
 	_, file, _, _ := runtime.Caller(0)
-	rs, err := os.ReadFile(path.Join(path.Dir(strings.ReplaceAll(file, `\`, "/")), "../../crates/adios-agent-core/src/sitesettings.rs"))
+	rs, err := os.ReadFile(path.Join(path.Dir(strings.ReplaceAll(file, `\`, "/")), "../../crates/coco-agent-core/src/sitesettings.rs"))
 	if err != nil {
-		rs, err = os.ReadFile("../../crates/adios-agent-core/src/sitesettings.rs")
+		rs, err = os.ReadFile("../../crates/coco-agent-core/src/sitesettings.rs")
 	}
 	if err != nil {
 		t.Skip(err)

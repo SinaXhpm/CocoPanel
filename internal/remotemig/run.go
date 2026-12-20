@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/acctbackup"
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/migration"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/acctbackup"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/migration"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -39,12 +39,12 @@ type Options struct {
 	// Accounts limits the run; empty means every account.
 	Accounts []string
 	// Execute creates and restores accounts. Without it the run only copies
-	// and plans, and changes nothing on AdiosPanel.
+	// and plans, and changes nothing on CocoPanel.
 	Execute bool
 	// Resync copies files, mail and databases again for accounts this run
 	// already created: the final sync just before switching DNS.
 	Resync bool
-	// Owner is the AdiosPanel owner (reseller or root) of new accounts.
+	// Owner is the CocoPanel owner (reseller or root) of new accounts.
 	Owner                  string
 	TargetPlan, DefaultPHP string
 	NewIPv4, NewIPv6       string
@@ -54,7 +54,7 @@ type Options struct {
 	// SenderLists applies the spam filter lists carried over from the old
 	// server (SpamAssassin's whitelist_from and blacklist_from).
 	SenderLists func(ctx context.Context, account string, allow, block []string) error
-	// Apps sets up the apps of an AdiosPanel backup once their files are
+	// Apps sets up the apps of an CocoPanel backup once their files are
 	// there; the notes say which ones do not fit this server.
 	Apps                      func(ctx context.Context, account string, apps []acctbackup.App) (notes []string, err error)
 	Audit                     func(action, target, status string)
@@ -265,7 +265,7 @@ func RunRemote(ctx context.Context, src Source, opt Options) ([]AccountReport, e
 }
 
 // RunLocal imports backup files that are already on this server: cPanel,
-// DirectAdmin, HestiaCP/VestaCP, CyberPanel or AdiosPanel backups.
+// DirectAdmin, HestiaCP/VestaCP, CyberPanel or CocoPanel backups.
 func RunLocal(ctx context.Context, dir string, opt Options) ([]AccountReport, error) {
 	if err := opt.check(); err != nil {
 		return nil, err
@@ -438,7 +438,7 @@ func (r *runner) process(ctx context.Context, user string, st accountState, rep 
 		var uid, project uint32
 		if !st.Created && opt.Registry != nil {
 			if _, err := opt.Registry.GetManagedAccount(ctx, user); err == nil {
-				rep.State, rep.Error = "held", "an account named "+user+" already exists on AdiosPanel; it is never overwritten"
+				rep.State, rep.Error = "held", "an account named "+user+" already exists on CocoPanel; it is never overwritten"
 				return rep
 			}
 		}
@@ -531,7 +531,7 @@ func (r *runner) create(ctx context.Context, user string, plan migration.PlanRes
 		return errors.New("no copy of the account to create it from")
 	}
 	if !r.snapshot {
-		// One safety snapshot of AdiosPanel's own state before the first new
+		// One safety snapshot of CocoPanel's own state before the first new
 		// account. The planner's per-account snapshot step is skipped.
 		id := fmt.Sprintf("pre-%s-%d", opt.RunID, opt.Now().Unix())
 		if _, err := opt.Agent(ctx, agentclient.CreateSnapshotRequest{

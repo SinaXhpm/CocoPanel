@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Alerts. Every few minutes the panel checks the server: disks, failed
@@ -275,7 +275,7 @@ func (s *Server) backupAlerts(ctx context.Context, raw json.RawMessage, now time
 	}
 	if since > 0 && now.Unix()-since > 36*3600 {
 		add("backup:missing", "high", "No nightly backup in the last 36 hours",
-			"The last one finished "+time.Unix(since, 0).Format("2006-01-02 15:04")+". Check the adios-offsite-backup timer.")
+			"The last one finished "+time.Unix(since, 0).Format("2006-01-02 15:04")+". Check the coco-offsite-backup timer.")
 	}
 	if lr == nil {
 		return
@@ -420,7 +420,7 @@ func alertMessage(server string, rep alertReport, summary bool) (string, string)
 		section("Solved", rep.Resolved)
 		fmt.Fprintf(&b, "Open now: %d. Details are in the panel under Monitoring.\n", len(rep.Open))
 	}
-	return "AdiosPanel " + server + ": " + headline, b.String()
+	return "CocoPanel " + server + ": " + headline, b.String()
 }
 
 // checkAlerts runs one round: checks, records, reports, and the daily

@@ -1,0 +1,11 @@
+[Unit]
+Description=CocoPanel Root Provisioning Agent Socket
+
+[Socket]
+ListenStream=/run/coco-agent.sock
+SocketUser=coco-panel
+SocketMode=0600
+Accept=yes
+
+[Install]
+WantedBy=sockets.target

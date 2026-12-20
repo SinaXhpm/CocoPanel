@@ -32,14 +32,14 @@ func TestAccountForTarget(t *testing.T) {
 		{"example", ""},
 		// Mailboxes, and a mailbox reached through a Dovecot master login.
 		{"info@alice.example", "alice"},
-		{"info@alice.example*adios-sso", "alice"},
+		{"info@alice.example*coco-sso", "alice"},
 		{"info@shop.alice.example", "bob"},
 		{"info@carol.example", ""},
 		// The server itself, or nothing at all.
 		{"root", ""},
 		{"", ""},
 		{"   ", ""},
-		{"*adios-sso", ""},
+		{"*coco-sso", ""},
 	} {
 		if got := accountForTarget(c.target, idx); got != c.want {
 			t.Errorf("accountForTarget(%q) = %q, want %q", c.target, got, c.want)

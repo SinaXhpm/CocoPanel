@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 func TestWebmailSso(t *testing.T) {
@@ -27,7 +27,7 @@ func TestWebmailSso(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("own mailbox: %d %v", code, out)
 	}
-	if url, _ := out["url"].(string); !strings.HasSuffix(url, ":2096/?_adios_sso="+ticket) {
+	if url, _ := out["url"].(string); !strings.HasSuffix(url, ":2096/?_coco_sso="+ticket) {
 		t.Fatalf("url: %v", out["url"])
 	}
 	sent := e.agentLog()

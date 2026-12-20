@@ -13,7 +13,7 @@ set -euo pipefail
 
 conf=/etc/pure-ftpd/conf
 auth=/etc/pure-ftpd/auth
-logins=/etc/pure-ftpd/pureftpd.passwd # PureftpdPasswdFile in /etc/adios/agent.json
+logins=/etc/pure-ftpd/pureftpd.passwd # PureftpdPasswdFile in /etc/coco/agent.json
 cert=/etc/ssl/private/pure-ftpd.pem   # FtpCertFile
 public_ip="${1:-}"
 
@@ -55,9 +55,9 @@ fi
 
 # Key and certificate in one file; the agent writes it again whenever the
 # server gets a new certificate.
-if [[ -s /etc/adios/management-key.pem && -s /etc/adios/management-chain.pem ]]; then
+if [[ -s /etc/coco/management-key.pem && -s /etc/coco/management-chain.pem ]]; then
   # An existing folder keeps its permissions: PostgreSQL reads a key in it.
   [[ -d "$(dirname "$cert")" ]] || install -d -m 0710 -o root -g root "$(dirname "$cert")"
-  (umask 077 && { cat /etc/adios/management-key.pem; echo; cat /etc/adios/management-chain.pem; } > "$cert.new")
+  (umask 077 && { cat /etc/coco/management-key.pem; echo; cat /etc/coco/management-chain.pem; } > "$cert.new")
   mv -f "$cert.new" "$cert"
 fi

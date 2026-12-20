@@ -1,8 +1,8 @@
 package agentclient
 
-// Scheduled off-server backups (adios_agent_core::offsite).
+// Scheduled off-server backups (coco_agent_core::offsite).
 
-// OffsiteSpec mirrors adios_agent_core::offsite::OffsiteSpec. Kind is
+// OffsiteSpec mirrors coco_agent_core::offsite::OffsiteSpec. Kind is
 // "local", "sftp" or "s3"; Path is the local folder, SFTP folder or S3
 // prefix. Password is the restic repository password.
 type OffsiteSpec struct {

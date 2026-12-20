@@ -309,7 +309,7 @@ func (m *Manager) NewFile(ctx context.Context, p, mode string) (*Saved, error) {
 // counts against the account's space from the start and never shows up in
 // a site before it is complete.
 
-const uploadDir = ".adios-uploads"
+const uploadDir = ".coco-uploads"
 
 var partID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 

@@ -1,4 +1,4 @@
-# AdiosPanel: Radicale serves calendars (CalDAV) and contacts (CardDAV) for
+# CocoPanel: Radicale serves calendars (CalDAV) and contacts (CardDAV) for
 # mailboxes, as cPanel's cpdavd does on the same port. The management web
 # server ends TLS on 2080 and passes requests here, so Radicale itself only
 # answers on loopback and never sees the network.
@@ -10,7 +10,7 @@
 [server]
 # Loopback only: the firewall also keeps hosting accounts off this port, so
 # password attempts have to come through the management server, where
-# adios-guard counts them.
+# coco-guard counts them.
 hosts = 127.0.0.1:5232
 max_connections = 32
 # A calendar or address book of at most 10 MB per request.

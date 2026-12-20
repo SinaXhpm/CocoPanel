@@ -53,7 +53,7 @@ func (s *WHMCSServer) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// WHMCSSyncRequest describes the AdiosPanel listener target registered into WHMCS.
+// WHMCSSyncRequest describes the CocoPanel listener target registered into WHMCS.
 type WHMCSSyncRequest struct {
 	ServerName string
 	Hostname   string

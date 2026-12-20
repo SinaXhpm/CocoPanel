@@ -16,7 +16,7 @@ cd "$(dirname "$0")/.."
 mirror="${1:-http://deb.debian.org/debian}"
 security="${mirror%/debian}/debian-security"
 [[ "$mirror" != *deb.debian.org* ]] || security=http://security.debian.org/debian-security
-work="${WORK:-/var/tmp/adios-fast-reboot}"
+work="${WORK:-/var/tmp/coco-fast-reboot}"
 disk="$work/disk.img" root="$work/root"
 mkdir -p "$root"
 loop=""
@@ -83,7 +83,7 @@ case $stage in
     is "$runs" "$old"
     bash /opt/deploy/configure-upgrades.sh --fast-reboots
     test -e /run/reboot-required
-    adios-fast-reboot --check
+    coco-fast-reboot --check
     is "$(cat /sys/kernel/kexec_loaded)" 0
     # What the nightly restart asks for: upgrades that ended today, and a panel
     # that answers.
@@ -91,19 +91,19 @@ case $stage in
     mkdir -p /run/web/api/v1; echo ok > /run/web/api/v1/health
     systemd-run -q --unit=panel python3 -c 'import http.server as h, ssl, os; os.chdir("/run/web"); s=h.HTTPServer(("127.0.0.1",2087), h.SimpleHTTPRequestHandler); c=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain("/run/cert","/run/key"); s.socket=c.wrap_socket(s.socket, server_side=True); s.serve_forever()'
     sleep 2
-    touch /run/adios-apt-upgrade-start; sleep 1; mkdir -p /var/lib/apt/periodic; touch /var/lib/apt/periodic/upgrade-stamp
+    touch /run/coco-apt-upgrade-start; sleep 1; mkdir -p /var/lib/apt/periodic; touch /var/lib/apt/periodic/upgrade-stamp
     echo "TEST restart: fast"
-    systemctl start adios-maintenance-reboot.service
-    journalctl -b -u adios-maintenance-reboot.service -o cat | grep "Restarting without"
+    systemctl start coco-maintenance-reboot.service
+    journalctl -b -u coco-maintenance-reboot.service -o cat | grep "Restarting without"
     ;;
   2)
     is "$(linux-version compare "$runs" gt "$old" && echo newer)" newer
     grep -q " panic=30" /proc/cmdline
     no test -e /run/reboot-required
     cp /etc/default/grub /opt/grub; echo 'GRUB_DEFAULT=1' >> /etc/default/grub
-    no adios-fast-reboot --check
+    no coco-fast-reboot --check
     echo "TEST restart: usual"
-    adios-fast-reboot
+    coco-fast-reboot
     ;;
   3)
     no grep -q "panic=" /proc/cmdline
@@ -111,7 +111,7 @@ case $stage in
     sed 's/root=UUID=[^ ]*/root=UUID=00000000-0000-4000-8000-000000000000/' /proc/cmdline > /run/cmdline
     mount --bind /run/cmdline /proc/cmdline
     echo "TEST restart: fast, without its disk"
-    adios-fast-reboot
+    coco-fast-reboot
     ;;
   4)
     no grep -q "panic=" /proc/cmdline

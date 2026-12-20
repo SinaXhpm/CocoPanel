@@ -330,7 +330,7 @@ func (s *Store) UseLoginLink(ctx context.Context, raw string, peer netip.Addr, n
 // API tokens act as their login, from scripts and other systems. Only the
 // SHA-256 digest is stored; the token is shown once.
 
-const apiTokenPrefix = "adios_"
+const apiTokenPrefix = "coco_"
 
 // APIToken describes one token without the token itself.
 type APIToken struct {

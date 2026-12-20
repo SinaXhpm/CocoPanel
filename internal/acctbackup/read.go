@@ -233,7 +233,7 @@ func (rd *reader) build() (*Bundle, error) {
 	}
 	rd.res.Mail = rd.mail.summary()
 	if n := rd.res.Mail.DefaultMailbox; n > 0 {
-		b.warn("the cPanel account's own mailbox (~/mail) holds %d messages but has no address on AdiosPanel; they are kept in mail/cur and mail/new of the home", n)
+		b.warn("the cPanel account's own mailbox (~/mail) holds %d messages but has no address on CocoPanel; they are kept in mail/cur and mail/new of the home", n)
 	}
 	for _, box := range rd.res.Mail.Mdbox {
 		b.warn("mailbox %s uses Dovecot's mdbox format; convert it to Maildir on the old server first (WHM: Mailbox Conversion)", box)

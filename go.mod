@@ -1,4 +1,4 @@
-module github.com/adios-panel/adiospanel
+module github.com/coco-panel/cocopanel
 
 go 1.26.0
 

@@ -18,7 +18,7 @@ What you already know, and what it is here. Moving accounts over is in [MIGRATIO
 - Old bookmarks (`/cpsess.../frontend/...`) open the panel's first page.
 - Plain webmail on port 2095 is closed on purpose. Use 2096.
 - After an update from an older version, turn the firewall on again in the panel once, so that it opens ports 2082 and 2086. Existing sites get these addresses during the update.
-- To turn off the addresses on customers' sites, empty `/etc/nginx/adios-panel-paths.conf` and `/etc/nginx/adios-panel-names.conf`, then run `systemctl reload nginx`. Updates leave empty files alone.
+- To turn off the addresses on customers' sites, empty `/etc/nginx/coco-panel-paths.conf` and `/etc/nginx/coco-panel-names.conf`, then run `systemctl reload nginx`. Updates leave empty files alone.
 - A customer's own page at exactly `/cpanel`, `/whm` or `/webmail` is hidden by these addresses, as on cPanel. Pages below them (`/webmail/inbox`) are not. A site of the customer's own at `cpanel.domain.com` stays.
 
 ## Logins
@@ -71,14 +71,14 @@ What differs:
 |---|---|
 | `/etc/userdomains`, `/etc/trueuserdomains`, `/etc/trueuserowners`, `/etc/domainusers` | The same files, for root to read. They follow every change; editing them does nothing |
 | `~/public_html`, `~/mail`, `~/logs`, `~/tmp` | The same |
-| `~/www`, `~/access-logs` | Not made by default. For new accounts, put the links into the skeleton folder: `mkdir -p /etc/adios/skel`, then `ln -s public_html /etc/adios/skel/www` and `ln -s logs /etc/adios/skel/access-logs` |
+| `~/www`, `~/access-logs` | Not made by default. For new accounts, put the links into the skeleton folder: `mkdir -p /etc/coco/skel`, then `ln -s public_html /etc/coco/skel/www` and `ln -s logs /etc/coco/skel/access-logs` |
 | `/var/cpanel`, `/usr/local/cpanel`, `/usr/local/directadmin` | Not there on purpose: other programs would take this server for a cPanel or DirectAdmin one |
 | phpMyAdmin | Not included yet |
 | Apache | nginx: one in front, and one for each account |
 | Exim | Postfix (`mailq`, `postqueue`) |
 | SpamAssassin | Rspamd |
 | BIND, or cPanel's PowerDNS | PowerDNS (`pdnsutil`) |
-| cPHulk, Brute Force Monitor, CSF | AdiosPanel's guard and its own firewall |
+| cPHulk, Brute Force Monitor, CSF | CocoPanel's guard and its own firewall |
 | CageFS, LVE | Built in: every account has its own limits and sees only itself |
 | EasyApache, CustomBuild | PHP versions from Debian packages |
 

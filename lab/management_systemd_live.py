@@ -19,54 +19,54 @@ def command(*args, **kwargs):
 def exercise(assets, binaries):
     # This fixture installs the actual absolute paths used by the shipping units.
     # Refuse a host with an existing deployment.
-    if Path("/etc/adios").exists() or any(Path("/etc/systemd/system").glob("adios*")):
+    if Path("/etc/coco").exists() or any(Path("/etc/systemd/system").glob("coco*")):
         raise RuntimeError("requires a fresh disposable Debian guest")
-    for user in ("adios-panel", "adios-billing", "adios-management"):
+    for user in ("coco-panel", "coco-billing", "coco-management"):
         command("useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", user)
-    for directory, owner in (("adios-panel", "adios-panel"), ("adios-account-id", "adios-panel"),
-                             ("adios-billing", "adios-billing")):
+    for directory, owner in (("coco-panel", "coco-panel"), ("coco-account-id", "coco-panel"),
+                             ("coco-billing", "coco-billing")):
         command("install", "-d", "-m", "0700", "-o", owner, "-g", owner, "/var/lib/" + directory)
-    for name in ("adios-panel", "adios-billing", "adios-account-id"):
+    for name in ("coco-panel", "coco-billing", "coco-account-id"):
         command("install", "-m", "0755", binaries / name, "/usr/local/bin/" + name)
-    command("install", "-d", "-m", "0755", "/etc/adios")
+    command("install", "-d", "-m", "0755", "/etc/coco")
     # Units only, as the installer does: deploy/systemd also holds drop-in
     # directories for services the panel does not ship itself, and `install`
     # refuses a directory.
     for unit in sorted((assets / "systemd").iterdir()):
         if unit.suffix in (".slice", ".socket", ".service", ".timer"):
             command("install", "-m", "0644", unit, "/etc/systemd/system")
-    command("install", "-m", "0644", assets / "nginx/adios-management.conf", "/etc/adios/management-nginx.conf")
-    command("install", "-d", "-m", "0755", "/etc/nginx/adios-sites.d")
-    command("install", "-m", "0644", assets / "nginx/adios-customer-routes.conf",
-            "/etc/nginx/conf.d/adios-customer-routes.conf")
-    Path("/etc/nginx/adios-sites.d/lab.conf").write_text(
+    command("install", "-m", "0644", assets / "nginx/coco-management.conf", "/etc/coco/management-nginx.conf")
+    command("install", "-d", "-m", "0755", "/etc/nginx/coco-sites.d")
+    command("install", "-m", "0644", assets / "nginx/coco-customer-routes.conf",
+            "/etc/nginx/conf.d/coco-customer-routes.conf")
+    Path("/etc/nginx/coco-sites.d/lab.conf").write_text(
         "server { listen 127.0.0.1:18089; location / { return 200 'customer'; } }\n")
-    cert = "/etc/adios/management-chain.pem"
+    cert = "/etc/coco/management-chain.pem"
     command("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
             "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
-            "-keyout", "/etc/adios/management-key.pem", "-out", cert)
+            "-keyout", "/etc/coco/management-key.pem", "-out", cert)
     tls = ssl.create_default_context(cafile=cert)
-    panel = ["runuser", "-u", "adios-panel", "--"]
-    billing = ["runuser", "-u", "adios-billing", "--", "/usr/local/bin/adios-billing"]
-    command(*panel, "/usr/local/bin/adios-account-id", "init", "-uid-range", "40000-49999",
+    panel = ["runuser", "-u", "coco-panel", "--"]
+    billing = ["runuser", "-u", "coco-billing", "--", "/usr/local/bin/coco-billing"]
+    command(*panel, "/usr/local/bin/coco-account-id", "init", "-uid-range", "40000-49999",
             "-project-range", "100000-109999")
     password = secrets.token_urlsafe(32)
-    command(*panel, "/usr/local/bin/adios-panel", "bootstrap", "-username", "operator", "-role", "admin",
-            "-owner", "root", env={**os.environ, "ADIOS_PANEL_PASSWORD": password}, stdout=subprocess.DEVNULL)
-    command(*billing, "publish", "-state", "/var/lib/adios-billing", text=True, input=json.dumps({
+    command(*panel, "/usr/local/bin/coco-panel", "bootstrap", "-username", "operator", "-role", "admin",
+            "-owner", "root", env={**os.environ, "COCO_PANEL_PASSWORD": password}, stdout=subprocess.DEVNULL)
+    command(*billing, "publish", "-state", "/var/lib/coco-billing", text=True, input=json.dumps({
         "Owner": "seller", "AsOf": "2025-01-01T12:00:00Z", "Accounts": [], "Plans": [{"Name": "basic"}]}))
 
     def issue(protocol, grant):
-        return command(*billing, "issue", "-state", "/var/lib/adios-billing", "-protocol", protocol,
+        return command(*billing, "issue", "-state", "/var/lib/coco-billing", "-protocol", protocol,
                        "-owner", "seller", "-cidr", "127.0.0.1/32", "-expires", "2099-01-01T00:00:00Z",
                        "-commands", grant, capture_output=True, text=True).stdout.strip()
 
     whm = "whm seller:" + issue("whm", "listpkgs")
     da = "Basic " + base64.b64encode(("seller:" + issue("directadmin", "API_LOGIN_TEST")).encode()).decode()
-    sockets = ["adios-panel.socket", "adios-agent.socket", "adios-quota.socket",
-               "adios-billing@whm.socket", "adios-billing@directadmin.socket"]
+    sockets = ["coco-panel.socket", "coco-agent.socket", "coco-quota.socket",
+               "coco-billing@whm.socket", "coco-billing@directadmin.socket"]
     command("systemctl", "daemon-reload")
-    command("systemctl", "start", *sockets, "adios-management-nginx.service")
+    command("systemctl", "start", *sockets, "coco-management-nginx.service")
 
     def request(port, path, headers=None, data=None, expected=200):
         conn = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=15)
@@ -100,7 +100,7 @@ def exercise(assets, binaries):
         assert json.loads(request(2087, whm_path, {"Authorization": whm})[0])["data"]["pkg"][0]["name"] == "basic"
         request(2083, whm_path, {"Authorization": whm}, expected=404)
         assert parse_qs(request(2222, "/CMD_API_LOGIN_TEST", {"Authorization": da})[0].decode())["error"] == ["0"]
-        for path in ("/run/adios-panel.sock", "/run/adios-billing-whm.sock", "/run/adios-billing-directadmin.sock"):
+        for path in ("/run/coco-panel.sock", "/run/coco-billing-whm.sock", "/run/coco-billing-directadmin.sock"):
             result = subprocess.run(["runuser", "-u", "www-data", "--", sys.executable, "-c",
                 "import socket,sys; s=socket.socket(socket.AF_UNIX);\n"
                 "try: s.connect(sys.argv[1])\nexcept PermissionError: sys.exit(0)\nsys.exit(1)", path])
@@ -109,7 +109,7 @@ def exercise(assets, binaries):
     finally:
         if customer_was_active:
             command("systemctl", "start", "nginx")
-        command("systemctl", "stop", "adios-management-nginx.service", *sockets)
+        command("systemctl", "stop", "coco-management-nginx.service", *sockets)
 
 
 if __name__ == "__main__":

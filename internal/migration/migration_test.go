@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -80,7 +80,7 @@ func TestHostileArchivesRejected(t *testing.T) {
 }
 
 func TestCPanelTarGzDryRunPreservesHashesDNSWHMCSSnapshotAndRoundTripExport(t *testing.T) {
-	acctHash := "$6$adiossalt$examplehashedvalue1234567890"
+	acctHash := "$6$cocosalt$examplehashedvalue1234567890"
 	ftpHash := "$1$oldftp$abcdefg"
 	mailHash := "$6$mailsalt$mailboxhashedvalue12345"
 	dbHash := "*6C8989366EAF75BB670AD8EA7A7FC1176A95CEF4"

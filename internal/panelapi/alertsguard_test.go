@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 func guardReplies(body string, err error) func(context.Context, string, any) (json.RawMessage, error) {

@@ -19,7 +19,7 @@ def run(maps):
     selector = "live"
     config = Path("/etc/rspamd/local.d/dkim_signing.conf")
     active = subprocess.run(["systemctl", "is-active", "--quiet", "rspamd"]).returncode == 0
-    with tempfile.TemporaryDirectory(dir="/var/lib/rspamd", prefix="adios-dkim-") as work, ExitStack() as cleanup:
+    with tempfile.TemporaryDirectory(dir="/var/lib/rspamd", prefix="coco-dkim-") as work, ExitStack() as cleanup:
         key = Path(work) / "signing.key"
         shutil.chown(work, user="_rspamd", group="_rspamd")
         public = subprocess.check_output([

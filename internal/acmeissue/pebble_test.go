@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/acmeissue/acmetest"
+	"github.com/coco-panel/cocopanel/internal/acmeissue/acmetest"
 )
 
 // TestPebble issues real certificates from Pebble, Let's Encrypt's test CA,

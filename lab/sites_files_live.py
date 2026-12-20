@@ -4,7 +4,7 @@ set up, the settings of a site, and the file manager's service.
 Run as root in a disposable Debian 13 system with systemd, nginx, php8.4-fpm,
 openssl, acl, quota and e2fsprogs:
 
-    python3 sites_files_live.py ADIOS_AGENT ADIOS_FILES
+    python3 sites_files_live.py COCO_AGENT COCO_FILES
 
 It makes accounts named lab_* through the real agent, behind a front web
 server of its own on ports 28080 and 28443, and removes everything again.
@@ -25,9 +25,9 @@ import threading
 import time
 
 HTTP, HTTPS = 28080, 28443
-WORK = Path("/run/adios-lab-sites")
+WORK = Path("/run/coco-lab-sites")
 UNITS = Path("/etc/systemd/system")
-PANEL = "adios-labpanel"
+PANEL = "coco-labpanel"
 A, B, C = "lab_alice", "lab_bob", "lab_carol"
 passed = []
 
@@ -115,7 +115,7 @@ def files(account, op=None, method="POST", path="/op", body=None, user=PANEL, he
 
     if op is not None:
         body = json.dumps(op).encode()
-    q = {"sock": f"/run/adios-files/{account}.sock", "method": method, "path": path,
+    q = {"sock": f"/run/coco-files/{account}.sock", "method": method, "path": path,
          "body": base64.b64encode(body or b"").decode(), "headers": headers or {}}
     r = sh(sys.executable, "-c", code, user=user, text=json.dumps(q), check=False)
     if r.returncode:
@@ -162,12 +162,12 @@ def setup(agent_bin, files_bin, plan=None, **extra):
     (WORK / "access").mkdir(mode=0o711)
     os.chown(WORK / "access", panel.pw_uid, panel.pw_gid)
     policy = {
-        "PanelUID": panel.pw_uid, "VolumeUUID": home[2], "HomeBase": "/home", "RunBase": "/run/adios-accounts",
+        "PanelUID": panel.pw_uid, "VolumeUUID": home[2], "HomeBase": "/home", "RunBase": "/run/coco-accounts",
         "CustomerNginxDir": f"{WORK}/sites", "AccountNginxDir": f"{WORK}/accounts", "PhpFpmDir": f"{WORK}/fpm",
         "WebAccessDir": f"{WORK}/access", "TlsDir": f"{WORK}/tls", "AcmeWebroot": f"{WORK}/acme",
         "TrafficDir": f"{WORK}/traffic", "HtpasswdDir": f"{WORK}/htpasswd", "SshdDropinDir": f"{WORK}/sshd",
         "FirewallPath": f"{WORK}/x.nft", "PlansFile": f"{WORK}/plans.json", "SkelDir": f"{WORK}/skel",
-        "FilesBin": str(files_bin), "CustomerNginxUnit": "adios-labfront.service", "CustomerNginxConf": f"{WORK}/front.conf",
+        "FilesBin": str(files_bin), "CustomerNginxUnit": "coco-labfront.service", "CustomerNginxConf": f"{WORK}/front.conf",
         "CustomerHttpPort": HTTP, "CustomerHttpsPort": HTTPS, "ManageServices": True,
         "UIDRange": {"First": 47000, "Last": 47999}, "ProjectRange": {"First": 470000, "Last": 470999},
         "PhpVersions": ["8.4"],
@@ -182,15 +182,15 @@ def setup(agent_bin, files_bin, plan=None, **extra):
         f"http {{\n include /etc/nginx/mime.types;\n access_log off;\n server_names_hash_bucket_size 256;\n"
         f" client_body_temp_path {WORK}/front-body;\n proxy_temp_path {WORK}/front-proxy;\n"
         f" server {{ listen {HTTP} default_server; server_name _; return 404; }}\n include {WORK}/sites/*.conf;\n}}\n")
-    (UNITS / "adios-labfront.service").write_text(
+    (UNITS / "coco-labfront.service").write_text(
         f"[Service]\nExecStart=/usr/sbin/nginx -g 'daemon off;' -c {WORK}/front.conf\nExecReload=/bin/kill -HUP $MAINPID\n")
-    (UNITS / "adios-labagent.socket").write_text(
+    (UNITS / "coco-labagent.socket").write_text(
         f"[Socket]\nListenStream={WORK}/agent.sock\nSocketUser={PANEL}\nSocketMode=0600\nAccept=yes\n")
-    (UNITS / "adios-labagent@.service").write_text(
+    (UNITS / "coco-labagent@.service").write_text(
         f"[Service]\nExecStart={agent_bin} -policy {WORK}/agent.json -state {WORK}/state\n"
         "StandardInput=socket\nStandardOutput=socket\nStandardError=journal\nUMask=0077\n")
     sh("systemctl", "daemon-reload")
-    sh("systemctl", "start", "adios-labagent.socket", "adios-labfront.service")
+    sh("systemctl", "start", "coco-labagent.socket", "coco-labfront.service")
 
 
 def put(account, rel, content, mode=0o644):
@@ -323,7 +323,7 @@ def file_service(agent):
     agent("create-account", B, UID=47001, Project=470001, Domain="bob.example", Plan="lab")
     agent("create-account", C, UID=47002, Project=470002, Domain="carol.example", Plan="lab")
     put(C, "public_html/a.css", "body{}")
-    svc = f"adios-files-{C}.service"
+    svc = f"coco-files-{C}.service"
     sh("systemctl", "stop", svc)
     ok("the service does not run before it is needed", unit(svc, "ActiveState") == "inactive")
     started = time.monotonic()
@@ -333,7 +333,7 @@ def file_service(agent):
     pid = int(unit(svc, "MainPID"))
     status = Path(f"/proc/{pid}/status").read_text()
     ok("it runs as the account, without privileges", "Uid:\t47002" in status and "CapEff:\t0000000000000000" in status and "NoNewPrivs:\t1" in status)
-    ok("in the account's slice", f"adios-acct-{C}.slice" in Path(f"/proc/{pid}/cgroup").read_text())
+    ok("in the account's slice", f"coco-acct-{C}.slice" in Path(f"/proc/{pid}/cgroup").read_text())
     rss = next(int(l.split()[1]) for l in status.splitlines() if l.startswith("VmRSS"))
     ok(f"with little memory ({rss // 1024} MiB)", rss < 40_000)
     for who in (C, B, "www-data", "nobody"):
@@ -377,8 +377,8 @@ def file_service(agent):
     agent("resume-account", C)
     ok("it is back after resuming", files(C, {"op": "list"})[0] == 200)
     # Broken by hand, as after a half-finished upgrade.
-    sh("systemctl", "stop", f"adios-files-{C}.socket", svc)
-    (UNITS / f"adios-files-{C}.socket").unlink()
+    sh("systemctl", "stop", f"coco-files-{C}.socket", svc)
+    (UNITS / f"coco-files-{C}.socket").unlink()
     ok("without its socket it is gone", files(C, {"op": "list"})[0] == 0)
     agent("open-files", C)
     ok("the panel can have it repaired", files(C, {"op": "list"})[0] == 200)
@@ -389,19 +389,19 @@ def file_service(agent):
 
 def cleanup():
     for a in (A, B, C):
-        for u in UNITS.glob(f"adios-*{a}*"):
+        for u in UNITS.glob(f"coco-*{a}*"):
             if u.is_file():
                 sh("systemctl", "disable", "--now", u.name, check=False)
-        sh("systemctl", "stop", f"adios-acct-{a}.slice", check=False)
+        sh("systemctl", "stop", f"coco-acct-{a}.slice", check=False)
         sh("pkill", "-KILL", "-u", a, check=False)
-        for u in list(UNITS.glob(f"adios-*{a}*")):
+        for u in list(UNITS.glob(f"coco-*{a}*")):
             u.unlink() if u.is_file() else shutil.rmtree(u)
         sh("userdel", a, check=False)
         shutil.rmtree(Path("/home") / a, ignore_errors=True)
     for uid in (47000, 47001, 47002):
         shutil.rmtree(UNITS / f"user-{uid}.slice.d", ignore_errors=True)
-    sh("systemctl", "stop", "adios-labagent.socket", "adios-labfront.service", check=False)
-    for u in UNITS.glob("adios-lab*"):
+    sh("systemctl", "stop", "coco-labagent.socket", "coco-labfront.service", check=False)
+    for u in UNITS.glob("coco-lab*"):
         u.unlink()
     sh("systemctl", "daemon-reload")
     sh("systemctl", "reset-failed", check=False)
@@ -438,8 +438,8 @@ def main():
         if failed:
             raise SystemExit("\n".join(failed))
         agent("terminate-account", A)
-        ok("a terminated account leaves no units", not list(UNITS.glob(f"adios-*{A}*")) and not Path(f"/run/adios-files/{A}.sock").exists(),
-           list(UNITS.glob(f"adios-*{A}*")))
+        ok("a terminated account leaves no units", not list(UNITS.glob(f"coco-*{A}*")) and not Path(f"/run/coco-files/{A}.sock").exists(),
+           list(UNITS.glob(f"coco-*{A}*")))
         ok("its neighbour is untouched", files(B, {"op": "list"})[0] == 200)
         print(f"{len(passed)} checks passed")
     finally:

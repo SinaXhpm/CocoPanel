@@ -161,13 +161,13 @@ func TestListingAndBackendFailure(t *testing.T) {
 func TestExtendedMigrationAndWhmcsEndpoints(t *testing.T) {
 	s := new(recorder)
 	for _, tc := range []struct{ path, want string }{
-		{"/json-api/version?api.version=1", `"panel":"adios"`},
+		{"/json-api/version?api.version=1", `"panel":"coco"`},
 		{"/json-api/resellerstats?api.version=1&user=reseller", `"acct_count":1`},
 		{"/json-api/domainuserdata?api.version=1&domain=shop.example.test", `"homedir":"/home/alice"`},
 		{"/json-api/listzones?api.version=1", `"zonefile":"shop.example.test.db"`},
 		{"/json-api/dumpzone?api.version=1&domain=example.test", `"address":"192.0.2.10"`},
 		{"/json-api/create_user_session?api.version=1&user=alice&service=cpaneld", `"url":"https://panel.example.test/sso?user=alice`},
-		{"/CMD_API_SYSTEM_INFO", "panel=AdiosPanel"},
+		{"/CMD_API_SYSTEM_INFO", "panel=CocoPanel"},
 		{"/CMD_API_DOMAIN?user=alice", "blog.example.test"},
 		{"/CMD_API_DNS_CONTROL?domain=example.test", "192.0.2.10"},
 	} {

@@ -17,7 +17,7 @@ import (
 // reads a hyphen in a slice name as nesting (foo-bar would sit inside foo).
 var validRegistryName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,31}$`)
 
-// ReserveIdentity opens adios-account-id's private registry (`identities.sqlite3`) and
+// ReserveIdentity opens coco-account-id's private registry (`identities.sqlite3`) and
 // transactionally looks up or reserves an immutable `(UID, Project)` pair for `account`.
 func ReserveIdentity(ctx context.Context, identityDir, owner, account string) (uid, project uint32, err error) {
 	if !filepath.IsAbs(identityDir) || identityDir != filepath.Clean(identityDir) {

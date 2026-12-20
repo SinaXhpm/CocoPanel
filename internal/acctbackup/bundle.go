@@ -1,5 +1,5 @@
 // Package acctbackup reads and writes whole-account backups in the formats
-// of common hosting control panels, and in AdiosPanel's own format.
+// of common hosting control panels, and in CocoPanel's own format.
 //
 // Every format is read into one neutral Bundle (account settings, domains,
 // mailboxes, databases, DNS, TLS, cron, FTP) while the archive's data —
@@ -22,7 +22,7 @@ type Product string
 
 const (
 	ProductAuto        Product = ""
-	ProductNative      Product = "adios"
+	ProductNative      Product = "coco"
 	ProductCPanel      Product = "cpanel"
 	ProductDirectAdmin Product = "directadmin"
 	ProductHestia      Product = "hestia" // HestiaCP, VestaCP and myVesta
@@ -34,7 +34,7 @@ func ParseProduct(s string) (Product, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "", "auto":
 		return ProductAuto, nil
-	case "adios", "adiospanel", "native":
+	case "coco", "cocopanel", "native":
 		return ProductNative, nil
 	case "cpanel", "whm", "cpmove":
 		return ProductCPanel, nil
@@ -114,7 +114,7 @@ type FTPAccount struct {
 }
 
 // App is a Node.js, Python, Rust or Laravel app of the account, in the form of
-// the panel's /api/v1/apps. Only AdiosPanel's own format keeps apps. The
+// the panel's /api/v1/apps. Only CocoPanel's own format keeps apps. The
 // agent checks every setting again when an app is put back.
 type App struct {
 	Name    string `json:"name"`

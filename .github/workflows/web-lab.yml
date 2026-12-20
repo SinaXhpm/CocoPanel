@@ -17,20 +17,20 @@ jobs:
           cargo fmt --check
           cargo test --workspace --release --locked
           cargo build --workspace --release --locked
-          install -m 0755 target/release/adios-quota-agent "$RUNNER_TEMP/adios-quota-agent"
-          install -m 0755 target/release/adios-agent "$RUNNER_TEMP/adios-agent"
+          install -m 0755 target/release/coco-quota-agent "$RUNNER_TEMP/coco-quota-agent"
+          install -m 0755 target/release/coco-agent "$RUNNER_TEMP/coco-agent"
       - name: Test billing API request and response contracts
         run: |
           go test ./...
-          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/adios-billing" ./cmd/adios-billing
-          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/adios-panel" ./cmd/adios-panel
-          python3 lab/billing_live.py "$RUNNER_TEMP/adios-billing"
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/coco-billing" ./cmd/coco-billing
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/coco-panel" ./cmd/coco-panel
+          python3 lab/billing_live.py "$RUNNER_TEMP/coco-billing"
       - name: Test customer and management services in Debian 13
         run: |
-          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/adios-web-access" ./cmd/adios-web-access
-          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/adios-fpm-plan" ./cmd/adios-fpm-plan
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/coco-web-access" ./cmd/coco-web-access
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/coco-fpm-plan" ./cmd/coco-fpm-plan
           curl --fail --location --retry 2 --output debian.qcow2 "$DEBIAN_IMAGE"
-          python3 lab/debian_vm.py debian.qcow2 "$DEBIAN_SHA512" --quota-agent "$RUNNER_TEMP/adios-quota-agent" --agent "$RUNNER_TEMP/adios-agent" --panel-client "$RUNNER_TEMP/adios-billing" --web-access "$RUNNER_TEMP/adios-web-access" --fpm-plan "$RUNNER_TEMP/adios-fpm-plan"
+          python3 lab/debian_vm.py debian.qcow2 "$DEBIAN_SHA512" --quota-agent "$RUNNER_TEMP/coco-quota-agent" --agent "$RUNNER_TEMP/coco-agent" --panel-client "$RUNNER_TEMP/coco-billing" --web-access "$RUNNER_TEMP/coco-web-access" --fpm-plan "$RUNNER_TEMP/coco-fpm-plan"
       - name: Show guest results
         if: always()
         run: if test -f web-lab-serial.log; then tail -100 web-lab-serial.log; fi
@@ -42,12 +42,12 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 seabios cloud-image-utils genisoimage
       - name: Test local mail delivery and management access during a customer outage
         run: |
-          for name in adios-panel adios-billing adios-account-id; do
+          for name in coco-panel coco-billing coco-account-id; do
             CGO_ENABLED=0 go build -o "$RUNNER_TEMP/$name" "./cmd/$name"
           done
-          cargo run --locked -q -p adios-agent-core --example mail-fixture > "$RUNNER_TEMP/mail-maps.json"
+          cargo run --locked -q -p coco-agent-core --example mail-fixture > "$RUNNER_TEMP/mail-maps.json"
           curl --fail --location --retry 2 --output debian.qcow2 "$DEBIAN_IMAGE"
-          python3 lab/debian_vm.py debian.qcow2 "$DEBIAN_SHA512" --management-panel "$RUNNER_TEMP/adios-panel" --panel-client "$RUNNER_TEMP/adios-billing" --account-id "$RUNNER_TEMP/adios-account-id" --mail-maps "$RUNNER_TEMP/mail-maps.json"
+          python3 lab/debian_vm.py debian.qcow2 "$DEBIAN_SHA512" --management-panel "$RUNNER_TEMP/coco-panel" --panel-client "$RUNNER_TEMP/coco-billing" --account-id "$RUNNER_TEMP/coco-account-id" --mail-maps "$RUNNER_TEMP/mail-maps.json"
       - name: Show management guest results
         if: always()
         run: if test -f web-lab-serial.log; then tail -100 web-lab-serial.log; fi

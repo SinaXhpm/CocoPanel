@@ -1,0 +1,21 @@
+[package]
+name = "coco-guard"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+# The guard daemon: reads authentication logs, applies bans through
+# nftables, answers nginx login checks and serves the panel's control socket.
+
+[[bin]]
+name = "coco-guard"
+path = "src/main.rs"
+
+[dependencies]
+coco-guard-core = { path = "../../crates/coco-guard-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

@@ -4,7 +4,7 @@ uapi, whmlogin, da and /scripts against a running panel.
 
 Run as root on a disposable Debian 13 system with nginx, openssl and util-linux:
 
-    python3 familiar_live.py ADIOS_PANEL ADIOS_ACCOUNT_ID
+    python3 familiar_live.py COCO_PANEL COCO_ACCOUNT_ID
 
 Everything runs in namespaces of its own (network, mounts, processes and
 hostname), so it changes nothing on the system and needs no free port. The
@@ -26,7 +26,7 @@ import time
 
 REPO = Path(__file__).resolve().parent.parent
 HOST = "panel.lab.example"
-PANEL_SOCKET = "/run/adios-panel.sock"
+PANEL_SOCKET = "/run/coco-panel.sock"
 failures = []
 
 
@@ -52,23 +52,23 @@ def namespace():
     sh("ip", "link", "set", "lo", "up")
     nginx = Path(tempfile.mkdtemp(dir="/dev/shm"))
     shutil.copytree("/etc/nginx", nginx / "n", symlinks=True)
-    for d in ("/run", "/etc/adios", "/usr/local", "/var/lib", "/var/log"):
+    for d in ("/run", "/etc/coco", "/usr/local", "/var/lib", "/var/log"):
         Path(d).mkdir(exist_ok=True)
         sh("mount", "-t", "tmpfs", "-o", "mode=0755", "tmpfs", d)
     sh("mount", "--bind", nginx / "n", "/etc/nginx")
     for old in list(Path("/etc/nginx/sites-enabled").glob("*")) + list(Path("/etc/nginx/conf.d").glob("*")):
         old.unlink()
     # The users, only in here.
-    for name, lines in (("passwd", "adios-panel:x:60001:60001::/nonexistent:/usr/sbin/nologin\nadios-management:x:60002:60002::/nonexistent:/usr/sbin/nologin\n"),
-                        ("group", "adios-panel:x:60001:\nadios-management:x:60002:\n")):
-        old = [x for x in Path("/etc", name).read_text().splitlines(True) if not x.startswith(("adios-panel:", "adios-management:"))]
+    for name, lines in (("passwd", "coco-panel:x:60001:60001::/nonexistent:/usr/sbin/nologin\ncoco-management:x:60002:60002::/nonexistent:/usr/sbin/nologin\n"),
+                        ("group", "coco-panel:x:60001:\ncoco-management:x:60002:\n")):
+        old = [x for x in Path("/etc", name).read_text().splitlines(True) if not x.startswith(("coco-panel:", "coco-management:"))]
         (nginx / name).write_text("".join(old) + lines)
         sh("mount", "--bind", nginx / name, f"/etc/{name}")
-    for d in ("/usr/local/bin", "/usr/local/sbin", "/var/log/nginx", "/var/log/adios-web", "/var/lib/nginx", "/var/lib/adios-management-nginx",
-              "/var/lib/adios-acme/.well-known/acme-challenge", "/var/lib/roundcube/public_html", "/etc/nginx/adios-sites.d", "/run/lock"):
+    for d in ("/usr/local/bin", "/usr/local/sbin", "/var/log/nginx", "/var/log/coco-web", "/var/lib/nginx", "/var/lib/coco-management-nginx",
+              "/var/lib/coco-acme/.well-known/acme-challenge", "/var/lib/roundcube/public_html", "/etc/nginx/coco-sites.d", "/run/lock"):
         Path(d).mkdir(parents=True, exist_ok=True)
-    for d in ("adios-panel", "adios-account-id"):
-        sh("install", "-d", "-m", "0700", "-o", "adios-panel", "-g", "adios-panel", f"/var/lib/{d}")
+    for d in ("coco-panel", "coco-account-id"):
+        sh("install", "-d", "-m", "0700", "-o", "coco-panel", "-g", "coco-panel", f"/var/lib/{d}")
 
 
 def agent():
@@ -84,7 +84,7 @@ def agent():
             case "account-details":
                 return {"home": "/home/" + req["Account"], "domains": [{"domain": "shop.example", "kind": "main", "docroot": "public_html", "php_version": "8.4"}]}
             case "start-backup":
-                folder = Path("/var/backups/adios", req["Account"], "job1")
+                folder = Path("/var/backups/coco", req["Account"], "job1")
                 folder.mkdir(parents=True, exist_ok=True)
                 (folder / f"cpmove-{req['Account']}.tar.gz").write_text("backup")
                 return {"job": "job1", "kind": "backup", "state": "queued"}
@@ -93,8 +93,8 @@ def agent():
         return None
 
     s = socket.socket(socket.AF_UNIX)
-    s.bind("/run/adios-agent.sock")
-    os.chmod("/run/adios-agent.sock", 0o666)
+    s.bind("/run/coco-agent.sock")
+    os.chmod("/run/coco-agent.sock", 0o666)
     s.listen(16)
 
     def serve():
@@ -106,34 +106,34 @@ def agent():
 
 
 def start(panel_bin, ids_bin):
-    sh("install", "-m", "0755", panel_bin, "/usr/local/bin/adios-panel")
-    sh("install", "-m", "0755", ids_bin, "/usr/local/bin/adios-account-id")
+    sh("install", "-m", "0755", panel_bin, "/usr/local/bin/coco-panel")
+    sh("install", "-m", "0755", ids_bin, "/usr/local/bin/coco-account-id")
     as_panel = ("setpriv", "--reuid", "60001", "--regid", "60001", "--clear-groups")
-    sh(*as_panel, "/usr/local/bin/adios-account-id", "init", "-state", "/var/lib/adios-account-id", "-uid-range", "47000-47999", "-project-range", "470000-470999")
-    sh(*as_panel, "/usr/local/bin/adios-panel", "bootstrap", "-username", "boss", "-role", "admin", "-owner", "root", env={**os.environ, "ADIOS_PANEL_PASSWORD": "Lab-Password-1234"})
+    sh(*as_panel, "/usr/local/bin/coco-account-id", "init", "-state", "/var/lib/coco-account-id", "-uid-range", "47000-47999", "-project-range", "470000-470999")
+    sh(*as_panel, "/usr/local/bin/coco-panel", "bootstrap", "-username", "boss", "-role", "admin", "-owner", "root", env={**os.environ, "COCO_PANEL_PASSWORD": "Lab-Password-1234"})
     sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2", "-subj", f"/CN={HOST}",
-       "-keyout", "/etc/adios/management-key.pem", "-out", "/etc/adios/management-chain.pem")
+       "-keyout", "/etc/coco/management-key.pem", "-out", "/etc/coco/management-chain.pem")
     sh("bash", "-ec", "cd '%s'; . deploy/lib.sh; install_web_config; install_commands" % REPO)
-    Path("/etc/nginx/adios-sites.d/shop.conf").write_text("""
+    Path("/etc/nginx/coco-sites.d/shop.conf").write_text("""
 server { listen 80; server_name shop.example;
-    include /etc/nginx/adios-panel-path[s].conf;
+    include /etc/nginx/coco-panel-path[s].conf;
     location / { return 200 "the site"; } }
 server { listen 80; server_name webmail.shop.example;
-    location / { include /etc/nginx/adios-panel-name[s].conf; return 301 https://$host$request_uri; } }
+    location / { include /etc/nginx/coco-panel-name[s].conf; return 301 https://$host$request_uri; } }
 server { listen 443 ssl; server_name cpanel.shop.example whm.shop.example;
-    ssl_certificate /etc/adios/management-chain.pem; ssl_certificate_key /etc/adios/management-key.pem;
-    include /etc/nginx/adios-panel-name[s].conf; }
+    ssl_certificate /etc/coco/management-chain.pem; ssl_certificate_key /etc/coco/management-key.pem;
+    include /etc/nginx/coco-panel-name[s].conf; }
 """)
     # As systemd does it: the socket belongs to the management web server.
-    subprocess.Popen(["systemd-socket-activate", "-l", PANEL_SOCKET, *as_panel, "/usr/local/bin/adios-panel", "serve", "-systemd-socket"],
+    subprocess.Popen(["systemd-socket-activate", "-l", PANEL_SOCKET, *as_panel, "/usr/local/bin/coco-panel", "serve", "-systemd-socket"],
                      stderr=open("/var/log/panel", "w"))
     for _ in range(100):
         if Path(PANEL_SOCKET).exists():
             break
         time.sleep(0.05)
     os.chmod(PANEL_SOCKET, 0o600)
-    shutil.chown(PANEL_SOCKET, "adios-management")
-    for conf in ("/etc/nginx/nginx.conf", "/etc/adios/management-nginx.conf"):
+    shutil.chown(PANEL_SOCKET, "coco-management")
+    for conf in ("/etc/nginx/nginx.conf", "/etc/coco/management-nginx.conf"):
         sh("nginx", "-t", "-c", conf)
         sh("nginx", "-c", conf)
 
@@ -169,7 +169,7 @@ def addresses():
     leads("http on 2096 becomes https", 2096, "/", f"https://{HOST}:2096/", 301)
     leads("http on 2222 becomes https", 2222, "/", f"https://{HOST}:2222/", 301)
     ok("a token sent without encryption is an error", [get(p, "/json-api/listaccts", headers=secret).status for p in (2082, 2086, 2083, 2087, 2222)] == [403, 403, 400, 400, 400])
-    ok("the panel itself answers", "AdiosPanel" in get(2083, "/", tls=True).text)
+    ok("the panel itself answers", "CocoPanel" in get(2083, "/", tls=True).text)
     leads("DirectAdmin's address opens the panel", 2222, "/", f"https://{HOST}:2083/", 302, tls=True)
     leads("DirectAdmin's login page too", 2222, "/CMD_LOGIN", "/", 303, tls=True, method="POST")
     ok("DirectAdmin's API still answers programs", get(2222, "/CMD_API_LOGIN_TEST", tls=True).status == 401)
@@ -190,12 +190,12 @@ def addresses():
     leads("http://webmail.domain without a certificate", 80, "/", f"https://{HOST}:2096/", 302, host="webmail.shop.example")
     leads("https://cpanel.domain", 443, "/", f"https://{HOST}:2083/", 302, host="cpanel.shop.example", tls=True)
     leads("https://whm.domain", 443, "/", f"https://{HOST}:2087/", 302, host="whm.shop.example", tls=True)
-    Path("/var/lib/adios-acme/.well-known/acme-challenge/t1").write_text("answer")
+    Path("/var/lib/coco-acme/.well-known/acme-challenge/t1").write_text("answer")
     ok("cpanel.domain can get a certificate", get(80, "/.well-known/acme-challenge/t1", host="cpanel.any.example").text == "answer")
 
     # Turning the addresses off survives an update.
     for f in ("paths", "names"):
-        Path(f"/etc/nginx/adios-panel-{f}.conf").write_text("")
+        Path(f"/etc/nginx/coco-panel-{f}.conf").write_text("")
     sh("bash", "-ec", "cd '%s'; . deploy/lib.sh; install_web_config" % REPO)
     sh("nginx", "-s", "reload")
     for _ in range(50):
@@ -227,29 +227,29 @@ def commands():
     link = run("whmlogin").strip()
     path = link.removeprefix(f"https://{HOST}:2087")
     first, second = get(2087, path, tls=True), get(2087, path, tls=True)
-    ok("whmlogin signs in once", first.status == 303 and "adios_session=" in (first.getheader("Set-Cookie") or "") and second.status == 401, (link, first.status, second.status))
+    ok("whmlogin signs in once", first.status == 303 and "coco_session=" in (first.getheader("Set-Cookie") or "") and second.status == 401, (link, first.status, second.status))
 
     # Only root, and only from this server.
     nobody = ("setpriv", "--reuid", "65534", "--regid", "65534", "--clear-groups")
     ok("not for other users", "as root" in run(*nobody, "/usr/local/bin/whmapi1", "listaccts", status=1))
-    raw = "import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect('%s'); s.sendall(('GET /json-api/listaccts?api.version=1 HTTP/1.1\\r\\nHost: x\\r\\nAuthorization: whm root:local\\r\\nX-Adios-User: alice\\r\\n'+sys.argv[1]+'Connection: close\\r\\n\\r\\n').encode()); print(s.recv(400).decode())" % PANEL_SOCKET
+    raw = "import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect('%s'); s.sendall(('GET /json-api/listaccts?api.version=1 HTTP/1.1\\r\\nHost: x\\r\\nAuthorization: whm root:local\\r\\nX-Coco-User: alice\\r\\n'+sys.argv[1]+'Connection: close\\r\\n\\r\\n').encode()); print(s.recv(400).decode())" % PANEL_SOCKET
     ok("the socket is closed to them", "PermissionError" in sh(*nobody, "python3", "-c", raw, "", check=False).stderr)
     web = ("setpriv", "--reuid", "60002", "--regid", "60002", "--clear-groups")
-    ok("the web server's user is not root", " 400 " in sh(*web, "python3", "-c", raw, "").stdout and " 401 " in sh(*web, "python3", "-c", raw, "X-Adios-Client-IP: 198.51.100.7\r\n").stdout)
-    ok("root with a client's address is that client", " 401 " in sh("python3", "-c", raw, "X-Adios-Client-IP: 198.51.100.7\r\n").stdout)
-    fake = {"Authorization": "whm root:local", "X-Adios-User": "alice"}
+    ok("the web server's user is not root", " 400 " in sh(*web, "python3", "-c", raw, "").stdout and " 401 " in sh(*web, "python3", "-c", raw, "X-Coco-Client-IP: 198.51.100.7\r\n").stdout)
+    ok("root with a client's address is that client", " 401 " in sh("python3", "-c", raw, "X-Coco-Client-IP: 198.51.100.7\r\n").stdout)
+    fake = {"Authorization": "whm root:local", "X-Coco-User": "alice"}
     ok("nobody is root over the network", [get(2087, "/json-api/" + f, tls=True, headers=fake).status for f in ("listaccts", "list_users")] + [get(2083, "/execute/DomainInfo/list_domains", tls=True, headers=fake).status] == [401] * 3)
 
     # An account owner's own script, over HTTPS with an API token.
     c = http.client.HTTPConnection("panel")
     c.sock = socket.socket(socket.AF_UNIX)
     c.sock.connect(PANEL_SOCKET)
-    c.request("POST", "/api/v1/tokens", json.dumps({"name": "script", "expires_days": 1}), {"X-Adios-User": "alice"})
+    c.request("POST", "/api/v1/tokens", json.dumps({"name": "script", "expires_days": 1}), {"X-Coco-User": "alice"})
     made = json.loads(c.getresponse().read())
     r = get(2083, "/execute/DomainInfo/list_domains?password=do-not-log", tls=True, headers={"Authorization": f"cpanel alice:{made.get('token')}"})
     ok("UAPI over HTTPS", r.status == 200 and json.loads(r.text)["data"]["main_domain"] == "shop.example", (made, r.status, r.text))
     time.sleep(0.2)
-    logs = "".join(p.read_text(errors="replace") for p in Path("/var/log/nginx").glob("adios-management*"))
+    logs = "".join(p.read_text(errors="replace") for p in Path("/var/log/nginx").glob("coco-management*"))
     ok("passwords stay out of the log", "do-not-log" not in logs and "old-secret" not in logs)
 
     r = sh("/scripts/removeacct", "alice", check=False, input="no\n")
@@ -261,7 +261,7 @@ def commands():
 def main():
     if len(sys.argv) != 3 or os.geteuid():
         raise SystemExit(__doc__)
-    if not os.environ.get("ADIOS_LAB_INSIDE"):
+    if not os.environ.get("COCO_LAB_INSIDE"):
         args = [os.path.abspath(a) for a in sys.argv[1:]]
         left = not os.path.lexists("/scripts")
         work = Path(tempfile.mkdtemp(dir="/dev/shm"))
@@ -269,7 +269,7 @@ def main():
             for i, a in enumerate(args):  # /usr/local may hold them
                 args[i] = str(shutil.copy2(a, work / str(i)))
             status = subprocess.run(["unshare", "--net", "--mount", "--uts", "--pid", "--fork", "--kill-child", "--mount-proc", sys.executable, __file__, *args],
-                                    env={**os.environ, "ADIOS_LAB_INSIDE": "1"}).returncode
+                                    env={**os.environ, "COCO_LAB_INSIDE": "1"}).returncode
         finally:
             shutil.rmtree(work)
             if left and os.path.islink("/scripts"):

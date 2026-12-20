@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 func jsonText(v any) string { b, _ := json.Marshal(v); return string(b) }

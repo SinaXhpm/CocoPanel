@@ -22,11 +22,11 @@ def check(test_binary):
     config = Path("/etc/postfix/main.cf")
     saved = config.read_bytes()
     queue = {}
-    with tempfile.TemporaryDirectory(prefix="adios-rspamd-", dir="/run") as temp:
+    with tempfile.TemporaryDirectory(prefix="coco-rspamd-", dir="/run") as temp:
         work = Path(temp)
         work.chmod(0o755)
         header_map = work / "headers"
-        header_map.write_text(f"/^X-Adios-Sample: {token}$/ HOLD synthetic training fixture\n")
+        header_map.write_text(f"/^X-Coco-Sample: {token}$/ HOLD synthetic training fixture\n")
         try:
             command("postconf", "-e", "inet_interfaces=loopback-only", f"header_checks=regexp:{header_map}",
                     "default_transport=error:local test", "relay_transport=error:local test")
@@ -39,7 +39,7 @@ def check(test_binary):
                            "A fictional promotional sample lists coupons discounts bonuses offers vouchers "
                            "redemptions rebates rewards tokens prizes drawings catalogs purchases and credits.")
                 msg = (f"From: fixture@{tenant}\nTo: {recipient}\nSubject: Synthetic {label} {token}\n"
-                       f"X-Adios-Sample: {token}\n\n{content} {token}\n")
+                       f"X-Coco-Sample: {token}\n\n{content} {token}\n")
                 command("sendmail", "-i", "-f", f"fixture@{tenant}", recipient, input=msg, text=True)
             for _ in range(60):
                 result = command("postqueue", "-j", capture_output=True, text=True)
@@ -53,7 +53,7 @@ def check(test_binary):
                 time.sleep(1)
             if len(queue) != len(labels):
                 raise RuntimeError("local synthetic messages did not enter the hold queue")
-            env = dict(os.environ, ADIOS_TEST_SPAM_ID=queue["spam"], ADIOS_TEST_HAM_ID=queue["ham"])
+            env = dict(os.environ, COCO_TEST_SPAM_ID=queue["spam"], COCO_TEST_HAM_ID=queue["ham"])
             command(test_binary, "--ignored", "--exact", "training::tests::learns_real_held_messages", env=env)
         finally:
             for id_ in queue.values():

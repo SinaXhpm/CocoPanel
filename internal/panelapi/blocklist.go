@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Whether the server's own addresses are on a public mail blocklist. One

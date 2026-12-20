@@ -18,12 +18,12 @@ func publicOf(k any) any {
 	return nil
 }
 
-// ---------- AdiosPanel native ----------
+// ---------- CocoPanel native ----------
 
 func buildNative(meta map[string]string) (*Bundle, error) {
 	raw, ok := meta["account.json"]
 	if !ok {
-		return nil, errInvalid("AdiosPanel backup has no account.json")
+		return nil, errInvalid("CocoPanel backup has no account.json")
 	}
 	var b Bundle
 	if err := json.Unmarshal([]byte(raw), &b); err != nil {

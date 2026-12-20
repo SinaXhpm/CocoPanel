@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // billingEnv is a panel whose agent knows two plans and the hostname.
@@ -46,8 +46,10 @@ func newBillingEnv(t *testing.T) *billingEnv {
 	}
 	var mu sync.Mutex
 	srv, err := NewServer(Config{
-		Auth: auth, AgentSocket: "/run/adios-agent.sock",
-		LocalIPs:  func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("2001:db8::10"), netip.MustParseAddr("203.0.113.10")} },
+		Auth: auth, AgentSocket: "/run/coco-agent.sock",
+		LocalIPs: func() []netip.Addr {
+			return []netip.Addr{netip.MustParseAddr("2001:db8::10"), netip.MustParseAddr("203.0.113.10")}
+		},
 		ReserveID: func(context.Context, string, string, string) (uint32, uint32, error) { return 40030, 100030, nil },
 		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 			b, _ := json.Marshal(req)
@@ -212,7 +214,7 @@ func TestWHMAPIForBilling(t *testing.T) {
 	if code, _ := e.whm("root", tok, "listaccts", nil); code != 401 {
 		t.Fatalf("a token used with another login name: %d", code)
 	}
-	if code, _ := e.whm("seller1", "adios_wrong", "listaccts", nil); code != 401 {
+	if code, _ := e.whm("seller1", "coco_wrong", "listaccts", nil); code != 401 {
 		t.Fatalf("a wrong token: %d", code)
 	}
 	_, out = seller.do("POST", "/api/v1/tokens", map[string]any{"name": "reader", "read_only": true})
@@ -266,7 +268,7 @@ func TestDirectAdminAPIForBilling(t *testing.T) {
 	if _, err := e.auth.GetManagedAccount(ctx, "gina"); err == nil {
 		t.Fatal("not deleted")
 	}
-	if code, _ := e.da("seller1", "adios_wrong", "GET", "API_SHOW_USERS", url.Values{}); code != 401 {
+	if code, _ := e.da("seller1", "coco_wrong", "GET", "API_SHOW_USERS", url.Values{}); code != 401 {
 		t.Fatalf("wrong token: %d", code)
 	}
 }

@@ -1,4 +1,4 @@
-// Package guardclient talks to the adios-guard control socket: one JSON
+// Package guardclient talks to the coco-guard control socket: one JSON
 // request line, one JSON reply line.
 package guardclient
 

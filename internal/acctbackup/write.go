@@ -63,7 +63,7 @@ func ArchiveName(p Product, b *Bundle, now time.Time) string {
 }
 
 // DefaultExcludes are home paths never worth backing up.
-var DefaultExcludes = []string{".adios-quarantine", ".cache", ".trash", "tmp"}
+var DefaultExcludes = []string{".coco-quarantine", ".cache", ".trash", "tmp"}
 
 type tarOut struct {
 	t     *tar.Writer
@@ -301,7 +301,7 @@ func NativeDBFile(db Database) string {
 	return db.Name + ".sql"
 }
 
-const nativeReadme = `AdiosPanel account backup: %[1]s
+const nativeReadme = `CocoPanel account backup: %[1]s
 Created: %[2]s
 
 account.json   Account settings: domains, mailboxes, forwarders, databases and
@@ -318,7 +318,7 @@ dns/           DNS zones in BIND format: dns/<domain>.zone
 ssl/           Certificates and keys: ssl/<domain>.crt and ssl/<domain>.key
 cron.txt       Scheduled jobs in crontab format.
 
-Restore it in AdiosPanel (Backups > Restore). AdiosPanel can also turn this
+Restore it in CocoPanel (Backups > Restore). CocoPanel can also turn this
 backup into a cPanel or DirectAdmin backup.
 
 Keep this backup private: it contains private keys, password hashes and the
@@ -636,7 +636,7 @@ func writeDirectAdmin(out *tarOut, opt WriteOptions, home, dumps *os.Root) error
 
 	// Everything else goes into backup/home.tar.gz, which DirectAdmin
 	// restores into the home directory.
-	tmp, err := os.CreateTemp("", "adios-da-home-*.tar.gz")
+	tmp, err := os.CreateTemp("", "coco-da-home-*.tar.gz")
 	if err != nil {
 		return err
 	}

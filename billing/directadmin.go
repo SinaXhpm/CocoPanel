@@ -21,7 +21,7 @@ func daRequest(ctx context.Context, svc Service, caller, cmd, method string, f u
 		if !only(f) {
 			return nil, invalid
 		}
-		return url.Values{"error": {"0"}, "panel": {"AdiosPanel"}, "version": {"1.67.5"}}, nil
+		return url.Values{"error": {"0"}, "panel": {"CocoPanel"}, "version": {"1.67.5"}}, nil
 	case "API_DOMAIN":
 		if !only(f, "user", "domain", "action") {
 			return nil, invalid

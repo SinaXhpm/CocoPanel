@@ -1,5 +1,0 @@
-#!/bin/sh
-# Login shell of SFTP-only AdiosPanel accounts. sshd runs ForceCommand through
-# it; every session becomes sftp-server inside the account jail, whatever the
-# client asked for. Arguments from sshd are ignored on purpose.
-exec /usr/local/lib/adios/adios-jail sftp

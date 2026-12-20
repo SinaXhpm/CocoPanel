@@ -74,7 +74,7 @@ type MalwareFileActionRequest struct {
 	Generation   int64   `json:"Generation"`
 }
 
-// Account backups. Format is "adios", "cpanel" or "directadmin"; Mode is
+// Account backups. Format is "coco", "cpanel" or "directadmin"; Mode is
 // "inspect" (read the backup) or "unpack" (restore it into the account).
 
 type StartBackupRequest struct {
@@ -120,7 +120,7 @@ type ImportBackupFileRequest struct {
 	Generation int64  `json:"Generation"`
 }
 
-// SpamFilterSpec mirrors adios_agent_core::spamfilter::SpamFilterSpec.
+// SpamFilterSpec mirrors coco_agent_core::spamfilter::SpamFilterSpec.
 type SpamFilterSpec struct {
 	SpamhausDqsKey  string   `json:"SpamhausDqsKey,omitempty"`
 	ExtraBlocklists []string `json:"ExtraBlocklists,omitempty"`
@@ -149,7 +149,7 @@ type TraceMailRequest struct {
 	Generation int64  `json:"Generation"`
 }
 
-// FilterRule mirrors adios_agent_core::sieve::FilterRule. Field: from, to,
+// FilterRule mirrors coco_agent_core::sieve::FilterRule. Field: from, to,
 // subject or body; Op: contains or is; Action: move, copy, forward,
 // forward-copy, discard or mark-read; Target: folder or address.
 type FilterRule struct {
@@ -160,7 +160,7 @@ type FilterRule struct {
 	Target string `json:"Target"`
 }
 
-// Autoreply mirrors adios_agent_core::sieve::Autoreply. Start and End are
+// Autoreply mirrors coco_agent_core::sieve::Autoreply. Start and End are
 // YYYY-MM-DD or empty.
 type Autoreply struct {
 	Enabled bool   `json:"Enabled"`

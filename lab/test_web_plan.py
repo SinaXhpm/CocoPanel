@@ -50,10 +50,10 @@ class PreviewTests(unittest.TestCase):
     def test_laravel(self):
         plan = htaccess_plan(LARAVEL)
         for line in ("autoindex off;", "index index.php index.html;",
-                     "location / { try_files $uri $uri/ @adios_laravel; }",
+                     "location / { try_files $uri $uri/ @coco_laravel; }",
                      "    rewrite ^(.+)/$ $1 permanent;", "    rewrite ^ /index.php last;"):
             self.assertIn(line, plan.server.splitlines())
-        self.assertEqual(plan.php_try_files, "try_files $uri @adios_laravel;")
+        self.assertEqual(plan.php_try_files, "try_files $uri @coco_laravel;")
         newest = htaccess_plan(LARAVEL.replace(b"%1 [L,R=301]", b"%1 [L,R=308,NE]"))
         self.assertEqual(newest.server, plan.server.replace(
             "rewrite ^(.+)/$ $1 permanent;",
@@ -78,10 +78,10 @@ class PreviewTests(unittest.TestCase):
         self.assertIn("index index.php index.html;", plan.server)
         self.assertIn("autoindex off;", plan.server)
         self.assertIn("fastcgi_pass_request_headers on;", plan.server)
-        self.assertIn("try_files $uri $uri/ @adios_wordpress;", plan.server)
+        self.assertIn("try_files $uri $uri/ @coco_wordpress;", plan.server)
         self.assertIn("if (!-f $document_root/index.php) { return 404; }", plan.server)
         self.assertIn("rewrite ^ /index.php last;", plan.server)
-        self.assertEqual(plan.php_try_files, "try_files $uri @adios_wordpress;")
+        self.assertEqual(plan.php_try_files, "try_files $uri @coco_wordpress;")
 
     def test_unwrapped_legacy_wordpress(self):
         rules = [line for line in WORDPRESS.splitlines() if b"HTTP_AUTHORIZATION" not in line]

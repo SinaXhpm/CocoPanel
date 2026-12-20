@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // The exact JSON the panel sends; the agent's protocol tests parse it too.
@@ -79,7 +79,7 @@ func newOffsiteEnv(t *testing.T) *offsiteEnv {
 		_ = auth.UpsertManagedAccount(ctx, a)
 	}
 	srv, _ := NewServer(Config{
-		Auth: auth, AgentSocket: "/run/adios-agent.sock",
+		Auth: auth, AgentSocket: "/run/coco-agent.sock",
 		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 			b, _ := json.Marshal(req)
 			var m map[string]any

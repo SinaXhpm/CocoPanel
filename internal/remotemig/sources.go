@@ -25,7 +25,7 @@ type Account struct {
 	Plan      string `json:"plan"`
 	DiskMiB   int64  `json:"disk_mib"`
 	Suspended bool   `json:"suspended"`
-	// Home is the home folder on the old server, when known. On AdiosPanel
+	// Home is the home folder on the old server, when known. On CocoPanel
 	// it is always /home/<user>.
 	Home string `json:"home,omitempty"`
 }
@@ -65,12 +65,12 @@ func freeMiB(ctx context.Context, s *SSH, dir string) (int64, error) {
 
 // makeTemp creates a private folder on the old server and returns its path.
 func makeTemp(ctx context.Context, s *SSH, base string) (string, error) {
-	out, err := s.Output(ctx, "mktemp -d "+quote(base+"/.adios-migrate.XXXXXXXX"), 512)
+	out, err := s.Output(ctx, "mktemp -d "+quote(base+"/.coco-migrate.XXXXXXXX"), 512)
 	if err != nil {
 		return "", err
 	}
 	dir := strings.TrimSpace(string(out))
-	rest, ok := strings.CutPrefix(dir, base+"/.adios-migrate.")
+	rest, ok := strings.CutPrefix(dir, base+"/.coco-migrate.")
 	if !ok || !tmpNameRe.MatchString(rest) {
 		return "", fmt.Errorf("unexpected temporary folder %q", dir)
 	}

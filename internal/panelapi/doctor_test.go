@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 const goTraceMailJSON = `{"Action":"trace-mail","Account":"alice","Owner":"seller1","Address":"info@alice.example","Peer":"@gmail.com","Hours":24,"Generation":16}`
@@ -53,7 +53,7 @@ func (f fakeDNS) LookupHost(_ context.Context, n string) ([]string, error) {
 	return nil, notFound(n)
 }
 
-// A trace as the agent reports it (adios_agent_core::mailtrace).
+// A trace as the agent reports it (coco_agent_core::mailtrace).
 const fakeTrace = `{"address":"info@alice.example.test","lines_read":40,"truncated":false,
  "logins":[{"service":"login","ip":"192.0.2.77","count":4,"last":900,"reason":"wrong password"}],
  "messages":[
@@ -83,7 +83,7 @@ func TestMailDoctor(t *testing.T) {
 
 	var agentReqs []string
 	srv, _ := NewServer(Config{
-		Auth: auth, AgentSocket: "/run/adios-agent.sock", GuardSocket: "/run/guard.sock",
+		Auth: auth, AgentSocket: "/run/coco-agent.sock", GuardSocket: "/run/guard.sock",
 		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 			b, _ := json.Marshal(req)
 			agentReqs = append(agentReqs, string(b))

@@ -1,17 +1,17 @@
 # Migration compatibility map
 
-AdiosPanel can move accounts from a live cPanel or DirectAdmin server, import backup files, inspect account archives and export selected account metadata. The acceptance checks below track the work required for a complete restore. What administrators and customers find in its old place afterwards is in [FAMILIAR.md](FAMILIAR.md).
+CocoPanel can move accounts from a live cPanel or DirectAdmin server, import backup files, inspect account archives and export selected account metadata. The acceptance checks below track the work required for a complete restore. What administrators and customers find in its old place afterwards is in [FAMILIAR.md](FAMILIAR.md).
 
 ## Moving accounts from a live server
 
-Migration runs side by side: AdiosPanel, on a new Debian 13 server, copies accounts from the old cPanel or DirectAdmin server over SSH. The old server keeps serving and is not changed. You switch DNS only after checking each site. Converting a running cPanel or DirectAdmin server in place is not supported.
+Migration runs side by side: CocoPanel, on a new Debian 13 server, copies accounts from the old cPanel or DirectAdmin server over SSH. The old server keeps serving and is not changed. You switch DNS only after checking each site. Converting a running cPanel or DirectAdmin server in place is not supported.
 
-Each account keeps its username. On AdiosPanel it is its own Linux user with its home at `/home/<user>`, the same place cPanel and DirectAdmin use. SSH, SFTP and the web terminal open that home, inside the account's sandbox. If the old home was elsewhere (for example `/home2/<user>`), the report says so, because settings files that name the old path must be updated.
+Each account keeps its username. On CocoPanel it is its own Linux user with its home at `/home/<user>`, the same place cPanel and DirectAdmin use. SSH, SFTP and the web terminal open that home, inside the account's sandbox. If the old home was elsewhere (for example `/home2/<user>`), the report says so, because settings files that name the old path must be updated.
 
 **One-time setup on the new server**
 
 ```sh
-sudo -u adios-panel ssh-keygen -t ed25519 -N '' -f /var/lib/adios-panel/migrate_key
+sudo -u coco-panel ssh-keygen -t ed25519 -N '' -f /var/lib/coco-panel/migrate_key
 # Add migrate_key.pub to /root/.ssh/authorized_keys on the old server.
 # On the old server, read its host key fingerprint:
 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
@@ -20,14 +20,14 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 **Commands** (run on the new server; `OLD` is the old server, `FP` its `SHA256:...` fingerprint)
 
 ```sh
-M="sudo -u adios-panel adios-panel migrate -from cpanel -host OLD -key /var/lib/adios-panel/migrate_key -host-key FP"
+M="sudo -u coco-panel coco-panel migrate -from cpanel -host OLD -key /var/lib/coco-panel/migrate_key -host-key FP"
 $M -list                      # accounts on the old server
 $M                            # dry run: copy and check; changes nothing
 $M -execute                   # create and restore the accounts
 $M -execute -resync           # just before switching DNS: copy recent changes again
 ```
 
-Use `-from directadmin` for DirectAdmin and `-accounts alice,bob` to move a few accounts at a time. For backup files that are already on the new server (cPanel, DirectAdmin, HestiaCP/VestaCP, CyberPanel or AdiosPanel), use `-from local -dir FOLDER`. The original files stay where they are.
+Use `-from directadmin` for DirectAdmin and `-accounts alice,bob` to move a few accounts at a time. For backup files that are already on the new server (cPanel, DirectAdmin, HestiaCP/VestaCP, CyberPanel or CocoPanel), use `-from local -dir FOLDER`. The original files stay where they are.
 
 **What runs on the old server**
 
@@ -46,19 +46,19 @@ Heavy commands run with `nice -n 19 ionice -c3`, so visitors are served first. N
 - **Dry run by default.** Without `-execute`, nothing changes on either server.
 - **Verified server.** The old server's host key must be given (`-host-key` or `-known-hosts`); an unknown key is refused and its fingerprint shown.
 - **Disk space.** The old server needs room for the account's settings and databases (cPanel) or about 1.1 times the account (DirectAdmin), plus 1 GiB. The new server needs about twice the account plus 1 GiB.
-- **No overwrites.** An account that already exists on AdiosPanel is held, never replaced. Planner holds also stop an account.
-- **Apps.** The Node.js, Python, Rust and Laravel apps of an AdiosPanel backup are set up once their files are there, one time only, so a later sync keeps what you changed here. The report names every app that does not fit this server and why.
-- **Safety snapshot.** Before the first new account, the agent snapshots AdiosPanel's own state, databases and DNS.
-- **Resumable.** Progress is saved per account under `/var/lib/adios-panel/migrate/<run>/`. Running the same command again continues; a second copy of the same run is refused while one is active.
+- **No overwrites.** An account that already exists on CocoPanel is held, never replaced. Planner holds also stop an account.
+- **Apps.** The Node.js, Python, Rust and Laravel apps of an CocoPanel backup are set up once their files are there, one time only, so a later sync keeps what you changed here. The report names every app that does not fit this server and why.
+- **Safety snapshot.** Before the first new account, the agent snapshots CocoPanel's own state, databases and DNS.
+- **Resumable.** Progress is saved per account under `/var/lib/coco-panel/migrate/<run>/`. Running the same command again continues; a second copy of the same run is refused while one is active.
 - **Restore sandbox.** Copies are restored by the same backup job as the Backups tab: files and mail as the account's own user, databases only into that account's databases.
 
 **Mail**
 - **Kept:** every folder, read and answered flags, IMAP UIDs and UIDVALIDITY, so mail apps keep their copies. Folder names stay as on cPanel and DirectAdmin (`INBOX.Sent`).
 - **Dropped:** Dovecot's index, cache and quota files. Dovecot rebuilds them on first login.
-- **Spam folder:** cPanel's `spam`, DirectAdmin's `INBOX.spam` or Hestia's `Spam` becomes `Junk`, where AdiosPanel files spam, unless the mailbox already has a `Junk`.
+- **Spam folder:** cPanel's `spam`, DirectAdmin's `INBOX.spam` or Hestia's `Spam` becomes `Junk`, where CocoPanel files spam, unless the mailbox already has a `Junk`.
 - **Spam settings:** SpamAssassin's allowed and blocked senders become the account's allow and block lists. Wildcard patterns such as `*.example.com` are listed in the report instead.
 - **Stops the account:** mailboxes in Dovecot's mdbox format. Convert them to Maildir on the old server first (WHM: Mailbox Conversion).
-- **Reported:** messages in a cPanel account's own mailbox (`~/mail/cur`), which has no address on AdiosPanel. The files are kept in the home.
+- **Reported:** messages in a cPanel account's own mailbox (`~/mail/cur`), which has no address on CocoPanel. The files are kept in the home.
 
 **Before switching DNS**
 1. Check each site on the new server, for example with a hosts-file entry.
@@ -78,7 +78,7 @@ FTP inspection reads cPanel account logins and both account-wide and per-domain 
 
 For cPanel mailbox shadow files and DirectAdmin `email.passwd` files, a disabled login, an unsupported credential or a malformed mailbox entry places the metadata plan on hold. Review the source mailbox's intended login state before resolving the hold. The report counts accepted mailboxes and omits credential values.
 
-Run `adios-panel inspect-migration -archive PATH` on a copy of the account archive. The command reads the archive locally and prints a JSON metadata report. An unreadable archive or an explicit migration hold returns a nonzero exit status. The command can run without a panel database. The reported snapshot ID is a proposed name. Inspection creates no snapshot.
+Run `coco-panel inspect-migration -archive PATH` on a copy of the account archive. The command reads the archive locally and prints a JSON metadata report. An unreadable archive or an explicit migration hold returns a nonzero exit status. The command can run without a panel database. The reported snapshot ID is a proposed name. Inspection creates no snapshot.
 
 Regression tests cover plain tar, gzip and zstd against three synthetic layouts: cPanel with a `cpmove-USER` wrapper and `etc/DOMAIN` mail metadata, cPanel with a `USER` wrapper and `homedir/etc/DOMAIN` mail metadata, and DirectAdmin with `backup/user.conf` and per-domain mail metadata. cPanel documents mailbox data beneath the account home. DirectAdmin documents both gzip and zstd backup compression. [cPanel mailbox restore guide](https://support.cpanel.net/hc/en-us/articles/360053348274-Restoring-backups-of-a-domains-shadow-and-passwd-files) · [DirectAdmin backup formats](https://docs.directadmin.com/directadmin/backup-restore-migration/index.html)
 
@@ -145,7 +145,7 @@ The Go package in `billing/` provides separate HTTP handlers for WHM API 1 and D
 
 The standalone Go billing service checks credential expiry, source address and operation grants. It serves SQLite-backed inventory (hardened with WAL, `synchronous=NORMAL`, `cache_size=-8192`, `secure_delete=ON`, and `VACUUM INTO` backups) through opt-in listeners. Extended compatibility handlers cover `version`, `resellerstats`, `domainuserdata`, `listzones`, `dumpzone`, and `create_user_session` for WHM plus `API_SYSTEM_INFO`, `API_DOMAIN`, and `API_DNS_CONTROL` for DirectAdmin. `WHMCSConnector` (`whmcs-connect` CLI) issues least-privilege tokens and synchronizes `GetServers`/`UpdateServer`/`AddServer` over HTTPS using official WHMCS External API credentials, while `migrate.rs` flags docroot WHMCS installs without reading PHP secrets.
 
-The pure-Rust migration engine (`adios-agent-core::{migrate,export,db,dns,ftp,mail,snapshot,backup}`) supports cPanel (`version`, `cp/`, `shadow`, `shell`, `addons`, `pds`, `sds`, `sds2`, `userdata/`, `proftpdpasswd`, `etc/<domain>/{shadow,quota}`, `va/`, `dnszones/`, `mysql_grants.txt`, `sslcerts/`, `cron/`) and DirectAdmin (`user.conf`, `user.passwd`, `domains.list`, `domain.conf`, `subdomains.list`, `pointers.list`, `email.passwd`, `ftp.passwd`, `domain.db`, `crontab.conf`) imports and secret-free round-trip exports (`export_account_layout`), compiles validated migration plans into generation-ordered `AgentRequest` sequences (`MigratedAccountPlan::to_agent_requests`), preserves strong and legacy password hashes (emitting upgrade warnings for `$1$`/`$5$` and holds for incompatible MySQL 8 `caching_sha2_password` hashes), rewrites BIND DNS zones & cutover TTLs, sanitizes MySQL 8 collations for MariaDB 11.8, and captures `CreateSnapshot`/`-snapshot` pre-migration backups before applying changes. Debian tests exercise the base lifecycle protocols; Go compilation/tests of `internal/agentclient`, `internal/billingstore` lifecycle orchestration, and the WHMCS extensions—plus live licensed source-panel/WHMCS round trips—remain open. [Running the billing service](billing/README.md)
+The pure-Rust migration engine (`coco-agent-core::{migrate,export,db,dns,ftp,mail,snapshot,backup}`) supports cPanel (`version`, `cp/`, `shadow`, `shell`, `addons`, `pds`, `sds`, `sds2`, `userdata/`, `proftpdpasswd`, `etc/<domain>/{shadow,quota}`, `va/`, `dnszones/`, `mysql_grants.txt`, `sslcerts/`, `cron/`) and DirectAdmin (`user.conf`, `user.passwd`, `domains.list`, `domain.conf`, `subdomains.list`, `pointers.list`, `email.passwd`, `ftp.passwd`, `domain.db`, `crontab.conf`) imports and secret-free round-trip exports (`export_account_layout`), compiles validated migration plans into generation-ordered `AgentRequest` sequences (`MigratedAccountPlan::to_agent_requests`), preserves strong and legacy password hashes (emitting upgrade warnings for `$1$`/`$5$` and holds for incompatible MySQL 8 `caching_sha2_password` hashes), rewrites BIND DNS zones & cutover TTLs, sanitizes MySQL 8 collations for MariaDB 11.8, and captures `CreateSnapshot`/`-snapshot` pre-migration backups before applying changes. Debian tests exercise the base lifecycle protocols; Go compilation/tests of `internal/agentclient`, `internal/billingstore` lifecycle orchestration, and the WHMCS extensions—plus live licensed source-panel/WHMCS round trips—remain open. [Running the billing service](billing/README.md)
 
 The current reference target is WHMCS 9.1. Its stock cPanel module checks for a licensed cPanel & WHM server with the Standard profile. WHMCS also documents operations beyond the initial adapter, including usage updates, sessions, reseller products and configurable packages. Additional DirectAdmin inventory and usage fields, system info, DNS, FTP, reseller operations, modern JSON variants and exact client handling of selection responses still need coverage. Validation requires the actual target WHMCS module version and redacted request/response pairs from a licensed test setup. [WHMCS cPanel module](https://docs.whmcs.com/9-1/servers/server-modules/cpanel/) · [WHMCS DirectAdmin module](https://docs.whmcs.com/9-1/servers/server-modules/directadmin/)
 
@@ -156,6 +156,6 @@ WHM account listings now support selected fields, exact matches and the Go regul
 1. Capture full and deliberately partial synthetic backups from each supported source build. Include a reseller with two users, overlapping local names under different accounts, nested web rules, a suspended account and a mailbox with stable IMAP identifiers.
 2. Record archive members and field types alongside the source version and backup selections. Compare the observed manifest with this map. An unknown member needs a reported disposition. Keep passwords, private keys and message bodies out of manifests.
 3. Import twice, export, restore through the source panel and compare the results at the service level. Test a partial reimport against an existing target account with mail and a database.
-4. Run WHMCS, Blesta, HostBill, Paymenter and FOSSBilling modules against their original panel and AdiosPanel. Record redacted request and response shapes, including UAPI and modern DirectAdmin JSON calls actually used by each version. Record the authenticated role, resulting state, error cases and retry results.
+4. Run WHMCS, Blesta, HostBill, Paymenter and FOSSBilling modules against their original panel and CocoPanel. Record redacted request and response shapes, including UAPI and modern DirectAdmin JSON calls actually used by each version. Record the authenticated role, resulting state, error cases and retry results.
 
 No licensed source-panel round trip or live billing-module run has been recorded. The member inventory establishes documentation coverage. Nested fields, build-specific extensions and module compatibility remain open until exercised.

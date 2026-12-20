@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 func TestDNSTransfers(t *testing.T) {
@@ -24,7 +24,7 @@ func TestDNSTransfers(t *testing.T) {
 		spec := req["Spec"].(map[string]any)
 		d := map[string]any{"applying": 3, "secondaries": spec["Secondaries"], "catalog": spec["Catalog"], "tsig_key": nil}
 		if spec["Tsig"] == true {
-			d["tsig_key"] = map[string]any{"name": "adios-transfer", "algorithm": "hmac-sha256", "secret": secret}
+			d["tsig_key"] = map[string]any{"name": "coco-transfer", "algorithm": "hmac-sha256", "secret": secret}
 		}
 		raw, _ := json.Marshal(d)
 		return agentclient.Response{OK: true, Details: raw}, nil

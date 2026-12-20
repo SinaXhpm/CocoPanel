@@ -44,7 +44,7 @@ def assign(fs, mount, directory, project):
 
 def check(fs):
     quota_error = errno.EDQUOT if fs == "ext4" else errno.ENOSPC
-    with tempfile.TemporaryDirectory(prefix="adios-quota-") as work:
+    with tempfile.TemporaryDirectory(prefix="coco-quota-") as work:
         root = Path(work)
         root.chmod(0o711)
         image, mount = root / "volume.img", root / "volume"

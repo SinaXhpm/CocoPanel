@@ -1,4 +1,4 @@
-// Package fileclient talks to the accounts' file services (adios-files).
+// Package fileclient talks to the accounts' file services (coco-files).
 // Each account has one, behind a socket only the panel's user can open. The
 // service runs as the account itself, so its answers are treated like
 // anything else an account sends: sizes are limited, and nothing of them
@@ -19,11 +19,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/filemgr"
+	"github.com/coco-panel/cocopanel/internal/filemgr"
 )
 
 // DefaultDir holds the sockets (the agent's FilesRunDir).
-const DefaultDir = "/run/adios-files"
+const DefaultDir = "/run/coco-files"
 
 // maxReply limits one answer: a page of 5000 entries, or a list of matches.
 const maxReply = 16 << 20

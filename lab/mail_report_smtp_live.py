@@ -22,16 +22,16 @@ def check(binary, maps):
     with ExitStack() as cleanup:
         ROOT.mkdir(mode=0o755)
         cleanup.callback(shutil.rmtree, ROOT)
-        executable_dir = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir="/opt", prefix="adios-report-")))
+        executable_dir = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir="/opt", prefix="coco-report-")))
         executable_dir.chmod(0o755)
-        panel = executable_dir / "adios-panel"
+        panel = executable_dir / "coco-panel"
         shutil.copyfile(binary, panel)
         panel.chmod(0o755)
         state = ROOT / "state"
         state.mkdir(mode=0o700)
         shutil.chown(state, user="nobody")
         subprocess.run(["runuser", "-u", "nobody", "--", panel, "bootstrap", "-state", state,
-                        "-username", "fixture"], env=dict(os.environ, ADIOS_PANEL_PASSWORD=secrets.token_urlsafe(24)),
+                        "-username", "fixture"], env=dict(os.environ, COCO_PANEL_PASSWORD=secrets.token_urlsafe(24)),
                        check=True, stdout=subprocess.DEVNULL)
         db = state / "panel.sqlite3"
         with closing(sqlite3.connect(db)) as conn:

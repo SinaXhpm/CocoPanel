@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 var (
@@ -69,7 +69,7 @@ type MigratedDomainSummary struct {
 	ForceHTTPS bool   `json:"force_https"`
 }
 
-// MigratedApp is a Node.js, Python, Rust or Laravel app of an AdiosPanel
+// MigratedApp is a Node.js, Python, Rust or Laravel app of an CocoPanel
 // backup. Its environment variables are never part of a report.
 type MigratedApp struct {
 	Name    string `json:"name"`
@@ -550,11 +550,11 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 	}
 
 	var warnings, holds []string
-	// AdiosPanel account names have no hyphens: systemd reads a hyphen in a
+	// CocoPanel account names have no hyphens: systemd reads a hyphen in a
 	// slice name as nesting, so the account's resource limits would land
 	// inside another account's slice. The agent refuses such names.
 	if strings.Contains(account, "-") {
-		holds = append(holds, "account name "+account+" contains a hyphen, which AdiosPanel account names cannot have; rename the account on the old server first")
+		holds = append(holds, "account name "+account+" contains a hyphen, which CocoPanel account names cannot have; rename the account on the old server first")
 	}
 	var domains []MigratedDomainSummary
 	seenDomains := make(map[string]bool)

@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/acctbackup"
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/acctbackup"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
-// Parsed by crates/adios-agent-core/src/protocol.rs (parses_go_client_backup_requests).
+// Parsed by crates/coco-agent-core/src/protocol.rs (parses_go_client_backup_requests).
 const (
 	goStartBackupJSON  = `{"Action":"start-backup","Account":"alice","Owner":"seller1","Format":"cpanel","Generation":11}`
 	goStartRestoreJSON = `{"Action":"start-restore","Account":"alice","Owner":"seller1","BackupId":"20261214-100000","Mode":"inspect","Generation":12}`
@@ -87,7 +87,7 @@ func TestBackupEndpoints(t *testing.T) {
 	result := inspectResult(t)
 	var sent []string
 	srv, _ := NewServer(Config{
-		Auth: auth, AgentSocket: "/run/adios-agent.sock",
+		Auth: auth, AgentSocket: "/run/coco-agent.sock",
 		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 			b, _ := json.Marshal(req)
 			sent = append(sent, string(b))
@@ -130,7 +130,7 @@ func TestBackupEndpoints(t *testing.T) {
 		return w
 	}
 
-	if w := do("POST", "/api/v1/backups", map[string]string{"account": "bob", "format": "adios"}); w.Code != http.StatusForbidden {
+	if w := do("POST", "/api/v1/backups", map[string]string{"account": "bob", "format": "coco"}); w.Code != http.StatusForbidden {
 		t.Fatalf("user backed up a foreign account: %d", w.Code)
 	}
 	if w := do("POST", "/api/v1/backups", map[string]string{"account": "alice", "format": "plesk"}); w.Code != http.StatusBadRequest {

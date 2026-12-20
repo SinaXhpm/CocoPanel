@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/billing"
-	"github.com/adios-panel/adiospanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/billing"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 func TestFullLifecycleThroughAgentBridgeAndIdempotency(t *testing.T) {
@@ -24,8 +24,8 @@ func TestFullLifecycleThroughAgentBridgeAndIdempotency(t *testing.T) {
 	}
 	defer store.Close()
 
-	store.AgentSocket = "/run/adios-agent.sock"
-	store.IdentityDir = "/var/lib/adios-account-id"
+	store.AgentSocket = "/run/coco-agent.sock"
+	store.IdentityDir = "/var/lib/coco-account-id"
 
 	var dispatched []any
 	store.ReserveID = func(_ context.Context, _ string, owner, account string) (uint32, uint32, error) {

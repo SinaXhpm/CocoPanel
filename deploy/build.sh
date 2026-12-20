@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds every AdiosPanel program into bin/. The installer does it by itself
+# Builds every CocoPanel program into bin/. The installer does it by itself
 # on the server; on a small server it is quicker to run this on another
 # Debian 13 computer and copy the repository over with its bin/ folder.
 set -euo pipefail
@@ -20,10 +20,10 @@ fi
 install -d -m 0755 "$out"
 echo "==> Building the Rust programs..."
 cargo build --workspace --release --locked
-for p in "${adios_sbin[@]}"; do install -m 0755 "${CARGO_TARGET_DIR:-target}/release/$p" "$out/$p"; done
+for p in "${coco_sbin[@]}"; do install -m 0755 "${CARGO_TARGET_DIR:-target}/release/$p" "$out/$p"; done
 echo "==> Building the Go programs..."
 # go.mod asks for a newer Go than Debian 13 has; Go then fetches that version
 # itself and checks it.
 export GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" CGO_ENABLED=0
-for p in "${adios_bin[@]}"; do go build -trimpath -o "$out/$p" "./cmd/$p"; done
+for p in "${coco_bin[@]}"; do go build -trimpath -o "$out/$p" "./cmd/$p"; done
 echo "The programs are in $out/"

@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 const usageJSON = `[
@@ -39,7 +39,7 @@ func TestUsageAlerts(t *testing.T) {
 func TestPanelReadsUsageFromTheAgent(t *testing.T) {
 	calls := 0
 	srv, _ := NewServer(Config{
-		Auth: &panelauth.Store{}, AgentSocket: "/run/adios-agent.sock",
+		Auth: &panelauth.Store{}, AgentSocket: "/run/coco-agent.sock",
 		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 			b, _ := json.Marshal(req)
 			var m map[string]any

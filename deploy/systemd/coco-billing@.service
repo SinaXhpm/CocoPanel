@@ -1,0 +1,25 @@
+[Unit]
+Description=CocoPanel %i billing API
+Requires=coco-billing@%i.socket coco-quota.socket
+After=network-online.target coco-quota.socket coco-system.slice
+Wants=network-online.target
+
+[Service]
+User=coco-billing
+Group=coco-billing
+ExecStart=/usr/local/bin/coco-billing serve -state /var/lib/coco-billing -protocol %i -systemd-socket -quota-socket /run/coco-quota.sock
+Restart=on-failure
+RestartSec=2s
+Slice=coco-system.slice
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/coco-billing
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

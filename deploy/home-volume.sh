@@ -13,7 +13,7 @@
 set -euo pipefail
 
 home="${HOME_BASE:-/home}"
-image=/var/lib/adios-home.img
+image=/var/lib/coco-home.img
 die() { echo "ERROR: $*" >&2; exit 1; }
 [[ "$(id -u)" -eq 0 ]] || die "run this as root."
 [[ $# -eq 2 ]] || { sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 2; }
@@ -61,17 +61,17 @@ case "$1" in
   *) die "say image or disk." ;;
 esac
 
-mkfs.ext4 -q -L adios-home -m 1 -O quota,project -E quotatype=prjquota "$source"
+mkfs.ext4 -q -L coco-home -m 1 -O quota,project -E quotatype=prjquota "$source"
 if [[ "$1" == disk ]]; then
   source="UUID=$(blkid -p -s UUID -o value "$source")"
 fi
 install -d -m 0755 "$home"
-cp -p /etc/fstab /etc/fstab.before-adios
+cp -p /etc/fstab /etc/fstab.before-coco
 printf '%s %s ext4 %s 0 %s\n' "$source" "$home" "$options" "$check" >> /etc/fstab
 if command -v systemctl >/dev/null && [[ -d /run/systemd/system ]]; then systemctl daemon-reload; fi
 if ! mount "$home" || [[ "$(findmnt -no OPTIONS "$home")" != *prjquota* ]]; then
   umount "$home" 2>/dev/null || true
-  mv -f /etc/fstab.before-adios /etc/fstab
+  mv -f /etc/fstab.before-coco /etc/fstab
   [[ "$1" != image ]] || rm -f "$image" # made a moment ago, and empty
   die "$home could not be mounted with project quotas; everything is as it was before. Debian's cloud kernels lack such quotas: run 'apt-get install linux-image-amd64', restart the server and try again."
 fi

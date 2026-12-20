@@ -6,10 +6,10 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/acctbackup"
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/migration"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/acctbackup"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/migration"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Account backups. The agent runs backups and restores as background jobs;
@@ -30,7 +30,7 @@ func (s *Server) applyNextGen(r *http.Request, acct *panelauth.ManagedAccount, b
 }
 
 func validBackupFormat(f string) bool {
-	return f == "adios" || f == "cpanel" || f == "directadmin"
+	return f == "coco" || f == "cpanel" || f == "directadmin"
 }
 
 // GET /api/v1/backups?account=NAME
@@ -68,7 +68,7 @@ func (s *Server) handleStartBackup(w http.ResponseWriter, r *http.Request, sess 
 		Format  string `json:"format"`
 	}
 	if err := decodeJSON(r, 1024, &body); err != nil || !validBackupFormat(body.Format) {
-		writeErr(w, http.StatusBadRequest, "need an account and a format: adios, cpanel or directadmin")
+		writeErr(w, http.StatusBadRequest, "need an account and a format: coco, cpanel or directadmin")
 		return
 	}
 	acct, ok := s.managedAccountFor(w, r, sess, body.Account)

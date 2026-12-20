@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // The UAPI calls account owners' scripts use on cPanel, with the same names,

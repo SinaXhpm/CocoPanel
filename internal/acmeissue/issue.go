@@ -154,7 +154,7 @@ func (is *Issuer) Issue(ctx context.Context, acct Account, names []string) (*Cer
 		Key:          acct.Key,
 		DirectoryURL: acct.CA.Directory,
 		HTTPClient:   is.HTTPClient,
-		UserAgent:    "adiospanel",
+		UserAgent:    "cocopanel",
 	}
 	reg := &acme.Account{}
 	if acct.EAB != nil {

@@ -25,9 +25,9 @@ import (
 
 const (
 	// DavHeader marks a WebDAV request from the panel.
-	DavHeader = "X-Adios-Dav"
+	DavHeader = "X-Coco-Dav"
 	// DavFolderHeader is the folder of the home the login is limited to.
-	DavFolderHeader = "X-Adios-Folder"
+	DavFolderHeader = "X-Coco-Folder"
 	// davLockTime is the longest a lock lasts without being refreshed. The
 	// service stays up while a lock is held.
 	davLockTime = time.Hour

@@ -23,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/migration"
+	"github.com/coco-panel/cocopanel/internal/migration"
 	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/zstd"
 )
@@ -157,7 +157,7 @@ func sampleAccount(t *testing.T) (*Bundle, string, string) {
 		"mail/example.com/info/cur/" + mdName:        "Subject: hi\n\nhello",
 		"mail/example.com/info/.Sent/cur/2" + mdName: "Subject: sent\n\nx",
 		"notes/todo.txt":                             "remember",
-		".adios-quarantine/1-abc.q":                  "quarantined",
+		".coco-quarantine/1-abc.q":                   "quarantined",
 	})
 	if runtime.GOOS != "windows" {
 		if err := os.Symlink("index.php", filepath.Join(home, "public_html", "home.php")); err != nil {
@@ -228,7 +228,7 @@ func TestNativeRoundTripKeepsEverything(t *testing.T) {
 		t.Fatalf("bundle changed:\n got %+v\nwant %+v", got, want)
 	}
 	src, dst := readTree(t, home), readTree(t, home2)
-	delete(src, ".adios-quarantine/1-abc.q")
+	delete(src, ".coco-quarantine/1-abc.q")
 	if !reflect.DeepEqual(src, dst) {
 		t.Fatalf("files differ:\n got %v\nwant %v", dst, src)
 	}
@@ -274,7 +274,7 @@ func TestCPanelRoundTripAndRestorePlan(t *testing.T) {
 	if files["public_html/index.php"] != "<?php echo 'main';" || files["mail/example.com/info/.Sent/cur/2"+mdName] == "" || files["notes/todo.txt"] != "remember" {
 		t.Fatalf("home files: %v", files)
 	}
-	if _, ok := files[".adios-quarantine/1-abc.q"]; ok {
+	if _, ok := files[".coco-quarantine/1-abc.q"]; ok {
 		t.Fatal("quarantine must not be backed up")
 	}
 	if readTree(t, dumps2)["mysql/alice_wp.sql"] == "" {
@@ -397,7 +397,7 @@ func TestRestoredFilesReplaceOldOnes(t *testing.T) {
 	}
 }
 
-// Only AdiosPanel's own format keeps apps; the others say what they leave out.
+// Only CocoPanel's own format keeps apps; the others say what they leave out.
 func TestAppsInEveryFormat(t *testing.T) {
 	b, home, dumps := sampleAccount(t)
 	res, _, _ := readInto(t, write(t, ProductNative, b, home, dumps), ProductAuto)
@@ -462,7 +462,7 @@ func TestNativeLayoutIsOnePlainFolder(t *testing.T) {
 		if !strings.HasPrefix(m, "alice/") {
 			t.Fatalf("member outside the account folder: %s", m)
 		}
-		if strings.HasPrefix(m, "alice/mail/") || strings.HasPrefix(m, "alice/files/") || strings.Contains(m, ".adios-quarantine") {
+		if strings.HasPrefix(m, "alice/mail/") || strings.HasPrefix(m, "alice/files/") || strings.Contains(m, ".coco-quarantine") {
 			t.Fatalf("home/ mirrors /home/alice (mail included), quarantine is left out: %s", m)
 		}
 	}
@@ -760,10 +760,10 @@ func TestFormatNamesAndParse(t *testing.T) {
 	}
 }
 
-// The agent (crates/adios-agent-core/src/account_backup.rs) writes
+// The agent (crates/coco-agent-core/src/account_backup.rs) writes
 // account.json in this shape, with nulls for unset values.
 func TestAgentWrittenBundleParses(t *testing.T) {
-	raw := `{"format_version":1,"source_product":"adios","created_at":1797199738,"account":"alice","owner":"seller",
+	raw := `{"format_version":1,"source_product":"coco","created_at":1797199738,"account":"alice","owner":"seller",
 	"plan":"starter","primary_domain":"example.com","password_hash":"$6$s$h","shell":"jailed","suspended":false,
 	"php_version":"8.4","domains":[{"name":"example.com","kind":"main","docroot_rel":"public_html","php_version":null,
 	"redirect_target":null,"force_https":false}],"mailboxes":[{"address":"info@example.com","password_hash":"{SHA512-CRYPT}$6$a$b","quota_mib":500}],

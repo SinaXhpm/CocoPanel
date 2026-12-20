@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Logins, as on cPanel: every account is a login with the account's name
@@ -362,7 +362,7 @@ func (s *Server) handleUseLoginLink(w http.ResponseWriter, r *http.Request) {
 
 func setSessionCookie(w http.ResponseWriter, tok string) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     "adios_session",
+		Name:     "coco_session",
 		Value:    tok,
 		Path:     "/",
 		HttpOnly: true,

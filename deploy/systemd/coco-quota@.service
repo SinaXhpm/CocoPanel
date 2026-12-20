@@ -1,0 +1,14 @@
+[Unit]
+Description=CocoPanel Tenant Quota Agent Instance
+After=local-fs.target coco-system.slice
+
+[Service]
+ExecStart=/usr/local/sbin/coco-quota-agent -policy /etc/coco/quota.json -state /var/lib/coco-quota-agent
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+StateDirectory=coco-quota-agent
+StateDirectoryMode=0700
+UMask=0077
+RuntimeMaxSec=60
+Slice=coco-system.slice

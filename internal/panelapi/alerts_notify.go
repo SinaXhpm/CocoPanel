@@ -24,8 +24,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/adios-panel/adiospanel/internal/agentclient"
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 var (
@@ -112,7 +112,7 @@ func buildMail(from string, to []string, subject, text, server string) []byte {
 		return r
 	}, subject)
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "From: AdiosPanel <%s>\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: <%d.%s@%s>\r\n"+
+	fmt.Fprintf(&b, "From: CocoPanel <%s>\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: <%d.%s@%s>\r\n"+
 		"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n"+
 		"Auto-Submitted: auto-generated\r\n\r\n",
 		from, strings.Join(to, ", "), clean, time.Now().UTC().Format(time.RFC1123Z), time.Now().Unix(), randomHex(6), server)
@@ -173,7 +173,7 @@ func (s *Server) sendSMTP(ctx context.Context, st panelauth.AlertSettings, subje
 	}
 	from := st.SMTPFrom
 	if from == "" {
-		from = "adios-alerts@" + hello
+		from = "coco-alerts@" + hello
 	}
 	if err := c.Mail(from); err != nil {
 		return err
@@ -237,7 +237,7 @@ func (s *Server) sendTelegram(ctx context.Context, st panelauth.AlertSettings, t
 }
 
 // sendWebhook posts the report as JSON. With a secret, the body is signed:
-// X-Adios-Signature: sha256=<hex HMAC-SHA256 of the body>.
+// X-Coco-Signature: sha256=<hex HMAC-SHA256 of the body>.
 func (s *Server) sendWebhook(ctx context.Context, st panelauth.AlertSettings, payload map[string]any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -248,11 +248,11 @@ func (s *Server) sendWebhook(ctx context.Context, st panelauth.AlertSettings, pa
 		return errors.New("invalid webhook address")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "adiospanel")
+	req.Header.Set("User-Agent", "cocopanel")
 	if st.WebhookSecret != "" {
 		mac := hmac.New(sha256.New, []byte(st.WebhookSecret))
 		mac.Write(body)
-		req.Header.Set("X-Adios-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		req.Header.Set("X-Coco-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	}
 	resp, err := s.alertClient().Do(req)
 	if err != nil {
@@ -428,8 +428,8 @@ func (s *Server) handleTestAlerts(w http.ResponseWriter, r *http.Request, sess p
 	server := s.alerts.serverName()
 	ctx, cancel := context.WithTimeout(r.Context(), 50*time.Second)
 	defer cancel()
-	results := s.deliver(ctx, st, "AdiosPanel "+server+": test alert",
-		"This is a test from AdiosPanel. Alerts about this server will arrive here.\n",
+	results := s.deliver(ctx, st, "CocoPanel "+server+": test alert",
+		"This is a test from CocoPanel. Alerts about this server will arrive here.\n",
 		map[string]any{"server": server, "kind": "test"})
 	if len(results) == 0 {
 		writeErr(w, http.StatusBadRequest, "no channel is set up: add an email address, Telegram or a webhook first")

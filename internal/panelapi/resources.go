@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/adios-panel/adiospanel/internal/panelauth"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Resource history (cPanel/CloudLinux's Resource Usage): every account's
