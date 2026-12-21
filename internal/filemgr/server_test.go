@@ -319,7 +319,7 @@ func TestWebDAV(t *testing.T) {
 		t.Fatalf("write to a locked file: %d", res.StatusCode)
 	}
 	// A login limited to the folder sees the same lock under its own path.
-	if res, _ := dav("PUT", "/report.txt", strings.NewReader("other"), DavFolderHeader, "docs"); res.StatusCode != 423 {
+	if res, _ := dav("PUT", "/report.txt", strings.NewReader("other"), FolderHeader, "docs"); res.StatusCode != 423 {
 		t.Fatalf("a locked file through another login: %d", res.StatusCode)
 	}
 	if res, _ := dav("PUT", "/docs/report.txt", strings.NewReader("v2"), "If", "("+token+")"); res.StatusCode != 201 && res.StatusCode != 204 {
@@ -338,15 +338,15 @@ func TestWebDAV(t *testing.T) {
 	}
 
 	// A login limited to one folder cannot leave it.
-	if res, body := dav("PROPFIND", "/", nil, "Depth", "1", DavFolderHeader, "docs"); res.StatusCode != 207 || !strings.Contains(body, "/report.txt") || strings.Contains(body, "private") {
+	if res, body := dav("PROPFIND", "/", nil, "Depth", "1", FolderHeader, "docs"); res.StatusCode != 207 || !strings.Contains(body, "/report.txt") || strings.Contains(body, "private") {
 		t.Fatalf("a limited login: %d %s", res.StatusCode, body)
 	}
 	for _, p := range []string{"/../private/key", "/%2e%2e/private/key", "/private/key"} {
-		if res, body := dav("GET", p, nil, DavFolderHeader, "docs"); res.StatusCode != 404 && !strings.Contains(body, "404") {
+		if res, body := dav("GET", p, nil, FolderHeader, "docs"); res.StatusCode != 404 && !strings.Contains(body, "404") {
 			t.Fatalf("%s: %d %q", p, res.StatusCode, body)
 		}
 	}
-	if res, _ := dav("GET", "/x", nil, DavFolderHeader, "gone"); res.StatusCode != 404 {
+	if res, _ := dav("GET", "/x", nil, FolderHeader, "gone"); res.StatusCode != 404 {
 		t.Fatalf("a folder that is gone: %d", res.StatusCode)
 	}
 }
@@ -354,11 +354,11 @@ func TestWebDAV(t *testing.T) {
 func TestLimitedLoginAndLinks(t *testing.T) {
 	_, ts, dir := service(t, map[string]string{"docs/a": "a", "private/key": "k"})
 	symlink(t, "../private/key", filepath.Join(dir, "docs", "leak"))
-	res, body := do(t, "GET", ts.URL+"/leak", nil, DavHeader, "1", DavFolderHeader, "docs")
+	res, body := do(t, "GET", ts.URL+"/leak", nil, DavHeader, "1", FolderHeader, "docs")
 	if res.StatusCode == 200 || strings.Contains(body, "k\n") || body == "k" {
 		t.Fatalf("read through a link: %d %q", res.StatusCode, body)
 	}
-	if res, body := do(t, "PROPFIND", ts.URL+"/", nil, DavHeader, "1", DavFolderHeader, "docs", "Depth", "1"); res.StatusCode != 207 || strings.Contains(body, "leak") {
+	if res, body := do(t, "PROPFIND", ts.URL+"/", nil, DavHeader, "1", FolderHeader, "docs", "Depth", "1"); res.StatusCode != 207 || strings.Contains(body, "leak") {
 		t.Fatalf("a link out of the folder is listed: %s", body)
 	}
 }

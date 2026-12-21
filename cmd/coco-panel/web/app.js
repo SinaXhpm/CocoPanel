@@ -1898,20 +1898,99 @@
     }
   });
 
-  // An FTP login sees its FTP account and how to connect. Its files are
-  // reached over FTP: the file manager sees the account's whole home.
+  // An FTP login sees its FTP account, how to connect, and its files: only
+  // what it reaches over FTP. Deleting is for good, as over FTP.
+  let subPath = "";
+  const subJoin = (dir, name) => (dir ? dir + "/" + name : name);
   async function loadSubFtp() {
     try {
       const f = await api("GET", "/api/v1/sub/ftp");
       const c = f.connect || {};
       $("subFtpTitle").textContent = f.login;
       $("subFtpInfo").textContent = (f.folder ? `Your folder is ${f.folder}` : "Your folder is the account's whole home") +
-        (f.quota_mib ? `, with room for ${f.quota_mib} MiB` : "") + ".";
+        (f.quota_mib ? `, with room for ${f.quota_mib} MiB` : "") + ". Here and over FTP you see only this folder.";
       $("subFtpConnect").textContent = c.server ? `Server ${c.server}, port ${c.port}, ${c.encryption}. ${c.note || ""}` : "";
     } catch (e) {
       subStatus("Error: " + e.message);
     }
+    listSubFiles("");
   }
+  async function listSubFiles(dir) {
+    try {
+      const res = await api("GET", "/api/v1/sub/files?path=" + encodeURIComponent(dir));
+      subPath = dir;
+      $("subFilesPath").textContent = "/" + dir;
+      $("subFilesUp").disabled = dir === "";
+      const rows = (res.entries || []).map((e) => {
+        const p = subJoin(dir, e.name);
+        const card = el("div", "check-card");
+        const top = el("div", "card-top");
+        if (e.type === "dir") {
+          const open = el("button", "secondary", e.name + "/");
+          open.type = "button";
+          open.addEventListener("click", () => listSubFiles(p));
+          top.append(open);
+        } else if (e.type === "file" || e.type === "link") {
+          const a = el("a", "", e.name);
+          a.href = "/api/v1/sub/files/download?path=" + encodeURIComponent(p);
+          top.append(a, el("span", "msg", fmtBytes(e.size) || "empty"));
+        } else {
+          top.append(el("span", "", e.name), el("span", "msg", e.type));
+        }
+        const del = el("button", "secondary", "Delete");
+        del.type = "button";
+        del.addEventListener("click", async () => {
+          if (!confirm("Delete " + p + " for good?")) return;
+          try {
+            await api("POST", "/api/v1/sub/files/action", { op: "delete", path: p });
+            listSubFiles(dir);
+          } catch (err) {
+            subStatus("Error: " + err.message);
+          }
+        });
+        top.append(del);
+        card.append(top);
+        return card;
+      });
+      $("subFilesList").replaceChildren(...(rows.length ? rows : [el("p", "msg", "This folder is empty.")]));
+      if (res.truncated) $("subFilesList").append(el("p", "msg", "Only the first entries are shown."));
+    } catch (e) {
+      subStatus("Error: " + e.message);
+    }
+  }
+  $("subFilesUp").addEventListener("click", () => {
+    const i = subPath.lastIndexOf("/");
+    listSubFiles(i < 0 ? "" : subPath.slice(0, i));
+  });
+  $("subMkdirBtn").addEventListener("click", async () => {
+    const name = $("subNewFolder").value.trim();
+    if (!name) return;
+    try {
+      await api("POST", "/api/v1/sub/files/action", { op: "mkdir", path: subJoin(subPath, name) });
+      $("subNewFolder").value = "";
+      listSubFiles(subPath);
+    } catch (e) {
+      subStatus("Error: " + e.message);
+    }
+  });
+  // A file goes up whole; the login's FTP quota counts.
+  $("subUploadBtn").addEventListener("click", async () => {
+    const file = $("subUploadFile").files[0];
+    if (!file) return;
+    try {
+      subStatus("Uploading " + file.name + "...");
+      const res = await fetch("/api/v1/sub/files/content?conflict=fail&path=" + encodeURIComponent(subJoin(subPath, file.name)), {
+        method: "PUT", credentials: "same-origin", headers: { "X-CSRF-Token": csrfToken }, body: file,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) throw new Error(data.error || "HTTP " + res.status);
+      $("subUploadFile").value = "";
+      subStatus("Uploaded " + file.name + ".");
+      listSubFiles(subPath);
+    } catch (e) {
+      subStatus("Error: " + e.message);
+    }
+  });
 
   // ---------- Free SSL certificates ----------
   const CA_NAMES = { letsencrypt: "Let's Encrypt", google: "Google Trust Services", zerossl: "ZeroSSL", sslcom: "SSL.com", actalis: "Actalis" };

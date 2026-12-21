@@ -26,8 +26,6 @@ import (
 const (
 	// DavHeader marks a WebDAV request from the panel.
 	DavHeader = "X-Coco-Dav"
-	// DavFolderHeader is the folder of the home the login is limited to.
-	DavFolderHeader = "X-Coco-Folder"
 	// davLockTime is the longest a lock lasts without being refreshed. The
 	// service stays up while a lock is held.
 	davLockTime = time.Hour
@@ -45,22 +43,18 @@ func (d *davServer) init(m *Manager) {
 func (d *davServer) locked() bool { return d.locks != nil && d.locks.held() }
 
 func (d *davServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	folder, err := Clean(r.Header.Get(DavFolderHeader))
+	folder, err := Clean(r.Header.Get(FolderHeader))
 	if err != nil {
 		http.Error(w, "no such folder", http.StatusNotFound)
 		return
 	}
-	m := d.m
-	if folder != "." {
-		// A root of its own: links cannot lead out of the folder either.
-		sub, err := d.m.root.OpenRoot(folder)
-		if err != nil {
-			http.Error(w, "the folder of this Web Disk login no longer exists", http.StatusNotFound)
-			return
-		}
-		defer sub.Close()
-		m = &Manager{root: sub, home: d.m.home + "/" + folder, limited: true}
+	// A root of its own: links cannot lead out of the folder either.
+	m, done, err := d.m.within(folder)
+	if err != nil {
+		http.Error(w, "the folder of this Web Disk login no longer exists", http.StatusNotFound)
+		return
 	}
+	defer done()
 	if r.Method == "PROPFIND" && r.Header.Get("Depth") != "0" && r.Header.Get("Depth") != "1" {
 		// Listing a whole home in one answer helps nobody (RFC 4918, 9.1).
 		w.Header().Set("Content-Type", "application/xml; charset=utf-8")

@@ -26,7 +26,9 @@ import (
 //	PUT  /part?id=&offset=            one piece of an upload
 //	GET  /zip?path=&path=...          files and folders as one zip
 //
-// Requests with the X-Coco-Dav header are WebDAV (see dav.go).
+// Requests with the X-Coco-Dav header are WebDAV (see dav.go). One with a
+// folder (Request.Folder, or the X-Coco-Folder header) is limited to it
+// (see folder.go).
 type Server struct {
 	m       *Manager
 	jobs    jobs
@@ -73,10 +75,17 @@ func (s *Server) Run(ctx context.Context, r Request) (any, error) {
 	if err := r.decodeNames(); err != nil {
 		return nil, err
 	}
+	if r.Folder != "" {
+		rep, err := s.folderOp(ctx, &r, false)
+		if err != nil {
+			return nil, err
+		}
+		return rep.Result, nil
+	}
 	if w, ok := s.slow(&r); ok {
 		return w.run(ctx, nil)
 	}
-	return s.quick(ctx, &r)
+	return s.quick(ctx, s.m, &r)
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -179,6 +188,12 @@ type Request struct {
 	// jobs and uploads
 	ID   string `json:"id,omitempty"`
 	Size int64  `json:"size,omitempty"`
+
+	// Folder limits the request to one folder of the home, for an FTP
+	// login (see folder.go): paths are then inside it, and "." is the
+	// whole home. QuotaBytes is that login's own quota, 0 for none.
+	Folder     string `json:"folder,omitempty"`
+	QuotaBytes int64  `json:"quota_bytes,omitempty"`
 }
 
 // Reply answers a Request: a result, a job that is still running, or an
@@ -241,12 +256,17 @@ func (s *Server) serveOp(w http.ResponseWriter, r *http.Request) {
 		writeReply(w, nil, err)
 		return
 	}
+	if req.Folder != "" {
+		rep, err := s.folderOp(r.Context(), &req, true)
+		writeReply(w, rep, err)
+		return
+	}
 	if slow, ok := s.slow(&req); ok {
 		rep, err := s.runJob(r.Context(), &req, slow)
 		writeReply(w, rep, err)
 		return
 	}
-	res, err := s.quick(r.Context(), &req)
+	res, err := s.quick(r.Context(), s.m, &req)
 	writeReply(w, &Reply{Result: res}, err)
 }
 
@@ -286,9 +306,8 @@ func (r *Request) sources() []string {
 	return nil
 }
 
-// quick answers what is done at once.
-func (s *Server) quick(ctx context.Context, r *Request) (any, error) {
-	m := s.m
+// quick answers what is done at once, in the home or in one folder (m).
+func (s *Server) quick(ctx context.Context, m *Manager, r *Request) (any, error) {
 	switch r.Op {
 	case "list":
 		return m.List(r.Path, ListOptions{Hidden: r.Hidden, OnlyDir: r.Folders, Sort: r.Sort, Desc: r.Desc, Offset: int(min(max(r.Offset, 0), 1<<31-1)), Limit: r.Limit})
@@ -521,7 +540,13 @@ func (s *Server) serveContent(w http.ResponseWriter, r *http.Request) {
 		writeReply(w, nil, err)
 		return
 	}
-	f, info, tag, err := s.m.OpenContent(p)
+	m, done, _, err := s.transferRoot(r)
+	if err != nil {
+		writeReply(w, nil, err)
+		return
+	}
+	defer done()
+	f, info, tag, err := m.OpenContent(p)
 	if err != nil {
 		writeReply(w, nil, err)
 		return
@@ -543,11 +568,32 @@ func (s *Server) saveContent(w http.ResponseWriter, r *http.Request) {
 	mtime, _ := strconv.ParseInt(q.Get("mtime"), 10, 64)
 	o := SaveOptions{Mode: q.Get("mode"), Conflict: q.Get("conflict"), Parents: q.Get("parents") == "1", MTime: mtime,
 		IfMatch: r.Header.Get("If-Match"), Size: max(r.ContentLength, 0)}
-	res, err := s.m.Save(r.Context(), p, r.Body, o)
+	m, done, limited, err := s.transferRoot(r)
+	if err != nil {
+		writeReply(w, nil, err)
+		return
+	}
+	defer done()
+	var body io.Reader = r.Body
+	if limited {
+		left, err := m.quotaRoom(r.Context(), folderQuota(r), o.Size)
+		if err != nil {
+			writeReply(w, nil, err)
+			return
+		}
+		if left >= 0 {
+			body = &quotaReader{r: body, left: left}
+		}
+	}
+	res, err := m.Save(r.Context(), p, body, o)
 	writeReply(w, &Reply{Result: res}, err)
 }
 
 func (s *Server) savePart(w http.ResponseWriter, r *http.Request) {
+	if _, ok := r.Header[FolderHeader]; ok {
+		writeReply(w, nil, fail(CodeDenied, "a login limited to a folder sends files whole"))
+		return
+	}
 	q := r.URL.Query()
 	offset, err := strconv.ParseInt(q.Get("offset"), 10, 64)
 	if err != nil || offset < 0 {
@@ -562,16 +608,22 @@ func (s *Server) serveZip(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	req := Request{Paths: slices.Clone(q["path"]), PathsB64: q["path_b64"]}
 	err := req.decodeNames()
+	m, done, _, rerr := s.transferRoot(r)
+	if rerr != nil {
+		writeReply(w, nil, rerr)
+		return
+	}
+	defer done()
 	var paths []string
 	if err == nil {
-		paths, err = s.m.CheckSources(req.Paths)
+		paths, err = m.CheckSources(req.Paths)
 	}
 	if err != nil {
 		writeReply(w, nil, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/zip")
-	if err := s.m.SendZip(r.Context(), paths, w); err != nil {
+	if err := m.SendZip(r.Context(), paths, w); err != nil {
 		// The zip is cut short, which every program notices; ending the
 		// connection early says so too.
 		panic(http.ErrAbortHandler)

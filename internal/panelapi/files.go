@@ -486,6 +486,8 @@ func (s *Server) handleFileAction(w http.ResponseWriter, r *http.Request, sess p
 	}
 	st := s.fileSettings(r.Context(), acct.Account)
 	req := body.Request
+	// A folder is for the requests of FTP logins (subfiles.go) only.
+	req.Folder, req.QuotaBytes = "", 0
 	if req.Conflict == "ask" {
 		req.Conflict = filemgr.ConflictFail
 	}
@@ -560,8 +562,8 @@ var etagRe = regexp.MustCompile(`^"[0-9a-z-]{1,60}"$`)
 
 // sendFile passes a file on, with ranges, so downloads can be continued.
 // Only lengths, dates and tags are taken over from the service.
-func (s *Server) sendFile(w http.ResponseWriter, r *http.Request, acct panelauth.ManagedAccount, name, pathB64, contentType, disposition string) {
-	h := http.Header{}
+func (s *Server) sendFile(w http.ResponseWriter, r *http.Request, f fileScope, name, pathB64, contentType, disposition string) {
+	h := f.header()
 	for _, k := range []string{"Range", "If-Range", "If-None-Match", "If-Modified-Since"} {
 		if v := r.Header.Get(k); v != "" {
 			h.Set(k, v)
@@ -575,7 +577,7 @@ func (s *Server) sendFile(w http.ResponseWriter, r *http.Request, acct panelauth
 	if r.Method == http.MethodHead {
 		method = http.MethodHead
 	}
-	res, err := s.fileSend(r.Context(), acct, method, "/content?"+q.Encode(), h, nil, 0)
+	res, err := s.fileSend(r.Context(), f.acct, method, "/content?"+q.Encode(), h, nil, 0)
 	if err != nil {
 		writeFileErr(w, err)
 		return
@@ -635,8 +637,14 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 	defer leave()
+	s.download(w, r, fileScope{acct: acct})
+}
+
+// download sends one file, or folders and several files as one zip.
+func (s *Server) download(w http.ResponseWriter, r *http.Request, f fileScope) {
+	q := r.URL.Query()
 	if len(q["path"])+len(q["path_b64"]) == 1 {
-		rep, err := s.fileDo(r.Context(), acct, filemgr.Request{Op: "info", Path: q.Get("path"), PathB64: q.Get("path_b64")})
+		rep, err := s.fileDo(r.Context(), f.acct, filemgr.Request{Op: "info", Path: q.Get("path"), PathB64: q.Get("path_b64"), Folder: f.folder})
 		if err != nil {
 			writeFileErr(w, err)
 			return
@@ -644,11 +652,11 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request, sess
 		if !isFolder(rep) {
 			var info filemgr.Info
 			_ = json.Unmarshal(rep.Result, &info)
-			s.sendFile(w, r, acct, q.Get("path"), q.Get("path_b64"), "application/octet-stream", attachment(info.Name))
+			s.sendFile(w, r, f, q.Get("path"), q.Get("path_b64"), "application/octet-stream", attachment(info.Name))
 			return
 		}
 	}
-	res, err := s.fileSend(r.Context(), acct, http.MethodGet, "/zip?"+url.Values{"path": q["path"], "path_b64": q["path_b64"]}.Encode(), nil, nil, 0)
+	res, err := s.fileSend(r.Context(), f.acct, http.MethodGet, "/zip?"+url.Values{"path": q["path"], "path_b64": q["path_b64"]}.Encode(), f.header(), nil, 0)
 	if err != nil {
 		writeFileErr(w, err)
 		return
@@ -658,7 +666,7 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request, sess
 		writeFileErr(w, fileclient.Refusal(res))
 		return
 	}
-	name := acct.Account + "-files.zip"
+	name := f.acct.Account + "-files.zip"
 	if all := q["path"]; len(all) == 1 && strings.Trim(all[0], "/.") != "" {
 		name = path.Base(all[0]) + ".zip"
 	}
@@ -687,7 +695,7 @@ func (s *Server) handleFileContent(w http.ResponseWriter, r *http.Request, sess 
 	if !slices.Contains(inlineTypes, t) {
 		t = "text/plain; charset=utf-8"
 	}
-	s.sendFile(w, r, acct, q.Get("path"), q.Get("path_b64"), t, "inline")
+	s.sendFile(w, r, fileScope{acct: acct}, q.Get("path"), q.Get("path_b64"), t, "inline")
 }
 
 // PUT /api/v1/files/content?account=&path=&conflict=&mode=&mtime=&parents=1:
@@ -700,23 +708,30 @@ func (s *Server) handlePutContent(w http.ResponseWriter, r *http.Request, sess p
 		return
 	}
 	defer leave()
+	s.putContent(w, r, sess, fileScope{acct: acct})
+}
+
+// putContent saves a request's body as a file.
+func (s *Server) putContent(w http.ResponseWriter, r *http.Request, sess panelauth.Session, f fileScope) {
+	q := r.URL.Query()
 	to := url.Values{}
 	for _, k := range []string{"path", "path_b64", "conflict", "mode", "mtime", "parents"} {
-		if v := q.Get(k); v != "" {
+		// Permissions stay with the account's own login.
+		if v := q.Get(k); v != "" && (k != "mode" || f.folder == "") {
 			to.Set(k, v)
 		}
 	}
-	h := http.Header{}
+	h := f.header()
 	if v := r.Header.Get("If-Match"); v != "" {
 		h.Set("If-Match", v)
 	}
-	res, err := s.fileSend(r.Context(), acct, http.MethodPut, "/content?"+to.Encode(), h, &patient{rc: http.NewResponseController(w), r: r.Body}, r.ContentLength)
+	res, err := s.fileSend(r.Context(), f.acct, http.MethodPut, "/content?"+to.Encode(), h, &patient{rc: http.NewResponseController(w), r: r.Body}, r.ContentLength)
 	var saved map[string]any
 	if err == nil {
 		err = fileclient.Result(res, &saved)
 		res.Body.Close()
 	}
-	s.auditFiles(r, sess, acct.Account, filemgr.Request{Op: "save", Path: q.Get("path")}, err)
+	s.auditFiles(r, sess, f.acct.Account, f.audited(filemgr.Request{Op: "save", Path: q.Get("path")}), err)
 	if err != nil {
 		writeFileErr(w, err)
 		return

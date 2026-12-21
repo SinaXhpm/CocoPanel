@@ -210,6 +210,9 @@ func (m *Manager) Save(ctx context.Context, p string, in io.Reader, o SaveOption
 	src := &source{r: in}
 	sent := func(err error) error {
 		if src.err != nil {
+			if fe := (*Error)(nil); errors.As(src.err, &fe) {
+				return fe // such as a quota that is full
+			}
 			return fail(CodeCancelled, "the file did not arrive completely; send it again")
 		}
 		return explain(err, t.path)

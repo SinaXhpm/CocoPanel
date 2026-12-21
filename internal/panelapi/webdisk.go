@@ -188,7 +188,7 @@ func (s *Server) passWebDisk(w http.ResponseWriter, r *http.Request, acct panela
 		}
 	}
 	header.Set(filemgr.DavHeader, "1")
-	header.Set(filemgr.DavFolderHeader, d.Folder)
+	header.Set(filemgr.FolderHeader, d.Folder)
 	// Addresses in requests and answers are compared with this one.
 	header.Set("Host", r.Host)
 	res, err := s.fileSend(r.Context(), acct, r.Method, r.URL.EscapedPath(), header, body, r.ContentLength)
