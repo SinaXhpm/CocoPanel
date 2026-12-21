@@ -474,6 +474,7 @@ var moreSettings = []furtherSettings{
 	{"Backups", "/api/v1/backups", ""},
 	{"Git repositories", "/api/v1/git", ""},
 	{"Apps", "/api/v1/apps", ""},
+	{"WordPress", "/api/v1/wordpress", ""},
 	{"API tokens", "/api/v1/tokens", ""},
 }
 

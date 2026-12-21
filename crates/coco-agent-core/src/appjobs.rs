@@ -32,7 +32,7 @@ pub struct AppJob {
 /// Runs the command after `$2` in folder `$1`. What it prints goes to the
 /// log `$2` there, ending with `== exit <status>`. A program that the system
 /// ended because memory ran out says nothing itself, so this does.
-const JOB: &str = r#"mkdir -p -- "$1" && cd -- "$1" || exit 1
+pub(crate) const JOB: &str = r#"mkdir -p -- "$1" && cd -- "$1" || exit 1
 log=$2; shift 2
 "$@" > "$log" 2>&1 < /dev/null
 s=$?
@@ -401,7 +401,7 @@ fn node_env(plan: &PlanPolicy) -> Vec<(String, String)> {
     .to_vec()
 }
 
-fn shell(script: &str, name: &str, args: &[&str]) -> Vec<String> {
+pub(crate) fn shell(script: &str, name: &str, args: &[&str]) -> Vec<String> {
     let mut cmd: Vec<String> = ["/bin/sh", "-c", script, name].map(String::from).to_vec();
     cmd.extend(args.iter().map(|a| a.to_string()));
     cmd

@@ -695,6 +695,25 @@ pub enum AgentRequest {
         args: Vec<String>,
         generation: i64,
     },
+    /// The account's WordPress sites (see [`crate::wordpress`]): `find` lists
+    /// them; with `Domain` and `Path`, `info` reads one, `password` gives its
+    /// `User` a new password and `task` starts `Task`; `task-status` shows
+    /// the account's last task.
+    #[serde(rename_all = "PascalCase")]
+    WordpressAction {
+        account: String,
+        owner: String,
+        verb: String,
+        #[serde(default)]
+        domain: String,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        task: Option<crate::wordpress::WpTask>,
+        #[serde(default)]
+        user: Option<u64>,
+        generation: i64,
+    },
     /// The account's logins to image registries: lists them, or keeps one
     /// (`Registry` with `Username` and `Password`) or forgets it (`Registry`
     /// alone). They stay in the account's home.
@@ -974,6 +993,7 @@ impl AgentRequest {
             | AgentRequest::GitOp { account, .. }
             | AgentRequest::ConfigureApps { account, .. }
             | AgentRequest::AppAction { account, .. }
+            | AgentRequest::WordpressAction { account, .. }
             | AgentRequest::RegistryLogin { account, .. }
             | AgentRequest::TerminalKey { account, .. }
             | AgentRequest::AccountStats { account, .. }
@@ -1089,6 +1109,7 @@ impl AgentRequest {
             | AgentRequest::GitOp { owner, .. }
             | AgentRequest::ConfigureApps { owner, .. }
             | AgentRequest::AppAction { owner, .. }
+            | AgentRequest::WordpressAction { owner, .. }
             | AgentRequest::RegistryLogin { owner, .. }
             | AgentRequest::TerminalKey { owner, .. }
             | AgentRequest::AccountStats { owner, .. }
@@ -1179,6 +1200,7 @@ impl AgentRequest {
             | AgentRequest::GitOp { generation, .. }
             | AgentRequest::ConfigureApps { generation, .. }
             | AgentRequest::AppAction { generation, .. }
+            | AgentRequest::WordpressAction { generation, .. }
             | AgentRequest::RegistryLogin { generation, .. }
             | AgentRequest::TerminalKey { generation, .. }
             | AgentRequest::AccountStats { generation, .. }
@@ -1269,6 +1291,7 @@ impl AgentRequest {
             AgentRequest::GitOp { .. } => "git-op",
             AgentRequest::ConfigureApps { .. } => "configure-apps",
             AgentRequest::AppAction { .. } => "app-action",
+            AgentRequest::WordpressAction { .. } => "wordpress-action",
             AgentRequest::RegistryLogin { .. } => "registry-login",
             AgentRequest::TerminalKey { .. } => "terminal-key",
             AgentRequest::AccountStats { .. } => "account-stats",

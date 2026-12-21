@@ -55,6 +55,8 @@ mod underattack;
 mod userdomains;
 #[cfg(unix)]
 mod weblogs;
+#[cfg(unix)]
+mod wordpress;
 
 #[cfg(unix)]
 fn main() {

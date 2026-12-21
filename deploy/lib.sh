@@ -76,6 +76,13 @@ install_commands() {
   [[ -e /scripts || -L /scripts ]] || ln -s "$scripts" /scripts
 }
 
+# install_wp_cli: the WordPress manager's program. Everything else works
+# without it, so a server that cannot get it now only hears about it.
+install_wp_cli() {
+  bash deploy/wordpress/wp-cli.sh ||
+    echo "WARN: WP-CLI is not installed or not the version this one was made with, so the WordPress manager may not work. To try again: bash deploy/wordpress/wp-cli.sh" >&2
+}
+
 # install_units: systemd units and the OOM order of the host's services.
 install_units() {
   local svc

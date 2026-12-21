@@ -204,6 +204,7 @@ pub const PLAN_FEATURES: &[&str] = &[
     "web-disk",
     "git",
     "apps",
+    "wordpress",
     "backups",
     "logs",
     "web-settings",

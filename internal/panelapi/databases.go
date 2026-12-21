@@ -154,6 +154,9 @@ func (s *Server) handleDatabaseAction(w http.ResponseWriter, r *http.Request, se
 				others = append(others, db.DbName)
 			}
 		}
+		if err == nil {
+			s.keepWordpressDB(r.Context(), acct.Account, name)
+		}
 		if err == nil && len(others) > 0 {
 			out["also"] = others // the same user opens these
 		}
