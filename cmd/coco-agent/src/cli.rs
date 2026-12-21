@@ -29,6 +29,9 @@ pub enum CliMode {
     },
     /// Rotates every account's web logs, as each account's user (daily).
     RotateLogs,
+    /// Puts the SSH login PAM is opening into its account's slice, run by
+    /// pam_exec (`/etc/pam.d/coco-account`).
+    PamSession,
     /// Copies a mailbox from another provider, started by the agent itself:
     /// `-mail-import=<account>:<job>`. The old server's login is in a
     /// root-only file named by the job, never on this command line.
@@ -169,6 +172,7 @@ where
             "-db-watchdog" | "--db-watchdog" => cfg.mode = CliMode::DbWatchdog,
             "-offsite-run" | "--offsite-run" => cfg.mode = CliMode::OffsiteRun,
             "-rotate-logs" | "--rotate-logs" => cfg.mode = CliMode::RotateLogs,
+            "-pam-session" | "--pam-session" => cfg.mode = CliMode::PamSession,
             "-restore-firewall" | "--restore-firewall" => cfg.mode = CliMode::RestoreFirewall,
             "-update-countries" | "--update-countries" => {
                 cfg.mode = CliMode::UpdateCountries { forced: true }
@@ -253,6 +257,13 @@ mod tests {
             parse_args(["-rotate-logs"]).unwrap().mode,
             CliMode::RotateLogs
         );
+        assert_eq!(
+            parse_args(["-pam-session"]).unwrap().mode,
+            CliMode::PamSession
+        );
+        // The account comes from PAM, never from the command line.
+        assert!(parse_args(["-pam-session=alice"]).is_err());
+        assert!(parse_args(["-pam-session", "alice"]).is_err());
         assert_eq!(
             parse_args([format!("-mail-import=alice:{}", "ab12cd34".repeat(4))])
                 .unwrap()

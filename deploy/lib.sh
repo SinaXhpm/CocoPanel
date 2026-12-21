@@ -61,6 +61,32 @@ install_programs() {
   install -m 0755 deploy/jail/coco-jail-shell /usr/local/bin/coco-jail-shell
 }
 
+# ssh_names_pam_service: whether OpenSSH here lets a Match block name the PAM
+# service (PAMServiceName). It came with 9.8. 10.4 refused it in Match blocks
+# by mistake; Debian's changelog lists the fix for 10.5 and again for 10.6, so
+# 10.5 does not count here. ssh and sshd come from one source, in one version.
+ssh_names_pam_service() {
+  local major minor
+  [[ "$(ssh -V 2>&1)" =~ ^OpenSSH_([0-9]+)\.([0-9]+) ]] || return 1
+  major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
+  (( major > 9 || (major == 9 && minor >= 8) )) || return 1
+  (( major != 10 || (minor != 4 && minor != 5) ))
+}
+
+# install_account_pam FILE [DESTINATION]: the PAM service (from deploy/pam)
+# that puts accounts' SSH logins into the accounts' own slices. The agent
+# names it in accounts' sshd settings while the file is there, so it is only
+# installed where sshd accepts that.
+install_account_pam() {
+  local dest=${2:-/etc/pam.d/coco-account}
+  if ssh_names_pam_service; then
+    install -m 0644 "$1" "$dest"
+  else
+    rm -f "$dest"
+    echo "INFO: this OpenSSH cannot give accounts a PAM service of their own (that needs 9.8 or later, and not 10.4 or 10.5). SSH logins have the plan's limits separately from the account's sites and apps."
+  fi
+}
+
 # install_commands: the commands cPanel, WHM and DirectAdmin administrators
 # know, as links to coco-panel. Nothing that is already there is replaced.
 install_commands() {

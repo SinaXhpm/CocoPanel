@@ -129,6 +129,15 @@ pub struct AccountPaths {
     pub nginx_http2_on_listen: bool,
     /// nginx 1.19.5 and later: account web servers start with `-e stderr`.
     pub nginx_stderr_flag: bool,
+    /// The PAM service sshd uses for the account's logins, which puts them
+    /// in the account's slice (see `sshscope`); none where it is not
+    /// installed, and logind then keeps them in `user-<uid>.slice`.
+    pub ssh_pam_service: Option<String>,
+}
+
+/// The systemd slice that holds everything an account runs.
+pub fn account_slice_name(account: &str) -> String {
+    format!("coco-acct-{account}.slice")
 }
 
 impl AccountPaths {
@@ -223,6 +232,7 @@ impl AccountPaths {
             },
             nginx_http2_on_listen: policy.nginx_http2_on_listen(),
             nginx_stderr_flag: policy.nginx_stderr_flag(),
+            ssh_pam_service: policy.account_pam_service().map(str::to_string),
             docroot_dir: format!("{home_dir}/{}", rec.docroot_rel),
             logs_dir: format!("{home_dir}/logs"),
             tmp_dir: format!("{home_dir}/tmp"),
@@ -232,8 +242,8 @@ impl AccountPaths {
             web_socket: format!("{run_dir}/web.sock"),
             php_pools,
             cron_units,
-            slice_name: format!("coco-acct-{a}.slice"),
-            slice_unit_path: format!("{}/coco-acct-{a}.slice", policy.systemd_unit_dir),
+            slice_name: account_slice_name(a),
+            slice_unit_path: format!("{}/{}", policy.systemd_unit_dir, account_slice_name(a)),
             web_service_name: format!("coco-web-{a}.service"),
             web_service_path: format!("{}/coco-web-{a}.service", policy.systemd_unit_dir),
             account_nginx_conf_path: format!("{}/{a}.conf", policy.account_nginx_dir),
@@ -348,9 +358,11 @@ fn render_io_limits(plan: &PlanPolicy, io_limit_path: &str) -> String {
     out
 }
 
-/// Renders systemd slice limits for interactive SSH/SFTP user sessions (`user-<uid>.slice.d/50-coco.conf`).
-/// logind places sessions in `user-<uid>.slice`, outside the account slice, so
-/// they get the same plan limits there as a separate budget.
+/// Renders the plan limits for `user-<uid>.slice` (`user-<uid>.slice.d/50-coco.conf`),
+/// where logind places sessions. SSH and SFTP logins go there only on a server
+/// without the accounts' PAM service (see `sshscope`), and then have the plan's
+/// limits a second time. Elsewhere it is a safety net: it limits whatever else
+/// logind starts for the account.
 pub fn render_user_slice_dropin(
     paths: &AccountPaths,
     rec: &AccountRecord,
@@ -1328,8 +1340,13 @@ pub fn render_account_cron_units(
     Ok(rendered)
 }
 
-pub fn render_account_sshd_dropin(rec: &AccountRecord) -> Result<String> {
-    render_sshd_account_dropin(&rec.account, rec.shell, rec.ssh_keys_only)
+pub fn render_account_sshd_dropin(paths: &AccountPaths, rec: &AccountRecord) -> Result<String> {
+    render_sshd_account_dropin(
+        &rec.account,
+        rec.shell,
+        rec.ssh_keys_only,
+        paths.ssh_pam_service.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -1534,6 +1551,18 @@ mod tests {
         assert!(user_slice.contains("CPUQuota=100%"));
         assert!(user_slice.contains("MemoryMax=512M"));
         assert!(user_slice.contains("IOWriteBandwidthMax=/home 50M\n"));
+        // sshd uses the accounts' PAM service only once it is installed.
+        assert!(!render_account_sshd_dropin(&paths, &rec)
+            .unwrap()
+            .contains("PAMServiceName"));
+        let mut with_pam = policy.clone();
+        with_pam.account_pam_installed = true;
+        let with_pam = AccountPaths::for_account(&with_pam, &rec);
+        assert!(render_account_sshd_dropin(&with_pam, &rec)
+            .unwrap()
+            .contains("\n    PAMServiceName coco-account\n"));
+        assert_eq!(with_pam.slice_name, "coco-acct-alice.slice");
+        assert!(with_pam.slice_unit_path.ends_with("/coco-acct-alice.slice"));
         assert!(render_host_system_slice_dropin(256, 500).contains("MemoryMin=256M"));
 
         let vhost = render_customer_vhost(&paths, &rec, 8);

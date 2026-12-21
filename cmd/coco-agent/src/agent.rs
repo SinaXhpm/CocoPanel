@@ -31,6 +31,7 @@ use coco_agent_core::protocol::{
 use coco_agent_core::render::{traffic_snippet, AccountPaths, CronUnitPaths};
 use coco_agent_core::snapshot::{plan_snapshot_paths, PreMigrationSnapshotManifest, SnapshotScope};
 use coco_agent_core::spamfilter::RenderedSpamFilter;
+use coco_agent_core::sshscope::ACCOUNT_PAM_FILE;
 use coco_agent_core::state::{
     plan_mutation, render_configs, AccountRecord, AccountStatus, MutationKind, PlannedMutation,
     RenderedConfigs, StoreSnapshot,
@@ -1023,9 +1024,10 @@ fn stop_account_services(
     Ok(())
 }
 
-/// Ends everything still running as the account outside its slice: SSH and
-/// SFTP sessions, FTP sessions and anything they left behind. Run after the
-/// login is locked, so nothing new can start.
+/// Ends everything still running as the account outside its slice: FTP
+/// sessions, SSH and SFTP logins that logind placed (see
+/// `coco_agent_core::sshscope`) and anything they left behind. Run after
+/// the login is locked, so nothing new can start.
 fn end_account_sessions(deadline: Instant, rec: &AccountRecord) {
     let _ = run_timeout(
         deadline,
@@ -2225,8 +2227,9 @@ fn execute_mutation(
             )?;
             refresh_ftp_logins(deadline, policy, rec, None)?;
             stop_account_services(deadline, policy, &paths)?;
-            // Open SSH, SFTP and FTP sessions run outside the account slice
-            // and would otherwise keep working while suspended.
+            // FTP sessions, and SSH logins on a server without the accounts'
+            // PAM service, run outside the account slice and would otherwise
+            // keep working while suspended.
             end_account_sessions(deadline, rec);
         }
 
@@ -3476,6 +3479,14 @@ pub fn run() -> Result<RunOutput> {
     if !Uid::effective().is_root() {
         return Err("root privileges required".into());
     }
+    // A login: it must not wait for the lock below.
+    if matches!(cfg.mode, CliMode::PamSession) {
+        crate::pamsession::open(&cfg.policy_path)?;
+        return Ok(RunOutput {
+            exit_code: 0,
+            json: "{\"ok\":true}".to_string(),
+        });
+    }
 
     let _ = crate::backupjob::JOB_CONTEXT.set((cfg.policy_path.clone(), cfg.state_dir.clone()));
     let request = match cfg.mode {
@@ -3497,12 +3508,13 @@ pub fn run() -> Result<RunOutput> {
         | CliMode::FirewallUndo { .. }
         | CliMode::RestoreFirewall
         | CliMode::UpdateCountries { .. } => None,
-        CliMode::Scan { .. } => unreachable!(),
+        CliMode::Scan { .. } | CliMode::PamSession => unreachable!(),
     };
 
     let (_lock, mut db) = open_state(&cfg.state_dir)?;
     let policy_bytes = load_root_file(&cfg.policy_path, 1 << 20)?;
     let mut policy = AgentPolicy::from_json_bytes(&policy_bytes)?;
+    policy.account_pam_installed = Path::new(ACCOUNT_PAM_FILE).is_file();
     if policy.postfix_uid.is_none() {
         // The firewall lets only root and Postfix send mail to other
         // servers. Without its user, turning it on would stop all of it.

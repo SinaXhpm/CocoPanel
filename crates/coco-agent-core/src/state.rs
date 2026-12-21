@@ -537,7 +537,7 @@ pub fn render_configs(
         });
     }
     let cron_units = render_account_cron_units(&paths, rec)?;
-    let sshd_dropin = render_account_sshd_dropin(rec)?;
+    let sshd_dropin = render_account_sshd_dropin(&paths, rec)?;
     let entry_cap = plan.entry_processes();
     let apps = rec
         .apps

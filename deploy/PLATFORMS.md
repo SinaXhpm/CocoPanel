@@ -18,7 +18,7 @@ The source server of a migration can run any distribution. cPanel and DirectAdmi
 
 Two files hold everything that differs per distribution:
 
-- [platform.sh](platform.sh) is sourced by the installer, the maintenance setup and the lab scripts. One `case` per platform sets its packages, service and file names, host checks and maintenance files. A few functions do the work that differs: `coco_preflight`, `coco_after_packages`, `coco_configure_jail`, `coco_configure_host` and `coco_kernel_package`. Debian 13's values are what the installer used before the other platforms existed.
+- [platform.sh](platform.sh) is sourced by the installer, the maintenance setup and the lab scripts. One `case` per platform sets its packages, service and file names, host checks and maintenance files. A few functions do the work that differs: `coco_preflight`, `coco_after_packages`, `coco_configure_jail`, `coco_configure_host` and `coco_kernel_package`. [lib.sh](lib.sh) has what the installer shares with the update. Debian 13's values are what the installer used before the other platforms existed.
 - [platform-policy.json](platform-policy.json) holds the settings the installer adds to `/etc/coco/agent.json` and `/etc/coco/guard.json`. Debian 13 has none.
 
 The agent does not look at the distribution. Policy fields describe the host instead:
@@ -35,6 +35,8 @@ The agent does not look at the distribution. Policy fields describe the host ins
 The installer writes `NginxVersion` and `SystemdVersion` on every candidate after installing the packages, and never on Debian 13. With these fields unset, the agent renders what it rendered before. The test `debian_render_matches_golden_file` compares every per-account file the agent writes, for one account that uses them all, with [debian13-account.txt](../crates/coco-agent-core/testdata/debian13-account.txt), which was captured before the change. The tests for the candidates check that their files differ from it only where intended.
 
 On Debian 13 the installer and the maintenance setup run the same commands as before. One Python step is new: it reads platform-policy.json and writes nothing when the platform has no guard settings, as Debian has none. The step that writes agent.json also reads that file, and adds nothing for Debian. [platform_sh_test.sh](../lab/platform_sh_test.sh) runs platform.sh with stubbed system commands and checks every platform's settings, including Debian's package lists.
+
+Accounts' SSH logins run in the accounts' own slices where sshd can use a PAM service of their own for them ([how it works](../cmd/coco-agent/README.md#ssh-logins)). `install_account_pam` in lib.sh installs that service from [pam](pam) if `ssh -V` shows OpenSSH 9.8 or later, other than 10.4 and 10.5. That is so on Debian 13 (10.0) and EL 10 (9.9). Ubuntu 22.04 (8.9) and 24.04 (9.6) keep logins in logind's `user-<uid>.slice`, with the plan's limits separately; on 26.04 the installer finds out. The file differs on EL, whose `password-auth` includes pam_systemd.
 
 The panel's forms suggest the server's PHP instead of 8.4: the installer sets `COCO_DEFAULT_PHP` for the panel in `/etc/systemd/system/coco-panel.service.d/50-coco-platform.conf`, and restores use it too. `coco-panel migrate` still assumes 8.4 when the old server names no version, so pass `-php` with the server's version.
 

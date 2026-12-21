@@ -52,6 +52,8 @@ coco_platform_load() {
   # Account jail: the SFTP server, and /etc names to show besides Debian's.
   coco_sftp_server=/usr/lib/openssh/sftp-server
   coco_jail_etc=
+  # PAM service of accounts' SSH logins (deploy/pam).
+  coco_account_pam=coco-account
   # Whether this host's nginx and systemd versions go into agent.json, which
   # then renders syntax they understand. Debian's are the agent's defaults.
   coco_detect_versions=true
@@ -127,6 +129,7 @@ coco_platform_load() {
       coco_web_group=nginx
       coco_logrotate=coco-web-el
       coco_sftp_server=/usr/libexec/openssh/sftp-server
+      coco_account_pam=coco-account-el
       coco_jail_etc="bashrc crypto-policies my.cnf my.cnf.d php.d php.ini pki redhat-release system-release"
       coco_check_selinux=true
       coco_open_firewalld=true

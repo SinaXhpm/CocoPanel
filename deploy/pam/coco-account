@@ -1,0 +1,31 @@
+# SSH and SFTP logins of hosting accounts, on Debian and Ubuntu. sshd uses
+# this PAM service for them instead of "sshd" (PAMServiceName in the files
+# coco-agent writes to /etc/ssh/sshd_config.d). Installed as
+# /etc/pam.d/coco-account by CocoPanel, which replaces changes made here.
+#
+# Who may log in is decided as for every other SSH login.
+auth       substack     sshd
+account    substack     sshd
+password   substack     sshd
+
+# The session is that of /etc/pam.d/sshd, with these differences:
+# - common-session-noninteractive instead of common-session. It lacks only
+#   what packages mark as interactive, pam_systemd above all: that would
+#   move the login to user-<uid>.slice, outside the account's plan limits.
+# - no message of the day, which describes the host the account's jail
+#   hides, and no pam_mail: accounts have no local mail spool.
+session [success=ok ignore=ignore module_unknown=ignore default=bad]        pam_selinux.so close
+session    required     pam_loginuid.so
+session    optional     pam_keyinit.so force revoke
+@include common-session-noninteractive
+session    required     pam_limits.so
+session    required     pam_env.so
+session    required     pam_env.so envfile=/etc/default/locale
+
+# Puts the login into the account's own slice. "required": if that fails,
+# sshd runs nothing for the login, rather than running it without limits.
+# The journal says why (journalctl -t coco-agent).
+session    required     pam_exec.so quiet type=open_session /usr/local/sbin/coco-agent -pam-session
+
+# Last: what follows would run in the user's SELinux context.
+session [success=ok ignore=ignore module_unknown=ignore default=bad]        pam_selinux.so open

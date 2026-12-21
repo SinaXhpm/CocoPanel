@@ -1,0 +1,32 @@
+#%PAM-1.0
+# SSH and SFTP logins of hosting accounts, on AlmaLinux and Rocky Linux 10.
+# sshd uses this PAM service for them instead of "sshd" (PAMServiceName in
+# the files coco-agent writes to /etc/ssh/sshd_config.d). Installed as
+# /etc/pam.d/coco-account by CocoPanel, which replaces changes made here.
+#
+# Who may log in is decided as for every other SSH login.
+auth       substack     sshd
+account    substack     sshd
+password   substack     sshd
+
+# The session is that of /etc/pam.d/sshd, with these differences:
+# - password-auth's session modules are named here one by one, because it
+#   also has pam_systemd: that would move the login to user-<uid>.slice,
+#   outside the account's plan limits.
+# - no message of the day, which describes the host the account's jail
+#   hides.
+session    required     pam_selinux.so close
+session    required     pam_loginuid.so
+
+# Puts the login into the account's own slice. "required": if that fails,
+# sshd runs nothing for the login, rather than running it without limits.
+# The journal says why (journalctl -t coco-agent). It comes before
+# "pam_selinux.so open": what follows that runs in the user's context.
+session    required     pam_exec.so quiet type=open_session /usr/local/sbin/coco-agent -pam-session
+
+session    required     pam_selinux.so open env_params
+session    required     pam_namespace.so
+session    optional     pam_keyinit.so force revoke
+session    required     pam_limits.so
+session    required     pam_unix.so
+session    include      postlogin

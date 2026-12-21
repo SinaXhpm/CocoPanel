@@ -110,6 +110,47 @@ Additional read-only / inspection modes:
 - `coco-agent -db-watchdog`: stops MariaDB and PostgreSQL statements of account users that ran longer than the plan's `MaxDbStatementSecs`. Both engines let a session raise its own time limit, so `coco-db-watchdog.timer` runs this every 15 seconds.
 - `coco-agent -restore-firewall`: puts the confirmed firewall rules back in force and undoes a change still on trial; `coco-firewall.service` runs it at boot, before the network, after nftables.service or firewalld.service (which empty every table when they start), and again whenever nftables.service restarts. Without usable country data the rules go back without their country blocks, and the record says why. `-firewall-undo=<id>` is a trial's timer. `-update-countries=if-used` is `coco-countries.timer` (weekly): it does nothing while no country is blocked.
 
+## SSH logins
+
+An account's SSH and SFTP logins, and the panel's web terminal, run in the
+account's slice (`coco-acct-<account>.slice`) and share the plan's CPU, memory,
+process and disk limits with its sites and apps.
+
+1. The account's sshd settings name the PAM service `coco-account`
+   (`PAMServiceName`). The installer puts it in `/etc/pam.d` from
+   [deploy/pam](../../deploy/pam). Authentication and account checks are those
+   of `/etc/pam.d/sshd`; the session leaves out pam_systemd, so logind does not
+   move the login to `user-<uid>.slice`.
+2. When PAM opens the session, it runs `coco-agent -pam-session` as root. That
+   asks systemd, on its private socket, for a scope in the account's slice with
+   sshd's process for the login in it, and waits until the process is there.
+   It takes no lock, so logins never wait for the panel's requests.
+3. sshd starts the shell, command or SFTP server only after that.
+
+If a login cannot be placed, it runs nothing: sshd ends it with status 254, and
+`journalctl -t coco-agent` gives the reason.
+
+What to expect:
+
+- An account that has all its processes in use cannot log in until some end.
+  Its owner can stop apps in the panel.
+- Suspending or removing an account stops its slice and so ends its logins.
+  Processes that ignore the signals are killed after 5 seconds.
+- logind does not know these logins: `loginctl` does not list them, and there is
+  no `systemctl --user` or `/run/user/<uid>` for them.
+
+The agent names the PAM service only while `/etc/pam.d/coco-account` exists.
+OpenSSH accepts the setting since 9.8, except 10.4 and possibly 10.5; on other
+versions the installer leaves the file out. logind then places logins in
+`user-<uid>.slice` with the plan's limits, separately from the rest of the
+account. To go back to that by hand, for example before installing an OpenSSH or
+a `coco-agent` that does not know the setting:
+
+```sh
+rm /etc/pam.d/coco-account
+coco-agent -reconcile
+```
+
 ## Lab verification
 
 In a disposable Debian 13 guest, run:
@@ -128,6 +169,13 @@ just set up, every service used once:
 python3 lab/sites_files_live.py /path/to/coco-agent /path/to/coco-files
 python3 lab/owner_panel_live.py /path/to/coco-agent /path/to/coco-files /path/to/coco-panel /path/to/coco-account-id
 python3 lab/installed_smoke.py ADMIN_PASSWORD
+```
+
+SSH and SFTP logins in the account's slice, through sshd, PAM and systemd, in a
+guest without CocoPanel (not yet run):
+
+```sh
+python3 lab/ssh_slice_live.py /path/to/coco-agent
 ```
 
 Apps: Node.js, static sites, Rust and Laravel, then containers (offline, with a small registry of

@@ -746,6 +746,13 @@ pub struct AgentPolicy {
     /// the agent's own record, set after the policy is read.
     #[serde(skip)]
     pub under_attack_all: bool,
+    /// Whether the PAM service of accounts' SSH logins is installed
+    /// (`/etc/pam.d/coco-account`, see `sshscope`). Not part of the policy
+    /// file either: the agent looks for the file after it reads the policy.
+    /// The installer puts it there only where OpenSSH lets a Match block
+    /// name the PAM service.
+    #[serde(skip)]
+    pub account_pam_installed: bool,
     /// Per-account Snuffleupagus rules.
     #[serde(default = "default_php_guard_dir")]
     pub php_guard_dir: String,
@@ -864,6 +871,14 @@ impl AgentPolicy {
     /// ignore the value and would share the host's `/tmp`.
     pub fn systemd_disconnected_tmp(&self) -> bool {
         self.systemd_version.is_none_or(|v| v >= 257)
+    }
+
+    /// The PAM service sshd uses for accounts' logins, which puts each login
+    /// in the account's slice; none while its file is not installed, and
+    /// logind then keeps logins in `user-<uid>.slice`.
+    pub fn account_pam_service(&self) -> Option<&'static str> {
+        self.account_pam_installed
+            .then_some(crate::sshscope::ACCOUNT_PAM_SERVICE)
     }
 
     /// Replaces the plans with those of the panel's plans file.
@@ -1187,6 +1202,23 @@ pub(crate) mod tests {
                 .unwrap()
                 .customer_ipv6
         );
+    }
+
+    #[test]
+    fn the_account_pam_service_depends_on_its_file_only() {
+        let mut p = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        assert_eq!(p.account_pam_service(), None);
+        p.account_pam_installed = true;
+        assert_eq!(p.account_pam_service(), Some("coco-account"));
+        // The policy file cannot claim it.
+        for name in ["AccountPamInstalled", "account_pam_installed"] {
+            let mut v: serde_json::Value = serde_json::from_slice(&sample_policy_json()).unwrap();
+            v[name] = serde_json::json!(true);
+            assert!(
+                AgentPolicy::from_json_bytes(&serde_json::to_vec(&v).unwrap()).is_err(),
+                "{name}"
+            );
+        }
     }
 
     #[test]
