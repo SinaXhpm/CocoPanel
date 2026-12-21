@@ -162,6 +162,36 @@ pub(crate) fn account_dir(policy: &AgentPolicy, account: &str) -> PathBuf {
     Path::new(&policy.backup_dir).join(account)
 }
 
+/// Where a deleted account's backups go when its name is used again:
+/// `<backup_dir>/<account>.<uid>`. No account is called that (names have no
+/// dot), so the admin keeps them and the new account never sees them.
+pub(crate) fn set_aside_dir(policy: &AgentPolicy, old: &AccountRecord) -> PathBuf {
+    Path::new(&policy.backup_dir).join(format!("{}.{}", old.account, old.uid))
+}
+
+/// Moves a deleted account's backups (and its off-server status) out of the
+/// way of the new account of its name. Repeated after a stop, it finds
+/// nothing left to move.
+pub(crate) fn set_aside(policy: &AgentPolicy, old: &AccountRecord) -> Result<()> {
+    let from = account_dir(policy, &old.account);
+    match fs::symlink_metadata(&from) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+    let to = set_aside_dir(policy, old);
+    if fs::symlink_metadata(&to).is_ok() {
+        return Err(format!(
+            "{} and {} both exist; move the deleted account's backups by hand",
+            from.display(),
+            to.display()
+        )
+        .into());
+    }
+    fs::rename(&from, &to)?;
+    Ok(())
+}
+
 fn new_backup_id(acct_dir: &Path) -> String {
     let mut id = backup_id_at(now());
     let mut n = 1;
@@ -1709,6 +1739,46 @@ mod tests {
         ] {
             assert!(parse_job(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_reused_name_starts_without_the_old_backups() {
+        let base = std::env::temp_dir().join(format!("coco-set-aside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut policy: AgentPolicy = serde_json::from_value(json!({
+            "PanelUID": 65534, "VolumeUUID": "00000000-0000-4000-8000-000000000001",
+            "UIDRange": {"First": 40000, "Last": 49999}, "ProjectRange": {"First": 100000, "Last": 109999},
+            "PhpVersions": ["8.4"], "Plans": {}
+        }))
+        .unwrap();
+        policy.backup_dir = base.display().to_string();
+        let old: AccountRecord = serde_json::from_value(json!({
+            "account": "alice", "owner": "root", "uid": 40001, "project": 100001, "domain": "example.com",
+            "docroot_rel": "public_html", "plan": "starter", "shell": "sftp", "php_version": null,
+            "htaccess": null, "status": "terminated", "suspend_reason": "", "keep_dns": false, "generation": 3
+        }))
+        .unwrap();
+        // Nothing kept: nothing to move.
+        set_aside(&policy, &old).unwrap();
+        assert!(!base.exists());
+
+        let dir = account_dir(&policy, "alice");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("offsite.json"), "{}").unwrap();
+        set_aside(&policy, &old).unwrap();
+        assert!(!dir.exists());
+        assert!(base.join("alice.40001/offsite.json").is_file());
+        // Repeated after a stop: done already.
+        set_aside(&policy, &old).unwrap();
+
+        // Both there: left for the admin.
+        fs::create_dir_all(&dir).unwrap();
+        assert!(set_aside(&policy, &old)
+            .unwrap_err()
+            .to_string()
+            .ends_with("both exist; move the deleted account's backups by hand"));
+        assert!(dir.exists() && base.join("alice.40001/offsite.json").is_file());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

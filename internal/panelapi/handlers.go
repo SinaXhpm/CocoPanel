@@ -229,7 +229,7 @@ func (s *Server) createAccount(ctx context.Context, sess panelauth.Session, in c
 	if shell == "" {
 		shell = agentclient.ShellSFTP
 	}
-	resp, err := s.cfg.ApplyAgent(ctx, s.cfg.AgentSocket, agentclient.CreateAccountRequest{
+	create := agentclient.CreateAccountRequest{
 		Action:       "create-account",
 		Account:      in.Account,
 		Owner:        owner,
@@ -242,10 +242,23 @@ func (s *Server) createAccount(ctx context.Context, sess panelauth.Session, in c
 		SSHKeys:      in.SSHKeys,
 		PasswordHash: pwHash,
 		Generation:   1,
-	})
+	}
+	resp, err := s.cfg.ApplyAgent(ctx, s.cfg.AgentSocket, create)
+	if agentclient.IsRetiredIdentity(err) {
+		// The registry still had the IDs of a deleted account of this name,
+		// as for one deleted before names could be used again.
+		if create.UID, create.Project, err = s.newIdentity(ctx, owner, in.Account); err == nil {
+			resp, err = s.cfg.ApplyAgent(ctx, s.cfg.AgentSocket, create)
+		}
+	}
 	if err != nil {
 		_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, "create-account", in.Account, ip, "failed")
 		return nil, false, errCode(http.StatusBadRequest, agentReason(err, "agent rejected account creation"))
+	}
+	gen := int64(1)
+	if resp.Account != nil && resp.Account.Generation > gen {
+		// Numbered on from a deleted account of the same name.
+		gen = resp.Account.Generation
 	}
 	_ = s.cfg.Auth.UpsertManagedAccount(ctx, panelauth.ManagedAccount{
 		Account:   in.Account,
@@ -256,7 +269,7 @@ func (s *Server) createAccount(ctx context.Context, sess panelauth.Session, in c
 		Domains:   "[]",
 		Databases: "[]",
 		DNSZones:  "[]",
-		Gen:       1,
+		Gen:       gen,
 	})
 	_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, "create-account", in.Account, ip, "ok")
 	login := false
@@ -278,6 +291,14 @@ func (s *Server) createAccount(ctx context.Context, sess panelauth.Session, in c
 		_ = s.requestIssue(ctx, sess, ip, in.Account, in.Domain, false)
 	}
 	return resp.Account, login, nil
+}
+
+// newIdentity retires the registry's IDs for the name and reserves new ones.
+func (s *Server) newIdentity(ctx context.Context, owner, account string) (uint32, uint32, error) {
+	if err := s.cfg.RetireID(ctx, s.cfg.IdentityDir, owner, account); err != nil {
+		return 0, 0, err
+	}
+	return s.cfg.ReserveID(ctx, s.cfg.IdentityDir, owner, account)
 }
 
 func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
@@ -365,6 +386,10 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 		return 0, errCode(http.StatusBadRequest, agentReason(err, "agent rejected operation"))
 	}
 	if in.Action == "terminate" {
+		// The name is free again; the next account of it gets new IDs.
+		if err := s.cfg.RetireID(ctx, s.cfg.IdentityDir, acct.Owner, acct.Account); err != nil {
+			_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, "retire-identity", acct.Account, ip, "failed")
+		}
 		// Before the account itself: a later account of the same name must
 		// never find this token.
 		_, _ = s.forgetCloudflare(ctx, acct.Account)

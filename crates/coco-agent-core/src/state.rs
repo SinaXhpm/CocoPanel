@@ -163,6 +163,11 @@ pub struct AccountRecord {
     /// Snuffleupagus policy; `None` means PHP protection was never configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub php_guard: Option<PhpGuardPolicy>,
+    /// UIDs of the deleted accounts that had this name on this server, oldest
+    /// first. When there are any, this account's off-server snapshots carry
+    /// its own UID tag, and only those are listed as its.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_uids: Vec<u32>,
     pub status: AccountStatus,
     pub suspend_reason: String,
     pub keep_dns: bool,
@@ -208,6 +213,12 @@ impl AccountRecord {
         }
     }
 }
+
+/// The refusal of a create that names the UID or project ID of the deleted
+/// account it takes the name of. The panel then frees the name in the
+/// identity registry and asks for a new pair.
+pub const RETIRED_IDENTITY: &str =
+    "the UID and project ID belong to the deleted account of this name; reserve new ones";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetiredIdentity {
@@ -792,6 +803,7 @@ fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
         db_read_only: false,
         mail_policy: MailSecurityPolicy::default(),
         php_guard: None,
+        previous_uids: Vec::new(),
         status: AccountStatus::Active,
         suspend_reason: String::new(),
         keep_dns: false,
@@ -1328,10 +1340,15 @@ pub fn plan_mutation(
             ]);
             let completed = check_generation(store, account, generation, op_name, &fp)?;
 
-            if let Some(existing) = store.accounts.get(account) {
-                if existing.status == AccountStatus::Terminated {
-                    return Err("cannot recreate a terminated account with the same name".into());
-                }
+            // The name of a deleted account may be used again, by a new
+            // account with a UID and project ID of its own: the old pair stays
+            // retired. Operation numbers go on from the old account's (the
+            // panel steps past them), so none of its requests reach the new one.
+            let deleted = store
+                .accounts
+                .get(account)
+                .filter(|r| r.status == AccountStatus::Terminated);
+            if let Some(existing) = store.accounts.get(account).filter(|_| deleted.is_none()) {
                 if existing.owner != *owner || existing.uid != *uid || existing.project != *project
                 {
                     return Err("existing account identity mismatch".into());
@@ -1340,6 +1357,9 @@ pub fn plan_mutation(
                     return Err("account already exists".into());
                 }
             } else {
+                if deleted.is_some_and(|d| d.uid == *uid || d.project == *project) {
+                    return Err(RETIRED_IDENTITY.into());
+                }
                 if store.by_uid.contains_key(uid) {
                     return Err("UID is already bound or retired".into());
                 }
@@ -1348,6 +1368,18 @@ pub fn plan_mutation(
                 }
             }
             check_domain_ownership(store, account, &normalized_domain)?;
+            // A retry keeps the list; a new holder of the name adds the old UID.
+            let previous_uids = store
+                .accounts
+                .get(account)
+                .map(|r| {
+                    let mut uids = r.previous_uids.clone();
+                    if deleted.is_some() {
+                        uids.push(r.uid);
+                    }
+                    uids
+                })
+                .unwrap_or_default();
 
             let next_record = AccountRecord {
                 account: account.clone(),
@@ -1378,6 +1410,7 @@ pub fn plan_mutation(
                 db_read_only: false,
                 mail_policy: MailSecurityPolicy::default(),
                 php_guard: None,
+                previous_uids,
                 status: AccountStatus::Active,
                 suspend_reason: String::new(),
                 keep_dns: false,
@@ -4050,6 +4083,60 @@ mod tests {
         )
         .unwrap();
         assert!(plan_mutation(&policy, &store, &reuse_uid).is_err());
+
+        // alice's name may be used again, by a new account with a new UID
+        // and project ID, numbered on from the deleted account's operations.
+        let again_for = |owner: &str, uid: u32, project: u32, generation: i64| {
+            AgentRequest::parse(
+                format!(
+                    r#"{{"Action": "create-account", "Account": "alice", "Owner": "{owner}",
+                    "UID": {uid}, "Project": {project}, "Domain": "alice.example.test",
+                    "Plan": "starter", "Generation": {generation}}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        let again = |uid, project, generation| again_for("seller", uid, project, generation);
+        // Another reseller may have the name too.
+        assert!(plan_mutation(&policy, &store, &again_for("other", 40007, 100007, 9)).is_ok());
+        let refused = |store: &StoreSnapshot, req: &AgentRequest| {
+            plan_mutation(&policy, store, req).unwrap_err().to_string()
+        };
+        assert_eq!(refused(&store, &again(40000, 100000, 9)), RETIRED_IDENTITY);
+        assert_eq!(refused(&store, &again(40007, 100000, 9)), RETIRED_IDENTITY);
+        assert_eq!(
+            refused(&store, &again(40007, 100007, 1)),
+            "stale generation; the last one was 8"
+        );
+        let new_alice = plan_mutation(&policy, &store, &again(40007, 100007, 9)).unwrap();
+        assert!(!new_alice.is_idempotent_noop);
+        let rec = &new_alice.next_record;
+        assert_eq!(
+            (rec.uid, rec.project, rec.status),
+            (40007, 100007, AccountStatus::Active)
+        );
+        assert!(rec.databases.is_empty() && !rec.ssh_keys_only);
+        assert_eq!(rec.previous_uids, vec![40000]);
+        apply_to_snapshot(&mut store, &new_alice);
+        // A late repeat of the old account's last request finds a newer number.
+        assert!(refused(&store, &term).starts_with("stale generation"));
+        // The new account's create repeats as done; both pairs stay retired.
+        let retry = plan_mutation(&policy, &store, &again(40007, 100007, 9)).unwrap();
+        assert!(retry.is_idempotent_noop);
+        assert_eq!(retry.next_record.previous_uids, vec![40000]);
+        assert!(store.by_uid.contains_key(&40000) && store.by_uid.contains_key(&40007));
+
+        // A third holder of the name hears of both earlier UIDs.
+        let term2 = AgentRequest::parse(
+            br#"{"Action": "terminate-account", "Account": "alice", "Owner": "seller",
+                "Generation": 10}"#,
+        )
+        .unwrap();
+        let term2_plan = plan_mutation(&policy, &store, &term2).unwrap();
+        apply_to_snapshot(&mut store, &term2_plan);
+        let third = plan_mutation(&policy, &store, &again(40008, 100008, 11)).unwrap();
+        assert_eq!(third.next_record.previous_uids, vec![40000, 40007]);
     }
 
     #[test]

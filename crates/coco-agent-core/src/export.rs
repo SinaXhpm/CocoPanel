@@ -422,6 +422,7 @@ mod tests {
             db_read_only: false,
             mail_policy: Default::default(),
             php_guard: None,
+            previous_uids: Vec::new(),
             status: AccountStatus::Active,
             suspend_reason: String::new(),
             keep_dns: false,

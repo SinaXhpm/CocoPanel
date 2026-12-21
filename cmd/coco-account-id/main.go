@@ -15,8 +15,9 @@ import (
 )
 
 func run(ctx context.Context, args []string, out io.Writer) error {
+	const actions = "expected init, reserve, lookup, preflight or retire"
 	if len(args) == 0 {
-		return errors.New("expected init, reserve, lookup or preflight")
+		return errors.New(actions)
 	}
 	action := args[0]
 	f := flag.NewFlagSet(action, flag.ContinueOnError)
@@ -26,11 +27,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	case "init":
 		f.StringVar(&uidRange, "uid-range", "", "dedicated Linux UID range (inclusive start-end)")
 		f.StringVar(&projectRange, "project-range", "", "dedicated filesystem project range (inclusive start-end)")
-	case "reserve", "lookup", "preflight":
+	case "reserve", "lookup", "preflight", "retire":
 		f.StringVar(&owner, "owner", "", "reseller or panel owner")
 		f.StringVar(&account, "account", "", "globally unique tenant account name")
 	default:
-		return errors.New("expected init, reserve, lookup or preflight")
+		return errors.New(actions)
 	}
 	if err := f.Parse(args[1:]); err != nil {
 		return err
@@ -74,6 +75,13 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	defer db.Close()
 	if action == "init" {
 		return initRegistry(ctx, db, config)
+	}
+	if action == "retire" {
+		id, err := retireIdentity(ctx, db, owner, account)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(id)
 	}
 	id, err := getIdentity(ctx, db, owner, account, action == "reserve")
 	if err != nil {

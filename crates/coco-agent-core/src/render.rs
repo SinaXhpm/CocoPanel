@@ -1381,6 +1381,7 @@ mod tests {
             db_read_only: false,
             mail_policy: Default::default(),
             php_guard: None,
+            previous_uids: Vec::new(),
             status: AccountStatus::Active,
             suspend_reason: String::new(),
             keep_dns: false,
@@ -2047,6 +2048,7 @@ mod tests {
                 mode: coco_guard_core::phpguard::PhpGuardMode::Enforce,
                 ..Default::default()
             }),
+            previous_uids: Vec::new(),
             status: AccountStatus::Active,
             suspend_reason: String::new(),
             keep_dns: false,

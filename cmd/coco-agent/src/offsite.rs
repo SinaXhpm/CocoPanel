@@ -19,7 +19,7 @@ use crate::exec::run_timeout;
 use crate::fs_ops::read_optional_regular_bounded;
 use coco_agent_core::account_backup::BackupFormat;
 use coco_agent_core::offsite::{
-    self, account_tag, explain_exit, parse_backup_summary, parse_snapshots, stdin_file,
+    self, account_tag, explain_exit, parse_backup_summary, parse_snapshots, stdin_file, uid_tag,
     OffsiteConfig, OffsiteSpec,
 };
 use coco_agent_core::policy::AgentPolicy;
@@ -375,6 +375,12 @@ fn ready(policy: &AgentPolicy) -> Result<(OffsiteConfig, PathBuf)> {
     Ok((cfg, files(policy).pass))
 }
 
+/// The UID whose tag marks the account's own snapshots, when its name was
+/// used before on this server.
+fn own_uid(rec: &AccountRecord) -> Option<u32> {
+    (!rec.previous_uids.is_empty()).then_some(rec.uid)
+}
+
 /// One account's off-server backups, newest first, and its last nightly result.
 pub fn list(policy: &AgentPolicy, rec: &AccountRecord) -> Result<Value> {
     let last = read_json(&account_dir(policy, &rec.account).join("offsite.json"));
@@ -399,7 +405,7 @@ pub fn list(policy: &AgentPolicy, rec: &AccountRecord) -> Result<Value> {
         QUICK,
         None,
     )?)?;
-    let snapshots = parse_snapshots(&out.stdout, &rec.account, &cfg.server_name)?;
+    let snapshots = parse_snapshots(&out.stdout, &rec.account, own_uid(rec), &cfg.server_name)?;
     Ok(json!({"configured": true, "snapshots": snapshots, "last": last}))
 }
 
@@ -483,9 +489,11 @@ fn backup_account(
             "--quiet".into(),
             "--retry-lock".into(),
             "30m".into(),
-            "--".into(),
-            "/usr/bin/systemd-run".into(),
         ];
+        if let Some(uid) = own_uid(rec) {
+            args.extend(["--tag".into(), uid_tag(uid)]);
+        }
+        args.extend(["--".into(), "/usr/bin/systemd-run".into()]);
         args.extend(tenant_cmd(policy, rec, &paths, &staging, false));
         args.extend(pack_args(
             BackupFormat::Coco,
