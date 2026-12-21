@@ -4233,6 +4233,9 @@ pub fn run() -> Result<RunOutput> {
                 json: serde_json::to_string(&resp)?,
             });
         }
+        if let AgentRequest::ConfigureApps { account, apps, .. } = &req {
+            crate::apps::check_octane(snapshot.accounts.get(account), apps).map_err(shown)?;
+        }
         // The planner checks what was asked for, so its answers are for the
         // person who asked.
         let mut planned = plan_mutation(&policy, &snapshot, &req).map_err(shown)?;

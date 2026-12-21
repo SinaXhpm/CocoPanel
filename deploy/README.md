@@ -74,6 +74,16 @@ sudo bash deploy/update.sh
 
 It installs the Debian packages a newer version needs, replaces the programs and the panel's own configuration, and leaves accounts, files, mail and settings alone. At the end it writes each account's web server files as the new version has them; what stays the same is not restarted. If the panel does not answer afterwards, the old version comes back by itself. Debian's own updates come every night ([upgrades](upgrades/README.md)).
 
+## Laravel Octane
+
+Accounts can run Laravel projects with Octane once FrankenPHP is on the server. It is not installed by itself: it takes 190 MB, and it brings a PHP of its own (8.6.1 now) that Debian's updates do not reach.
+
+```sh
+sudo bash deploy/frankenphp/frankenphp.sh
+```
+
+This downloads the one release named in [frankenphp.sh](frankenphp/frankenphp.sh) from GitHub and compares its checksum. For a server that cannot reach GitHub, download the file elsewhere and give its path to the script. After that, `update.sh` keeps it at the release this version of CocoPanel was made with, and restarts the projects that use it when it changes.
+
 ## Checking an installation
 
 On a server without customers yet, this makes an account, uses every service with it, and deletes it again:

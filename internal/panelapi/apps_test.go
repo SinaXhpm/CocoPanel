@@ -95,7 +95,7 @@ func TestApps(t *testing.T) {
 // The exact JSON the agent reads (crates/coco-agent-core/src/apps.rs,
 // reads_old_and_new_lists).
 const (
-	laravelForAgent = `{"Name":"site","Kind":"laravel","Root":"apps/site","Startup":"","Domain":"alice.example.test","Path":"/","Env":{},"Enabled":true,"Workers":[{"Name":"queue","Run":["queue:work","--tries=3"],"Processes":2}],"Php":"8.4","Scheduler":true,"Websockets":true,"Migrate":true}`
+	laravelForAgent = `{"Name":"site","Kind":"laravel","Root":"apps/site","Startup":"","Domain":"alice.example.test","Path":"/","Env":{},"Enabled":true,"Workers":[{"Name":"queue","Run":["queue:work","--tries=3"],"Processes":2}],"Php":"8.4","Scheduler":true,"Websockets":true,"Migrate":true,"Octane":true}`
 	nextForAgent    = `{"Name":"next","Kind":"node","Root":"apps/next","Startup":"","Domain":"alice.example.test","Path":"/next","Env":{},"Enabled":true,"Version":"24"}`
 	blogForAgent    = `{"Name":"blog","Kind":"container","Root":"apps/blog","Startup":"","Domain":"alice.example.test","Path":"/blog","Env":{"url":"https://alice.example.test/blog"},"Enabled":true,"Args":["node","index.js"],"Image":"ghost:5","Port":2368,"Entrypoint":["docker-entrypoint.sh"],"User":"node","Workdir":"/var/lib/ghost","Volumes":[{"From":"content","To":"/var/lib/ghost/content"},{"From":"~/shared","To":"/shared","ReadOnly":true}],"Services":[{"Name":"db","Image":"mysql:8.4","Env":{"MYSQL_ROOT_PASSWORD":"s3cret"},"Volumes":[{"From":"db","To":"/var/lib/mysql"}],"Limits":{"MemoryMiB":256,"CPUPercent":0,"Processes":0}}],"Limits":{"MemoryMiB":512,"CPUPercent":50,"Processes":100}}`
 	rustForAgent    = `{"Name":"api","Kind":"rust","Root":"apps/api","Startup":"shop-api","Domain":"alice.example.test","Path":"/api","Env":{},"Enabled":true,"Listen":"socket","Args":["start"]}`
@@ -103,7 +103,7 @@ const (
 
 // The lines the agent writes into a backup (crates/coco-agent-core/src/
 // account_backup.rs, bundle_has_the_apps_in_the_panels_form).
-const appsInBackup = `[{"name":"site","kind":"laravel","root":"apps/site","startup":"","domain":"alice.example.test","path":"/","env":{},"enabled":true,"listen":null,"args":[],"workers":[{"name":"queue","run":["queue:work","--tries=3"],"processes":2}],"php":"8.4","scheduler":true,"websockets":true,"migrate":true},
+const appsInBackup = `[{"name":"site","kind":"laravel","root":"apps/site","startup":"","domain":"alice.example.test","path":"/","env":{},"enabled":true,"listen":null,"args":[],"workers":[{"name":"queue","run":["queue:work","--tries=3"],"processes":2}],"php":"8.4","scheduler":true,"websockets":true,"migrate":true,"octane":true},
 	{"name":"api","kind":"rust","root":"apps/api","startup":"shop-api","domain":"alice.example.test","path":"/api","env":{"KEY":"k-123"},"enabled":false,"listen":"socket","args":["start"],"workers":[],"php":null,"scheduler":false,"websockets":false,"migrate":false}]`
 
 // And its lines for a project with a version of its own and for a container.
@@ -393,7 +393,7 @@ func TestRustAndLaravelApps(t *testing.T) {
 		}
 	}
 	save(map[string]any{"name": "site", "kind": "laravel", "root": "apps/site", "domain": "alice.example.test", "enabled": true,
-		"php": "8.4", "scheduler": true, "websockets": true, "migrate": true,
+		"php": "8.4", "scheduler": true, "websockets": true, "migrate": true, "octane": true,
 		"workers": []any{map[string]any{"name": "queue", "run": []string{"queue:work", "--tries=3"}, "processes": 2}}})
 	save(map[string]any{"name": "api", "kind": "rust", "root": "apps/api", "startup": "shop-api", "domain": "alice.example.test",
 		"path": "/api", "enabled": true, "listen": "socket", "args": []string{"start"}})

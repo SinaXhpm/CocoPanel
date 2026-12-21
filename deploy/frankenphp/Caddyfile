@@ -1,0 +1,61 @@
+# How FrankenPHP serves an account's Laravel project with Octane. One file
+# for all of them: the project's own values come from its service, which
+# coco-agent writes (render_octane in crates/coco-agent-core/src/octane.rs).
+#
+# Only the account's own nginx reaches the socket. It sends no request for a
+# file, so every request here is one for Laravel.
+{
+	# The admin interface has no password, and the server's loopback address
+	# belongs to every account.
+	admin off
+	persist_config off
+	auto_https off
+	grace_period 10s
+	log {
+		output stderr
+		format console {
+			# The journal has the time, and shows no colours.
+			time_key ""
+			level_format upper
+			stacktrace_key ""
+		}
+		level WARN
+	}
+	servers {
+		protocols h1
+	}
+	frankenphp {
+		# Beside the workers. No request needs it, but one is the least.
+		num_threads 1
+		php_ini {
+			{$COCO_PHP_INI}
+		}
+		worker {
+			file {$APP_PUBLIC_PATH}/frankenphp-worker.php
+			num {$COCO_OCTANE_WORKERS}
+		}
+	}
+}
+
+http:// {
+	bind unix/{$COCO_OCTANE_SOCKET}|0600
+	# Through a socket PHP would know neither the visitor's address nor
+	# whether they came with HTTPS. nginx sets both headers itself, whatever
+	# the visitor sent.
+	map {header.X-Forwarded-Proto} {coco_https} {coco_port} {
+		https on 443
+		default "" 80
+	}
+	route {
+		# The address asked for stays in REQUEST_URI, where Laravel reads it.
+		rewrite * /frankenphp-worker.php
+		php {
+			root {$APP_PUBLIC_PATH}
+			env REMOTE_ADDR {header.X-Real-IP}
+			env REMOTE_HOST {header.X-Real-IP}
+			env HTTPS {coco_https}
+			env REQUEST_SCHEME {header.X-Forwarded-Proto}
+			env SERVER_PORT {coco_port}
+		}
+	}
+}

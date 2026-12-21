@@ -18,7 +18,8 @@
 //! project in a version that the server does not have.
 //!
 //! A Laravel project's pages come from its `public` folder through the
-//! account's PHP-FPM. Its queue workers, scheduler and WebSocket server are
+//! account's PHP-FPM, or from a service of its own with Laravel Octane (see
+//! `octane`). Its queue workers, scheduler and WebSocket server are
 //! services like the others.
 //!
 //! Every account shares the server's loopback address, so an app's TCP port
@@ -70,7 +71,8 @@ pub enum AppKind {
     Python,
     /// A program Cargo builds, or one uploaded ready to run.
     Rust,
-    /// A Laravel project: its pages run in the account's PHP-FPM.
+    /// A Laravel project: its pages run in the account's PHP-FPM, or in
+    /// Laravel Octane.
     Laravel,
     /// Plain files, usually made by a Node.js build: nothing runs for them.
     Static,
@@ -154,6 +156,10 @@ pub struct AppSpec {
     /// because they change the customer's data.
     #[serde(default, skip_serializing_if = "is_false")]
     pub migrate: bool,
+    /// Laravel: keep the project in memory between requests, with Laravel
+    /// Octane.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub octane: bool,
     /// Node.js, Python and the build of plain files: the version, such as
     /// `24` or `3.14`. The project then runs in the official image of that
     /// version. Left out, the server's own.
@@ -523,10 +529,15 @@ impl AppSpec {
     /// Settings of another kind of app are refused, not ignored.
     fn refuse_foreign_settings(&self) -> Result<()> {
         if self.kind != AppKind::Laravel
-            && (self.php.is_some() || self.scheduler || self.websockets || self.migrate)
+            && (self.php.is_some()
+                || self.scheduler
+                || self.websockets
+                || self.migrate
+                || self.octane)
         {
             return Err(
-                "the PHP version, scheduler, WebSockets and migrations are Laravel settings".into(),
+                "the PHP version, scheduler, WebSockets, migrations and Octane are Laravel settings"
+                    .into(),
             );
         }
         if !self.args.is_empty() && matches!(self.kind, AppKind::Laravel | AppKind::Static) {
@@ -709,7 +720,7 @@ impl AppSpec {
             roles.push(AppRole::Network);
             roles.extend((0..self.services.len()).map(|index| AppRole::Service { index }));
         }
-        if !matches!(self.kind, AppKind::Laravel | AppKind::Static) {
+        if self.octane || !matches!(self.kind, AppKind::Laravel | AppKind::Static) {
             roles.push(AppRole::Web);
         }
         for (index, w) in self.workers.iter().enumerate() {
@@ -1051,7 +1062,7 @@ pub fn render_env_file(app: &AppSpec) -> String {
 
 /// One argument on a systemd command line: quoted when it must be, and with
 /// the characters in `twice` doubled.
-fn quoted_arg(a: &str, twice: &str) -> String {
+pub(crate) fn quoted_arg(a: &str, twice: &str) -> String {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"_./:=,@+-".contains(&b);
     if !a.is_empty() && a.bytes().all(plain) {
         return a.to_string();
@@ -1351,6 +1362,10 @@ fn render_app_service(
     let mut what = format!("{} app {}", kind_label(app.kind), app.name);
     let mut uses_port = false;
     match &unit.role {
+        AppRole::Web if app.kind == AppKind::Laravel => {
+            (env, start) = crate::octane::service_lines(plan, paths, rec, app)?;
+            restart.push_str(&format!("RestartPreventExitStatus={NOT_INSTALLED}\n"));
+        }
         AppRole::Web => {
             env = listen_env(paths, rec, app)?;
             let bind = if app.listens_on() == Listen::Port {
@@ -1899,6 +1914,7 @@ pub(crate) mod tests {
             scheduler: false,
             websockets: false,
             migrate: false,
+            octane: false,
             version: None,
             image: None,
             port: None,
@@ -2086,6 +2102,10 @@ pub(crate) mod tests {
             AppSpec {
                 scheduler: true,
                 ..rust_app()
+            },
+            AppSpec {
+                octane: true,
+                ..app()
             },
             AppSpec {
                 args: vec!["x".into()],

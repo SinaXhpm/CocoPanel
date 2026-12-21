@@ -271,7 +271,7 @@ php=/usr/bin/php$1
 composer() { "$php" /usr/bin/composer --no-interaction --no-progress "$@"; }
 artisan() { "$php" artisan --no-interaction "$@"; }
 if [ ! -x /usr/bin/composer ]; then echo "Composer is not installed on this server."; exit 127; fi
-fresh=
+fresh= new=
 if [ ! -f .env ]; then fresh=1; fi
 if [ ! -f artisan ]; then
   if ls -A | grep -qv '^\.coco-'; then
@@ -279,6 +279,7 @@ if [ ! -f artisan ]; then
     exit 1
   fi
   echo "The folder is empty: making a new Laravel project."
+  new=1
   composer create-project --no-dev --prefer-dist laravel/laravel .coco-new
   find .coco-new -mindepth 1 -maxdepth 1 -exec mv -t . -- {} +
   rmdir .coco-new
@@ -302,6 +303,22 @@ if [ -f package.json ] && command -v npm > /dev/null &&
   esac
   if [ -f package-lock.json ]; then $npm ci; else $npm install; fi
   $npm run build
+fi
+if [ "$4" = octane ]; then
+  frankenphp=/usr/local/lib/coco/frankenphp
+  if [ ! -x $frankenphp ]; then echo "Laravel Octane needs FrankenPHP, which is not on this server."; exit 1; fi
+  if [ ! -d vendor/laravel/octane ]; then
+    if [ -z "$new" ]; then
+      echo "This project does not have Laravel Octane: add it with \"composer require laravel/octane\", or turn octane off."
+      exit 1
+    fi
+    composer require --update-no-dev laravel/octane
+  fi
+  # Its PHP is not the one of the steps above.
+  if ! $frankenphp php-cli artisan --version; then
+    echo "The project does not start with the PHP of FrankenPHP. The version that is running stays."
+    exit 1
+  fi
 fi
 if [ "$3" = migrate ]; then artisan migrate --force; fi
 if ! artisan optimize; then
@@ -499,6 +516,7 @@ pub fn install_job(ctx: JobContext, app: &AppSpec) -> Result<AppJob> {
                 app.php_version(rec).unwrap_or_default(),
                 format!("{}://{}", if https { "https" } else { "http" }, app.domain),
                 if app.migrate { "migrate" } else { "" }.to_string(),
+                if app.octane { "octane" } else { "" }.to_string(),
             ];
             (LARAVEL_STEPS.into(), args, 1800)
         }
@@ -700,18 +718,18 @@ mod tests {
         let laravel = install(&p, &rec, &rec.apps[1]);
         // Migrations change data: only when the app asks for them.
         assert_eq!(
-            laravel.command[laravel.command.len() - 3..],
-            ["8.4", "http://alice.example.test", ""]
+            laravel.command[laravel.command.len() - 4..],
+            ["8.4", "http://alice.example.test", "", ""]
         );
         assert!(has(&laravel, "PHP", "/usr/bin/php8.4"));
-        let migrating = AppSpec {
+        let with_all = AppSpec {
             migrate: true,
+            octane: true,
             ..laravel_app()
         };
-        assert_eq!(
-            install(&p, &rec, &migrating).command.last().unwrap(),
-            "migrate"
-        );
+        let cmd = install(&p, &rec, &with_all).command;
+        assert_eq!(cmd[cmd.len() - 2..], ["migrate", "octane"]);
+        assert!(LARAVEL_STEPS.contains(&format!("frankenphp={}\n", crate::octane::FRANKENPHP)));
         for a in &rec.apps {
             let j = install(&p, &rec, a);
             assert!(j.command.iter().any(|c| c.contains("./coco-build.sh")));

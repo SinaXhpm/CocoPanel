@@ -29,6 +29,7 @@ pub mod mailimport;
 pub mod mailsso;
 pub mod mailtrace;
 pub mod migrate;
+pub mod octane;
 pub mod offsite;
 pub mod pg_import;
 pub mod policy;
