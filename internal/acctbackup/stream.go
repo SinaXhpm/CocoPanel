@@ -281,6 +281,60 @@ func clearOld(root *os.Root, rel string) {
 	}
 }
 
+// moveTree moves src onto dst inside root, as unpacking src's entries at dst
+// would have done (writeEntry): folders merge and keep their mode, anything
+// else at dst gives way to what src has, and a folder at dst stays where src
+// has a file or link. It returns how many of src's entries stayed behind for
+// that reason. Links are never followed; a missing src moves nothing.
+func moveTree(root *os.Root, src, dst string) (kept int, err error) {
+	sfi, err := root.Lstat(src)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	dfi, err := root.Lstat(dst)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		if err := parentDir(root, dst); err != nil {
+			return 0, err
+		}
+		return 0, root.Rename(src, dst)
+	case err != nil:
+		return 0, err
+	case dfi.IsDir() && sfi.IsDir():
+		names, err := entryNames(root, src)
+		if err != nil {
+			return 0, err
+		}
+		for _, n := range names {
+			k, err := moveTree(root, src+"/"+n, path.Join(dst, n))
+			kept += k
+			if err != nil {
+				return kept, err
+			}
+		}
+		return kept, nil
+	case dfi.IsDir():
+		return 1, nil
+	}
+	if err := root.Remove(dst); err != nil {
+		return 0, err
+	}
+	return 0, root.Rename(src, dst)
+}
+
+// entryNames lists every entry of a folder inside root.
+func entryNames(root *os.Root, dir string) ([]string, error) {
+	f, err := root.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Readdirnames(-1)
+}
+
 // writeEntry stores one tar entry at rel. Regular files, directories and
 // symlinks that stay inside the tree are kept; everything else is skipped.
 func (s *Sink) writeEntry(dumps bool, rel string, hdr *tar.Header, r io.Reader, c *counter) (bool, error) {

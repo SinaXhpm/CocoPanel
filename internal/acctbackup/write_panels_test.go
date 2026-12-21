@@ -384,7 +384,7 @@ func TestCyberPanelRoundTrip(t *testing.T) {
 	if !bytes.HasPrefix(arc, magicGzip) {
 		t.Fatal("CyberPanel's backups are gzip tars")
 	}
-	res, _, dumps2 := readInto(t, arc, ProductAuto)
+	res, home2, dumps2 := readInto(t, arc, ProductAuto)
 	if res.Product != ProductCyberPanel {
 		t.Fatalf("detected %s", res.Product)
 	}
@@ -414,8 +414,19 @@ func TestCyberPanelRoundTrip(t *testing.T) {
 	if len(g.DNSZones) != 1 || !strings.Contains(g.DNSZones[0].Zone, "IN\tA\t192.0.2.10") || !strings.Contains(g.DNSZones[0].Zone, "IN\tCNAME\texample.com.") {
 		t.Fatalf("zone %+v", g.DNSZones)
 	}
-	// The files are not compared: the reader does not yet read CyberPanel's
-	// whole-home public_html/ and vmail/ without a domain level (TASKS.md).
+	// The whole home comes back where it was, the main domain's mail too.
+	// The SSH keys travel as the home's .ssh/authorized_keys.
+	src, dst := readTree(t, home), readTree(t, home2)
+	delete(src, ".coco-quarantine/1-abc.q")
+	src[".ssh/authorized_keys"] = b.SSHKeys[0] + "\n"
+	if !reflect.DeepEqual(src, dst) {
+		t.Fatalf("files differ:\n got %v\nwant %v", dst, src)
+	}
+	if runtime.GOOS != "windows" {
+		if target, err := os.Readlink(filepath.Join(home2, "public_html", "home.php")); err != nil || target != "index.php" {
+			t.Fatalf("symlink not kept: %q %v", target, err)
+		}
+	}
 }
 
 func TestCyberPanelArchiveLayout(t *testing.T) {

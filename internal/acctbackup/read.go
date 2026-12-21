@@ -125,6 +125,16 @@ func detect(parts []string, isFile bool, want Product) (Product, string, bool) {
 	if len(parts) == 2 && parts[1] == "account.json" && isFile && wants(ProductNative) {
 		return ProductNative, parts[0], true
 	}
+	// CyberPanel keeps the main domain's mailboxes as vmail/<user>/Maildir/;
+	// CWP's vmail/<domain>/<user>/ has no Maildir folder at that depth.
+	if wants(ProductCyberPanel) {
+		if cyberMailbox(parts) {
+			return ProductCyberPanel, "", true
+		}
+		if len(parts) >= 2 && sharedTops[parts[0]] == nil && cyberMailbox(parts[1:]) {
+			return ProductCyberPanel, parts[0], true
+		}
+	}
 	switch parts[0] {
 	case "domains", "databases", "clients", "resellers":
 		// Plesk keeps subscriptions in domains/<name>/, below clients/ and
@@ -192,8 +202,10 @@ func sharedMember(parts []string, hdr *tar.Header) (route, bool) {
 			return route{kind: rDump, rel: "mysql/" + parts[1], eng: "mysql", db: name}, true
 		}
 	case "vmail":
-		// vmail/<domain>/<user>/[Maildir/]... (CyberPanel, CWP)
-		if len(parts) < 4 {
+		// vmail/<domain>/<user>/[Maildir/]... (CWP). CyberPanel's
+		// vmail/<user>/Maildir/ names its format at once (detect), and a
+		// folder without a dot is no CWP domain.
+		if len(parts) < 4 || !strings.Contains(parts[1], ".") {
 			return route{}, true
 		}
 		rest := parts[3:]
@@ -288,6 +300,9 @@ type reader struct {
 	plesk     pleskState
 	// cpanelKeys names the zones whose DNSSEC keys a cPanel backup has.
 	cpanelKeys map[string]bool
+	// cyberStaged names the folders of the home where CyberPanel data waits
+	// for meta.xml (placeCyberPanel).
+	cyberStaged map[string]bool
 }
 
 type pendingEntry struct {
@@ -297,7 +312,7 @@ type pendingEntry struct {
 }
 
 // Read parses a backup archive (optionally compressed) from r.
-func Read(r io.Reader, opt ReadOptions) (*ReadResult, error) {
+func Read(r io.Reader, opt ReadOptions) (_ *ReadResult, err error) {
 	opt.Limits = opt.Limits.withDefaults()
 	rd := &reader{
 		opt:     opt,
@@ -306,6 +321,11 @@ func Read(r io.Reader, opt ReadOptions) (*ReadResult, error) {
 		content: map[string]bool{},
 		res:     &ReadResult{},
 	}
+	defer func() {
+		if err != nil {
+			rd.dropCyberStaging()
+		}
+	}()
 	plain, done, err := decompress(r)
 	if err != nil {
 		return nil, err
@@ -406,7 +426,9 @@ func (rd *reader) build() (*Bundle, error) {
 	case ProductHestia:
 		b, err = buildHestia(rd.meta, rd.wrapper)
 	case ProductCyberPanel:
-		b, err = buildCyberPanel(rd.meta, rd.wrapper)
+		if b, err = buildCyberPanel(rd.meta, rd.wrapper); err == nil {
+			err = rd.placeCyberPanel(b)
+		}
 	case ProductPlesk:
 		b, err = rd.buildPlesk()
 	case ProductAAPanel:
@@ -665,10 +687,21 @@ func (rd *reader) route(p string, hdr *tar.Header) route {
 		case p == "meta.xml":
 			return route{kind: rMeta, rel: p}
 		case top == "public_html":
-			return route{kind: rHome, rel: p}
+			// The whole home, or the main site in older backups: meta.xml
+			// says which, and it may come later (placeCyberPanel).
+			if len(parts) == 1 {
+				return route{}
+			}
+			if refuse := rd.cyberStage(cyberHomeStaging); refuse != "" {
+				return route{refuse: refuse}
+			}
+			return route{kind: rHome, rel: cyberHomeStaging + "/" + strings.Join(parts[1:], "/")}
 		case top == "vmail":
-			rt, _ := sharedMember(parts, hdr)
-			return rt
+			return rd.cyberMailRoute(parts, isFile)
+		case len(parts) > 1 && strings.HasSuffix(top, "-docroot"):
+			// Before 2.3, a child domain's folder outside public_html/ came
+			// as <domain>-docroot/.
+			rd.leftOut(fmt.Sprintf("the folder %q of an older CyberPanel backup was not read; copy its files to the domain's folder by hand", clip(top)))
 		case len(parts) == 1 && isFile && strings.HasSuffix(p, ".sql"):
 			name := strings.TrimSuffix(p, ".sql")
 			return route{kind: rDump, rel: "mysql/" + p, eng: "mysql", db: name}

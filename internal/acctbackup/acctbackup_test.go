@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math/big"
@@ -769,14 +770,14 @@ func TestCyberPanelLayout(t *testing.T) {
 <dnsrecords><dnsrecord><type>A</type><name>example.com</name><content>192.0.2.9</content><priority>0</priority></dnsrecord>
 <dnsrecord><type>A</type><name>other.org</name><content>192.0.2.1</content></dnsrecord></dnsrecords>
 <emails><emailAccount><email>info@example.com</email><password>{CRYPT}` + sha512Hash + `</password></emailAccount></emails></metaFile>`
-	// public_html/ as the main site and vmail/<domain>/ are what the reader
-	// expects; CyberPanel 2.3.9 to 3.0.22 write the whole home and
-	// vmail/<user>/ (see TestCyberPanelArchiveLayout and TASKS.md).
+	// Before 2.3, meta.xml has no BackupWholeDir and public_html/ is the main
+	// site. vmail/ is /home/vmail/<domain>/ in every release.
 	arc := gz(t, mkTar(t,
 		file("backup-example.com-12.01.2026/meta.xml", meta),
 		file("backup-example.com-12.01.2026/public_html/index.php", "cyber"),
-		file("backup-example.com-12.01.2026/vmail/example.com/info/Maildir/cur/1"+mdName, "cyber mail"),
+		file("backup-example.com-12.01.2026/vmail/info/Maildir/cur/1"+mdName, "cyber mail"),
 		file("backup-example.com-12.01.2026/examp_wp.sql", "-- cyber dump\n"),
+		file("backup-example.com-12.01.2026/shop.example.com-docroot/index.html", "child"),
 	))
 	res, home, dumps := readInto(t, arc, ProductAuto)
 	g := res.Bundle
@@ -789,8 +790,127 @@ func TestCyberPanelLayout(t *testing.T) {
 	if len(g.Mailboxes) != 1 || g.Mailboxes[0].PasswordHash != sha512Hash || len(g.DNSZones) != 1 || strings.Contains(g.DNSZones[0].Zone, "other.org") {
 		t.Fatalf("mail/dns: %+v %+v", g.Mailboxes, g.DNSZones)
 	}
-	if readTree(t, home)["mail/example.com/info/cur/1"+mdName] != "cyber mail" || readTree(t, dumps)["mysql/examp_wp.sql"] == "" {
-		t.Fatal("cyberpanel data not placed")
+	want := map[string]string{"public_html/index.php": "cyber", "mail/example.com/info/cur/1" + mdName: "cyber mail"}
+	if got := readTree(t, home); !reflect.DeepEqual(got, want) || readTree(t, dumps)["mysql/examp_wp.sql"] == "" {
+		t.Fatalf("cyberpanel data not placed: %v", got)
+	}
+	if !slices.ContainsFunc(g.Warnings, func(w string) bool { return strings.Contains(w, "shop.example.com-docroot") }) {
+		t.Fatalf("an older child folder must be named: %q", g.Warnings)
+	}
+}
+
+// From 2.3 on, public_html/ is the whole home, /home/<domain>/, and the
+// restore may unpack into an account that is in use: only what the backup
+// brings is moved, wherever meta.xml is in the archive.
+func TestCyberPanelWholeHome(t *testing.T) {
+	meta := `<?xml version="1.0"?><metaFile><VERSION>2.4</VERSION><BUILD>4</BUILD><BackupWholeDir>1</BackupWholeDir>
+<masterDomain>example.com</masterDomain><phpSelection>PHP 8.2</phpSelection><externalApp>examp1234</externalApp>
+<ChildDomains><domain><domain>shop.example.net</domain><phpSelection>PHP 8.2</phpSelection><path>/home/example.com/shop</path></domain></ChildDomains>
+<emails><emailAccount><email>info@example.com</email><password>{CRYPT}` + sha512Hash + `</password></emailAccount></emails></metaFile>`
+	arc := gz(t, mkTar(t,
+		dir("./"),
+		dir("./public_html/"),
+		file("./public_html/public_html/index.php", "new main"),
+		file("./public_html/public_html/uploads", "a file where the home has a folder"),
+		file("./public_html/shop/index.html", "shop"),
+		file("./public_html/.bashrc", "# cyber"),
+		file("./public_html/"+cyberHomeStaging+"/x", "odd"),
+		file("./vmail/info/Maildir/cur/1"+mdName, "cyber mail"),
+		file("./vmail/info/Maildir/.Sent/cur/2"+mdName, "sent"),
+		file("./vmail/info/Maildir/dovecot.index.cache", "cache"),
+		file("./vmail/info/.dovecot.lda-dupes", "dupes"),
+		file("./vmail/info/.dovecot.sieve", "keep;"),
+		file("./vmail/info/sieve/filter.sieve", "keep;"),
+		file("./vhost.conf", "server {}"),
+		file("./meta.xml", meta),
+	))
+
+	home, dumps := t.TempDir(), t.TempDir()
+	writeTree(t, home, map[string]string{
+		"public_html/index.php":           "old main",
+		"public_html/old.php":             "stays",
+		"public_html/uploads/photo.jpg":   "stays",
+		"notes/keep.txt":                  "stays",
+		"mail/example.com/info/cur/old":   "old mail",
+		cyberHomeStaging + "/stale.txt":   "from a restore that stopped",
+		cyberMailStaging + "/info/cur/st": "from a restore that stopped",
+	})
+	sink, err := NewSink(home, dumps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Read(bytes.NewReader(arc), ReadOptions{Sink: sink})
+	sink.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Product != ProductCyberPanel || res.Bundle.Domains[1].DocrootRel != "shop" {
+		t.Fatalf("%s %+v", res.Product, res.Bundle.Domains)
+	}
+	want := map[string]string{
+		"public_html/index.php":                      "new main",
+		"public_html/old.php":                        "stays",
+		"public_html/uploads/photo.jpg":              "stays",
+		"shop/index.html":                            "shop",
+		".bashrc":                                    "# cyber",
+		"notes/keep.txt":                             "stays",
+		"mail/example.com/info/cur/old":              "old mail",
+		"mail/example.com/info/cur/1" + mdName:       "cyber mail",
+		"mail/example.com/info/.Sent/cur/2" + mdName: "sent",
+	}
+	if got := readTree(t, home); !reflect.DeepEqual(got, want) {
+		t.Fatalf("home:\n got %v\nwant %v", got, want)
+	}
+	warned := func(part string) bool {
+		return slices.ContainsFunc(res.Bundle.Warnings, func(w string) bool { return strings.Contains(w, part) })
+	}
+	if !warned("1 file(s) of the backup were left out") || !warned(`"vmail/info/sieve"`) || !warned(`"vmail/info/.dovecot.sieve"`) || warned("lda-dupes") {
+		t.Fatalf("warnings %q", res.Bundle.Warnings)
+	}
+	if m := res.Mail; m.Mailboxes != 1 || m.Messages != 2 || m.Folders != 1 || m.CacheDropped != 1 {
+		t.Fatalf("mail summary %+v", m)
+	}
+
+	// An inspection names the same places, without unpacking.
+	res, err = Read(bytes.NewReader(arc), ReadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"public_html/index.php", "shop/index.html", ".bashrc", "mail/example.com/info/cur/1" + mdName} {
+		if !slices.Contains(res.HomePaths, p) {
+			t.Fatalf("home paths lack %s: %q", p, res.HomePaths)
+		}
+	}
+	for _, p := range res.HomePaths {
+		if strings.Contains(p, cyberHomeStaging) || strings.Contains(p, cyberMailStandIn) {
+			t.Fatalf("staging path %s", p)
+		}
+	}
+	if res.Mail.Mailboxes != 1 || res.Mail.Messages != 2 {
+		t.Fatalf("mail summary %+v", res.Mail)
+	}
+
+	// A read that stops takes its staging folders away and leaves the
+	// account's own files alone.
+	home = t.TempDir()
+	writeTree(t, home, map[string]string{"public_html/index.php": "in use", "mail/example.com/info/cur/old": "old mail"})
+	sink, err = NewSink(home, dumps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noMeta := gz(t, mkTar(t, file("./public_html/public_html/index.php", "new"), file("./vmail/info/Maildir/cur/1"+mdName, "x")))
+	_, err = Read(bytes.NewReader(noMeta), ReadOptions{Sink: sink})
+	sink.Close()
+	if err == nil || !strings.Contains(err.Error(), "meta.xml") {
+		t.Fatalf("err %v", err)
+	}
+	if got := readTree(t, home); !reflect.DeepEqual(got, map[string]string{"public_html/index.php": "in use", "mail/example.com/info/cur/old": "old mail"}) {
+		t.Fatalf("home after a failed read: %v", got)
+	}
+	for _, p := range []string{cyberHomeStaging, cyberMailStaging} {
+		if _, err := os.Lstat(filepath.Join(home, filepath.FromSlash(p))); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s left behind: %v", p, err)
+		}
 	}
 }
 

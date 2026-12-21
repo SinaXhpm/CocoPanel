@@ -994,13 +994,15 @@ func TestSharedFoldersBeforeTheFormat(t *testing.T) {
 	if res.Product != ProductCPanel || len(res.Bundle.Databases) != 1 || res.Bundle.Databases[0].Dump != "mysql/bob_wp.sql" || readTree(t, dumps)["mysql/bob_wp.sql"] != "-- early\n" {
 		t.Fatalf("cpanel: %s %+v", res.Product, res.Bundle.Databases)
 	}
+	// CyberPanel's vmail/<user>/Maildir/ names the format; its domain comes
+	// with meta.xml.
 	cyber := mkTar(t,
-		file("backup-example.com/vmail/example.com/info/Maildir/cur/1"+mdName, "early mail"),
+		file("backup-example.com/vmail/info/Maildir/cur/1"+mdName, "early mail"),
 		file("backup-example.com/meta.xml", `<metaFile><masterDomain>example.com</masterDomain><externalApp>examp1234</externalApp></metaFile>`),
 	)
 	res, home, _ := readInto(t, cyber, ProductAuto)
-	if res.Product != ProductCyberPanel || readTree(t, home)["mail/example.com/info/cur/1"+mdName] != "early mail" {
-		t.Fatalf("cyberpanel: %s %v", res.Product, readTree(t, home))
+	if got := readTree(t, home); res.Product != ProductCyberPanel || !reflect.DeepEqual(got, map[string]string{"mail/example.com/info/cur/1" + mdName: "early mail"}) {
+		t.Fatalf("cyberpanel: %s %v", res.Product, got)
 	}
 	// A shared folder at another depth than the file that names the format
 	// mixes layouts.

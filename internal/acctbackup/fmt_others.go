@@ -713,6 +713,139 @@ func buildCyberPanel(meta map[string]string, wrapper string) (*Bundle, error) {
 	return b, nil
 }
 
+// CyberPanel's public_html/ and vmail/ wait in these folders of the home
+// until meta.xml, which can come anywhere in the archive, says where they
+// go. The home may be the account's own, already in use: only what the
+// backup brings is moved.
+const (
+	cyberHomeStaging = ".coco-restore-cyberpanel"
+	// cyberMailStandIn stands for the main domain, whose mail vmail/ holds.
+	// .invalid is never a real domain (RFC 2606).
+	cyberMailStandIn = "main.cyberpanel.invalid"
+	cyberMailStaging = "mail/" + cyberMailStandIn
+)
+
+// cyberMailbox reports vmail/<user>/Maildir[/...]: CyberPanel's vmail/ is
+// /home/vmail/<domain>/ of the main domain.
+func cyberMailbox(parts []string) bool {
+	return len(parts) >= 3 && parts[0] == "vmail" && parts[2] == "Maildir"
+}
+
+// cyberMailRoute places vmail/<user>/Maildir/... below the stand-in domain.
+func (rd *reader) cyberMailRoute(parts []string, isFile bool) route {
+	if len(parts) < 4 || parts[2] != "Maildir" {
+		// Dovecot's record of delivered messages is of no use elsewhere.
+		if isFile && len(parts) >= 3 && !strings.HasPrefix(parts[len(parts)-1], ".dovecot.lda-dupes") {
+			rd.leftOut(fmt.Sprintf("%q in the CyberPanel backup is outside its mailbox's Maildir folder; it was left out", clip(strings.Join(parts[:3], "/"))))
+		}
+		return route{}
+	}
+	if refuse := rd.cyberStage(cyberMailStaging); refuse != "" {
+		return route{refuse: refuse}
+	}
+	return route{kind: rHome, rel: path.Join(append([]string{cyberMailStaging, parts[1]}, parts[3:]...)...)}
+}
+
+// cyberStage clears a staging folder before its first use, so nothing left
+// by an earlier restore that stopped is moved with this one. It returns why
+// the read must stop, or "".
+func (rd *reader) cyberStage(rel string) string {
+	if rd.cyberStaged[rel] {
+		return ""
+	}
+	if rd.cyberStaged == nil {
+		rd.cyberStaged = map[string]bool{}
+	}
+	rd.cyberStaged[rel] = true
+	if s := rd.opt.Sink; s != nil && s.home != nil {
+		if err := s.home.RemoveAll(rel); err != nil {
+			return fmt.Sprintf("clearing %s in the home: %v", rel, err)
+		}
+	}
+	return ""
+}
+
+// dropCyberStaging removes the staging folders of a read that stopped.
+func (rd *reader) dropCyberStaging() {
+	if s := rd.opt.Sink; s != nil && s.home != nil {
+		for rel := range rd.cyberStaged {
+			_ = s.home.RemoveAll(rel)
+		}
+	}
+}
+
+// cyberWholeDir reads meta.xml as CyberPanel's restore does: public_html/ is
+// the whole home when BackupWholeDir holds a number other than 0. 2.3 and
+// later write 1 and back up all of /home/<domain>/; older backups have no
+// such element and hold the main site only.
+func cyberWholeDir(meta string) bool {
+	var m struct {
+		WholeDir string `xml:"BackupWholeDir"`
+	}
+	dec := xml.NewDecoder(strings.NewReader(meta))
+	dec.Strict = false
+	if dec.Decode(&m) != nil {
+		return false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(m.WholeDir))
+	return err == nil && n != 0
+}
+
+// placeCyberPanel moves what waited for meta.xml to its place: public_html/
+// into the home or its public_html/, and the mail to the main domain.
+func (rd *reader) placeCyberPanel(b *Bundle) error {
+	home := "public_html"
+	if cyberWholeDir(rd.meta["meta.xml"]) {
+		home = "."
+	}
+	mail := "mail/" + b.PrimaryDomain
+	// A folder of the staging folder's name in the backed-up home would be
+	// moved onto the staging folder itself; it is left out.
+	odd := cyberHomeStaging + "/" + cyberHomeStaging
+	paths := rd.res.HomePaths[:0]
+	for _, p := range rd.res.HomePaths {
+		if rest, ok := strings.CutPrefix(p, cyberHomeStaging+"/"); ok {
+			if strings.HasPrefix(p, odd+"/") {
+				continue
+			}
+			p = path.Join(home, rest)
+		} else if rest, ok := strings.CutPrefix(p, cyberMailStaging+"/"); ok {
+			p = mail + "/" + rest
+		}
+		paths = append(paths, p)
+	}
+	rd.res.HomePaths = paths
+	rd.mail.renameDomains(map[string]string{cyberMailStandIn: b.PrimaryDomain}, cyberMailStandIn)
+	s := rd.opt.Sink
+	if s == nil || s.home == nil {
+		return nil
+	}
+	if rd.cyberStaged[cyberHomeStaging] {
+		if err := s.home.RemoveAll(odd); err != nil {
+			return err
+		}
+	}
+	kept := 0
+	for _, mv := range []struct{ from, to string }{{cyberHomeStaging, home}, {cyberMailStaging, mail}} {
+		if !rd.cyberStaged[mv.from] {
+			continue
+		}
+		n, err := moveTree(s.home, mv.from, mv.to)
+		kept += n
+		if err != nil {
+			return fmt.Errorf("moving the restored files into place: %w", err)
+		}
+		if err := s.home.RemoveAll(mv.from); err != nil {
+			return err
+		}
+	}
+	if kept > 0 {
+		rd.res.Skipped += kept
+		b.warn("%d file(s) of the backup were left out: the home has a folder of the same name in their place", kept)
+	}
+	return nil
+}
+
 // absoluteTarget adds the final dot to the host name that ends the data of
 // a CNAME, NS, PTR, MX or SRV record as PowerDNS, and so CyberPanel, keeps
 // it: a zone file reads a name without the dot as one below the zone.
