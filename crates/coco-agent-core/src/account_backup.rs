@@ -22,23 +22,53 @@ pub enum BackupFormat {
     Coco,
     Cpanel,
     Directadmin,
+    Hestia,
+    Cyberpanel,
 }
 
 impl BackupFormat {
+    pub const ALL: [BackupFormat; 5] = [
+        BackupFormat::Coco,
+        BackupFormat::Cpanel,
+        BackupFormat::Directadmin,
+        BackupFormat::Hestia,
+        BackupFormat::Cyberpanel,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             BackupFormat::Coco => "coco",
             BackupFormat::Cpanel => "cpanel",
             BackupFormat::Directadmin => "directadmin",
+            BackupFormat::Hestia => "hestia",
+            BackupFormat::Cyberpanel => "cyberpanel",
         }
     }
 
-    /// The file name each panel's restore tool expects.
-    pub fn file_name(self, account: &str, owner: &str) -> String {
+    /// The format `as_str` names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.as_str() == name)
+    }
+
+    /// The file name each panel's restore tool expects, for a backup made at
+    /// `unix_secs`. `ArchiveName` in internal/acctbackup/write.go gives the
+    /// same names, except that its CocoPanel backups carry the date too.
+    pub fn file_name(self, rec: &AccountRecord, unix_secs: i64) -> String {
+        let (y, m, d, hh, mm, ss) = utc(unix_secs);
+        let account = &rec.account;
         match self {
             BackupFormat::Coco => format!("{account}-backup.tar.zst"),
             BackupFormat::Cpanel => format!("cpmove-{account}.tar.gz"),
-            BackupFormat::Directadmin => format!("user.{owner}.{account}.tar.gz"),
+            BackupFormat::Directadmin => format!("user.{}.{account}.tar.gz", rec.owner),
+            // v-restore-user takes /backup/<user>.<date>.tar only.
+            BackupFormat::Hestia => {
+                format!("{account}.{y:04}-{m:02}-{d:02}_{hh:02}-{mm:02}-{ss:02}.tar")
+            }
+            // CyberPanel lists /home/backup/*.tar.gz, named like its own.
+            BackupFormat::Cyberpanel => format!(
+                "backup-{}-{m:02}.{d:02}.{y:04}_{hh:02}-{mm:02}-{ss:02}.tar.gz",
+                rec.domain
+            ),
         }
     }
 }
@@ -94,15 +124,16 @@ pub fn validate_incoming_name(name: &str) -> Result<()> {
 
 /// Backup ID for a backup started at `unix_secs`.
 pub fn backup_id_at(unix_secs: i64) -> String {
-    let days = unix_secs.div_euclid(86_400);
+    let (y, m, d, hh, mm, ss) = utc(unix_secs);
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
+}
+
+/// The UTC date and time of `unix_secs`: year, month, day, hour, minute and
+/// second.
+fn utc(unix_secs: i64) -> (i64, u32, u32, i64, i64, i64) {
     let secs = unix_secs.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    format!(
-        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
-        secs / 3600,
-        secs % 3600 / 60,
-        secs % 60
-    )
+    let (y, m, d) = civil_from_days(unix_secs.div_euclid(86_400));
+    (y, m, d, secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
 /// Days since 1970-01-01 to a calendar date (Howard Hinnant's algorithm).
@@ -711,14 +742,33 @@ mod tests {
         for bad in ["", "../x", "-x", "a/b", &"x".repeat(65)] {
             assert!(validate_backup_id(bad).is_err(), "{bad}");
         }
+        // The same moment as TestHestiaArchiveLayout and
+        // TestCyberPanelArchiveLayout in internal/acctbackup.
+        let r = rec();
+        let names: Vec<String> = BackupFormat::ALL
+            .iter()
+            .map(|f| f.file_name(&r, 1_765_000_000))
+            .collect();
         assert_eq!(
-            BackupFormat::Cpanel.file_name("alice", "seller"),
-            "cpmove-alice.tar.gz"
+            names,
+            [
+                "alice-backup.tar.zst",
+                "cpmove-alice.tar.gz",
+                "user.seller.alice.tar.gz",
+                "alice.2025-12-06_05-46-40.tar",
+                "backup-example.com-12.06.2025_05-46-40.tar.gz",
+            ]
         );
-        assert_eq!(
-            BackupFormat::Directadmin.file_name("alice", "seller"),
-            "user.seller.alice.tar.gz"
-        );
+        for (f, name) in BackupFormat::ALL.iter().zip(&names) {
+            assert_eq!(BackupFormat::from_name(f.as_str()), Some(*f));
+            // The job finds the archive by its ending, and an upload of it
+            // has a valid name.
+            assert!(archive_suffix(name).is_some(), "{name}");
+            assert!(validate_incoming_name(name).is_ok(), "{name}");
+            let json = serde_json::to_value(f).unwrap();
+            assert_eq!(json, f.as_str());
+        }
+        assert_eq!(BackupFormat::from_name("plesk"), None);
     }
 
     #[test]

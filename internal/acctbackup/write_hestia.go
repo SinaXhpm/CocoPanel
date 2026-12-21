@@ -1074,8 +1074,11 @@ func (h *hestiaWriter) planMail() {
 	sort.Strings(h.mailDomains)
 }
 
-// hestiaMailHash adds the scheme Dovecot needs to a crypt(3) hash.
+// hestiaMailHash adds the scheme Dovecot needs to a crypt(3) hash. A hash
+// that has a scheme already, as the agent's own records keep them
+// ("{SHA512-CRYPT}$6$..."), loses it first.
 func hestiaMailHash(hash string) (string, bool) {
+	hash = cleanCrypt(hash)
 	if !cryptHashLike(hash) || !hestiaHashRe.MatchString(hash) {
 		return "{CRYPT}!", false
 	}

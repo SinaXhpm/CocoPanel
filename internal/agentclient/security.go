@@ -74,8 +74,12 @@ type MalwareFileActionRequest struct {
 	Generation   int64   `json:"Generation"`
 }
 
-// Account backups. Format is "coco", "cpanel" or "directadmin"; Mode is
-// "inspect" (read the backup) or "unpack" (restore it into the account).
+// Account backups. Format is one of BackupFormats; Mode is "inspect" (read
+// the backup) or "unpack" (restore it into the account).
+
+// BackupFormats are the formats the agent writes backups in
+// (BackupFormat in crates/coco-agent-core/src/account_backup.rs).
+var BackupFormats = []string{"coco", "cpanel", "directadmin", "hestia", "cyberpanel"}
 
 type StartBackupRequest struct {
 	Action     string `json:"Action"`
