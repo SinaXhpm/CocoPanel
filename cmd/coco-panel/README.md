@@ -323,6 +323,19 @@ An operation that takes longer than 20 seconds (`wait`, at most 50) goes on as a
 
 Large files also upload in pieces that survive a dropped connection: `POST /api/v1/files/uploads` `{account, dest, size}` answers an `id`, or the unfinished upload of the same file; `PUT /api/v1/files/uploads/<id>?offset=N` sends up to 16 MiB (a wrong offset answers where to continue); `POST .../finish` `{conflict, mode, parents, mtime}` puts the file in its place in one step. `GET` lists unfinished uploads, `DELETE` cancels one. They are forgotten after two days.
 
+### Sharing a file by link
+
+A link lets anyone who has its address download one file of the home, without a login, until it expires or has been downloaded as often as allowed. The address is `https://<server>:2083/share/<id>/<key>`, with a random key of 256 bits that the answer shows once: the panel keeps only its SHA-256 digest, so delete the link and make a new one if the address leaks. A link names a path, so whoever downloads gets what is at that path then. Folders are not shared: compress one first.
+
+| Endpoint | What |
+|---|---|
+| `POST /api/v1/files/shares` | `{account, path, days, max_downloads}`: `days` is 1 to 30 (7 when left out), `max_downloads` 0 (no limit) to 10000. Answers `url`, once, and `share` |
+| `GET /api/v1/files/shares?account=` | The account's links, the newest first: `id`, `path`, `created_by`, `created`, `expires`, `max_downloads`, `downloads`, `last_download`, `active`. Never the key |
+| `DELETE /api/v1/files/shares/<id>?account=` | Ends a link at once |
+| `GET /share/<id>/<key>` | The file, for anyone: always as a download (`application/octet-stream`, `attachment`), never shown in the browser |
+
+A link without a download limit can continue an interrupted download, and only a download from the start counts. A link with a limit counts every download and always sends the whole file. Wrong addresses answer 404 and count as failed logins for coco-guard; a link that ended answers 410. While the account is suspended, its plan leaves out the file manager or the file is gone, the visitor learns only that the file is not available, nothing about the home. Links are forgotten a day after they end, and with their account. The panel's page has no button for links yet.
+
 ## Web Disk
 
 An account's files as a network drive in Windows, macOS, Linux and phones, over WebDAV on port 2078 with the server's certificate, as on cPanel. Each device or person gets a login of its own, for the whole home or one folder, for reading only if wanted.
