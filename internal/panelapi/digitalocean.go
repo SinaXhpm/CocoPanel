@@ -1,17 +1,12 @@
 package panelapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -32,9 +27,8 @@ var (
 )
 
 type doClient struct {
-	base, token string
-	http        *http.Client
-	dns         DNSResolver
+	api apiClient
+	dns DNSResolver
 }
 
 type doRecord struct {
@@ -49,7 +43,7 @@ func (s *Server) digitalOceanClient(token string) *doClient {
 	if s.cfg.DigitalOceanAPI != "" {
 		base = s.cfg.DigitalOceanAPI
 	}
-	return &doClient{base: base, token: token, http: apiHTTPClient(), dns: s.cfg.DoctorDNS}
+	return &doClient{api: apiClient{name: "DigitalOcean", base: base, token: token, http: apiHTTPClient(), errMsg: doErrMsg}, dns: s.cfg.DoctorDNS}
 }
 
 // checkDigitalOceanToken says what is wrong with a pasted token, or "".
@@ -60,65 +54,21 @@ func checkDigitalOceanToken(t string) string {
 	return ""
 }
 
-func (c *doClient) call(ctx context.Context, method, path string, query url.Values, body, result any) error {
-	u := c.base + path
-	if len(query) > 0 {
-		u += "?" + query.Encode()
-	}
-	var rd io.Reader
-	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
-		rd = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, u, rd)
-	if err != nil {
-		return errors.New("invalid DigitalOcean request")
-	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "cocopanel")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return fmt.Errorf("DigitalOcean did not answer: %s", cleanAnswer(cause(err).Error(), c.token))
-	}
-	defer resp.Body.Close()
-	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, dnsAPIMaxBody+1))
-	readable := rerr == nil && len(raw) <= dnsAPIMaxBody
-	if resp.StatusCode/100 == 2 {
-		switch {
-		case result == nil:
-			return nil
-		case !readable:
-			return fmt.Errorf("DigitalOcean: unreadable answer (HTTP %d)", resp.StatusCode)
-		case json.Unmarshal(raw, result) != nil:
-			return errors.New("DigitalOcean sent an answer the panel does not understand")
-		}
-		return nil
-	}
+// doErrMsg reads DigitalOcean's error answer: {"id", "message"}.
+func doErrMsg(raw []byte) (string, bool) {
 	var e struct {
 		Message string `json:"message"`
 	}
-	msg := fmt.Sprintf("HTTP %d", resp.StatusCode)
-	switch {
-	case !readable || (len(bytes.TrimSpace(raw)) > 0 && json.Unmarshal(raw, &e) != nil):
-		msg = fmt.Sprintf("unreadable answer (HTTP %d)", resp.StatusCode)
-	case strings.TrimSpace(e.Message) != "":
-		msg = e.Message
-	}
-	return &dnsAPIError{Status: resp.StatusCode, Msg: "DigitalOcean: " + cleanAnswer(msg, c.token)}
+	err := json.Unmarshal(raw, &e)
+	return e.Message, err == nil
+}
+
+func (c *doClient) call(ctx context.Context, method, path string, query url.Values, body, result any) error {
+	return c.api.call(ctx, method, path, query, nil, body, result)
 }
 
 // zone finds the domain with exactly this name at DigitalOcean, when public
-// DNS asks DigitalOcean for it. DigitalOcean keeps a domain whatever its
-// name servers are, and a record in a domain that public DNS does not ask
-// DigitalOcean for is where no CA looks: the zone on this server may be
-// the one that answers.
+// DNS asks DigitalOcean for it (see servedBy).
 func (c *doClient) zone(ctx context.Context, name string) (*dnsZone, error) {
 	if !doZoneRe.MatchString(name) {
 		return nil, nil
@@ -137,16 +87,8 @@ func (c *doClient) zone(ctx context.Context, name string) (*dnsZone, error) {
 	case !strings.EqualFold(out.Domain.Name, name):
 		return nil, nil
 	}
-	ns, err := c.dns.LookupNS(ctx, name)
-	if err != nil {
-		var de *net.DNSError
-		if errors.As(err, &de) && de.IsNotFound {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("could not look up the name servers of %s", name)
-	}
-	if len(ns) == 0 || slices.ContainsFunc(ns, func(n *net.NS) bool { return !digitalOceanNS(n.Host) }) {
-		return nil, nil
+	if ok, err := servedBy(ctx, c.dns, name, digitalOceanNS); err != nil || !ok {
+		return nil, err
 	}
 	return &dnsZone{ID: name, Name: name}, nil
 }
@@ -154,7 +96,7 @@ func (c *doClient) zone(ctx context.Context, name string) (*dnsZone, error) {
 // digitalOceanNS tells whether host is one of DigitalOcean's name servers
 // (ns1, ns2 and ns3.digitalocean.com).
 func digitalOceanNS(host string) bool {
-	return strings.HasSuffix(strings.ToLower(strings.TrimSuffix(host, ".")), ".digitalocean.com")
+	return strings.HasSuffix(nsHost(host), ".digitalocean.com")
 }
 
 // relName is name relative to the zone, as DigitalOcean's examples write

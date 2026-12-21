@@ -65,6 +65,13 @@ type Config struct {
 	CloudflareAPI string
 	// DigitalOceanAPI replaces https://api.digitalocean.com/v2 (tests).
 	DigitalOceanAPI string
+	// LinodeAPI replaces https://api.linode.com/v4 (tests).
+	LinodeAPI string
+	// HetznerAPI replaces https://api.hetzner.cloud/v1 (tests).
+	HetznerAPI string
+	// NameServerDial, when set, connects to an outside name server in place
+	// of the network (tests).
+	NameServerDial func(ctx context.Context, network, address string) (net.Conn, error)
 	// IncomingDir is the agent's incoming backup folder, owned by the panel's
 	// user; uploads grow there. Empty turns uploads off.
 	IncomingDir string

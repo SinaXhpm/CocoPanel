@@ -10,7 +10,7 @@ import (
 
 // DNSProviders are the DNS hosts outside this server whose API the panel
 // can use for DNS-01 checks, with an account's own token.
-var DNSProviders = []string{"cloudflare", "digitalocean"}
+var DNSProviders = []string{"cloudflare", "digitalocean", "linode", "hetzner"}
 
 // DNSToken is an account's API token at an outside DNS host, used for
 // DNS-01 checks of domains whose DNS is there. The token is stored sealed,
@@ -109,7 +109,8 @@ type ACMEDNSRecord struct {
 	ID       int64
 	Account  string
 	Provider string // one of DNSProviders
-	// ZoneID is the zone's ID at the provider; at DigitalOcean, its name.
+	// ZoneID is the zone's ID at the provider: its name at DigitalOcean and
+	// Hetzner, the domain's number at Linode.
 	ZoneID string
 	// RecordID is "" until the DNS host confirmed the record.
 	RecordID string
