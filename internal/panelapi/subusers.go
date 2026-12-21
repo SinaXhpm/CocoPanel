@@ -39,6 +39,8 @@ var subLoginRoutes = map[string][]string{
 	"GET /api/v1/sub/mailbox/usage":       {panelauth.RoleMailbox},
 	"POST /api/v1/sub/mailbox/forwarders": {panelauth.RoleMailbox},
 	"POST /api/v1/sub/mailbox/filters":    {panelauth.RoleMailbox},
+	"GET /api/v1/sub/mailbox/calendars":   {panelauth.RoleMailbox},
+	"POST /api/v1/sub/mailbox/calendars":  {panelauth.RoleMailbox},
 	"GET /api/v1/sub/ftp":                 {panelauth.RoleFTP},
 }
 

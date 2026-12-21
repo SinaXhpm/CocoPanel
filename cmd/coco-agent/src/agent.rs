@@ -1184,6 +1184,25 @@ fn cleanup_terminated_account(
         let _ = apply_ftp_passwd_tx(deadline, policy, rec.uid, "");
     }
     if policy.manage_mail {
+        // The account's mailboxes: its lines in Dovecot's file, and those in
+        // its record that have no line at all. An address another account
+        // has now is that account's, calendars and all.
+        let gone = match crate::dav::mailbox_owners(policy) {
+            Ok(owners) => {
+                let mut gone = coco_agent_core::dav::owned_by(&owners, rec.uid);
+                gone.extend(
+                    rec.mailbox_addresses
+                        .iter()
+                        .filter(|a| !owners.contains_key(a.as_str()))
+                        .cloned(),
+                );
+                gone
+            }
+            Err(e) => {
+                eprintln!("{}: mailboxes unknown, calendars kept: {e}", rec.account);
+                Vec::new()
+            }
+        };
         let _ = replace_uid_scoped_passwd_lines(
             &policy.dovecot_passwd_file,
             rec.uid,
@@ -1192,7 +1211,11 @@ fn cleanup_terminated_account(
             Some(&policy.dovecot_group),
         );
         // The account's mailboxes lose their calendar and contact logins
-        // with their Dovecot lines: Radicale asks Dovecot about every one.
+        // with their Dovecot lines (Radicale asks Dovecot about every one),
+        // and their calendars and address books.
+        if let Err(e) = crate::dav::purge(policy, &gone, deadline) {
+            eprintln!("{}: calendars of removed mailboxes: {e}", rec.account);
+        }
         // Nothing is left to import into, and an unfinished import's
         // settings still hold another server's password.
         crate::mailimportjob::forget_account(policy, &rec.account);
@@ -1823,12 +1846,25 @@ fn apply_mail_tx(
     vmailbox_map: &str,
     valias_map: &str,
 ) -> Result<()> {
-    replace_uid_scoped_passwd_lines(
+    // Each address keeps one line, this account's, as a single mailbox
+    // change does: Dovecot reads only the first line of an address, and
+    // Radicale keeps calendars by address. (The account owns the domains.)
+    let addrs: std::collections::HashSet<String> =
+        coco_agent_core::dav::line_addresses(dovecot_lines)
+            .into_iter()
+            .collect();
+    let uid_needle = format!(":{}:{}:", rec.uid, rec.uid);
+    replace_scoped_lines_for_group(
         &policy.dovecot_passwd_file,
-        rec.uid,
-        dovecot_lines,
         0o640,
         Some(&policy.dovecot_group),
+        |line| {
+            !line.contains(&uid_needle)
+                && !line
+                    .split_once(':')
+                    .is_some_and(|(a, _)| addrs.contains(&a.trim().to_ascii_lowercase()))
+        },
+        dovecot_lines,
     )?;
     write_postfix_virtual_parts_tx(
         deadline,
@@ -2460,6 +2496,13 @@ fn execute_mutation(
             valias_map,
         } => {
             if policy.manage_mail {
+                // New mailboxes start without calendars; removed ones lose
+                // theirs (should that fail, they go when the address is
+                // next made a mailbox).
+                let owners = crate::dav::mailbox_owners(policy)?;
+                let wanted = coco_agent_core::dav::line_addresses(dovecot_lines);
+                let fresh = coco_agent_core::dav::starting_over(&owners, rec.uid, &wanted);
+                crate::dav::purge(policy, &fresh, deadline)?;
                 apply_mail_tx(
                     deadline,
                     policy,
@@ -2469,6 +2512,13 @@ fn execute_mutation(
                     vmailbox_map,
                     valias_map,
                 )?;
+                let dropped: Vec<String> = coco_agent_core::dav::owned_by(&owners, rec.uid)
+                    .into_iter()
+                    .filter(|a| !wanted.contains(a))
+                    .collect();
+                if let Err(e) = crate::dav::purge(policy, &dropped, deadline) {
+                    eprintln!("{}: calendars of deleted mailboxes: {e}", rec.account);
+                }
             }
         }
 
@@ -2567,6 +2617,17 @@ fn execute_mutation(
             valias_map,
         } => {
             if policy.manage_mail {
+                // A new mailbox starts without calendars: what an earlier
+                // mailbox of the same address left goes first, or nothing.
+                if let (Some(addr), Some(_)) = (dovecot_upsert_addr, dovecot_upsert_line) {
+                    let owners = crate::dav::mailbox_owners(policy)?;
+                    let fresh = coco_agent_core::dav::starting_over(
+                        &owners,
+                        rec.uid,
+                        std::slice::from_ref(addr),
+                    );
+                    crate::dav::purge(policy, &fresh, deadline)?;
+                }
                 apply_mail_entry_tx(
                     deadline,
                     policy,
@@ -2578,6 +2639,14 @@ fn execute_mutation(
                     vmailbox_map.as_deref(),
                     valias_map.as_deref(),
                 )?;
+                // A deleted mailbox's calendars go with it. Should that
+                // fail, they go when the address is next made a mailbox.
+                if let (Some(addr), None) = (dovecot_remove_addr, dovecot_upsert_line) {
+                    if let Err(e) = crate::dav::purge(policy, std::slice::from_ref(addr), deadline)
+                    {
+                        eprintln!("{}: calendars of a deleted mailbox: {e}", rec.account);
+                    }
+                }
             }
         }
 
@@ -3473,6 +3542,13 @@ pub fn run() -> Result<RunOutput> {
         let json = serde_json::to_string_pretty(&report)?;
         return Ok(RunOutput { exit_code, json });
     }
+    // Started by the agent as Radicale's user; it refuses root itself.
+    if cfg.mode == CliMode::DavStore {
+        return Ok(RunOutput {
+            exit_code: 0,
+            json: crate::dav::serve_store(),
+        });
+    }
     if !Uid::effective().is_root() {
         return Err("root privileges required".into());
     }
@@ -3497,7 +3573,7 @@ pub fn run() -> Result<RunOutput> {
         | CliMode::FirewallUndo { .. }
         | CliMode::RestoreFirewall
         | CliMode::UpdateCountries { .. } => None,
-        CliMode::Scan { .. } => unreachable!(),
+        CliMode::Scan { .. } | CliMode::DavStore => unreachable!(),
     };
 
     let (_lock, mut db) = open_state(&cfg.state_dir)?;
@@ -3903,6 +3979,46 @@ pub fn run() -> Result<RunOutput> {
                 .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
                 .ok_or("unknown account")?;
             let details = crate::mailimportjob::list(&policy, rec)?;
+            let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
+        // A mailbox's calendars and address books are Radicale's files, not
+        // agent state, so they spend no generation. The state lock is kept
+        // meanwhile: no mailbox changes hands while its calendars change.
+        if let AgentRequest::ManageDav {
+            account,
+            owner,
+            email,
+            op,
+            kind,
+            id,
+            name,
+            description,
+            color,
+            ..
+        } = &req
+        {
+            let rec = snapshot
+                .accounts
+                .get(account)
+                .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
+                .ok_or("unknown account")?;
+            let store_op = coco_agent_core::dav::store_op(
+                email,
+                *op,
+                *kind,
+                id.as_deref(),
+                name.as_deref(),
+                description.as_deref(),
+                color.as_deref(),
+            )
+            .map_err(shown)?;
+            crate::dav::check_mailbox(&policy, rec, email, store_op.writes())?;
+            let deadline = Instant::now() + Duration::from_secs(45);
+            let details = crate::dav::run_store(&policy, &store_op, deadline)?;
             let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
             return Ok(RunOutput {
                 exit_code: 0,

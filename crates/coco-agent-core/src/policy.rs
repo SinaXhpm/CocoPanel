@@ -508,6 +508,12 @@ fn default_webmail_group() -> String {
 fn default_webmail_sso_dir() -> String {
     "/run/coco-webmail-sso".to_string()
 }
+fn default_dav_storage_dir() -> String {
+    "/var/lib/radicale/collections".to_string()
+}
+fn default_dav_user() -> String {
+    "radicale".to_string()
+}
 fn default_dovecot_conf() -> String {
     "/etc/dovecot/dovecot.conf".to_string()
 }
@@ -575,6 +581,14 @@ pub struct AgentPolicy {
     /// tmpfs, so a reboot cannot leave an old ticket behind.
     #[serde(default = "default_webmail_sso_dir")]
     pub webmail_sso_dir: String,
+    /// Radicale's storage (its filesystem_folder): every mailbox's calendars
+    /// and address books. The agent changes it only as Radicale's user, while
+    /// holding Radicale's own lock.
+    #[serde(default = "default_dav_storage_dir")]
+    pub dav_storage_dir: String,
+    /// The user Radicale runs as, who owns that folder.
+    #[serde(default = "default_dav_user")]
+    pub dav_user: String,
     /// Dovecot's own configuration, which a mail import includes before
     /// adding where to fetch from, so the mailbox keeps its usual settings.
     #[serde(default = "default_dovecot_conf")]
@@ -921,6 +935,10 @@ impl AgentPolicy {
         validate_abs_clean_path(&policy.webmail_sso_dir)?;
         if !is_valid_name(&policy.webmail_group) {
             return Err("invalid webmail group".into());
+        }
+        validate_abs_clean_path(&policy.dav_storage_dir)?;
+        if !is_valid_name(&policy.dav_user) || policy.dav_user == "root" {
+            return Err("invalid Radicale user".into());
         }
         validate_abs_clean_path(&policy.dovecot_conf)?;
         validate_abs_clean_path(&policy.mail_import_dir)?;

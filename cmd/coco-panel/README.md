@@ -92,7 +92,7 @@ Tokens cannot call `/api/v1/auth/*`, `/api/v1/tokens*` or `/api/v1/users/passwor
 
 As cPanel's webmail and FTP sub-accounts, a mailbox or an FTP account can sign in to the panel with its whole address (`info@example.com`, `deploy@example.com`) and its own password, once the account's login, its reseller or an admin turns that on. It is off for every new mailbox and FTP account. Ordinary logins cannot have `@` in their names, so the two never meet.
 
-- **A mailbox** manages its own password (also for mail and webmail), forwarding (up to 10 addresses, with or without a copy kept), filters and autoreply, and sees how much mail it holds and the account's spam settings, with a link to webmail on port 2096 (no single sign-on).
+- **A mailbox** manages its own password (also for mail and webmail), forwarding (up to 10 addresses, with or without a copy kept), filters and autoreply, its calendars and address books, and sees how much mail it holds and the account's spam settings, with a link to webmail on port 2096 (no single sign-on).
 - **An FTP account** sees its own FTP account (folder, quota and how to connect) and changes its own password (also for FTP). It does not get the file manager: that is a service of the account's user that sees the whole home, and it cannot yet take a folder as its root, which is what would keep an FTP login inside its own. Its files are reached over FTP.
 - **Everything else answers 403**: `subLoginRoutes` lists the only endpoints such a login may call, checked before any handler runs, and a test calls every other route with both kinds of session. Such a login is never its account's login: it has no account to manage, no API tokens, no terminal, alerts, lists, billing, "log in as" or plan features.
 - **Passwords.** The panel keeps an Argon2id copy of the password whenever it sets the mailbox's or FTP account's password itself (8 to 512 characters); the login can be turned on only then. Mailboxes and FTP accounts that came with a migration, or with a whole new list (`/api/v1/services`, kinds `mail` and `ftp`), have no copy until their password is set in the panel once. No agent action checks passwords.
@@ -107,6 +107,8 @@ As cPanel's webmail and FTP sub-accounts, a mailbox or an FTP account can sign i
 | `GET /api/v1/sub/mailbox/usage` | mailbox | `bytes` and `messages` in the mailbox, and `quota_mib` |
 | `POST /api/v1/sub/mailbox/forwarders` | mailbox | `{forward_to, keep_copy}`; an empty list stops forwarding |
 | `POST /api/v1/sub/mailbox/filters` | mailbox | `{filters}`, as `POST /api/v1/email/filters` |
+| `GET /api/v1/sub/mailbox/calendars` | mailbox | Its own calendars and address books, as `GET /api/v1/email/calendars` |
+| `POST /api/v1/sub/mailbox/calendars` | mailbox | `{action, kind, id, name, description, color}`, as `POST /api/v1/email/calendars`, for its own mailbox |
 | `GET /api/v1/sub/ftp` | ftp | `login`, `folder` (empty for the whole home), `quota_mib` and `connect` (server, port, encryption) |
 | `POST /api/v1/sub/password` | mailbox, ftp | `{current_password, new_password}`; the session that asks stays. After 5 wrong current passwords in 15 minutes it answers 429 |
 
@@ -631,6 +633,17 @@ Forwarded mail keeps passing SPF: postsrsd rewrites foreign envelope senders to 
 | `POST /api/v1/email/filters` | mailbox's account in scope | `{email, filters: {Rules: [...], Autoreply?}}` replaces them; empty rules and no autoreply removes the script |
 
 A rule is `{Field: from, to, subject or body, Op: contains or is, Value, Action: move, copy, forward, forward-copy, discard or mark-read, Target}`; `Target` is a folder or an address. At most 50 rules. The autoreply is `{Enabled, Subject, Message, Days, Start?, End?}` with dates as `YYYY-MM-DD`. Deleting a mailbox removes its filters.
+
+## Calendars and address books
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/email/calendars?email=` | mailbox's account in scope | The mailbox's calendars and address books (`id`, `kind`, `name`, `description`, `color`, `components`, `items`, `bytes`, `url`) and `connect` (`server`, `home`, `username`) |
+| `POST /api/v1/email/calendars` | mailbox's account in scope | `{email, action, ...}`: `create` with `kind` (`calendar` or `addressbook`), `name`, `description?`, `color?` and `id?`; `update` with `id` and what changes; `delete` with `id`. Answers the `id` |
+
+Radicale serves them on port 2080; phones and mail programs log in with the mailbox's address and password and find them themselves. The agent reads and changes Radicale's own files, as Radicale's user and under Radicale's own lock (`manage-dav`, see [the agent](../coco-agent/README.md)), so a change is there for the next client that asks. `kind` in a list is also `subscription` (a calendar a client follows elsewhere) or `other`. `update` changes calendars and address books only, `delete` removes any of them, and those a client made are listed and changed like those made here. A new one gets a random UUID as its `id`; a retry may send the `id` the first try got, and then nothing is made twice. Names have 1 to 100 characters on one line, descriptions at most 1000, colours are `#rrggbb` or `#rrggbbaa`; an empty description or colour on `update` removes it. A mailbox has at most 100. Changes are audited as `mail-calendar-create`, `-update` and `-delete`; changing needs an active account, listing does not.
+
+A mailbox's calendars and address books go with it: deleting the mailbox or its account removes them, and an address made into a mailbox again, by the same account or another, starts with none.
 
 ## Webmail and mail import
 
