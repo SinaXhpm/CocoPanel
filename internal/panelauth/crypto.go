@@ -146,6 +146,9 @@ func VerifyPanelPassword(password, encoded string) bool {
 		})
 		return subtle.ConstantTimeCompare(got, p.key) == 1
 	}
+	if strings.HasPrefix(encoded, "$6$") || strings.HasPrefix(encoded, "{SHA512-CRYPT}") {
+		return verifySHA512Crypt(password, encoded)
+	}
 	return verifyLegacyPBKDF2(password, encoded)
 }
 

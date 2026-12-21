@@ -65,6 +65,60 @@ func TestWebDiskLogins(t *testing.T) {
 	}
 }
 
+// A login of a backup comes back with its password.
+func TestWebDiskLoginsInBackups(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	pw, err := s.AddWebDisk(ctx, WebDisk{Username: "alice_tv", Account: "alice", Name: "tv", Folder: "videos", ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, digests, err := s.ExportWebDisks(ctx, "alice")
+	if err != nil || len(list) != 1 || len(digests) != 1 || len(digests[0]) != 32 || list[0].Folder != "videos" {
+		t.Fatalf("%v %v %v", list, digests, err)
+	}
+	if err := s.DeleteWebDisk(ctx, "alice", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RestoreWebDisk(ctx, list[0], digests[0]); err != nil {
+		t.Fatal(err)
+	}
+	if d, ok := s.CheckWebDisk(ctx, "alice_tv", pw); !ok || d.Folder != "videos" || !d.ReadOnly {
+		t.Fatalf("after the restore: %v %v", d, ok)
+	}
+	// Restored over a login of the same name, with a new password since.
+	if _, err := s.NewWebDiskPassword(ctx, "alice", "alice_tv"); err != nil {
+		t.Fatal(err)
+	}
+	list[0].ReadOnly = false
+	if err := s.RestoreWebDisk(ctx, list[0], digests[0]); err != nil {
+		t.Fatal(err)
+	}
+	if d, ok := s.CheckWebDisk(ctx, "alice_tv", pw); !ok || d.ReadOnly {
+		t.Fatalf("over the login: %v %v", d, ok)
+	}
+	theirs := list[0]
+	theirs.Account = "bob"
+	if err := s.RestoreWebDisk(ctx, theirs, digests[0]); err == nil {
+		t.Fatal("bob took alice's login")
+	}
+	if err := s.RestoreWebDisk(ctx, WebDisk{Username: "alice_x", Account: "alice", Name: "x"}, []byte("short")); err == nil {
+		t.Fatal("a broken digest")
+	}
+	for i := 1; i < MaxWebDisks; i++ {
+		if err := s.RestoreWebDisk(ctx, WebDisk{Username: "alice_" + strconv.Itoa(i), Account: "alice", Name: strconv.Itoa(i)}, digests[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.RestoreWebDisk(ctx, WebDisk{Username: "alice_more", Account: "alice", Name: "more"}, digests[0]); err == nil {
+		t.Fatal("more logins than allowed")
+	}
+}
+
 func TestMetaWithPrefix(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "state"))
 	if err != nil {

@@ -44,7 +44,7 @@ Restores keep mail folders, flags and IMAP UIDs. Dovecot's index, cache and quot
 
 ## Settings in backups
 
-`account.json` also holds what other panels have no place for: the settings and folder passwords of sites, filters and autoreplies of mailboxes, Git deployment, and the apps with their services and limits. Passwords of folders are hashes. The agent knows most of it; mail filters and Git repositories it gets from `coco-panel account-settings`, run as the panel's user. When the panel does not answer, the backup is made without them and says so.
+`account.json` also holds what other panels have no place for: the settings and folder passwords of sites, filters and autoreplies of mailboxes, Git deployment, Web Disk logins, the file manager's preferences, and the apps with their services and limits. Passwords of folders are hashes; those of Web Disk logins are the panel's SHA-256 digests of long random passwords. The agent knows most of it; mail filters, Git repositories, Web Disk logins and the file manager's preferences it gets from `coco-panel account-settings`, run as the panel's user. When the panel does not answer, the backup is made without them and says so.
 
 Only CocoPanel's own format keeps these settings, and `pack` and `convert` to another format warn about what they leave out. The planner's inputs contain names only, never variables, hashes or filter texts. Restoring files changes no setting: the panel does that afterwards, through the agent, which checks every one again ([how](../coco-panel/README.md#settings-in-backups)).
 

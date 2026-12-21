@@ -223,11 +223,16 @@ func runMigrate(args []string, out, logw io.Writer, stdin io.Reader) error {
 	return nil
 }
 
+// settingWords says what each part of a restore of settings
+// (panelapi.SettingParts) holds, for the report.
+var settingWords = map[string]string{"sites": "settings of sites", "protection": "folder passwords and protection of sites",
+	"senders": "the spam filter's allowed and blocked senders", "filters": "filters of mailboxes", "apps": "apps",
+	"git": "Git repositories", "webdisk": "Web Disk logins", "files": "file manager preferences"}
+
 // settingNotes is a report of settings: how many of each part were put back,
 // and by name what was not, or not completely.
 func settingNotes(results []panelapi.SettingRestore) []string {
-	what := map[string]string{"sites": "settings of sites", "protection": "folder passwords and protection of sites",
-		"filters": "filters of mailboxes", "apps": "apps", "git": "Git repositories"}
+	what := settingWords
 	var parts, notes []string
 	count := map[string]int{}
 	for _, r := range results {

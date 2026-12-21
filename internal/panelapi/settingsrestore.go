@@ -17,9 +17,11 @@ import (
 
 // Settings in account backups: what a restore of files, mail and databases
 // does not bring back. The agent puts sites, folder passwords, sender lists
-// and apps into a backup itself; mail filters and Git repositories it gets
-// from the panel (ExportSettings). Putting them back goes through the same
-// requests as changing them in the panel, so each one is checked again.
+// and apps into a backup itself; mail filters, Git repositories, Web Disk
+// logins and the file manager's preferences it gets from the panel
+// (ExportSettings). Putting them back goes through the same requests and
+// checks as changing them in the panel. Links that share a file are not in
+// backups: they end with their account, and a restore must not revive one.
 
 // ExportSettings is what only the panel knows about an account.
 func ExportSettings(ctx context.Context, store *panelauth.Store, account string) (acctbackup.Settings, error) {
@@ -42,12 +44,27 @@ func ExportSettings(ctx context.Context, store *panelauth.Store, account string)
 		out.GitRepos = append(out.GitRepos, acctbackup.GitRepo{ID: r.ID, Path: r.Path, URL: r.URL, Branch: r.Branch,
 			Target: r.Target, AutoDeploy: r.AutoDeploy, App: r.App, HookHash: r.HookHash})
 	}
-	return out, err
+	if err != nil {
+		return out, err
+	}
+	// Web Disk logins with their passwords' digests, so that devices still
+	// sign in after a restore.
+	disks, digests, err := store.ExportWebDisks(ctx, account)
+	for i, d := range disks {
+		out.WebDisks = append(out.WebDisks, acctbackup.WebDisk{Name: d.Name, Folder: d.Folder, ReadOnly: d.ReadOnly, Digest: hex.EncodeToString(digests[i])})
+	}
+	if err != nil {
+		return out, err
+	}
+	if raw, err := store.GetMeta(ctx, fileSettingsKey(account)); err == nil && json.Valid([]byte(raw)) {
+		out.FileSettings = json.RawMessage(raw)
+	}
+	return out, nil
 }
 
 // SettingRestore says what became of one setting of a backup.
 type SettingRestore struct {
-	Part     string `json:"part"` // sites, protection, senders, filters, apps or git
+	Part     string `json:"part"` // sites, protection, senders, filters, apps, git, webdisk or files
 	Name     string `json:"name"`
 	Restored bool   `json:"restored"`
 	Error    string `json:"error,omitempty"`
@@ -63,6 +80,17 @@ var settingParts = []struct{ Name, Path string }{
 	{"filters", "/api/v1/email/filters"},
 	{"apps", "/api/v1/apps"},
 	{"git", "/api/v1/git"},
+	{"webdisk", "/api/v1/webdisk"},
+	{"files", "/api/v1/files/settings"},
+}
+
+// SettingParts names the parts of a restore of settings, in their order.
+func SettingParts() []string {
+	names := make([]string, len(settingParts))
+	for i, p := range settingParts {
+		names[i] = p.Name
+	}
+	return names
 }
 
 // settingsToRestore is what a backup holds, or the chosen parts of it.
@@ -102,6 +130,12 @@ func (s *settingsToRestore) keep(want func(part string) bool) {
 	}
 	if !want("git") {
 		s.GitRepos = nil
+	}
+	if !want("webdisk") {
+		s.WebDisks = nil
+	}
+	if !want("files") {
+		s.FileSettings = nil
 	}
 }
 
@@ -165,7 +199,7 @@ func (r *settingsRestore) run(ctx context.Context, set settingsToRestore) error 
 		return errors.New("the account is suspended")
 	}
 	r.apply = Numbered(r.store, r.apply)
-	for _, step := range []func(context.Context, settingsToRestore) error{r.sites, r.senders, r.filters, r.apps, r.repos} {
+	for _, step := range []func(context.Context, settingsToRestore) error{r.sites, r.senders, r.filters, r.apps, r.repos, r.webDisks, r.fileSettings} {
 		if err := step(ctx, set); err != nil {
 			return err
 		}
@@ -368,6 +402,47 @@ func (r *settingsRestore) repo(ctx context.Context, b acctbackup.GitRepo) (note 
 	return note, err
 }
 
+// webDisks puts back Web Disk logins with the passwords they had. A login
+// the account has and the backup does not name stays as it is.
+func (r *settingsRestore) webDisks(ctx context.Context, set settingsToRestore) error {
+	for _, d := range set.WebDisks {
+		if err := r.note("webdisk", d.Name, r.webDisk(ctx, d)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *settingsRestore) webDisk(ctx context.Context, d acctbackup.WebDisk) error {
+	digest, err := hex.DecodeString(d.Digest)
+	folder, ferr := cleanLoginFolder(d.Folder)
+	if !webDiskNameRe.MatchString(d.Name) || err != nil || len(digest) != 32 || ferr != nil {
+		return &agentclient.Rejected{Reason: "its settings are not valid"}
+	}
+	login := panelauth.WebDisk{Username: r.account + "_" + d.Name, Account: r.account, Name: d.Name, Folder: folder, ReadOnly: d.ReadOnly}
+	if err := r.store.RestoreWebDisk(ctx, login, digest); err != nil {
+		return &agentclient.Rejected{Reason: err.Error()}
+	}
+	return nil
+}
+
+// fileSettings puts back the file manager's preferences.
+func (r *settingsRestore) fileSettings(ctx context.Context, set settingsToRestore) error {
+	if len(set.FileSettings) == 0 {
+		return nil
+	}
+	st := defaultFileSettings()
+	err := json.Unmarshal(set.FileSettings, &st)
+	if err == nil {
+		err = st.check()
+	}
+	if err != nil {
+		return r.note("files", r.account, &agentclient.Rejected{Reason: "they are not valid: " + err.Error()})
+	}
+	raw, _ := json.Marshal(st)
+	return r.note("files", r.account, r.store.SetMeta(ctx, fileSettingsKey(r.account), string(raw)))
+}
+
 // settingsRestores keeps the last restore of settings of each account. One
 // with many sites takes longer than a request may, so it goes on by itself.
 type settingsRestores struct {
@@ -437,7 +512,7 @@ func (s *Server) handleRestoreSettings(w http.ResponseWriter, r *http.Request, s
 	}
 	for _, p := range body.Parts {
 		if !slices.ContainsFunc(settingParts, func(x struct{ Name, Path string }) bool { return x.Name == p }) {
-			writeErr(w, http.StatusBadRequest, "parts are sites, protection, senders, filters, apps and git")
+			writeErr(w, http.StatusBadRequest, "parts are sites, protection, senders, filters, apps, git, webdisk and files")
 			return
 		}
 	}

@@ -195,8 +195,10 @@ func sampleAccount(t *testing.T) (*Bundle, string, string) {
 				Protection: &SiteProtection{ProtectedDirs: []ProtectedDir{{Path: "/admin", Realm: "Staff", Users: []DirUser{{Name: "eve", PasswordHash: "$6$eve$hash"}}}},
 					Hotlink: &Hotlink{Extensions: []string{"jpg"}, AllowedSites: []string{}, AllowDirect: true}, DenyIPs: []string{"192.0.2.0/24"}, ErrorPages: []ErrorPage{{Code: 404, Path: "/404.html"}}}},
 				{Domain: "shop.example.net", RedirectStatus: 302}},
-			MailFilters: []MailboxFilters{{Email: "info@example.com", Filters: agentclient.MailFilters{Rules: []agentclient.FilterRule{}, Autoreply: &agentclient.Autoreply{Enabled: true, Subject: "Away", Message: "Back soon", Days: 1}}}},
-			GitRepos:    []GitRepo{{ID: "a1b2c3d4e5f6", Path: "repos/site", URL: "https://git.example.org/site.git", Branch: "main", Target: "public_html", AutoDeploy: true, App: "site", HookHash: strings.Repeat("ab", 32)}},
+			MailFilters:  []MailboxFilters{{Email: "info@example.com", Filters: agentclient.MailFilters{Rules: []agentclient.FilterRule{}, Autoreply: &agentclient.Autoreply{Enabled: true, Subject: "Away", Message: "Back soon", Days: 1}}}},
+			GitRepos:     []GitRepo{{ID: "a1b2c3d4e5f6", Path: "repos/site", URL: "https://git.example.org/site.git", Branch: "main", Target: "public_html", AutoDeploy: true, App: "site", HookHash: strings.Repeat("ab", 32)}},
+			WebDisks:     []WebDisk{{Name: "laptop", Folder: "public_html", ReadOnly: true, Digest: strings.Repeat("0f", 32)}, {Name: "phone", Digest: strings.Repeat("1e", 32)}},
+			FileSettings: json.RawMessage(`{"show_hidden":true,"sort":"size","skip_in_search":["vendor"]}`),
 		},
 	}
 	return b, home, dumps
@@ -433,20 +435,34 @@ func TestAppsInEveryFormat(t *testing.T) {
 			t.Fatalf("%s: %v", p, stats.Warnings)
 		}
 		if said := strings.Join(stats.Warnings, "\n"); !strings.Contains(said, "folder passwords of sites: set these up again after a restore: example.com, shop.example.net") ||
-			!strings.Contains(said, "autoreplies of mailboxes: set these up again after a restore: info@example.com") || !strings.Contains(said, "Git deployment: set these up again after a restore: repos/site") {
+			!strings.Contains(said, "autoreplies of mailboxes: set these up again after a restore: info@example.com") || !strings.Contains(said, "Git deployment: set these up again after a restore: repos/site") ||
+			!strings.Contains(said, "Web Disk logins: set these up again after a restore: laptop, phone") || !strings.Contains(said, "no place for the file manager's preferences") {
 			t.Fatalf("%s: %s", p, said)
 		}
+	}
+	if got := res.Bundle.Settings; !reflect.DeepEqual(got.WebDisks, b.WebDisks) || string(got.FileSettings) != string(b.FileSettings) {
+		t.Fatalf("Web Disk logins and file manager preferences: %+v %s", got.WebDisks, got.FileSettings)
 	}
 	// One entry that is no app does not stand in the way of the others.
 	b.Apps = append(b.Apps, App{Name: "../x"}, App{Name: "api", Kind: "node"})
 	b.Sites = append(b.Sites, Site{Domain: "example.com"}, Site{Domain: "no domain"})
 	b.GitRepos = append(b.GitRepos, GitRepo{Path: "../etc"})
+	b.WebDisks = append(b.WebDisks, WebDisk{Name: "tablet", Digest: "short"}, WebDisk{Name: "nas", Folder: "../etc", Digest: strings.Repeat("2d", 32)},
+		WebDisk{Name: "phone", Digest: strings.Repeat("3c", 32)})
 	for i := 0; i < MaxApps; i++ {
 		b.Apps = append(b.Apps, App{Name: fmt.Sprintf("more-%d", i)})
 	}
 	res, _, _ = readInto(t, write(t, ProductNative, b, home, dumps), ProductAuto)
-	if got := res.Bundle.Apps; len(got) != MaxApps || got[1].Kind != "rust" || got[2].Name != "more-0" || len(res.Bundle.Warnings) != 7 || len(res.Bundle.Sites) != 2 || len(res.Bundle.GitRepos) != 1 {
+	if got := res.Bundle.Apps; len(got) != MaxApps || got[1].Kind != "rust" || got[2].Name != "more-0" || len(res.Bundle.Warnings) != 10 || len(res.Bundle.Sites) != 2 || len(res.Bundle.GitRepos) != 1 || len(res.Bundle.WebDisks) != 2 {
 		t.Fatalf("%d apps, warnings %v", len(got), res.Bundle.Warnings)
+	}
+	// Preferences that are not an object are left out.
+	for raw, warned := range map[string]bool{`"broken"`: true, `[1]`: true, `null`: false} {
+		b := &Bundle{Settings: Settings{FileSettings: json.RawMessage(raw)}}
+		b.cleanSettings()
+		if b.FileSettings != nil || (len(b.Warnings) == 1) != warned {
+			t.Fatalf("%s: %s %v", raw, b.FileSettings, b.Warnings)
+		}
 	}
 }
 

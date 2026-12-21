@@ -138,7 +138,7 @@ func run(args []string, out io.Writer) error {
 	case "backup-db":
 		f.StringVar(&dest, "dest", "", "destination SQLite backup path")
 	case "account-settings":
-		f.StringVar(&account, "account", "", "account whose mail filters and Git repositories the agent puts into a backup")
+		f.StringVar(&account, "account", "", "account whose panel-only settings (mail filters, Git repositories, Web Disk logins, file manager preferences) the agent puts into a backup")
 	case "serve":
 		f.StringVar(&listen, "listen", "", "TLS listener address (for example 127.0.0.1:2087)")
 		f.StringVar(&cert, "cert", "", "PEM certificate chain")

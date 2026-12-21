@@ -976,7 +976,7 @@ pub(crate) fn prepare_staging(
         Ok(v) => inputs.panel = v,
         Err(e) => {
             eprintln!("{}: settings from the panel: {e}", rec.account);
-            lost.push("mail filters and Git repositories are not in this backup: the panel did not answer".to_string());
+            lost.push("mail filters, Git repositories, Web Disk logins and the file manager's preferences are not in this backup: the panel did not answer".to_string());
         }
     }
     let bundle = render_bundle(rec, &inputs, now())?;

@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/coco-panel/cocopanel/internal/acctbackup"
 	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // The sites are the lines the agent writes into a backup
@@ -168,6 +171,79 @@ func TestSettingsComeBackFromABackup(t *testing.T) {
 	// A suspended account waits.
 	if err := restoreErrorFor(ctx, e, "alice", true); err == nil {
 		t.Fatal("a suspended account")
+	}
+}
+
+// Web Disk logins come back with their passwords, and the file manager
+// with its preferences.
+func TestWebDisksAndFilePreferencesComeBack(t *testing.T) {
+	ctx := context.Background()
+	e := newCertEnv(t, Config{SettingsRestoreWait: 10 * time.Second})
+	pw, err := e.auth.AddWebDisk(ctx, panelauth.WebDisk{Username: "alice_laptop", Account: "alice", Name: "laptop", Folder: "public_html", ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefs := defaultFileSettings()
+	prefs.ShowHidden, prefs.Sort = true, "size"
+	if err := e.srv.saveFileSettings(ctx, "alice", prefs); err != nil {
+		t.Fatal(err)
+	}
+	set, err := ExportSettings(ctx, e.auth, "alice")
+	if err != nil || len(set.WebDisks) != 1 || set.WebDisks[0].Name != "laptop" || len(set.WebDisks[0].Digest) != 64 ||
+		!strings.Contains(string(set.FileSettings), `"show_hidden":true`) {
+		t.Fatalf("exported: %+v %s %v", set.WebDisks, set.FileSettings, err)
+	}
+	// Share links are not settings of a backup.
+	_ = e.auth.SetMeta(ctx, "file_share:abc", `{"account":"alice"}`)
+	if again, _ := ExportSettings(ctx, e.auth, "alice"); strings.Contains(fmt.Sprint(again), "file_share") {
+		t.Fatal("a share link in the backup")
+	}
+
+	// In the backup also: a login whose name another account has, and one
+	// that is broken.
+	set.WebDisks = append(set.WebDisks, acctbackup.WebDisk{Name: "tv", Digest: set.WebDisks[0].Digest}, acctbackup.WebDisk{Name: "../x", Digest: set.WebDisks[0].Digest})
+	if _, err := e.auth.AddWebDisk(ctx, panelauth.WebDisk{Username: "alice_tv", Account: "bob", Name: "alice_tv"}); err != nil {
+		t.Fatal(err)
+	}
+	bundle, _ := json.Marshal(set)
+	e.hook = func(req map[string]any) (agentclient.Response, error) {
+		if req["Action"] == "list-backups" {
+			return agentclient.Response{OK: true, Details: json.RawMessage(`{"backups":[{"id":"b1","inspect":{"state":"done","result":{"product":"coco","bundle":` + string(bundle) + `}}}]}`)}, nil
+		}
+		return agentclient.Response{OK: true}, nil
+	}
+	// On a new server: none of it there.
+	_ = e.auth.DeleteWebDisk(ctx, "alice", "")
+	_ = e.auth.DeleteMeta(ctx, fileSettingsKey("alice"))
+	code, out := e.alice.do("POST", "/api/v1/backups/settings", map[string]any{"account": "alice", "backup_id": "b1"})
+	var got []string
+	for _, x := range out["settings"].([]any) {
+		m := x.(map[string]any)
+		line := m["part"].(string) + ":" + m["name"].(string)
+		if v, ok := m["error"]; ok {
+			line += "(" + v.(string) + ")"
+		}
+		got = append(got, line)
+	}
+	if code != 200 || strings.Join(got, " ") != "webdisk:laptop webdisk:tv(another account has a Web Disk login of this name) webdisk:../x(its settings are not valid) files:alice" {
+		t.Fatalf("%d %v", code, got)
+	}
+	if d, ok := e.auth.CheckWebDisk(ctx, "alice_laptop", pw); !ok || d.Folder != "public_html" || !d.ReadOnly {
+		t.Fatalf("the login: %+v %v", d, ok)
+	}
+	if st := e.srv.fileSettings(ctx, "alice"); !st.ShowHidden || st.Sort != "size" || st.StartFolder != "public_html" {
+		t.Fatalf("preferences: %+v", st)
+	}
+
+	// Preferences that do not pass the panel's checks are not kept.
+	set.WebDisks, set.FileSettings = nil, json.RawMessage(`{"sort":"colour"}`)
+	bundle, _ = json.Marshal(set)
+	if code, out := e.alice.do("POST", "/api/v1/backups/settings", map[string]any{"account": "alice", "backup_id": "b1", "parts": []string{"files"}}); code != 200 ||
+		!strings.Contains(fmt.Sprint(out["settings"]), "sort must be name, size, mtime or type") {
+		t.Fatalf("bad preferences: %d %v", code, out)
+	}
+	if st := e.srv.fileSettings(ctx, "alice"); st.Sort != "size" {
+		t.Fatalf("preferences after a refusal: %+v", st)
 	}
 }
 

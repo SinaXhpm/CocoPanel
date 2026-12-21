@@ -189,9 +189,9 @@ func (s *Server) ftpFolder(ctx context.Context, acct panelauth.ManagedAccount, f
 	return p, err
 }
 
-// loginFolder checks the folder a login is limited to, and makes it when
-// it does not exist yet. "" is the whole home.
-func (s *Server) loginFolder(ctx context.Context, acct panelauth.ManagedAccount, folder string) (string, error) {
+// cleanLoginFolder checks the name of a folder a login is limited to; ""
+// is the whole home.
+func cleanLoginFolder(folder string) (string, error) {
 	p, err := filemgr.Clean(folder)
 	if err != nil {
 		return "", err
@@ -201,6 +201,16 @@ func (s *Server) loginFolder(ctx context.Context, acct panelauth.ManagedAccount,
 	}
 	if strings.ContainsFunc(p, func(r rune) bool { return r < 0x20 || r == 0x7f || r == ':' }) {
 		return "", errCode(http.StatusBadRequest, "a folder with such a name cannot be used for a login")
+	}
+	return p, nil
+}
+
+// loginFolder checks the folder a login is limited to, and makes it when
+// it does not exist yet. "" is the whole home.
+func (s *Server) loginFolder(ctx context.Context, acct panelauth.ManagedAccount, folder string) (string, error) {
+	p, err := cleanLoginFolder(folder)
+	if err != nil || p == "" {
+		return "", err
 	}
 	rep, err := s.fileDo(ctx, acct, filemgr.Request{Op: "info", Path: p})
 	var fe *filemgr.Error
