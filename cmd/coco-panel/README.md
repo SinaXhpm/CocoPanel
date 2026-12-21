@@ -4,7 +4,7 @@
 
 ## Features
 
-- **Role-based authentication (`internal/panelauth`):** Argon2id passwords (19 MiB, 2 passes; at most 4 hashed at once). Older PBKDF2 hashes are checked with the standard library and upgraded at the next login. TOTP secrets are sealed with AES-256-GCM (key in `<state>/secrets.key`, or the `panel-secrets.key` systemd credential). Admins and resellers must turn on TOTP before they can do anything else. Each TOTP code works only once. An unknown username takes as long as a wrong password. RFC 6238 TOTP 2FA enrollment/verification, login rate limits with exponential backoff, per-user CIDR allowlists, strict `SameSite=Strict` + `HttpOnly` sessions, constant-time CSRF tokens, and a SHA-256 hash-chained tamper-evident audit log.
+- **Role-based authentication (`internal/panelauth`):** Argon2id passwords (19 MiB, 2 passes; at most 4 hashed at once). Older PBKDF2 hashes are checked with the standard library and upgraded at the next login. TOTP secrets are sealed with AES-256-GCM (key in `<state>/secrets.key`, or the `panel-secrets.key` systemd credential). Admins and resellers must turn on TOTP before they can do anything else. Each TOTP code works only once. An unknown username takes as long as a wrong password. RFC 6238 TOTP 2FA enrollment/verification, [passkeys](#passkeys), login rate limits with exponential backoff, per-user CIDR allowlists, strict `SameSite=Strict` + `HttpOnly` sessions, constant-time CSRF tokens, and a SHA-256 hash-chained tamper-evident audit log.
 - **API & UI (`internal/panelapi` + embedded `web/`):** CSP-strict (`script-src 'self'`), zero-external-dependency UI (~15 KB JS+CSS) supporting cPanel/DirectAdmin terminology search (`Addon Domains`, `Domain Pointers`, `MultiPHP`, `Zone Editor`, `WHMCS`), pre-migration snapshots, domain/DNS management, WHMCS server pairing, and audit verification.
 - **Isolation:** Can serve directly over TLS (`MinVersion: TLSv1.2`) on port `2087`/`2083` or behind management nginx via `-systemd-socket` (`X-Coco-Client-IP`).
 
@@ -71,10 +71,10 @@ Every account is a login with the account's name and password (also its SSH, SFT
 
 | Endpoint | Who | What |
 |---|---|---|
-| `GET /api/v1/users` | any | Admins: every login (`?owner=` filters); resellers: their own and their accounts' logins; users: their own |
+| `GET /api/v1/users` | any | Admins: every login (`?owner=` filters); resellers: their own and their accounts' logins; users: their own. `two_factor` says whether TOTP is on, `passkeys` how many a login has |
 | `POST /api/v1/users` | admin, reseller | `{username, role, password, allow_cidr}`. Admins make `admin`, `reseller` or `user` logins; resellers make `user` logins for their own accounts. A `user` login needs an account with its name and sets that account's password |
 | `POST /api/v1/users/password` | any | `{username, current_password, new_password}`. Your own needs the current password; admins and resellers set those they manage without it |
-| `POST /api/v1/users/action` | admin, reseller | `{username, action, allow_cidr}`: `delete`, `reset-2fa`, `unlock`, `logout`, `revoke-tokens`, `allow-cidr`. Anyone may `logout` their own other sessions |
+| `POST /api/v1/users/action` | admin, reseller | `{username, action, allow_cidr}`: `delete`, `reset-2fa`, `unlock`, `logout`, `revoke-tokens`, `allow-cidr`. Anyone may `logout` their own other sessions. `reset-2fa` also removes the login's passkeys: it is for a lost phone |
 | `POST /api/v1/users/email` | any | `{username, email, current_password}`: the login's contact address (for resets and notices); your own needs your current password |
 | `POST /api/v1/auth/reset/request` | public | `{username}` mails a reset link when the login has an address; the answer is the same either way |
 | `POST /api/v1/auth/reset` | public | `{token, new_password}`: the link works once, within 30 minutes; every session ends |
@@ -86,7 +86,38 @@ Every account is a login with the account's name and password (also its SSH, SFT
 
 Tokens cannot call `/api/v1/auth/*`, `/api/v1/tokens*` or `/api/v1/users/password`. Read-only tokens may only use `GET`.
 
-**Login alerts.** After a sign-in with the password (`POST /api/v1/auth/login`) from a network the login has not used in the last 90 days (an IPv4 /24 or an IPv6 /64), the panel mails the login's contact address, also when alerts are off. The mail says when (UTC) and from which address, and what to do if it was not them: change the password, which ends every other session, or ask the hosting provider. It has no links. A login's first sign-in only records its network; logins that signed in before this version start fresh the same way. Each login keeps its 50 most recent networks, and at most 3 notices go out per login per hour (more new networks are only recorded). Login links ("log in as", billing single sign-on) and API tokens neither send a notice nor record a network. Each notice is in the audit log as `login-alert` (`sent` or `failed`).
+**Login alerts.** After a sign-in with the password (`POST /api/v1/auth/login`) or a passkey (`POST /api/v1/auth/passkey/login`) from a network the login has not used in the last 90 days (an IPv4 /24 or an IPv6 /64), the panel mails the login's contact address, also when alerts are off. The mail says when (UTC) and from which address, and what to do if it was not them: change the password, which ends every other session, or ask the hosting provider, and remove unknown passkeys and API tokens, which a new password leaves alone. It has no links. A login's first sign-in only records its network; logins that signed in before this version start fresh the same way. Each login keeps its 50 most recent networks, and at most 3 notices go out per login per hour (more new networks are only recorded). Login links ("log in as", billing single sign-on) and API tokens neither send a notice nor record a network. Each notice is in the audit log as `login-alert` (`sent` or `failed`).
+
+## Passkeys
+
+A login can add passkeys and then sign in with a fingerprint, a face, a PIN or a security key instead of its password and 2FA code. The checks are [go-webauthn/webauthn](https://github.com/go-webauthn/webauthn)'s. The panel's pages do not offer passkeys yet; only the API is here.
+
+| Endpoint | Who | What |
+|---|---|---|
+| `POST /api/v1/auth/passkey/start` | public | `publicKey` (what to ask the browser) and `ceremony` (send it back within 5 minutes) |
+| `POST /api/v1/auth/passkey/login` | public | `{ceremony, credential}`; answers and sets the cookie as `/api/v1/auth/login` does |
+| `GET /api/v1/auth/passkeys` | session | Your passkeys: `id`, `name`, `host`, `created_at`, `last_used_at` |
+| `POST /api/v1/auth/passkeys/start` | session | `{current_password}`; `publicKey` and `ceremony` for a new passkey |
+| `POST /api/v1/auth/passkeys` | session | `{name, ceremony, credential}` keeps it; at most 20 per login |
+| `POST /api/v1/auth/passkeys/action` | session | `{action, id, name}`: `rename` or `delete` |
+
+In the browser, `credential` is the `toJSON()` of what `navigator.credentials` returns:
+
+```js
+const ask = await post("/api/v1/auth/passkey/start", {});
+const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(ask.publicKey);
+const got = await navigator.credentials.get({ publicKey });
+await post("/api/v1/auth/passkey/login", { ceremony: ask.ceremony, credential: got.toJSON() });
+```
+
+A new passkey goes the same way with `parseCreationOptionsFromJSON` and `navigator.credentials.create`.
+
+- **Host name.** A passkey works only under the host name it was made with, on ports 2083 and 2087. Under an IP address there are none (400), and Chrome refuses them on a page whose certificate it does not trust.
+- **2FA.** The device must check its owner every time, so a passkey counts as both factors. Admins and resellers set up TOTP first all the same: it is their way in when the device is gone.
+- **What else applies.** The login's allowed addresses, its account's suspension, login alerts, the audit log and the guard's log lines, as with a password. A lock after wrong passwords does not stop a passkey, since there is nothing to guess.
+- **Removing them.** A new password keeps the passkeys. `reset-2fa` and deleting the login remove them. Removing one does not end the sessions opened with it; `logout` does.
+- **Copies.** Security keys count their uses. When a count runs backwards there is a second copy of the key, and the sign-in is refused (`denied-passkey-copy` in the audit log).
+- Mailbox and FTP logins have no passkeys, and account backups do not hold any.
 
 ## Mailbox and FTP logins
 

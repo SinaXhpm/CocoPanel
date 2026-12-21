@@ -55,8 +55,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.logAuthEvent(true, ip, body.Username)
 	if !panelauth.IsSubRole(sess.Role) {
-		s.noteSignIn(r.Context(), sess.Username, ip, time.Now())
+		s.noteSignIn(r.Context(), sess.Username, withPassword, ip, time.Now())
 	}
+	s.answerSignIn(w, tok, sess)
+}
+
+// answerSignIn gives the browser its new session.
+func (s *Server) answerSignIn(w http.ResponseWriter, tok string, sess panelauth.Session) {
 	setSessionCookie(w, tok)
 	writeJSON(w, http.StatusOK, s.withDefaultPHP(map[string]any{
 		"ok":                 true,

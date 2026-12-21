@@ -33,6 +33,7 @@ type UserInfo struct {
 	Role      string `json:"role"`
 	Owner     string `json:"owner"`
 	TwoFactor bool   `json:"two_factor"`
+	Passkeys  int    `json:"passkeys"`
 	AllowCIDR string `json:"allow_cidr"`
 	Locked    bool   `json:"locked"`
 	CreatedAt int64  `json:"created_at"`
@@ -43,13 +44,14 @@ type UserInfo struct {
 	AlertMail bool `json:"alert_mail"`
 }
 
-const userColumns = "username, role, owner, totp_enabled, allow_cidr, locked_until, created_at, email, alert_mail"
+const userColumns = "username, role, owner, totp_enabled, allow_cidr, locked_until, created_at, email, alert_mail, " +
+	"(SELECT COUNT(*) FROM passkeys WHERE passkeys.username=users.username)"
 
 func scanUser(row interface{ Scan(...any) error }, now time.Time) (UserInfo, error) {
 	var u UserInfo
 	var totp, alertMail int
 	var lockedUntil int64
-	if err := row.Scan(&u.Username, &u.Role, &u.Owner, &totp, &u.AllowCIDR, &lockedUntil, &u.CreatedAt, &u.Email, &alertMail); err != nil {
+	if err := row.Scan(&u.Username, &u.Role, &u.Owner, &totp, &u.AllowCIDR, &lockedUntil, &u.CreatedAt, &u.Email, &alertMail, &u.Passkeys); err != nil {
 		return u, err
 	}
 	u.TwoFactor, u.Locked, u.AlertMail = totp == 1, lockedUntil > now.Unix(), alertMail == 1
@@ -107,7 +109,8 @@ func (s *Store) CheckUserPassword(ctx context.Context, username, password string
 }
 
 // SetUserPassword changes a login's password, clears its lockout, and ends
-// its other sessions; keepToken (the caller's own session) stays.
+// its other sessions; keepToken (the caller's own session) stays, and so do
+// its passkeys.
 func (s *Store) SetUserPassword(ctx context.Context, username, password, keepToken string) error {
 	hash, err := HashPanelPassword(password)
 	if err != nil {
@@ -133,8 +136,8 @@ func (s *Store) RevokeSessions(ctx context.Context, username, keepToken string) 
 	return err
 }
 
-// DeleteUser removes a login with its sessions, API tokens, login links,
-// the networks it signed in from, and what it was told about alerts.
+// DeleteUser removes a login with its sessions, passkeys, API tokens, login
+// links, the networks it signed in from, and what it was told about alerts.
 func (s *Store) DeleteUser(ctx context.Context, username string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -150,6 +153,7 @@ func (s *Store) DeleteUser(ctx context.Context, username string) error {
 	}
 	for _, q := range []string{
 		"DELETE FROM sessions WHERE username=?",
+		"DELETE FROM passkeys WHERE username=?",
 		"DELETE FROM api_tokens WHERE username=?",
 		"DELETE FROM login_links WHERE username=?",
 		"DELETE FROM login_networks WHERE username=?",
@@ -163,8 +167,9 @@ func (s *Store) DeleteUser(ctx context.Context, username string) error {
 	return tx.Commit()
 }
 
-// ResetTOTP turns a login's 2FA off with a fresh pending secret and ends its
-// sessions. Admins and resellers must set it up again at their next login.
+// ResetTOTP turns a login's 2FA off with a fresh pending secret, removes its
+// passkeys and ends its sessions: whoever has its lost phone gets in with
+// neither. Admins and resellers must set 2FA up again at their next login.
 func (s *Store) ResetTOTP(ctx context.Context, username string) error {
 	secret, err := GenerateTOTPSecret()
 	if err != nil {
@@ -174,14 +179,24 @@ func (s *Store) ResetTOTP(ctx context.Context, username string) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx, "UPDATE users SET totp_secret=?, totp_enabled=0 WHERE username=?", sealed, username)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, "UPDATE users SET totp_secret=?, totp_enabled=0 WHERE username=?", sealed, username)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrUnknownUser
 	}
-	return s.RevokeSessions(ctx, username, "")
+	for _, q := range []string{"DELETE FROM passkeys WHERE username=?", "DELETE FROM sessions WHERE username=?"} {
+		if _, err := tx.ExecContext(ctx, q, username); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // UnlockUser clears a login's lockout after failed passwords.
