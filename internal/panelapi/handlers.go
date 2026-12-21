@@ -636,7 +636,22 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, sess pan
 	case "ssh":
 		req = agentclient.ConfigureSSHRequest{Action: "configure-ssh", Account: acct.Account, Owner: acct.Owner, Shell: body.Shell, SSHKeys: body.SSHKeys, KeysOnly: body.KeysOnly, Generation: nextGen}
 	case "containers":
-		req = agentclient.ConfigureContainersRequest{Action: "configure-containers", Account: acct.Account, Owner: acct.Owner, Workloads: body.Containers, Generation: nextGen}
+		// The same apps as on /api/v1/apps, so the same plans have them.
+		if s.leftOut(w, r, sess, "apps") {
+			return
+		}
+		result := "ok"
+		err := s.deployContainers(r.Context(), acct, body.Containers)
+		if err != nil {
+			result = "failed"
+		}
+		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "service-"+body.Kind, acct.Account, ip, result)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
 	case "db-lock":
 		if sess.Role == panelauth.RoleUser {
 			writeErr(w, http.StatusForbidden, "reseller or admin role required")

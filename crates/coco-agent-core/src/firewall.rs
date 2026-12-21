@@ -224,9 +224,15 @@ table inet coco {\n\
     if let Some((first, last)) = account_uids {
         if first > 0 && first <= last {
             for port in [spec.dav_backend_port, spec.webmail_http_port] {
-                out.push_str(&format!(
-                    "        meta skuid {first}-{last} tcp dport {port} counter reject\n"
-                ));
+                // The users of accounts' containers have IDs of their own.
+                for uids in [
+                    format!("{first}-{last}"),
+                    format!("{}-4294967294", crate::containers::FIRST_SUBID),
+                ] {
+                    out.push_str(&format!(
+                        "        meta skuid {uids} tcp dport {port} counter reject\n"
+                    ));
+                }
             }
         }
     }
@@ -318,6 +324,7 @@ mod tests {
         let nft = validate_and_render(&spec, None, Some((40000, 49999))).unwrap();
         assert!(nft.contains("meta skuid 40000-49999 tcp dport 5232 counter reject"));
         assert!(nft.contains("meta skuid 40000-49999 tcp dport 2095 counter reject"));
+        assert!(nft.contains("meta skuid 100000-4294967294 tcp dport 2095 counter reject"));
         assert!(!nft.contains("dport 2095 counter accept"));
     }
 

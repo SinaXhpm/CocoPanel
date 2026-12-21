@@ -12,7 +12,8 @@
 //! stream that `coco-backup pack` writes as the account's own user.
 
 use crate::backupjob::{
-    account_dir, now, pack_args, pack_warnings, prepare_staging, root_dir, tenant_cmd, traverse_dir,
+    account_dir, container_warning, now, pack_args, pack_warnings, prepare_staging, root_dir,
+    tenant_cmd, traverse_dir,
 };
 use crate::exec::run_timeout;
 use crate::fs_ops::read_optional_regular_bounded;
@@ -463,8 +464,11 @@ fn backup_account(
             &staging,
             true,
         ));
-        let out = check(restic(policy, cfg, pass, &args, ACCOUNT_LIMIT, None)?)?;
+        let out = restic(policy, cfg, pass, &args, ACCOUNT_LIMIT, None);
+        crate::containers::leave_namespace(rec, &paths);
+        let out = check(out?)?;
         warnings.extend(pack_warnings(&String::from_utf8_lossy(&out.stderr)));
+        warnings.extend(container_warning(rec));
         let summary = parse_backup_summary(&String::from_utf8_lossy(&out.stdout))
             .ok_or("restic did not report a snapshot")?;
         Ok(json!({"summary": summary, "warnings": warnings}))

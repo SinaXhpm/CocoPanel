@@ -8,6 +8,8 @@ struct StagedFile {
     path: PathBuf,
     previous_bytes: Option<Vec<u8>>,
     previous_mode: Option<u32>,
+    /// Group of the file; `None` for root's.
+    gid: Option<u32>,
 }
 
 /// Atomic file configuration transaction with deterministic reverse rollback.
@@ -50,7 +52,13 @@ impl ConfigTransaction {
         }
     }
 
-    fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32, seq: u64) -> Result<()> {
+    fn write_file_atomic(
+        path: &Path,
+        bytes: &[u8],
+        mode: u32,
+        gid: Option<u32>,
+        seq: u64,
+    ) -> Result<()> {
         let parent = path.parent().ok_or("config path missing parent")?;
         DirBuilder::new()
             .recursive(true)
@@ -78,6 +86,9 @@ impl ConfigTransaction {
             .mode(mode)
             .open(&tmp)?;
         f.write_all(bytes)?;
+        if gid.is_some() {
+            std::os::unix::fs::fchown(&f, None, gid)?;
+        }
         f.set_permissions(Permissions::from_mode(mode))?;
         f.sync_all()?;
         drop(f);
@@ -87,14 +98,29 @@ impl ConfigTransaction {
     }
 
     pub fn write_atomic(&mut self, path: impl AsRef<Path>, bytes: &[u8], mode: u32) -> Result<()> {
-        let path = path.as_ref();
+        self.write(path.as_ref(), bytes, mode, None)
+    }
+
+    /// As [`Self::write_atomic`], for a file that group `gid` may read too.
+    pub fn write_for_group(
+        &mut self,
+        path: impl AsRef<Path>,
+        bytes: &[u8],
+        mode: u32,
+        gid: u32,
+    ) -> Result<()> {
+        self.write(path.as_ref(), bytes, mode, Some(gid))
+    }
+
+    fn write(&mut self, path: &Path, bytes: &[u8], mode: u32, gid: Option<u32>) -> Result<()> {
         let (previous_bytes, previous_mode) = Self::read_existing(path)?;
         self.seq += 1;
-        Self::write_file_atomic(path, bytes, mode, self.seq)?;
+        Self::write_file_atomic(path, bytes, mode, gid, self.seq)?;
         self.staged.push(StagedFile {
             path: path.to_path_buf(),
             previous_bytes,
             previous_mode,
+            gid,
         });
         Ok(())
     }
@@ -111,6 +137,7 @@ impl ConfigTransaction {
             path: path.to_path_buf(),
             previous_bytes,
             previous_mode,
+            gid: None,
         });
         Ok(())
     }
@@ -123,6 +150,7 @@ impl ConfigTransaction {
                     &item.path,
                     &bytes,
                     item.previous_mode.unwrap_or(0o644),
+                    item.gid,
                     10_000 + idx as u64,
                 ),
                 None => match fs::remove_file(&item.path) {

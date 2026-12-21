@@ -6,7 +6,6 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/coco-panel/cocopanel/internal/acctbackup"
 	"github.com/coco-panel/cocopanel/internal/agentclient"
 	"github.com/coco-panel/cocopanel/internal/migration"
 	"github.com/coco-panel/cocopanel/internal/panelauth"
@@ -163,10 +162,8 @@ func (s *Server) handleBackupPlan(w http.ResponseWriter, r *http.Request, sess p
 type backupContents struct {
 	Product       string                  `json:"product"`
 	PlannerInputs migration.ArchiveInputs `json:"planner_inputs"`
-	Bundle        struct {
-		Apps []acctbackup.App `json:"apps"`
-	} `json:"bundle"`
-	restoring bool // its files are being put back right now
+	Bundle        settingsToRestore       `json:"bundle"`
+	restoring     bool                    // its files are being put back right now
 }
 
 // inspectedBackup reads the result of a finished inspection; without one it

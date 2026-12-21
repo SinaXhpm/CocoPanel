@@ -168,8 +168,9 @@ func TestPanelAPILifecycleCSRFResellerScopeAndAudit(t *testing.T) {
 		"profile":         map[string]any{"cpu_cores": 2, "total_ram_mib": 4096, "disk_kind": "nvme", "active_accounts": 10, "host_databases": true},
 		"apply_databases": true, "apply_sysctl": true, "generation": 1,
 	}, adminCookie, loginOut.CSRF)
-	if tuneOK.Code != 200 || agentCalls != 5 {
-		t.Fatalf("expected 200 host tuning & 5 agent calls, got code=%d calls=%d", tuneOK.Code, agentCalls)
+	// The container took two: the app, and the job that gets its image.
+	if tuneOK.Code != 200 || agentCalls != 6 {
+		t.Fatalf("expected 200 host tuning & 6 agent calls, got code=%d calls=%d", tuneOK.Code, agentCalls)
 	}
 
 	// Central email: mailbox creation rejects unowned domain, allows owned domain; auto-diagnose & spam check work with isolation.

@@ -40,11 +40,14 @@ sudo bash deploy/install.sh
 
 At the end it shows the addresses, the login and its password, once. The first sign-in asks for two-factor authentication.
 
+If it stops halfway, because a download hung or the connection dropped, run the same command again: it goes on with what is there and shows a new password at the end.
+
 ## 4. First steps in the panel
 
 1. Turn automatic certificates on. The server gets one as soon as its hostname points to it.
 2. Name your name servers.
-3. Turn the firewall on. It opens the ports of every service by itself:
+3. Containers: the plans that come with the panel allow 2 and 8. Plans of an older installation have none until you set `MaxContainers`. A server that reaches Docker Hub badly can name mirrors in `/etc/coco/agent.json`: `"RegistryMirrors": {"docker.io": ["mirror.example.com"]}`; `coco-agent -reconcile` then gives them to accounts that have containers already.
+4. Turn the firewall on. It opens the ports of every service by itself:
 
 | Port | For |
 |---|---|
@@ -58,7 +61,7 @@ At the end it shows the addresses, the login and its password, once. The first s
 | 53 | DNS |
 | 2222 | DirectAdmin's API, for billing systems; browsers go on to 2083 |
 
-4. Add the first account.
+5. Add the first account.
 
 Coming from cPanel, WHM or DirectAdmin? [FAMILIAR.md](../FAMILIAR.md) lists the addresses, commands and files you know and what they are here.
 

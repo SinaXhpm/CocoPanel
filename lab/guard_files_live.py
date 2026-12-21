@@ -27,6 +27,9 @@ open(f"{H}/public_html/plugin.php", "w").write(f"<?php @{E}({B}('ZWNobyAxOw=='))
 open(f"{H}/public_html/wp-content/uploads/2026/x.php", "w").write("<?php echo 1;")
 open(f"{H}/mail/cur/msg.php", "w").write(f"<?php {E}({P}['m']);")  # mail is skipped
 open(f"{H}/outside/target.php", "w").write(f"<?php {E}({P}['o']);")
+for folder in (".local/share/containers/storage", "apps/x/containers"):  # a container's image, and its files
+    os.makedirs(f"{H}/{folder}")
+    open(f"{H}/{folder}/shell.php", "w").write(f"<?php {E}({P}['c']);")
 os.symlink(f"{H}/outside/target.php", f"{H}/public_html/link.php")
 os.symlink(f"{H}/outside", f"{H}/public_html/linkdir")
 os.symlink("/etc/passwd", f"{H}/public_html/passwd.php")
@@ -38,6 +41,8 @@ check("scan suggests cleaning the injected plugin", paths.get("public_html/plugi
 check("PHP in uploads is suspicious", paths.get("public_html/wp-content/uploads/2026/x.php", {}).get("verdict") == "suspicious", rep)
 check("symlinks are not followed", not any("link" in p or "passwd" in p for p in paths), list(paths))
 check("mail directory is skipped", not any(p.startswith("mail/") for p in paths), list(paths))
+check("images of containers are skipped, their files are not", "apps/x/containers/shell.php" in paths
+      and not any(p.startswith(".local/") for p in paths), list(paths))
 check("clean file not flagged", "public_html/index.php" not in paths)
 check("outside/ (real dir in home) is scanned", "outside/target.php" in paths, list(paths))
 

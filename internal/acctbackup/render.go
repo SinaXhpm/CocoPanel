@@ -270,5 +270,8 @@ func PlannerInputs(res *ReadResult) migration.ArchiveInputs {
 		Files:       files,
 		TreePaths:   tree,
 		Apps:        apps,
+		Sites:       res.Bundle.SiteNames(),
+		MailFilters: res.Bundle.FilterAddresses(),
+		GitRepos:    res.Bundle.RepoPaths(),
 	}
 }

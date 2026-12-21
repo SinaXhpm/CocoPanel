@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // The agent writes every change down under its number (Generation) before
@@ -36,11 +37,19 @@ func nextNumber(err error, used int64) int64 {
 
 type agentCall func(ctx context.Context, socket string, req any) (agentclient.Response, error)
 
-// numbered passes requests on, remembers the numbers they used up, and
-// sends one again under the next number when its own was taken.
 func (s *Server) numbered(apply agentCall) agentCall {
 	return func(ctx context.Context, socket string, req any) (agentclient.Response, error) {
-		resp, err := apply(ctx, socket, req)
+		return Numbered(s.cfg.Auth, func(ctx context.Context, req any) (agentclient.Response, error) {
+			return apply(ctx, socket, req)
+		})(ctx, req)
+	}
+}
+
+// Numbered passes requests on, remembers the numbers they used up, and
+// sends one again under the next number when its own was taken.
+func Numbered(store *panelauth.Store, apply ApplyFunc) ApplyFunc {
+	return func(ctx context.Context, req any) (agentclient.Response, error) {
+		resp, err := apply(ctx, req)
 		for try := 0; err != nil; try++ {
 			raw, _ := json.Marshal(req)
 			var n struct {
@@ -50,7 +59,7 @@ func (s *Server) numbered(apply agentCall) agentCall {
 			if json.Unmarshal(raw, &n) != nil || n.Account == "" || n.Generation < 1 {
 				return resp, err
 			}
-			_ = s.cfg.Auth.UseGeneration(ctx, n.Account, n.Generation)
+			_ = store.UseGeneration(ctx, n.Account, n.Generation)
 			next := nextNumber(err, n.Generation)
 			if next == 0 || try == 5 {
 				return resp, err
@@ -59,8 +68,8 @@ func (s *Server) numbered(apply agentCall) agentCall {
 			_ = json.Unmarshal(raw, &fields)
 			fields["Generation"], _ = json.Marshal(next)
 			req = fields
-			if resp, err = apply(ctx, socket, req); err == nil {
-				_ = s.cfg.Auth.UseGeneration(ctx, n.Account, next)
+			if resp, err = apply(ctx, req); err == nil {
+				_ = store.UseGeneration(ctx, n.Account, next)
 			}
 		}
 		return resp, nil

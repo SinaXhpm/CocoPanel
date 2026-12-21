@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io/fs"
 	"math/big"
 	"os"
 	"os/exec"
@@ -23,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 	"github.com/coco-panel/cocopanel/internal/migration"
 	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/zstd"
@@ -45,7 +47,7 @@ func mkTar(t *testing.T, entries ...ent) []byte {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	for _, e := range entries {
-		h := &tar.Header{Name: e.name, Typeflag: e.typ, Mode: e.mode, Size: int64(len(e.body)), Linkname: e.link, ModTime: time.Unix(1700000000, 0)}
+		h := &tar.Header{Name: e.name, Typeflag: e.typ, Mode: e.mode, Size: int64(len(e.body)), Linkname: e.link, ModTime: time.Unix(1700000000, 0), Uid: 1001, Gid: 1001}
 		if e.typ != tar.TypeReg {
 			h.Size = 0
 		}
@@ -183,10 +185,18 @@ func sampleAccount(t *testing.T) (*Bundle, string, string) {
 		Cron:       []string{"*/15 * * * * /usr/bin/php8.3 /home/alice/public_html/cron.php"},
 		FTP:        []FTPAccount{{Login: "deploy", PasswordHash: sha512Hash, DirRel: "public_html"}},
 		SSHKeys:    []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample deploy@laptop"},
-		Apps: []App{
+		Settings: Settings{Apps: []App{
 			{Name: "site", Kind: "laravel", Root: "apps/site", Domain: "example.com", Path: "/", Env: map[string]string{}, Enabled: true,
 				Workers: []AppWorker{{Name: "queue", Run: []string{"queue:work"}, Processes: 2}}, PHP: "8.3", Scheduler: true},
 			{Name: "api", Kind: "rust", Root: "apps/api", Startup: "shop-api", Domain: "shop.example.net", Path: "/api", Env: map[string]string{"API_KEY": "k-123"}, Listen: "socket"},
+		},
+			Sites: []Site{{Domain: "example.com",
+				Options: &SiteOptions{Www: "bare", Rewrite: "auto", IndexFiles: []string{"index.php"}, MaxUploadMiB: 256, MaxSeconds: 60, Compress: true, PHP: map[string]string{"memory_limit": "256M"}},
+				Protection: &SiteProtection{ProtectedDirs: []ProtectedDir{{Path: "/admin", Realm: "Staff", Users: []DirUser{{Name: "eve", PasswordHash: "$6$eve$hash"}}}},
+					Hotlink: &Hotlink{Extensions: []string{"jpg"}, AllowedSites: []string{}, AllowDirect: true}, DenyIPs: []string{"192.0.2.0/24"}, ErrorPages: []ErrorPage{{Code: 404, Path: "/404.html"}}}},
+				{Domain: "shop.example.net", RedirectStatus: 302}},
+			MailFilters: []MailboxFilters{{Email: "info@example.com", Filters: agentclient.MailFilters{Rules: []agentclient.FilterRule{}, Autoreply: &agentclient.Autoreply{Enabled: true, Subject: "Away", Message: "Back soon", Days: 1}}}},
+			GitRepos:    []GitRepo{{ID: "a1b2c3d4e5f6", Path: "repos/site", URL: "https://git.example.org/site.git", Branch: "main", Target: "public_html", AutoDeploy: true, App: "site", HookHash: strings.Repeat("ab", 32)}},
 		},
 	}
 	return b, home, dumps
@@ -405,8 +415,11 @@ func TestAppsInEveryFormat(t *testing.T) {
 	if len(in.Apps) != 2 || in.Apps[1].Name != "api" || in.Apps[1].Root != "apps/api" || in.Apps[1].Enabled {
 		t.Fatalf("for the report: %+v", in.Apps)
 	}
-	if all, _ := json.Marshal(in); strings.Contains(string(all), "k-123") {
-		t.Fatal("an app's variables in the planner's inputs")
+	if len(in.Sites) != 2 || in.Sites[0] != "example.com" || len(in.MailFilters) != 1 || len(in.GitRepos) != 1 || in.GitRepos[0] != "repos/site" {
+		t.Fatalf("for the report: %+v %+v %+v", in.Sites, in.MailFilters, in.GitRepos)
+	}
+	if all, _ := json.Marshal(in); strings.Contains(string(all), "k-123") || strings.Contains(string(all), "$6$eve") {
+		t.Fatal("an app's variables or a folder's password in the planner's inputs")
 	}
 	for _, p := range []Product{ProductCPanel, ProductDirectAdmin} {
 		var buf bytes.Buffer
@@ -419,15 +432,75 @@ func TestAppsInEveryFormat(t *testing.T) {
 		}) {
 			t.Fatalf("%s: %v", p, stats.Warnings)
 		}
+		if said := strings.Join(stats.Warnings, "\n"); !strings.Contains(said, "folder passwords of sites: set these up again after a restore: example.com, shop.example.net") ||
+			!strings.Contains(said, "autoreplies of mailboxes: set these up again after a restore: info@example.com") || !strings.Contains(said, "Git deployment: set these up again after a restore: repos/site") {
+			t.Fatalf("%s: %s", p, said)
+		}
 	}
 	// One entry that is no app does not stand in the way of the others.
 	b.Apps = append(b.Apps, App{Name: "../x"}, App{Name: "api", Kind: "node"})
+	b.Sites = append(b.Sites, Site{Domain: "example.com"}, Site{Domain: "no domain"})
+	b.GitRepos = append(b.GitRepos, GitRepo{Path: "../etc"})
 	for i := 0; i < MaxApps; i++ {
 		b.Apps = append(b.Apps, App{Name: fmt.Sprintf("more-%d", i)})
 	}
 	res, _, _ = readInto(t, write(t, ProductNative, b, home, dumps), ProductAuto)
-	if got := res.Bundle.Apps; len(got) != MaxApps || got[1].Kind != "rust" || got[2].Name != "more-0" || len(res.Bundle.Warnings) != 4 {
+	if got := res.Bundle.Apps; len(got) != MaxApps || got[1].Kind != "rust" || got[2].Name != "more-0" || len(res.Bundle.Warnings) != 7 || len(res.Bundle.Sites) != 2 || len(res.Bundle.GitRepos) != 1 {
 		t.Fatalf("%d apps, warnings %v", len(got), res.Bundle.Warnings)
+	}
+}
+
+// Files of a container's users stay theirs, in CocoPanel's format only.
+func TestContainerUsersKeepTheirFiles(t *testing.T) {
+	for _, c := range [][4]uint32{{0, 0, 0, 0}, {33, 33, 33, 33}, {999, 0, 999, 0}, {0, 65534, 0, 0}, {33, 65534, 33, 0}, {1 << 20, 5, 0, 5}} {
+		if uid, gid := containerIDs(c[0], c[1]); uint32(uid) != c[2] || uint32(gid) != c[3] {
+			t.Fatalf("%v is %d:%d", c, uid, gid)
+		}
+	}
+	src := t.TempDir()
+	writeTree(t, src, map[string]string{"apps/blog/compose.yaml": "x", "apps/blog/www/index.php": "x", "apps/blog/db/ibdata1": "x"})
+	owners := map[string][2]int{"www": {33, 33}, "index.php": {33, 33}, "db": {999, 999}, "ibdata1": {70000, 1}}
+	b := &Bundle{Account: "alice", PrimaryDomain: "alice.example", Domains: []Domain{{Name: "alice.example", Kind: KindMain}}}
+	pack := func(prod Product) []byte {
+		var buf bytes.Buffer
+		opt := WriteOptions{Product: prod, Bundle: b, HomeDir: src, owner: func(fi fs.FileInfo) (int, int) {
+			who := owners[fi.Name()]
+			return who[0], who[1]
+		}}
+		if _, err := Write(&buf, opt); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	for _, c := range []struct {
+		name, want string
+		arc        []byte
+	}{
+		// No ID that a container cannot have.
+		{"CocoPanel", "apps/blog/db=999:999 apps/blog/www/index.php=33:33 apps/blog/www=33:33", pack(ProductNative)},
+		{"cPanel, written here", "", pack(ProductCPanel)},
+		// mkTar gives its files to user 1001, as their server had them.
+		{"cPanel", "", gz(t, mkTar(t, dir("cpmove-bob/"), file("cpmove-bob/version", "pkgacct version: 10\narchive version: 4\n"),
+			file("cpmove-bob/cp/bob", "DNS=example.com\n"), file("cpmove-bob/homedir/public_html/index.php", "x")))},
+	} {
+		sink, err := NewSink(t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		given := []string{}
+		sink.chown = func(_ *os.Root, rel string, uid, gid int) error {
+			given = append(given, fmt.Sprintf("%s=%d:%d", rel, uid, gid))
+			return nil
+		}
+		res, err := Read(bytes.NewReader(c.arc), ReadOptions{Sink: sink})
+		sink.Close()
+		if err != nil || res.Files == 0 {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		slices.Sort(given)
+		if got := strings.Join(given, " "); got != c.want {
+			t.Fatalf("%s: owners %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 

@@ -51,6 +51,14 @@ impl AppUnitPaths {
     }
 }
 
+/// The slice around the parts of one app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSlicePaths {
+    pub app: String,
+    pub name: String,
+    pub path: String,
+}
+
 /// Derived, policy-rooted paths for one managed account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountPaths {
@@ -76,9 +84,15 @@ pub struct AccountPaths {
     pub sandbox_manifest_path: String,
     pub sshd_dropin_path: String,
     pub user_slice_dropin_path: String,
-    pub container_units: Vec<(String, String)>,
-    /// The units of the account's apps, in the record's order.
+    /// The units of the account's apps, in the record's order, and the
+    /// slices around them.
     pub app_units: Vec<AppUnitPaths>,
+    pub app_slices: Vec<AppSlicePaths>,
+    /// The files with the apps' variables.
+    pub app_envs: Vec<String>,
+    /// Name and path of the service that holds the account's container
+    /// namespace (see `containers`), when an app needs it.
+    pub containers_unit: Option<(String, String)>,
     /// The file manager's socket and its two units (see `filesvc`).
     pub files_socket: String,
     pub files_socket_name: String,
@@ -164,16 +178,23 @@ impl AccountPaths {
             .flat_map(|app| app.unit_paths(policy, a))
             .collect();
 
-        let container_units = rec
-            .container_names
+        let app_slices = rec
+            .apps
             .iter()
-            .map(|cname| {
-                (
-                    format!("coco-ctr-{a}-{cname}.service"),
-                    format!("{}/coco-ctr-{a}-{cname}.service", policy.systemd_unit_dir),
-                )
-            })
+            .filter_map(|app| app.slice_paths(policy, a))
             .collect();
+
+        let app_envs = rec
+            .apps
+            .iter()
+            .flat_map(|app| app.env_paths(policy, a))
+            .collect();
+
+        let containers_unit = rec.apps.iter().any(|app| app.uses_podman()).then(|| {
+            let name = crate::containers::holder_unit(a);
+            let path = format!("{}/{name}", policy.systemd_unit_dir);
+            (name, path)
+        });
 
         Self {
             docroot_dir: format!("{home_dir}/{}", rec.docroot_rel),
@@ -198,8 +219,10 @@ impl AccountPaths {
                 "{}/user-{}.slice.d/50-coco.conf",
                 policy.systemd_unit_dir, rec.uid
             ),
-            container_units,
             app_units,
+            app_slices,
+            app_envs,
+            containers_unit,
             files_socket: format!("{}/{a}.sock", policy.files_run_dir),
             files_socket_name: format!("coco-files-{a}.socket"),
             files_socket_path: format!("{}/coco-files-{a}.socket", policy.systemd_unit_dir),
@@ -1173,7 +1196,6 @@ mod tests {
             ftp_logins: vec![],
             mailbox_addresses: vec![],
             dns_zones: vec![],
-            container_names: vec![],
             remote_mail_domains: vec![],
             dnssec_zones: vec![],
             web_settings: Default::default(),
@@ -1224,7 +1246,13 @@ mod tests {
              "Domain": "alice.example.test", "Path": "/api", "Enabled": false},
         ]))
         .unwrap();
-        assert!(crate::apps::validate_apps(&policy, &with_apps, &with_apps.apps).is_ok());
+        assert!(crate::apps::validate_apps(
+            &policy,
+            &policy.plans["starter"],
+            &with_apps,
+            &with_apps.apps
+        )
+        .is_ok());
         let app_paths = AccountPaths::for_account(&policy, &with_apps);
         assert_eq!(
             app_paths.app_units[1].service_name,
@@ -1235,13 +1263,20 @@ mod tests {
             "/etc/coco/apps/alice-api.env"
         );
         let unit = |i: usize| {
-            let app = crate::apps::render_app(&policy, &app_paths, &with_apps, &with_apps.apps[i]);
+            let app = crate::apps::render_app(
+                &policy,
+                &policy.plans["starter"],
+                &app_paths,
+                &with_apps,
+                &with_apps.apps[i],
+            );
             app.unwrap().units.remove(0).service
         };
         let node_unit = unit(0);
         for line in [
             "User=alice\n",
-            "Slice=coco-acct-alice.slice\n",
+            "Slice=coco-acct-alice-shop.slice\n",
+            "Requires=coco-acct-alice.slice\n",
             "PrivateTmp=disconnected\n",
             "ProtectSystem=strict\n",
             "NoNewPrivileges=yes\n",
@@ -1254,7 +1289,7 @@ mod tests {
             assert!(node_unit.contains(line), "{line}");
         }
         let py_unit = unit(1);
-        assert!(py_unit.contains("gunicorn \"$$@\"; fi' gunicorn --bind unix:/run/coco-accounts/alice/app-api.sock --umask 0077 --workers 2 --threads 4 --access-logfile - app:app\n"), "{py_unit}");
+        assert!(py_unit.contains(" gunicorn --bind unix:/run/coco-accounts/alice/app-api.sock --umask 0077 --workers 2 --threads 4 --access-logfile - app:app\n"), "{py_unit}");
         let conf = render_account_nginx_conf_with_cap(&app_paths, &with_apps, 8).unwrap();
         assert!(conf.contains("map $http_upgrade $coco_connection { default upgrade; '' close; }"));
         assert!(conf.contains("location ^~ / {\n            proxy_http_version 1.1;"));

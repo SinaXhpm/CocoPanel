@@ -10,6 +10,8 @@ mod apps;
 #[cfg(unix)]
 mod backupjob;
 #[cfg(unix)]
+mod containers;
+#[cfg(unix)]
 mod exec;
 #[cfg(unix)]
 mod files;

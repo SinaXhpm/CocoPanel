@@ -105,7 +105,7 @@ func serveManagementSocket(srv *http.Server) error {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("expected bootstrap, backup-db, inspect-migration, export-metadata, ingest-mail-report, migrate, or serve")
+		return errors.New("expected bootstrap, backup-db, account-settings, inspect-migration, export-metadata, ingest-mail-report, migrate, or serve")
 	}
 	cmd := args[0]
 	if cmd == "migrate" {
@@ -116,7 +116,7 @@ func run(args []string, out io.Writer) error {
 
 	var username, role, owner, allowCIDR, dest string
 	var listen, cert, key, agentSocket, identityDir, guardSocket, publicIPs, acmeWebroot, incomingDir string
-	var socketMode bool
+	var socketMode, again bool
 	var account, recipient string
 	var product, archivePath string
 
@@ -134,8 +134,11 @@ func run(args []string, out io.Writer) error {
 		f.StringVar(&role, "role", panelauth.RoleAdmin, "role: admin, reseller, or user")
 		f.StringVar(&owner, "owner", "root", "reseller owner scope")
 		f.StringVar(&allowCIDR, "allow-cidr", "", "optional login CIDR restriction")
+		f.BoolVar(&again, "again", false, "for a second run of the installer: a login of this name that has never signed in gets this password")
 	case "backup-db":
 		f.StringVar(&dest, "dest", "", "destination SQLite backup path")
+	case "account-settings":
+		f.StringVar(&account, "account", "", "account whose mail filters and Git repositories the agent puts into a backup")
 	case "serve":
 		f.StringVar(&listen, "listen", "", "TLS listener address (for example 127.0.0.1:2087)")
 		f.StringVar(&cert, "cert", "", "PEM certificate chain")
@@ -230,6 +233,26 @@ func run(args []string, out io.Writer) error {
 				pw = strings.TrimSpace(string(raw))
 			}
 		}
+		if again {
+			// A second run of the installer: the first one may have stopped
+			// after it made this login, before it showed the password.
+			u, err := store.GetUser(ctx, username)
+			switch {
+			case errors.Is(err, panelauth.ErrUnknownUser):
+			case err != nil:
+				return err
+			case u.Role != role:
+				return fmt.Errorf("the login %s is a login of another kind; choose another name", username)
+			case u.TwoFactor:
+				// Somebody has signed in with it: it keeps its password.
+				return json.NewEncoder(out).Encode(map[string]string{"username": username, "role": role, "password": "kept"})
+			default:
+				if err := store.SetUserPassword(ctx, username, pw, ""); err != nil {
+					return err
+				}
+				return json.NewEncoder(out).Encode(map[string]string{"username": username, "role": role})
+			}
+		}
 		totpSecret, err := store.CreateUser(ctx, username, role, owner, pw, allowCIDR)
 		if err != nil {
 			return err
@@ -241,6 +264,12 @@ func run(args []string, out io.Writer) error {
 		})
 	case "backup-db":
 		return store.BackupTo(ctx, dest)
+	case "account-settings":
+		set, err := panelapi.ExportSettings(ctx, store, account)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(set)
 	default:
 		staticFS, err := embeddedStaticFS()
 		if err != nil {

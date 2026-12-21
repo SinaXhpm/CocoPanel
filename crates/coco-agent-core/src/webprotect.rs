@@ -91,7 +91,7 @@ fn valid_hash(h: &str) -> bool {
     (h.starts_with("$6$") || h.starts_with("$apr1$"))
         && h.len() <= 200
         && h.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"./$".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"./$=".contains(&b))
 }
 
 impl DomainWebSettings {
@@ -309,7 +309,8 @@ mod tests {
                 realm: "Staff only".into(),
                 users: vec![DirUser {
                     name: "ana".into(),
-                    password_hash: Some("$6$abcdefgh$0123456789abcdefABCDEF./".into()),
+                    // As the panel makes them (agentclient.HashPasswordSHA512).
+                    password_hash: Some("$6$rounds=10000$abcdefgh$0123456789abcdefABCDEF./".into()),
                 }],
             }],
             hotlink: Some(Hotlink {

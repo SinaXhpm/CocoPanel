@@ -76,6 +76,7 @@ def check(executable):
                         "FirewallPath": str(firewall_path),
                         "SshdDropinDir": str(sshd_dropin_dir),
                         "WebLogDir": str(web_log_dir),
+                        "AppPortsFile": str(work / "app-ports.nft"),
                         "ManageServices": False,
                         "UIDRange": {"First": 44000, "Last": 44099},
                         "ProjectRange": {"First": 104000, "Last": 104099},

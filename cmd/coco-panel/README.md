@@ -137,11 +137,30 @@ Every six hours the panel asks Spamhaus, SpamCop and PSBL whether the server's o
 |---|---|---|
 | `GET /api/v1/backups?account=` | account in scope | Backups and the state of their jobs |
 | `POST /api/v1/backups` | account in scope | Start a backup: `format` is `coco`, `cpanel` or `directadmin` |
-| `POST /api/v1/backups/restore` | account in scope | `mode` `inspect` checks a backup; `unpack` restores its files, mail and databases into the account ([apps](#apps-nodejs-python-rust-and-laravel) afterwards) |
+| `POST /api/v1/backups/restore` | account in scope | `mode` `inspect` checks a backup; `unpack` restores its files, mail and databases into the account ([apps](#apps-nodejs-python-rust-laravel-static-sites-and-containers) afterwards) |
 | `GET /api/v1/backups/plan?account=&backup_id=` | account in scope | What a checked backup holds, as the restore planner's report (no hashes or keys, and apps without their variables) |
+| `POST /api/v1/backups/settings` | account in scope | `{account, backup_id, parts}` puts the settings of a checked backup back ([below](#settings-in-backups)) |
+| `GET /api/v1/backups/settings?account=` | account in scope | The last restore of settings: `running`, and the result of each one |
 | `POST /api/v1/backups/delete` | account in scope | Delete a backup |
 
 Backups run in the background on the server; see [coco-backup](../coco-backup/README.md).
+
+### Settings in backups
+
+A restore brings back files, mail and databases. Everything else an CocoPanel backup holds comes back with a second call, after the backup was checked (`inspect`) and its files restored: `POST /api/v1/backups/settings`. Without `parts` it takes all of them:
+
+| Part | What |
+|---|---|
+| `sites` | The settings of `/api/v1/settings` for each domain (limits, PHP, `www`, rewriting, start pages), and the kind of a redirect |
+| `protection` | Protected folders with their users and passwords, hotlink protection, blocked addresses, error pages |
+| `senders` | The spam filter's allow and block lists |
+| `filters` | Filters and autoreplies of mailboxes; the mailboxes must exist |
+| `apps` | Apps of every kind, as [`/api/v1/apps/restore`](#apps-nodejs-python-rust-laravel-static-sites-and-containers) does; then those that run in containers get the images that are not on this server (the action `images`), and each one's `note` says so |
+| `git` | Repositories of the Git deployment, with their branch, target folder and webhook; the repository must be among the restored files |
+
+Each setting goes through the same checks as a change in the panel. The answer lists every one with `restored` and, if it did not fit, `error`; one refusal does not stop the others. What the account has and the backup does not name stays as it is. With many sites this takes longer than a request may: the answer then says `running: true`, and `GET` has the result. An account's own login gets back only what its plan lets it change; the rest is in `skipped`.
+
+Only CocoPanel's own format holds these settings. Making a cPanel or DirectAdmin backup lists what it leaves out.
 
 ### Uploading a backup
 
@@ -320,34 +339,84 @@ For accounts whose plan has a shell (`jailed`), the panel opens the account's sh
 
 The panel logs in to this server's sshd as the account, with an ed25519 key it makes for the session and the server's own host key pinned. The agent writes that key to `/etc/coco/terminal-keys/<account>` (root only) with `restrict,pty`, `from="127.0.0.1,::1"` and an `expiry-time` three minutes ahead. So the account's SSH rules and jail apply as for any SSH login. Sessions close after 30 minutes without activity and after 8 hours. Opening and closing are audited. Accounts made before this release get the sshd setting at their next change, or at once with `coco-agent -reconcile`. The `terminal` feature of a plan turns it off.
 
-## Apps: Node.js, Python, Rust and Laravel
+## Apps: Node.js, Python, Rust, Laravel, static sites and containers
 
 | Endpoint | What |
 |---|---|
-| `GET /api/v1/apps?account=` | The account's apps (at most 10) with their `state`, `restarts` and `parts` (workers, scheduler, WebSockets) |
+| `GET /api/v1/apps?account=` | The account's apps (at most 10) with their `state`, the `reason` when one does not run, `usage`, `address`, `restarts` and `parts` (workers, scheduler, WebSockets, services) |
 | `POST /api/v1/apps` | `{account, op: "save", app}` adds or changes an app (by name); `{account, op: "delete", name}` removes one |
-| `POST /api/v1/apps/action` | `{account, name, action}`: `start`, `stop`, `restart`, `install`, or `run` with a command in `args` |
+| `POST /api/v1/apps/action` | `{account, name, action}`: `start`, `stop`, `restart`, `install`, `images`, `run` with a command in `args`, or `fix-ownership` |
+| `POST /api/v1/apps/compose` | `{account, name, domain, path, service, port, file, variables}` reads a Docker Compose file and answers with the `app` it makes and `notes` on what it leaves out. Save that app as usual. |
+| `GET` and `POST /api/v1/apps/registries` | Logins for private images: `{account, op: "save", registry, username, password}`, or `op: "delete"`. Passwords are never shown. |
 | `POST /api/v1/apps/restore` | `{account, backup_id, names}` sets up the apps of a checked backup again: all of them, or those in `names` |
-| `GET /api/v1/apps/install?account=&name=` | `running`, `exit` and the end of the install log; `exit` is null when time or memory ran out |
-| `GET /api/v1/apps/run?account=&name=` | The same for the last `run` |
+| `GET /api/v1/apps/install?account=&name=` | `running`, `exit` and the end of the install log; `exit` is null when time or memory ran out before it could be written |
+| `GET /api/v1/apps/run?account=&name=` | The same for the last `run` or `fix-ownership` |
 | `GET /api/v1/apps/logs?account=&name=` | The last 200 log `lines` of the app's services and, for Laravel, the end of the project's own log (`laravel`) |
 
-An app is `{name, kind, root, startup, domain, path, env, enabled}`, and as needed `listen`, `args` and `workers`:
+A Next.js project takes this much:
+
+```json
+{"account": "alice", "op": "save",
+ "app": {"name": "shop", "kind": "node", "root": "apps/shop", "domain": "shop.example.com", "enabled": true}}
+```
+
+Then `install`. For a framework that needs a newer Node.js than the server's, add `"version": "24"`.
+
+An app is `{name, kind, root, startup, domain, path, env, enabled}`, and as needed `listen`, `args`, `workers` and `limits`:
 
 - `root` is the app's folder in the home. The account's web server passes `path` (`/`, or for example `/api` with everything below `/api/`) of `domain` to the app, WebSockets included, with `X-Forwarded-Proto`.
-- `PORT` tells the app where to listen. `listen: "socket"` (Node.js and Python by default) gives the path of a Unix socket; `listen: "port"` (Rust by default) gives a TCP port of the app's own on `127.0.0.1`. An app keeps its port, and no other account can connect to it or answer on it. A socket is the stronger choice when your framework can use one: a port can still be occupied by another account's program for a moment while the app restarts.
-- `env` holds extra variables. They are kept in a root-only file that systemd reads, never in the unit, so other users cannot see them.
+- Without a `domain` only the account's own programs reach the app, at its `address`: a bot, or a Redis for the account.
+- `PORT` tells the app where to listen. `listen: "socket"` gives the path of a Unix socket (by default for a Node.js startup file and for Python); `listen: "port"` gives a TCP port of the app's own on `127.0.0.1` (by default for Node.js frameworks, Rust and containers). An app keeps its port, and no other account can connect to it or answer on it. A socket is the stronger choice when your framework can use one: a port can still be occupied by another account's program for a moment while the app restarts.
+- `env` holds extra variables. They are kept in files other accounts cannot read, never in the unit.
 - `workers` are background programs, kept running: `[{name: "queue", run: ["queue:work", "--tries=3"], processes: 2}]`, at most 20 processes per account.
-- `install` fetches the dependencies, builds the app and, when that went well, restarts it. A project with a file `coco-build.sh` runs that instead of the usual steps.
-- `run` and `workers` start, by kind: an artisan command; a `.js` file or an npm script; a `.py` file or a program of the virtual environment; a Rust program.
+- `install` fetches the dependencies, builds the app and, when that went well, restarts it. A project with a file `coco-build.sh` runs that instead of the usual steps (not for static sites).
+- `run` and `workers` start, by kind: an artisan command; a `.js` file or an npm script; a `.py` file or a program of the virtual environment; a Rust program; any command of the image.
 
-Each part of an app is a service of the account's user in the account's slice, sandboxed like its PHP, and restarted when it fails. Apps stop while the account is suspended and go away with their domain. Jobs run as the account's user within its limits and write `.coco-install.log` and `.coco-run.log` in the app's folder. The installer's full profile adds Node.js, gunicorn, Composer and Cargo. The `apps` feature of a plan turns all of this off for the account's own login.
+**Limits.** Every app has its own inside the account's plan: `limits: {memory_mib, cpu_percent, processes}` for all its parts together (100 is one CPU). What is not set is the memory at which the kernel starts to slow down the whole account (the plan's `MemoryHighMiB`), the plan's CPU and three quarters of its processes. So an app that leaks memory, starts processes without end or writes logs without end is stopped and started again by itself, and the account's other apps and sites go on. `usage` shows what an app uses, how often it ran out of memory (`out_of_memory`) and how often it was slowed down (`cpu_throttled`). Builds have the whole plan, but step back behind running sites. When the whole account runs out of memory, the kernel ends builds before apps, and apps before the sites' PHP and web server.
 
-**Backups.** A backup in CocoPanel's own format keeps the apps: their files are in the home, their settings (with `env`, as you set it) in `account.json`. A restore brings back the files and starts running apps again with them. To get the settings back too, check the backup (`mode: "inspect"`), restore its files, then call `/api/v1/apps/restore`. Every app is checked against this server again and the answer has one entry for each: `{name, restored, replaced, error}`. One that does not fit (a domain the account does not have, a PHP version that is not installed) does not hold back the others, and an app with the same name gets the settings of the backup. Moving an account with `coco-panel migrate -from local` does all of this by itself. On a server with another Debian version, or under another account name, run `install` again: compiled programs and Python environments belong to the place where they were made. cPanel and DirectAdmin backups have no place for apps; making one with apps in the account says so.
+Each part of an app is a service of the account's user in the app's slice, sandboxed like the account's PHP, and restarted when it fails. Apps stop while the account is suspended and go away with their domain. Jobs run as the account's user and write `.coco-install.log` and `.coco-run.log` in the app's folder. The installer's full profile adds Node.js, gunicorn, Composer, Cargo and Podman. The `apps` feature of a plan turns all of this off for the account's own login.
 
-**Node.js** (`kind: "node"`) runs `/usr/bin/node <root>/<startup>`. Node's `listen()` takes a socket path as it is; Next.js and others that insist on a number need `listen: "port"`.
+**Backups.** A backup in CocoPanel's own format keeps the apps: their files are in the home, their settings (with `env`, as you set it) in `account.json`. A restore brings back the files and starts running apps again with them. To get the settings back too, check the backup (`mode: "inspect"`), restore its files, then call `/api/v1/apps/restore` (with containers, call it first: some files belong to users that only a container app has). Every app is checked against this server again and the answer has one entry for each: `{name, restored, replaced, error}`. One that does not fit (a domain the account does not have, a PHP version that is not installed) does not hold back the others, and an app with the same name gets the settings of the backup. A backup holds no images: on another server, apps that run in containers need the action `images` once their files are back. [`/api/v1/backups/settings`](#settings-in-backups) does that by itself for the apps it puts back. Moving an account with `coco-panel migrate -from local` does all of this by itself, and its report says for each app whether its images came. On a server with another Debian version, or under another account name, run `install` again: compiled programs and Python environments belong to the place where they were made. cPanel and DirectAdmin backups have no place for apps; making one with apps in the account says so.
 
-**Python** (`kind: "python"`) runs gunicorn with `startup` as `module:callable` (for example `app:app`), from the app's `.venv` when there is one.
+**Node.js** (`kind: "node"`) starts, by `startup`:
+
+- nothing: what the framework built. Next.js (also with `output: "standalone"`), Nuxt, Nitro, TanStack Start, SolidStart, Analog, SvelteKit (`adapter-node`), Astro (`@astrojs/node`, standalone), React Router, Remix, Angular SSR and NestJS are found by their output; otherwise the `start` script, unless it is a development server, or `server.js`, `index.js` or `app.js`. The log says what was started. Angular answers only the names it is told: it gets the app's domain, and others go into `NG_ALLOWED_HOSTS` in `env`.
+- a script of `package.json`, such as `start:prod`.
+- a `.js` file under `root`, with `args`. Node's `listen()` takes the path of a socket in `PORT` as it is.
+
+`install` uses npm, pnpm, yarn or bun, by `packageManager` in `package.json` or the lock file, then runs the `build` script. It fetches them itself, npm 10 included: Debian's npm 9 fails on some current projects. The variables in `env` are there for the build (`NEXT_PUBLIC_...`). While it builds, the old version runs on, though a page may miss a file; when the build fails, everything goes back to how it was. A small Next.js project builds in a plan of 512 MiB; a large one takes more. When the memory runs out the log says so: then build elsewhere and upload the result, or use an image.
+
+`version` (`"24"`, `"22.12"`) runs the project in the official image `node:<version>-slim`. Debian's own Node.js is 20, which is enough for Next.js 16 and NestJS, while current Nuxt, Astro, SvelteKit, React Router and Angular want 22 or newer. Such an app sees only its own folder and its `volumes`, not the whole home. The image has no compilers: a project that has to compile a package puts `apt-get update && apt-get install -y python3 make g++` and its usual steps into `coco-build.sh`.
+
+**Static sites** (`kind: "static"`) are files that the account's web server answers with; nothing runs for them. `install` builds the project (Vite, Docusaurus, VitePress, Angular, Gatsby, a Next.js export) and publishes the folder in `startup`, or `dist`, `build`, `out` and the like, all at once: until a build succeeds, visitors get the last one. An address that is no file gets the site's `404.html`, or `index.html` for a single-page app. Hidden files are never sent.
+
+**Containers** (`kind: "container"`) run any image of Docker Hub or another registry with rootless Podman, or one that `install` builds from the `Dockerfile` in `root`:
+
+```json
+{"name": "blog", "kind": "container", "root": "apps/blog", "domain": "blog.example.com", "enabled": true,
+ "image": "ghost:5", "port": 2368, "env": {"url": "https://blog.example.com", "database__connection__host": "db"},
+ "volumes": [{"from": "content", "to": "/var/lib/ghost/content"}],
+ "services": [{"name": "db", "image": "mysql:8.4", "env": {"MYSQL_ROOT_PASSWORD": "..."},
+               "volumes": [{"from": "db", "to": "/var/lib/mysql"}], "limits": {"memory_mib": 512}}]}
+```
+
+- `port` is where the program in the image listens; it is in `PORT` too. Nobody reaches it but the account's web server and the account's own programs.
+- `args` run instead of the image's command and `entrypoint` instead of its entry point; `user` and `workdir` change what the image says.
+- `volumes` are folders or files of the app (`content`, or `.` for all of it) or of the home (`~/uploads`); nothing else of the server can be given to a container. One that is not there yet starts with what the image has in its place. Everything that is not in a volume is gone after a restart.
+- `services` run beside the app, at most 5, and have the names they are reached by. An app's containers share one address, so two of them cannot listen on the same port.
+- `host.docker.internal` is the server: the account's databases at `127.0.0.1` are `host.docker.internal` in a container.
+- `install` gets the images again, or builds, and restarts the app; a service such as its database starts again only when its image is new. A tag such as `ghost:5` gives you its newest version then, and not before.
+- `images` gets only the images that are not on this server, as after a restore on another one, and then starts the app. Nothing is built again but an image of the app's own Dockerfile, so the app runs what it ran before. It works for a Node.js or Python app with a `version` too, and its log is the install log.
+- Root in a container is the account's own user. Programs with another user, such as a database, own the files they write; `fix-ownership` gives those in the app's folders to the account, so that the file manager can change or delete them. Deleting the app does the same.
+- `run` gives a command a container of its own, with the app's image, variables, folders and network.
+
+A plan says how many containers an account may have (`MaxContainers`; an app, each of its services and each of its worker processes is one, and 0 means none) and how much space its images may take before no more are fetched (`MaxContainerStorageMiB`). Images count against the disk space and the number of files as well, and are not in backups. The plans that come with the panel allow 2 and 8 containers; plans saved before this version have none until you set it. `"RegistryMirrors": {"docker.io": ["mirror.example.com"]}` in `/etc/coco/agent.json` names other places to get images from, for servers that reach Docker Hub slowly, too often or not at all; `coco-agent -reconcile` gives a change to accounts that have containers already. A server moved to does not have those of the old one, so name them before the move.
+
+A backup copies the files of containers while they run. A database in a container may not survive that: have it write a dump of its own before the backup, or use the account's MariaDB or PostgreSQL. A restore stops the account's containers while it replaces their files.
+
+**Docker Compose.** Most software that comes as containers comes with a `compose.yaml`. Send its text in `file`, with the values it leaves open in `variables` (`${DB_PASSWORD}`), and `service` and `port` if it is not clear which one answers visitors and where. Named volumes become folders in the app's folder (`volumes/<name>`). Privileges, devices, the server's own files and its network are left out, and `notes` says so.
+
+**Python** (`kind: "python"`) runs gunicorn with `startup` as `module:callable` (for example `app:app`), from the app's `.venv` when there is one. `args` are further options of gunicorn, such as `["-k", "uvicorn.workers.UvicornWorker"]` for FastAPI. `version` (`"3.14"`) runs the project in the official image of that version, as for Node.js.
 
 **Rust** (`kind: "rust"`) runs `startup` with `args`. `startup` is the program Cargo builds (`shop`) or the path of one built elsewhere (`bin/shop`); a folder without `Cargo.toml` needs no build.
 
@@ -412,7 +481,7 @@ Each night, just before an account's logs are rotated, the agent sums the day's 
  "error_pages": [{"code": 404, "path": "/404.html"}]}
 ```
 
-A user without `password` keeps its current one. `path` `/` protects the whole site. Passwords are never returned or stored by the panel.
+A user without `password` keeps its current one. `path` `/` protects the whole site. Passwords are never returned or stored by the panel. On a site with an `index.php`, missing pages go to that file, so a page for 404 is shown only after the site's setting `rewrite` is `off`.
 
 ## Plans and reseller limits
 
@@ -423,7 +492,7 @@ A user without `password` keeps its current one. `path` `/` protects the whole s
 | `POST /api/v1/plans/delete` | admin | `{name}`: only a plan no account uses, never the last |
 | `GET /api/v1/resellers/limits?reseller=` | admin, reseller | `{limits: {max_accounts, max_disk_mib, plans}, used: {accounts, disk_mib}}` |
 | `POST /api/v1/resellers/limits` | admin | `{reseller, max_accounts, max_disk_mib, plans}`; 0 or an empty list means no limit. Checked when the reseller (or its billing system) creates an account or changes a plan |
-| `GET /api/v1/plans/features` | anyone signed in | The features a plan can leave out: `files`, `git`, `backups`, `logs`, `web-settings`, `dns`, `processes`, `api-tokens` |
+| `GET /api/v1/plans/features` | anyone signed in | The features a plan can leave out: `files`, `web-disk`, `git`, `apps`, `backups`, `logs`, `web-settings`, `dns`, `processes`, `terminal`, `api-tokens`, `ai` |
 
 A plan's `DisabledFeatures` (cPanel's feature lists) keep its accounts' own logins from those parts of the panel; `api-tokens` also stops the account's existing tokens. Admins and resellers still manage them for the account. `GET /api/v1/auth/me` lists them as `disabled_features`. Mail, databases, cron jobs, domains and SSH have their own limits in the plan (`MaxMailboxes`, `MaxDatabases`, `MaxCronJobs`, `MaxDomains`, `MaxShell`).
 
@@ -524,6 +593,33 @@ The panel reads each account's disk, database and traffic use from the agent (`a
 Webhooks receive `{"server", "kind": "alerts"/"summary"/"test", "opened", "worse", "reminders", "resolved", "open", "subject", "text"}`; with a secret, `X-Coco-Signature: sha256=<hex HMAC-SHA256 of the body>`. Disk, service and mail-queue data come from the agent's read-only `host-health` action; mail through this server uses its `send-alert-mail` action.
 
 The guard adds an alert for every login or site many addresses are attacking at once, and one if the guard itself stops answering. A problem that belongs to an account — its traffic, its quota, one of its certificates, DNSSEC for one of its domains, or an attack on one of its logins — is mailed to that account and to its reseller, each addressed on its own so neither sees the other's address. The server's own problems (disk, services, the mail queue, the backup, the agent, the guard) and the delivery record stay with the admin, and `?account=` never shows them.
+
+## AI assistant
+
+Admins, resellers and account owners can ask an AI assistant (Claude, by Anthropic) about their hosting and let it make routine changes. It has no powers of its own: each of its tools is one fixed call to this API, made in-process as the person who chats, so the usual checks decide what it may see and do (the account's scope, the plan's features, the role). An account's owner never names an account: the tools work on their own. Every change waits for that person's approval, with a line the panel writes from the change itself (never the model's words) and, for files, a diff. Tools that read run at once. Passwords, logins, API tokens, the terminal, restoring or deleting backups, creating or terminating accounts, plans and the server's own security settings are not tools at all.
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/ai` | any | Whether this login may use the assistant (`enabled`, `access`, `reason` if not), the model, this month's `usage` and `limit`, and a `notice` to show before the first message |
+| `GET /api/v1/ai/settings` | admin | Settings; the key only as `api_key_set` |
+| `POST /api/v1/ai/settings` | admin | `{enabled, api_key, clear_api_key, model, effort, base_url, proxy_url, access: {admin, reseller, user: off/read/change}, monthly_units: {admin, reseller, user}, server_monthly_units, retention_days}`; fields left out stay; an empty `api_key` keeps the saved one |
+| `POST /api/v1/ai/settings/check` | admin | Asks the provider about the model with the saved key (free); a wrong key or model is explained |
+| `GET /api/v1/ai/usage?month=YYYY-MM` | any | Requests, tokens and units of the month: one's own, or every login's and the total (admin) |
+| `GET /api/v1/ai/conversations` | signed in | This login's conversations, newest first |
+| `POST /api/v1/ai/conversations` | signed in | `{text}`: a new conversation; with text the assistant starts at once (202) |
+| `GET /api/v1/ai/conversations/{id}?after=SEQ&wait=SECONDS` | owner | `conversation` (`status`: idle, running or waiting; `note`: why a turn ended early), `items` to show (`text`, `progress` notes between tool calls, `tool` calls), every tool call in `actions`, the changes waiting in `pending` (with `summary` and `preview`). `wait` (at most 25) waits for a running turn first |
+| `POST /api/v1/ai/conversations/{id}/messages` | owner | `{text}`: the next message (202). Changes still waiting are declined; approved ones run first |
+| `POST /api/v1/ai/conversations/{id}/actions/{action}` | owner | `{approve: true/false}`. When no change of that answer waits any more, the approved ones run and the assistant goes on (202). An approval expires after an hour |
+| `POST /api/v1/ai/conversations/{id}/stop` | owner | Ends a running turn |
+| `DELETE /api/v1/ai/conversations/{id}` | owner | Deletes it |
+
+Conversation endpoints need a signed-in session: API tokens and root's command line cannot chat, since nobody would approve changes. Conversations belong to their login only; admins do not see customers' conversations. A login runs one turn at a time, the server six, and a login may send 20 messages in 10 minutes. A turn ends after 25 answers of the model.
+
+- **Settings.** Off until an admin adds an Anthropic API key (sealed with the panel's secret key, never returned or logged). The model is `claude-opus-5-5` unless changed, at `medium` effort. `base_url` may point to a gateway (HTTPS, or plain HTTP on this machine); `proxy_url` takes `http`, `https`, `socks5` and `socks5h` proxies, and without it the service's `HTTPS_PROXY` counts. Every role may ask for changes by default; `read` lets a role only look things up, `off` hides the assistant. A plan's `ai` feature turns it off for its accounts' own logins.
+- **Limits.** Use is counted per login and calendar month (UTC) in units of one uncached input token: output tokens count 5, cache writes 1.25 and cache reads 0.1, as Claude's prices are set. The defaults are 2,000,000 units for an account's login and 5,000,000 for a reseller's (about 8 and 20 USD a month at Claude Opus 5.5's price), no limit for admins, and 50,000,000 for the server; 0 is no limit. A turn stops when a limit is reached.
+- **What goes to the provider.** The person's messages and what the tools return: files, logs, mail log lines, DNS records and so on, at most 32 KiB per tool call. Passwords, keys and tokens are masked as `[redacted]` first (assignments such as `DB_PASSWORD=…` or `define('AUTH_KEY', …)`, passwords in URLs, private keys and well-known token formats), and files that hold mainly secrets (`.htpasswd`, `.my.cnf`, private keys, SSH and registry logins) are not shown at all. `edit_file` and `write_file` refuse text with the mask in it, so a masked file is never written back over its secrets. The provider gets an opaque id per login, never the login's name. Declined requests are retried on the provider's fallback model.
+- **Changes.** An edit names text that must occur exactly once; the approval shows the diff, and the write fails if the file changed after it was proposed. Deleting moves files to the trash. Approved changes run through the same handlers as the panel's forms and leave their usual audit entries, plus `ai-change` (and `ai-decline` for a declined one).
+- **Storage.** Conversations and tool calls are kept sealed in the panel's database, deleted after `retention_days` (30 by default) without use, with at most 50 per login, and with the login. A turn that was running when the panel stopped is marked as such and can go on.
 
 ## Migrating accounts
 

@@ -29,7 +29,10 @@ type Config struct {
 	StaticFS    http.FileSystem
 	ApplyAgent  func(context.Context, string, any) (agentclient.Response, error)
 	ReserveID   func(context.Context, string, string, string) (uint32, uint32, error)
-	ReadUsage   func(context.Context) ([]byte, error)
+	// SettingsRestoreWait is how long a request waits for settings to be put
+	// back before it answers that this goes on; 20 seconds by default.
+	SettingsRestoreWait time.Duration
+	ReadUsage           func(context.Context) ([]byte, error)
 	// AuthEvents receives one line per login result for coco-guard
 	// ("auth-failure ip=... user=..."). The service sends it to the journal.
 	AuthEvents io.Writer
@@ -77,22 +80,24 @@ type Config struct {
 }
 
 type Server struct {
-	cfg     Config
-	mux     *http.ServeMux
-	certs   certJobs
-	uploads uploadLocks
-	alerts  alertState
-	plans   planCache
-	usage   usageCache
-	resets  resetLimiter
-	git     gitState
-	ds      dsState
-	term    terminalState
-	files   *fileclient.Client
-	fileSt  fileState
-	disks   webDiskState
-	bl      blocklistState
-	lists   uploadLocks // one change at a time of lists sent whole
+	cfg      Config
+	mux      *http.ServeMux
+	certs    certJobs
+	uploads  uploadLocks
+	alerts   alertState
+	plans    planCache
+	usage    usageCache
+	resets   resetLimiter
+	git      gitState
+	restores settingsRestores
+	ds       dsState
+	term     terminalState
+	files    *fileclient.Client
+	fileSt   fileState
+	disks    webDiskState
+	bl       blocklistState
+	lists    uploadLocks // one change at a time of lists sent whole
+	ai       aiState
 	// whm and da serve the billing APIs (WHM API 1 and DirectAdmin).
 	whm, da http.Handler
 }
@@ -126,6 +131,9 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	s.whm, s.da = billing.WHM(s.billingAuthorize), billing.DirectAdmin(s.billingAuthorize)
 	s.registerRoutes()
+	// A turn of the assistant that was running when the panel stopped did
+	// not finish; the conversation can go on.
+	_ = cfg.Auth.ResetRunningAI(context.Background())
 	return s, nil
 }
 
@@ -173,6 +181,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/apps", s.withSession(true, s.handleSaveApps))
 	s.mux.HandleFunc("POST /api/v1/apps/action", s.withSession(true, s.handleAppAction))
 	s.mux.HandleFunc("POST /api/v1/apps/restore", s.withSession(true, s.handleRestoreApps))
+	s.mux.HandleFunc("POST /api/v1/apps/compose", s.withSession(true, s.handleComposeApp))
+	s.mux.HandleFunc("POST /api/v1/apps/registries", s.withSession(true, s.handleSaveRegistry))
+	s.mux.HandleFunc("GET /api/v1/apps/registries", s.withSession(false, s.handleListRegistries))
 	s.mux.HandleFunc("GET /api/v1/apps/logs", s.withSession(false, s.handleAppLogs))
 	s.mux.HandleFunc("GET /api/v1/apps/install", s.withSession(false, s.handleAppJob("install-status")))
 	s.mux.HandleFunc("GET /api/v1/apps/run", s.withSession(false, s.handleAppJob("run-status")))
@@ -283,6 +294,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/migrations/execute", s.withSession(true, s.handleExecuteMigration))
 	s.mux.HandleFunc("POST /api/v1/whmcs/connect", s.withSession(true, s.handleWHMCSConnect))
 	s.mux.HandleFunc("GET /api/v1/audit", s.withSession(false, s.handleAudit))
+	s.registerAIRoutes()
 
 	s.mux.HandleFunc("GET /api/v1/security/overview", s.withSession(false, s.handleSecurityOverview))
 	s.mux.HandleFunc("GET /api/v1/security/incidents", s.withSession(false, s.handleSecurityIncidents))
@@ -298,6 +310,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/backups", s.withSession(false, s.handleListBackups))
 	s.mux.HandleFunc("POST /api/v1/backups", s.withSession(true, s.handleStartBackup))
 	s.mux.HandleFunc("POST /api/v1/backups/restore", s.withSession(true, s.handleStartRestore))
+	s.mux.HandleFunc("POST /api/v1/backups/settings", s.withSession(true, s.handleRestoreSettings))
+	s.mux.HandleFunc("GET /api/v1/backups/settings", s.withSession(false, s.handleSettingsRestoreStatus))
 	s.mux.HandleFunc("GET /api/v1/backups/plan", s.withSession(false, s.handleBackupPlan))
 	s.mux.HandleFunc("POST /api/v1/backups/delete", s.withSession(true, s.handleDeleteBackup))
 	s.mux.HandleFunc("GET /api/v1/alerts", s.withSession(false, s.handleListAlerts))
@@ -399,6 +413,16 @@ func (s *Server) logAuthEvent(success bool, ip netip.Addr, username string) {
 func (s *Server) withSession(requireCSRF bool, next authedHandler) http.HandlerFunc {
 	next = s.featureGate(next)
 	return func(w http.ResponseWriter, r *http.Request) {
+		// The AI assistant calls the API in-process, as the person who chats
+		// with it, and only for its tools' endpoints.
+		if sess, ok := aiSessionFrom(r.Context()); ok {
+			if !s.aiReaches(r) {
+				writeErr(w, http.StatusForbidden, "the AI assistant cannot use this")
+				return
+			}
+			next(w, r, sess, "")
+			return
+		}
 		if isLocalRoot(r.Context()) {
 			sess, err := s.localSession(r)
 			if err != nil {

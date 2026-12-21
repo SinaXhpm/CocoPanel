@@ -96,6 +96,8 @@ func TestApps(t *testing.T) {
 // reads_old_and_new_lists).
 const (
 	laravelForAgent = `{"Name":"site","Kind":"laravel","Root":"apps/site","Startup":"","Domain":"alice.example.test","Path":"/","Env":{},"Enabled":true,"Workers":[{"Name":"queue","Run":["queue:work","--tries=3"],"Processes":2}],"Php":"8.4","Scheduler":true,"Websockets":true,"Migrate":true}`
+	nextForAgent    = `{"Name":"next","Kind":"node","Root":"apps/next","Startup":"","Domain":"alice.example.test","Path":"/next","Env":{},"Enabled":true,"Version":"24"}`
+	blogForAgent    = `{"Name":"blog","Kind":"container","Root":"apps/blog","Startup":"","Domain":"alice.example.test","Path":"/blog","Env":{"url":"https://alice.example.test/blog"},"Enabled":true,"Args":["node","index.js"],"Image":"ghost:5","Port":2368,"Entrypoint":["docker-entrypoint.sh"],"User":"node","Workdir":"/var/lib/ghost","Volumes":[{"From":"content","To":"/var/lib/ghost/content"},{"From":"~/shared","To":"/shared","ReadOnly":true}],"Services":[{"Name":"db","Image":"mysql:8.4","Env":{"MYSQL_ROOT_PASSWORD":"s3cret"},"Volumes":[{"From":"db","To":"/var/lib/mysql"}],"Limits":{"MemoryMiB":256,"CPUPercent":0,"Processes":0}}],"Limits":{"MemoryMiB":512,"CPUPercent":50,"Processes":100}}`
 	rustForAgent    = `{"Name":"api","Kind":"rust","Root":"apps/api","Startup":"shop-api","Domain":"alice.example.test","Path":"/api","Env":{},"Enabled":true,"Listen":"socket","Args":["start"]}`
 )
 
@@ -103,6 +105,125 @@ const (
 // account_backup.rs, bundle_has_the_apps_in_the_panels_form).
 const appsInBackup = `[{"name":"site","kind":"laravel","root":"apps/site","startup":"","domain":"alice.example.test","path":"/","env":{},"enabled":true,"listen":null,"args":[],"workers":[{"name":"queue","run":["queue:work","--tries=3"],"processes":2}],"php":"8.4","scheduler":true,"websockets":true,"migrate":true},
 	{"name":"api","kind":"rust","root":"apps/api","startup":"shop-api","domain":"alice.example.test","path":"/api","env":{"KEY":"k-123"},"enabled":false,"listen":"socket","args":["start"],"workers":[],"php":null,"scheduler":false,"websockets":false,"migrate":false}]`
+
+// And its lines for a project with a version of its own and for a container.
+const newAppsInBackup = `[{"name":"next","kind":"node","root":"apps/next","startup":"","domain":"alice.example.test","path":"/next","env":{},"enabled":true,"listen":null,"args":[],"workers":[],"php":null,"scheduler":false,"websockets":false,"migrate":false,"version":"24"},
+	{"name":"blog","kind":"container","root":"apps/blog","startup":"","domain":"alice.example.test","path":"/blog","env":{"url":"https://alice.example.test/blog"},"enabled":true,"listen":null,"args":["node","index.js"],"workers":[],"php":null,"scheduler":false,"websockets":false,"migrate":false,"image":"ghost:5","port":2368,"entrypoint":["docker-entrypoint.sh"],"user":"node","workdir":"/var/lib/ghost","volumes":[{"from":"content","to":"/var/lib/ghost/content","read_only":false},{"from":"~/shared","to":"/shared","read_only":true}],"services":[{"name":"db","image":"mysql:8.4","args":[],"entrypoint":[],"env":{"MYSQL_ROOT_PASSWORD":"s3cret"},"user":"","workdir":"","volumes":[{"from":"db","to":"/var/lib/mysql","read_only":false}],"limits":{"memory_mib":256,"cpu_percent":0,"processes":0}}],"limits":{"memory_mib":512,"cpu_percent":50,"processes":100}}]`
+
+// Every setting of an app goes from the panel's form to the agent's and
+// back: in the API, and out of a backup the agent wrote.
+func TestContainerApps(t *testing.T) {
+	e := newCertEnv(t, Config{})
+	const id = "20261219-230000"
+	e.hook = func(req map[string]any) (agentclient.Response, error) {
+		switch {
+		case req["Action"] == "list-backups":
+			return agentclient.Response{OK: true, Details: json.RawMessage(`{"backups":[{"id":"` + id + `","inspect":{"state":"done","result":{"product":"coco","bundle":{"apps":` + newAppsInBackup + `}}}}]}`)}, nil
+		case req["Verb"] == "status":
+			return agentclient.Response{OK: true, Details: json.RawMessage(`{"ActiveState":"activating","Reason":"it needs more than its 512 MiB of memory","Address":"127.0.0.1:12000","Usage":{"memory_bytes":1048576,"out_of_memory":3},"Units":[{"Name":"db","ActiveState":"active","NRestarts":"0"}]}`)}, nil
+		}
+		return agentclient.Response{OK: true, Details: json.RawMessage(`{}`)}, nil
+	}
+	want := `"Apps":[` + nextForAgent + `,` + blogForAgent + `]`
+	if code, out := e.alice.do("POST", "/api/v1/apps/restore", map[string]any{"account": "alice", "backup_id": id}); code != 200 {
+		t.Fatalf("restore: %d %v", code, out)
+	}
+	last := func() string { log := e.agentLog(); return log[len(log)-1] }
+	if got := last(); !strings.Contains(got, want) {
+		t.Fatalf("from the backup: %s", got)
+	}
+	// What the API gives is what it takes.
+	_, out := e.alice.do("GET", "/api/v1/apps?account=alice", nil)
+	apps := out["apps"].([]any)
+	blog := apps[1].(map[string]any)
+	if blog["reason"] != "it needs more than its 512 MiB of memory" || blog["address"] != "127.0.0.1:12000" ||
+		blog["usage"].(map[string]any)["out_of_memory"] != 3.0 || blog["parts"].([]any)[0].(map[string]any)["name"] != "db" {
+		t.Fatalf("listed: %v", blog)
+	}
+	for _, a := range apps {
+		app := a.(map[string]any)
+		for _, k := range []string{"state", "reason", "restarts", "address", "usage", "parts"} {
+			delete(app, k)
+		}
+		if code, out := e.alice.do("POST", "/api/v1/apps", map[string]any{"account": "alice", "op": "save", "app": app}); code != 200 {
+			t.Fatalf("save: %d %v", code, out)
+		}
+	}
+	if got := last(); !strings.Contains(got, want) {
+		t.Fatalf("through the API: %s", got)
+	}
+	if code, _ := e.alice.do("POST", "/api/v1/apps/action", map[string]any{"account": "alice", "name": "blog", "action": "fix-ownership"}); code != 200 || !strings.Contains(last(), `"Verb":"fix-ownership"`) {
+		t.Fatalf("fix-ownership: %d %s", code, last())
+	}
+	// Nothing secret of any container in the audit log.
+	for _, a := range e.audits(t, "app-save") {
+		if strings.Contains(a.Target, "s3cret") {
+			t.Fatal("a variable in the audit log")
+		}
+	}
+}
+
+// A backup holds no images. Once the files and settings are back, apps that
+// run in containers get theirs, and nothing is built again.
+func TestImagesComeAfterTheSettings(t *testing.T) {
+	e := newCertEnv(t, Config{SettingsRestoreWait: 10 * time.Second})
+	const id = "20261220-235900"
+	apps := strings.TrimSuffix(newAppsInBackup, "]") + `,
+	{"name":"plain","kind":"node","root":"apps/plain","startup":"server.js","domain":"","path":"/","env":{},"enabled":true},
+	{"name":"later","kind":"container","root":"apps/later","domain":"","path":"/","env":{},"enabled":false,"image":"redis:8","port":6379}]`
+	var status map[string]string
+	e.hook = func(req map[string]any) (agentclient.Response, error) {
+		switch req["Action"] {
+		case "list-backups":
+			return agentclient.Response{OK: true, Details: json.RawMessage(`{"backups":[{"id":"` + id + `","restore":{"state":"done"},"inspect":{"state":"done","result":{"product":"coco","bundle":{"apps":` + apps + `}}}}]}`)}, nil
+		case "app-action":
+			name := req["Name"].(string)
+			switch req["Verb"] {
+			case "images":
+				if name == "next" && status == nil {
+					return agentclient.Response{}, &agentclient.Rejected{Reason: "the account is suspended"}
+				}
+			case "install-status":
+				return agentclient.Response{OK: true, Details: json.RawMessage(status[name])}, nil
+			}
+		}
+		return agentclient.Response{OK: true, Details: json.RawMessage(`{}`)}, nil
+	}
+	verbs := func() string {
+		var out []string
+		for _, a := range e.actions("app-action") {
+			out = append(out, a["Name"].(string)+":"+a["Verb"].(string))
+		}
+		return strings.Join(out, " ")
+	}
+	code, out := e.alice.do("POST", "/api/v1/backups/settings", map[string]any{"account": "alice", "backup_id": id})
+	notes := map[string]any{}
+	for _, s := range out["settings"].([]any) {
+		m := s.(map[string]any)
+		notes[m["name"].(string)] = m["note"]
+	}
+	if code != 200 || verbs() != "next:images blog:images" || notes["blog"] != "its images are being fetched; its install log says how it goes" ||
+		notes["next"] != "its images were not fetched: the account is suspended" || notes["plain"] != nil || notes["later"] != nil {
+		t.Fatalf("settings: %d %s %v", code, verbs(), out)
+	}
+
+	// A move waits for them, and says how it went.
+	status = map[string]string{"blog": `{"running":false,"exit":0,"log":"ok"}`, "next": `{"running":false,"exit":125,"log":"Trying to pull docker.io/library/node:24-slim...\nError: connection refused\n== exit 125\n"}`}
+	got := FetchImagesAndWait(context.Background(), e.auth, e.srv.agentApply(), "alice", []string{"next", "blog", "plain", "later"}, time.Second, time.Millisecond)
+	if strings.Join(got, "\n") != "app next: its images could not be fetched (Error: connection refused); it starts once the action images or install has them\n"+
+		"app blog: its images were fetched, and it runs with them" {
+		t.Fatalf("waited: %q", got)
+	}
+	status["blog"] = `{"running":true,"exit":null,"log":""}`
+	got = FetchImagesAndWait(context.Background(), e.auth, e.srv.agentApply(), "alice", []string{"blog"}, 20*time.Millisecond, time.Millisecond)
+	if len(got) != 1 || got[0] != "app blog: its images are still being fetched; its install log says how far" {
+		t.Fatalf("still running: %q", got)
+	}
+	// The owner can ask for them too.
+	if code, out := e.alice.do("POST", "/api/v1/apps/action", map[string]any{"account": "alice", "name": "blog", "action": "images"}); code != 200 || !strings.HasSuffix(verbs(), "blog:images") {
+		t.Fatalf("action: %d %v", code, out)
+	}
+}
 
 func TestAppsComeBackFromABackup(t *testing.T) {
 	e := newCertEnv(t, Config{})

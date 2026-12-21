@@ -1,5 +1,4 @@
 use crate::account_backup::{BackupFormat, RestoreMode};
-use crate::containers::ContainerWorkloadSpec;
 use crate::cron::CronJobSpec;
 use crate::db::DbEngine;
 use crate::dns::{DnsZone, IpRewritePlan};
@@ -251,14 +250,6 @@ pub enum AgentRequest {
         include_databases: bool,
         #[serde(default)]
         include_dns: bool,
-        generation: i64,
-    },
-    #[serde(rename_all = "PascalCase")]
-    ConfigureContainers {
-        account: String,
-        owner: String,
-        #[serde(default)]
-        workloads: Vec<ContainerWorkloadSpec>,
         generation: i64,
     },
     #[serde(rename_all = "PascalCase")]
@@ -583,7 +574,8 @@ pub enum AgentRequest {
         public_key: String,
         generation: i64,
     },
-    /// Replaces an account's apps (Node.js, Python, Rust and Laravel).
+    /// Replaces an account's apps (Node.js, Python, Rust, Laravel, sites of
+    /// plain files and containers).
     #[serde(rename_all = "PascalCase")]
     ConfigureApps {
         account: String,
@@ -603,6 +595,21 @@ pub enum AgentRequest {
         verb: String,
         #[serde(default)]
         args: Vec<String>,
+        generation: i64,
+    },
+    /// The account's logins to image registries: lists them, or keeps one
+    /// (`Registry` with `Username` and `Password`) or forgets it (`Registry`
+    /// alone). They stay in the account's home.
+    #[serde(rename_all = "PascalCase")]
+    RegistryLogin {
+        account: String,
+        owner: String,
+        #[serde(default)]
+        registry: Option<String>,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
         generation: i64,
     },
     /// One Git deployment step in the account's home, run as the account's
@@ -838,7 +845,6 @@ impl AgentRequest {
             | AgentRequest::ConfigureFtp { account, .. }
             | AgentRequest::ConfigureMail { account, .. }
             | AgentRequest::ConfigureDnsZone { account, .. }
-            | AgentRequest::ConfigureContainers { account, .. }
             | AgentRequest::EnforceDbQuota { account, .. }
             | AgentRequest::ConfigureMailPolicy { account, .. }
             | AgentRequest::ManageMailEntry { account, .. }
@@ -870,6 +876,7 @@ impl AgentRequest {
             | AgentRequest::GitOp { account, .. }
             | AgentRequest::ConfigureApps { account, .. }
             | AgentRequest::AppAction { account, .. }
+            | AgentRequest::RegistryLogin { account, .. }
             | AgentRequest::TerminalKey { account, .. }
             | AgentRequest::AccountStats { account, .. }
             | AgentRequest::CreateDefaultZone { account, .. }
@@ -927,7 +934,6 @@ impl AgentRequest {
             | AgentRequest::ConfigureMail { owner, .. }
             | AgentRequest::ConfigureDnsZone { owner, .. }
             | AgentRequest::CreateSnapshot { owner, .. }
-            | AgentRequest::ConfigureContainers { owner, .. }
             | AgentRequest::EnforceDbQuota { owner, .. }
             | AgentRequest::ConfigureMailPolicy { owner, .. }
             | AgentRequest::ManageMailEntry { owner, .. }
@@ -972,6 +978,7 @@ impl AgentRequest {
             | AgentRequest::GitOp { owner, .. }
             | AgentRequest::ConfigureApps { owner, .. }
             | AgentRequest::AppAction { owner, .. }
+            | AgentRequest::RegistryLogin { owner, .. }
             | AgentRequest::TerminalKey { owner, .. }
             | AgentRequest::AccountStats { owner, .. }
             | AgentRequest::AccountUsage { owner, .. }
@@ -1009,7 +1016,6 @@ impl AgentRequest {
             | AgentRequest::ConfigureMail { generation, .. }
             | AgentRequest::ConfigureDnsZone { generation, .. }
             | AgentRequest::CreateSnapshot { generation, .. }
-            | AgentRequest::ConfigureContainers { generation, .. }
             | AgentRequest::EnforceDbQuota { generation, .. }
             | AgentRequest::ConfigureMailPolicy { generation, .. }
             | AgentRequest::ManageMailEntry { generation, .. }
@@ -1054,6 +1060,7 @@ impl AgentRequest {
             | AgentRequest::GitOp { generation, .. }
             | AgentRequest::ConfigureApps { generation, .. }
             | AgentRequest::AppAction { generation, .. }
+            | AgentRequest::RegistryLogin { generation, .. }
             | AgentRequest::TerminalKey { generation, .. }
             | AgentRequest::AccountStats { generation, .. }
             | AgentRequest::AccountUsage { generation, .. }
@@ -1091,7 +1098,6 @@ impl AgentRequest {
             AgentRequest::ConfigureMail { .. } => "configure-mail",
             AgentRequest::ConfigureDnsZone { .. } => "configure-dns-zone",
             AgentRequest::CreateSnapshot { .. } => "create-snapshot",
-            AgentRequest::ConfigureContainers { .. } => "configure-containers",
             AgentRequest::EnforceDbQuota { .. } => "enforce-db-quota",
             AgentRequest::ConfigureMailPolicy { .. } => "configure-mail-policy",
             AgentRequest::ManageMailEntry { .. } => "manage-mail-entry",
@@ -1136,6 +1142,7 @@ impl AgentRequest {
             AgentRequest::GitOp { .. } => "git-op",
             AgentRequest::ConfigureApps { .. } => "configure-apps",
             AgentRequest::AppAction { .. } => "app-action",
+            AgentRequest::RegistryLogin { .. } => "registry-login",
             AgentRequest::TerminalKey { .. } => "terminal-key",
             AgentRequest::AccountStats { .. } => "account-stats",
             AgentRequest::AccountUsage { .. } => "account-usage",

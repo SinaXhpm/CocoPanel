@@ -212,7 +212,7 @@ func siteSettingGroups(d *accountDetails, dom *siteDetails) []settingGroup {
 		},
 		{
 			Name: "rewrite", Title: "Addresses without a file", Type: "choice",
-			Help:  "What answers an address such as /about that is no file of the site.",
+			Help:  "What answers an address such as /about that is no file of the site. An error page of your own for 404 is shown with Not found, or when the site has no index.php.",
 			Value: st.Rewrite, Default: "auto",
 			Choices: []settingChoice{{"auto", "The site's index.php, as WordPress, Laravel and most PHP programs need"},
 				{"single-page", "The site's index.html, as React, Vue and Angular apps need"}, {"off", "Not found"}},

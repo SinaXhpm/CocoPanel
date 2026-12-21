@@ -18,6 +18,27 @@ func (s *Store) GetMailFilters(ctx context.Context, email string) (string, error
 	return raw, err
 }
 
+// MailFilterRecord is one mailbox's stored filters, as JSON.
+type MailFilterRecord struct{ Email, JSON string }
+
+// ListMailFilters returns the filters of all mailboxes of an account.
+func (s *Store) ListMailFilters(ctx context.Context, account string) ([]MailFilterRecord, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT email, filters_json FROM mail_filters WHERE account=? ORDER BY email", account)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MailFilterRecord
+	for rows.Next() {
+		var r MailFilterRecord
+		if err := rows.Scan(&r.Email, &r.JSON); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // SaveMailFilters stores a mailbox's filters; empty JSON removes them.
 func (s *Store) SaveMailFilters(ctx context.Context, account, email, filtersJSON string) error {
 	email = strings.ToLower(email)

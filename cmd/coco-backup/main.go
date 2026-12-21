@@ -124,9 +124,13 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		if *compress != "" && *compress != "none" {
 			return errors.New("--compress takes only \"none\"")
 		}
+		odd := b.TidySenders()
 		stats, err := acctbackup.Write(stdout, acctbackup.WriteOptions{Product: prod, Bundle: &b, HomeDir: *home, DumpDir: *dumps, Uncompressed: *compress == "none"})
 		if err != nil {
 			return err
+		}
+		for _, s := range odd {
+			stats.Warnings = append(stats.Warnings, fmt.Sprintf("the spam filter's entry %q was left out: it is no address or domain", s))
 		}
 		return json.NewEncoder(os.Stderr).Encode(stats)
 

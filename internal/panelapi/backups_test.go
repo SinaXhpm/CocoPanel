@@ -56,7 +56,7 @@ func inspectResult(t *testing.T) json.RawMessage {
 		PasswordHash: "$6$saltsalt$abcdefghijklmnopqrstuvwxyz0123456789",
 		Domains:      []acctbackup.Domain{{Name: "alice.example.test", Kind: "main", DocrootRel: "public_html"}},
 		Mailboxes:    []acctbackup.Mailbox{{Address: "info@alice.example.test", PasswordHash: "$6$saltsalt$abcdefghijklmnopqrstuvwxyz0123456789"}},
-		Apps:         []acctbackup.App{{Name: "api", Kind: "rust", Root: "apps/api", Startup: "api", Domain: "alice.example.test", Path: "/", Env: map[string]string{"KEY": "k-123"}}},
+		Settings:     acctbackup.Settings{Apps: []acctbackup.App{{Name: "api", Kind: "rust", Root: "apps/api", Startup: "api", Domain: "alice.example.test", Path: "/", Env: map[string]string{"KEY": "k-123"}}}},
 	}
 	var arc bytes.Buffer
 	if _, err := acctbackup.Write(&arc, acctbackup.WriteOptions{Product: acctbackup.ProductNative, Bundle: b, HomeDir: home}); err != nil {

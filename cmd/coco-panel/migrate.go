@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"github.com/coco-panel/cocopanel/internal/acctbackup"
 	"github.com/coco-panel/cocopanel/internal/agentclient"
@@ -153,19 +155,16 @@ func runMigrate(args []string, out, logw io.Writer, stdin io.Reader) error {
 			}, &acct, allow, block)
 			return err
 		},
-		Apps: func(ctx context.Context, account string, apps []acctbackup.App) ([]string, error) {
-			results, err := panelapi.RestoreApps(ctx, store, func(ctx context.Context, req any) (agentclient.Response, error) {
+		Settings: func(ctx context.Context, account string, set acctbackup.Settings) ([]string, error) {
+			results, err := panelapi.RestoreSettings(ctx, store, func(ctx context.Context, req any) (agentclient.Response, error) {
 				return agentclient.Apply(ctx, *agentSocket, req)
-			}, account, apps)
-			notes := make([]string, 0, len(results))
-			for _, r := range results {
-				if r.Restored {
-					notes = append(notes, "app "+r.Name+": set up as before")
-				} else {
-					notes = append(notes, "app "+r.Name+" was not set up: "+r.Error)
-				}
-			}
-			return notes, err
+			}, account, set)
+			return settingNotes(results), err
+		},
+		Images: func(ctx context.Context, account string, apps []string) []string {
+			return panelapi.FetchImagesAndWait(ctx, store, func(ctx context.Context, req any) (agentclient.Response, error) {
+				return agentclient.Apply(ctx, *agentSocket, req)
+			}, account, apps, 30*time.Minute, 3*time.Second)
 		},
 		Audit: func(action, target, status string) {
 			_ = store.AppendAudit(context.Background(), "cli-migrate", panelauth.RoleAdmin, action, target, "local", status)
@@ -203,6 +202,29 @@ func runMigrate(args []string, out, logw io.Writer, stdin io.Reader) error {
 		}
 	}
 	return nil
+}
+
+// settingNotes is a report of settings: how many of each part were put back,
+// and by name what was not, or not completely.
+func settingNotes(results []panelapi.SettingRestore) []string {
+	what := map[string]string{"sites": "settings of sites", "protection": "folder passwords and protection of sites",
+		"filters": "filters of mailboxes", "apps": "apps", "git": "Git repositories"}
+	var parts, notes []string
+	count := map[string]int{}
+	for _, r := range results {
+		if r.Restored {
+			if count[r.Part]++; count[r.Part] == 1 {
+				parts = append(parts, r.Part)
+			}
+		}
+		if r.Error != "" || r.Note != "" {
+			notes = append(notes, fmt.Sprintf("%s, %s: %s", what[r.Part], r.Name, cmp.Or(r.Error, r.Note)))
+		}
+	}
+	for i, p := range parts {
+		parts[i] = fmt.Sprintf("%s: %d put back", what[p], count[p])
+	}
+	return append(parts, notes...)
 }
 
 func listAccounts(ctx context.Context, src remotemig.Source, out io.Writer, asJSON bool) error {

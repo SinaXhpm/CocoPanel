@@ -2,14 +2,19 @@
 //! written with the account's other configuration; here are the runtime
 //! actions, the background jobs and the rules around app ports.
 
+use crate::agent::read_cgroup_slice_usage;
 use crate::exec::run_timeout;
 use crate::files::run_in_slice;
 use crate::tx::ConfigTransaction;
-use coco_agent_core::apps::{
-    install_job, render_port_rules, render_ports_unit, run_job, AppJob, AppKind, AppRole, AppSpec,
-    RenderedApp, INSTALL_LOG, PORTS_TABLE, PORTS_UNIT, RUN_LOG,
+use coco_agent_core::appjobs::{
+    images_job, install_job, ownership_job, run_job, AppJob, JobContext, INSTALL_LOG, RUN_LOG,
 };
-use coco_agent_core::policy::AgentPolicy;
+use coco_agent_core::apps::{
+    render_port_rules, render_ports_unit, run_command, AppKind, AppRole, AppSpec, RenderedApp,
+    PORTS_TABLE, PORTS_UNIT, PRIVATE_PORTS,
+};
+use coco_agent_core::containers::NOT_INSTALLED;
+use coco_agent_core::policy::{AgentPolicy, PlanPolicy};
 use coco_agent_core::render::{AccountPaths, AppUnitPaths};
 use coco_agent_core::state::{AccountRecord, AccountStatus, StoreSnapshot};
 use coco_agent_core::Result;
@@ -38,9 +43,12 @@ fn queue(verb: &[&str], units: &[&str]) -> Result<()> {
 
 /// Starts, restarts and stops the units of an account's apps after their
 /// files were written. An app that fails to start does not stop the change:
-/// its status and log tell the owner why.
-pub fn switch_units(apps: &[RenderedApp], changed: &[String]) {
+/// its status and log tell the owner why. With `new_namespace`, the unit
+/// that holds the account's container namespace makes a new one, and every
+/// container starts again in it.
+pub fn switch_units(apps: &[RenderedApp], changed: &[String], new_namespace: Option<&str>) {
     let (mut on, mut start, mut restart, mut off) = (vec![], vec![], vec![], vec![]);
+    restart.extend(new_namespace);
     for app in apps {
         for unit in &app.units {
             let name = unit.paths.control_name();
@@ -49,17 +57,26 @@ pub fn switch_units(apps: &[RenderedApp], changed: &[String]) {
                 continue;
             }
             on.push(name);
-            if changed.iter().any(|c| c == name) {
+            let moved = app.podman && new_namespace.is_some();
+            if moved || changed.iter().any(|c| c == name) {
                 restart.push(name);
             } else {
                 start.push(name);
             }
         }
     }
+    // How earlier versions ended, and how often, no longer matters.
+    let _ = queue(&["reset-failed"], &restart);
     let _ = queue(&["enable"], &on);
     let _ = queue(&["start"], &start);
     let _ = queue(&["restart"], &restart);
     stop_units(&off);
+}
+
+/// Starts units again that something had to stop for a while.
+pub fn start_units(units: &[String]) {
+    let units: Vec<&str> = units.iter().map(String::as_str).collect();
+    let _ = queue(&["start"], &units);
 }
 
 /// Stops units and keeps them from starting at the next boot.
@@ -84,10 +101,9 @@ pub fn halt_apps(paths: &AccountPaths) {
         &["disable", "--now"],
         units.iter().map(|u| u.control_name()).collect(),
     );
-    run(
-        &["kill", "--signal=KILL"],
-        units.iter().map(|u| u.service_name.as_str()).collect(),
-    );
+    let services: Vec<&str> = units.iter().map(|u| u.service_name.as_str()).collect();
+    run(&["kill", "--signal=KILL"], services.clone());
+    run(&["reset-failed"], services);
 }
 
 /// Gives the running parts of an account's apps the files a restore just put
@@ -111,7 +127,7 @@ fn states(units: &[String]) -> Vec<Value> {
     let mut args = vec![
         "show",
         "-p",
-        "ActiveState,SubState,NRestarts,ActiveEnterTimestamp",
+        "ActiveState,SubState,Result,ExecMainStatus,NRestarts,ActiveEnterTimestamp",
         "--",
     ];
     args.extend(units.iter().map(String::as_str));
@@ -132,10 +148,13 @@ fn states(units: &[String]) -> Vec<Value> {
         .collect()
 }
 
-/// The app's own state and, under `Units`, that of each of its parts. A
-/// Laravel project's pages run in the account's PHP-FPM, so its own state
-/// is the one of that service.
+/// The app's own state and, under `Units`, that of each of its parts; under
+/// `Usage`, what all of them use and may use, and under `Reason`, why it does
+/// not run. A Laravel project's pages run in the account's PHP-FPM and plain
+/// files come from its web server, so the state of those apps is the one of
+/// that service.
 fn status(
+    plan: &PlanPolicy,
     rec: &AccountRecord,
     paths: &AccountPaths,
     app: &AppSpec,
@@ -149,6 +168,7 @@ fn status(
                 .find(|p| app.enabled && p.version == v)
                 .map(|p| p.service_name.clone())
         }),
+        AppKind::Static => app.enabled.then(|| paths.web_service_name.clone()),
         _ => Some(app.unit_name(&rec.account)),
     };
     let mut names: Vec<String> = main.iter().cloned().collect();
@@ -156,6 +176,41 @@ fn status(
     let mut states = states(&names);
     let parts = states.split_off(usize::from(main.is_some()));
     let mut v = states.pop().unwrap_or(json!({ "ActiveState": "inactive" }));
+    let limits = app.limits_in(plan);
+    let usage = read_cgroup_slice_usage(&app.slice_name(&rec.account)).unwrap_or_default();
+    if !units.is_empty() {
+        v["Usage"] = json!({
+            "memory_bytes": usage.memory_current_bytes,
+            "memory_peak_bytes": usage.memory_peak_bytes,
+            "memory_limit_mib": limits.memory_mib,
+            "out_of_memory": usage.oom_kill_count,
+            "cpu_seconds": usage.cpu_usage_usec / 1_000_000,
+            "cpu_limit_percent": limits.cpu_percent,
+            "cpu_throttled": usage.cpu_nr_throttled,
+            "processes": usage.pids_current,
+            "process_limit": limits.processes,
+        });
+    }
+    if let Some(port) = rec.app_ports.get(&app.name) {
+        v["Address"] = json!(format!("127.0.0.1:{port}"));
+    }
+    let is = |k: &str, wanted: &str| v[k].as_str() == Some(wanted);
+    let reason = if is("ActiveState", "active") || !app.enabled {
+        None
+    } else if is("ExecMainStatus", &NOT_INSTALLED.to_string()) {
+        Some("there is nothing to start yet: run install".to_string())
+    } else if usage.oom_kill_count > 0 && (is("Result", "oom-kill") || is("ExecMainStatus", "137"))
+    {
+        Some(format!(
+            "it needs more than its {} MiB of memory",
+            limits.memory_mib
+        ))
+    } else if is("SubState", "auto-restart") || is("ActiveState", "failed") {
+        Some("it ended by itself; its log says why".to_string())
+    } else {
+        None
+    };
+    v["Reason"] = json!(reason);
     v["Units"] = units
         .iter()
         .zip(parts)
@@ -167,25 +222,57 @@ fn status(
     v
 }
 
+/// Whether a unit runs, or waits for its turn: a job that needs the
+/// account's container namespace waits until that is there.
 pub fn is_running(unit: &str) -> bool {
-    matches!(
-        systemctl(&["show", "-p", "ActiveState", "--value", "--", unit]).as_deref(),
-        Ok("active" | "activating" | "deactivating")
-    )
+    let shown = systemctl(&["show", "-p", "ActiveState,Job", "--", unit]).unwrap_or_default();
+    shown.lines().any(|l| match l.split_once('=') {
+        Some(("ActiveState", state)) => matches!(state, "active" | "activating" | "deactivating"),
+        Some(("Job", id)) => !id.is_empty() && id != "0",
+        _ => false,
+    })
+}
+
+/// The units of an app's background jobs: its install, and its last command.
+fn job_units(account: &str, app: &str) -> [String; 2] {
+    ["install", "run"].map(|job| format!("coco-{job}-{account}-{app}.service"))
+}
+
+/// Ends the jobs of the apps that `now` has no more. Returns their units.
+pub fn stop_jobs(old: &AccountRecord, now: &AccountRecord) -> Vec<String> {
+    let gone = |a: &&AppSpec| !now.apps.iter().any(|b| b.name == a.name);
+    let units: Vec<String> = old
+        .apps
+        .iter()
+        .filter(gone)
+        .flat_map(|a| job_units(&old.account, &a.name))
+        .collect();
+    let _ = queue(
+        &["stop"],
+        &units.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    units
 }
 
 /// Starts a background job of an app as the account's user, with the
-/// network and the app's own settings. When it succeeds, `then_restart`
-/// are restarted, so the app runs what was just installed or built.
+/// network and the app's own settings. When it ends well, the units in
+/// `then_start` are started if they do not run yet, and those in
+/// `then_restart` restarted, so the app runs what was just installed. A job
+/// that was told to stop starts nothing: the account may be suspended.
 fn start_job(
-    policy: &AgentPolicy,
-    rec: &AccountRecord,
-    paths: &AccountPaths,
+    ctx: JobContext,
     app: &AppSpec,
     unit: &str,
     job: &AppJob,
+    then_start: &[&str],
     then_restart: &[&str],
 ) -> Result<()> {
+    let JobContext {
+        policy,
+        plan,
+        paths,
+        rec,
+    } = ctx;
     if rec.status != AccountStatus::Active {
         return Err("the account is suspended".into());
     }
@@ -198,7 +285,6 @@ fn start_job(
         "--quiet",
         // The owner's arguments reach the command as they are.
         "--expand-environment=no",
-        "--property=NoNewPrivileges=yes",
         // `PrivateTmp=disconnected` of a unit file, as systemd-run takes it.
         "--property=PrivateTmpEx=disconnected",
         "--property=ProtectSystem=strict",
@@ -207,6 +293,10 @@ fn start_job(
         // and its log says so.
         "--property=OOMScoreAdjust=500",
         "--property=OOMPolicy=continue",
+        // Visitors come first, inside the account as well.
+        "--property=CPUWeight=20",
+        "--property=IOWeight=20",
+        "--property=TimeoutStartSec=5min",
         "--nice=10",
     ]
     .map(String::from)
@@ -219,18 +309,40 @@ fn start_job(
         format!("--working-directory={}", paths.home_dir),
         format!("--property=BindPaths={}", paths.home_dir),
         format!("--property=RuntimeMaxSec={}", job.max_secs),
+        // The plan's own limit, where Node.js looks for it.
+        format!("--property=MemoryMax={}M", plan.memory_max_mib),
     ]);
-    if app.kind != AppKind::Laravel {
+    for (when, cmd) in [("ExecStartPre", &job.before), ("ExecStopPost", &job.after)] {
+        if let Some(cmd) = cmd {
+            args.push(format!("--property={when}={}", run_command("-", cmd)));
+        }
+    }
+    if job.podman {
+        args.extend(crate::containers::podman_unit_args(
+            policy, rec, paths, false,
+        ));
+    } else {
+        args.push("--property=NoNewPrivileges=yes".into());
+    }
+    // Podman has a file of its own for them.
+    if app.kind != AppKind::Laravel && !job.podman {
         args.push(format!(
             "--property=EnvironmentFile=-{}/{}-{}.env",
             policy.apps_env_dir, rec.account, app.name
         ));
     }
-    if !then_restart.is_empty() {
-        args.push(format!(
-            "--property=ExecStopPost=+/bin/sh -c 'if [ \"$$SERVICE_RESULT\" = success ]; then exec /usr/bin/systemctl --no-block restart {}; fi'",
-            then_restart.join(" ")
-        ));
+    for (verb, units) in [("start", then_start), ("restart", then_restart)] {
+        if !units.is_empty() {
+            let script = format!(
+                "if [ \"$SERVICE_RESULT$EXIT_STATUS\" = success0 ]; then exec /usr/bin/systemctl --no-block {verb} {}; fi",
+                units.join(" ")
+            );
+            let cmd = ["/bin/sh".to_string(), "-c".to_string(), script];
+            args.push(format!(
+                "--property=ExecStopPost={}",
+                run_command("+", &cmd)
+            ));
+        }
     }
     args.extend(job.env.iter().map(|(k, v)| format!("--setenv={k}={v}")));
     args.push("--".into());
@@ -321,6 +433,18 @@ fn logs(
     Ok(v)
 }
 
+/// Starts what answers the app's path and says why when it does not.
+fn start_web(verb: &str, unit: &str) -> Result<()> {
+    if systemctl(&[verb, unit]).is_ok() {
+        return Ok(());
+    }
+    let status = systemctl(&["show", "-p", "ExecMainStatus", "--value", "--", unit]);
+    if status.is_ok_and(|s| s == NOT_INSTALLED.to_string()) {
+        return Err("there is nothing to start yet: run install".into());
+    }
+    Err("it did not start; its log says why".into())
+}
+
 pub fn app_action(
     policy: &AgentPolicy,
     rec: &AccountRecord,
@@ -334,6 +458,13 @@ pub fn app_action(
         .find(|a| a.name == name)
         .ok_or("no such app")?;
     let paths = AccountPaths::for_account(policy, rec);
+    let plan = policy.plans.get(&rec.plan).ok_or("unknown plan")?;
+    let ctx = JobContext {
+        policy,
+        plan,
+        paths: &paths,
+        rec,
+    };
     let units: Vec<&AppUnitPaths> = paths.app_units.iter().filter(|u| u.app == name).collect();
     let (web, rest): (Vec<_>, Vec<_>) = units.iter().partition(|u| u.role == AppRole::Web);
     let names = |list: &[&&AppUnitPaths]| -> Vec<String> {
@@ -341,8 +472,7 @@ pub fn app_action(
     };
     let (web, rest) = (names(&web), names(&rest));
     let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-    let install_unit = format!("coco-install-{}-{name}.service", rec.account);
-    let run_unit = format!("coco-run-{}-{name}.service", rec.account);
+    let [install_unit, run_unit] = job_units(&rec.account, name);
     match verb {
         "start" | "restart" => {
             if rec.status != AccountStatus::Active {
@@ -351,51 +481,72 @@ pub fn app_action(
             if !app.enabled {
                 return Err("turn the app on first".into());
             }
-            for unit in &web {
-                systemctl(&[verb, unit])?;
-            }
+            // Workers and services first: a container app waits for its
+            // services.
             queue(&[verb], &rest)?;
-            Ok(status(rec, &paths, app, &units))
+            for unit in &web {
+                start_web(verb, unit)?;
+            }
+            Ok(status(plan, rec, &paths, app, &units))
         }
         "stop" => {
             for unit in &web {
                 systemctl(&["stop", unit])?;
+                // How a container ended when it was told to is no failure.
+                let _ = systemctl(&["reset-failed", unit]);
             }
             queue(&["stop"], &rest)?;
-            Ok(status(rec, &paths, app, &units))
+            Ok(status(plan, rec, &paths, app, &units))
         }
-        "status" => Ok(status(rec, &paths, app, &units)),
+        "status" => Ok(status(plan, rec, &paths, app, &units)),
         "logs" => logs(rec, &paths, app, &units),
         "install" => {
-            let plan = policy.plans.get(&rec.plan).ok_or("unknown plan")?;
-            let job = install_job(&paths, rec, plan, app);
-            // The scheduler starts a new program every minute by itself.
-            let restart: Vec<&str> = units
+            let job = install_job(ctx, app)?;
+            // The scheduler starts a new program every minute by itself, and
+            // the job sees to services whose image is new.
+            let beside = |r: &AppRole| matches!(r, AppRole::Network | AppRole::Service { .. });
+            let on = units.iter().filter(|u| app.enabled && u.timer.is_none());
+            let (start, restart): (Vec<_>, Vec<_>) = on.partition(|u| beside(&u.role));
+            let names = |list: Vec<&&'_ AppUnitPaths>| -> Vec<String> {
+                list.iter().map(|u| u.service_name.clone()).collect()
+            };
+            let (start, restart) = (names(start), names(restart));
+            let start: Vec<&str> = start.iter().map(String::as_str).collect();
+            let restart: Vec<&str> = restart.iter().map(String::as_str).collect();
+            start_job(ctx, app, &install_unit, &job, &start, &restart)?;
+            Ok(json!({ "started": install_unit, "log": format!("{}/{INSTALL_LOG}", app.root) }))
+        }
+        "images" => {
+            let job = images_job(ctx, app)?;
+            // With the images here, every part of it can run.
+            let all: Vec<String> = units
                 .iter()
                 .filter(|u| app.enabled && u.timer.is_none())
-                .map(|u| u.service_name.as_str())
+                .map(|u| u.service_name.clone())
                 .collect();
-            start_job(policy, rec, &paths, app, &install_unit, &job, &restart)?;
+            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+            start_job(ctx, app, &install_unit, &job, &all, &[])?;
             Ok(json!({ "started": install_unit, "log": format!("{}/{INSTALL_LOG}", app.root) }))
         }
         "install-status" => Ok(job_status(rec, &paths, app, &install_unit, INSTALL_LOG)),
         "run" => {
-            let job = run_job(&paths, rec, app, run)?;
-            start_job(policy, rec, &paths, app, &run_unit, &job, &[])?;
+            let job = run_job(ctx, app, run)?;
+            start_job(ctx, app, &run_unit, &job, &[], &[])?;
             Ok(json!({ "started": run_unit, "log": format!("{}/{RUN_LOG}", app.root) }))
         }
         "run-status" => Ok(job_status(rec, &paths, app, &run_unit, RUN_LOG)),
-        _ => Err(
-            "the action is start, stop, restart, status, logs, install, install-status, run or run-status"
-                .into(),
-        ),
+        "fix-ownership" => {
+            let job = ownership_job(ctx, app)?;
+            start_job(ctx, app, &run_unit, &job, &[], &[])?;
+            Ok(json!({ "started": run_unit, "log": format!("{}/{RUN_LOG}", app.root) }))
+        }
+        _ => Err("the action is start, stop, restart, status, logs, install, images, install-status, run, run-status or fix-ownership".into()),
     }
 }
 
-/// Writes and loads the rules that keep app ports to their accounts, when
-/// they changed or are not loaded. `changed` is the record that replaces
-/// its account's stored one. Before the first app takes a port there is
-/// nothing to do.
+/// Writes and loads the rules that keep app ports to their accounts and
+/// accounts off the server's own services, when they changed or are not
+/// loaded. `changed` is the record that replaces its account's stored one.
 pub fn refresh_port_rules(
     policy: &AgentPolicy,
     snapshot: &StoreSnapshot,
@@ -409,12 +560,11 @@ pub fn refresh_port_rules(
         }
     }
     let rules_path = Path::new(&policy.app_ports_file);
-    if owners.is_empty() && !rules_path.exists() {
-        return Ok(());
-    }
     let deadline = Instant::now() + Duration::from_secs(20);
     let nft = |args: &[&str]| run_timeout(deadline, "/usr/sbin/nft", args, None);
-    let rules = render_port_rules(policy.app_port_range, policy.uid_range, &owners);
+    let mut private = PRIVATE_PORTS.to_vec();
+    private.push(policy.webmail_http_port);
+    let rules = render_port_rules(policy.app_port_range, policy.uid_range, &private, &owners);
     let unit = render_ports_unit(&policy.app_ports_file);
     let unit_path = format!("{}/{PORTS_UNIT}", policy.systemd_unit_dir);
     let same = |p: &Path, want: &str| fs::read_to_string(p).is_ok_and(|have| have == want);

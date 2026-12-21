@@ -31,6 +31,8 @@ type WriteOptions struct {
 	// restic deduplicates a plain tar from night to night, but not a
 	// compressed one, and compresses it itself.
 	Uncompressed bool
+	// owner says whose a file is (see owner.go); tests set it.
+	owner func(fs.FileInfo) (uid, gid int)
 }
 
 // WriteStats reports what Write stored.
@@ -62,13 +64,15 @@ func ArchiveName(p Product, b *Bundle, now time.Time) string {
 	return b.Account + "-backup-" + now.UTC().Format("2006-01-02-150405") + ".tar.zst"
 }
 
-// DefaultExcludes are home paths never worth backing up.
-var DefaultExcludes = []string{".coco-quarantine", ".cache", ".trash", "tmp"}
+// DefaultExcludes are home paths never worth backing up. Podman's hold the
+// images of container apps, which "images" gets or builds again.
+var DefaultExcludes = []string{".coco-quarantine", ".cache", ".local/share/containers", ".trash", "tmp"}
 
 type tarOut struct {
 	t     *tar.Writer
 	stats *WriteStats
 	now   time.Time
+	owner func(fs.FileInfo) (uid, gid int) // see owner.go; nil to leave owners out
 }
 
 func (o *tarOut) header(name string, typ byte, size int64, mode int64, mtime time.Time) *tar.Header {
@@ -78,15 +82,29 @@ func (o *tarOut) header(name string, typ byte, size int64, mode int64, mtime tim
 	return &tar.Header{Name: name, Typeflag: typ, Size: size, Mode: mode, ModTime: mtime, Format: tar.FormatPAX}
 }
 
-func (o *tarOut) dir(name string) error {
-	return o.dirAt(name, time.Time{})
+// owned adds whose file fi is, when it is not the account's own.
+func (o *tarOut) owned(h *tar.Header, fi fs.FileInfo) *tar.Header {
+	if o.owner != nil && fi != nil {
+		if h.Uid, h.Gid = o.owner(fi); h.Uid != 0 || h.Gid != 0 {
+			h.Mode = int64(fi.Mode().Perm()) // some databases insist on a closed folder
+		}
+	}
+	return h
 }
 
-// dirAt writes a folder with its own modification time. Headers of
+func (o *tarOut) dir(name string) error {
+	return o.dirAs(name, nil)
+}
+
+// dirAs writes a folder with the modification time of fi. Headers of
 // unchanged folders then stay byte for byte the same from one backup to the
 // next, which is what lets restic deduplicate the stream.
-func (o *tarOut) dirAt(name string, mtime time.Time) error {
-	return o.t.WriteHeader(o.header(strings.TrimSuffix(name, "/")+"/", tar.TypeDir, 0, 0o755, mtime))
+func (o *tarOut) dirAs(name string, fi fs.FileInfo) error {
+	var mtime time.Time
+	if fi != nil {
+		mtime = fi.ModTime()
+	}
+	return o.t.WriteHeader(o.owned(o.header(strings.TrimSuffix(name, "/")+"/", tar.TypeDir, 0, 0o755, mtime), fi))
 }
 
 func (o *tarOut) data(name string, body string, mode int64) error {
@@ -103,7 +121,7 @@ func (o *tarOut) data(name string, body string, mode int64) error {
 // read is padded and reported, so the archive stays valid.
 func (o *tarOut) copyFile(name string, f fs.File, fi fs.FileInfo) error {
 	size := fi.Size()
-	if err := o.t.WriteHeader(o.header(name, tar.TypeReg, size, int64(fi.Mode().Perm()), fi.ModTime())); err != nil {
+	if err := o.t.WriteHeader(o.owned(o.header(name, tar.TypeReg, size, int64(fi.Mode().Perm()), fi.ModTime()), fi)); err != nil {
 		return err
 	}
 	n, err := io.Copy(o.t, io.LimitReader(f, size))
@@ -161,11 +179,11 @@ func (o *tarOut) walkHome(root *os.Root, start string, mapPath func(rel string, 
 		switch {
 		case d.IsDir():
 			// Lstat, not the listing's copy: NTFS updates that one lazily.
-			var mtime time.Time
-			if fi, err := root.Lstat(rel); err == nil {
-				mtime = fi.ModTime()
+			fi, err := root.Lstat(rel)
+			if err != nil {
+				fi = nil
 			}
-			return o.dirAt(name, mtime)
+			return o.dirAs(name, fi)
 		case d.Type()&fs.ModeSymlink != 0:
 			target, err := root.Readlink(rel)
 			if err != nil {
@@ -173,10 +191,13 @@ func (o *tarOut) walkHome(root *os.Root, start string, mapPath func(rel string, 
 				return nil
 			}
 			mtime := o.now
-			if fi, err := root.Lstat(rel); err == nil {
+			fi, err := root.Lstat(rel)
+			if err != nil {
+				fi = nil
+			} else {
 				mtime = fi.ModTime()
 			}
-			return o.t.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: target, Mode: 0o777, ModTime: mtime, Format: tar.FormatPAX})
+			return o.t.WriteHeader(o.owned(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: target, Mode: 0o777, ModTime: mtime, Format: tar.FormatPAX}, fi))
 		case d.Type().IsRegular():
 			f, err := root.Open(rel)
 			if err != nil {
@@ -256,7 +277,13 @@ func Write(w io.Writer, opt WriteOptions) (*WriteStats, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := &tarOut{t: tar.NewWriter(cw), stats: stats, now: opt.Now}
+	out := &tarOut{t: tar.NewWriter(cw), stats: stats, now: opt.Now, owner: opt.owner}
+	if out.owner == nil && inNamespace() {
+		out.owner = fileOwner
+	}
+	if opt.Product != ProductNative {
+		out.owner = nil
+	}
 	switch opt.Product {
 	case ProductNative:
 		err = writeNative(out, opt, home, dumps)
@@ -306,9 +333,11 @@ Created: %[2]s
 
 account.json   Account settings: domains, mailboxes, forwarders, databases and
                their users, FTP accounts, SSH keys, the spam filter's allow and
-               block lists, and the Node.js, Python, Rust and Laravel apps.
-               Login passwords are stored only as hashes; the environment
-               variables of apps are stored as they were set.
+               block lists, the settings and folder passwords of sites, mail
+               filters and autoreplies, Git deployment, and the Node.js,
+               Python, Rust and Laravel apps. Passwords are stored only as
+               hashes; the environment variables of apps are stored as they
+               were set.
 home/          An exact copy of /home/%[1]s, the account's home folder.
                Websites are in their document roots (home/public_html) and
                mailboxes in home/mail/<domain>/<user>/, where they live on
@@ -388,11 +417,11 @@ func writeNative(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
 	if home != nil {
 		excl := append(append([]string(nil), DefaultExcludes...), opt.Exclude...)
 		// home/ mirrors /home/<account> one to one, mail included.
-		var homeTime time.Time
-		if fi, err := home.Stat("."); err == nil {
-			homeTime = fi.ModTime()
+		fi, err := home.Stat(".")
+		if err != nil {
+			fi = nil
 		}
-		if err := out.dirAt(top+"home", homeTime); err != nil {
+		if err := out.dirAs(top+"home", fi); err != nil {
 			return err
 		}
 		if err := out.walkHome(home, ".", func(rel string, _ bool) (string, bool) {
@@ -413,17 +442,11 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
-// noPlaceForApps warns that a format cannot carry the account's apps. Their
-// files are in the home folder and stay in the backup.
-func (o *tarOut) noPlaceForApps(b *Bundle, format string) {
-	if len(b.Apps) > 0 {
-		o.stats.warn("the %s format has no place for apps: set these up again after a restore: %s", format, b.appNames())
-	}
-}
-
 func writeCPanel(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
 	b := opt.Bundle
-	out.noPlaceForApps(b, "cPanel")
+	for _, w := range b.noPlaceIn("cPanel") {
+		out.stats.warn("%s", w)
+	}
 	top := "cpmove-" + b.Account + "/"
 	if err := out.dir(top); err != nil {
 		return err
@@ -463,7 +486,9 @@ func writeCPanel(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
 
 func writeDirectAdmin(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
 	b := opt.Bundle
-	out.noPlaceForApps(b, "DirectAdmin")
+	for _, w := range b.noPlaceIn("DirectAdmin") {
+		out.stats.warn("%s", w)
+	}
 	owner := b.Owner
 	if owner == "" {
 		owner = "admin"

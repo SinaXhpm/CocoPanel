@@ -163,6 +163,7 @@ def setup(agent_bin, files_bin, plan=None, **extra):
     os.chown(WORK / "access", panel.pw_uid, panel.pw_gid)
     policy = {
         "PanelUID": panel.pw_uid, "VolumeUUID": home[2], "HomeBase": "/home", "RunBase": "/run/coco-accounts",
+        "AppPortsFile": f"{WORK}/app-ports.nft",
         "CustomerNginxDir": f"{WORK}/sites", "AccountNginxDir": f"{WORK}/accounts", "PhpFpmDir": f"{WORK}/fpm",
         "WebAccessDir": f"{WORK}/access", "TlsDir": f"{WORK}/tls", "AcmeWebroot": f"{WORK}/acme",
         "TrafficDir": f"{WORK}/traffic", "HtpasswdDir": f"{WORK}/htpasswd", "SshdDropinDir": f"{WORK}/sshd",
@@ -401,6 +402,10 @@ def cleanup():
     for uid in (47000, 47001, 47002):
         shutil.rmtree(UNITS / f"user-{uid}.slice.d", ignore_errors=True)
     sh("systemctl", "stop", "coco-labagent.socket", "coco-labfront.service", check=False)
+    # The rules around the server's own services, which came with the first account.
+    sh("systemctl", "disable", "--now", "coco-app-ports.service", check=False)
+    sh("nft", "delete", "table", "inet", "coco_apps", check=False)
+    (UNITS / "coco-app-ports.service").unlink(missing_ok=True)
     for u in UNITS.glob("coco-lab*"):
         u.unlink()
     sh("systemctl", "daemon-reload")

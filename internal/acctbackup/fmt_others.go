@@ -51,7 +51,7 @@ func buildNative(meta map[string]string) (*Bundle, error) {
 		}
 	}
 	b.Cron = cronLines(meta["cron.txt"])
-	b.cleanApps()
+	b.cleanSettings()
 	return &b, nil
 }
 

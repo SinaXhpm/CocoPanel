@@ -415,7 +415,6 @@ mod tests {
             ftp_logins: vec![],
             mailbox_addresses: vec![],
             dns_zones: vec!["alice.example.test".to_string()],
-            container_names: vec![],
             remote_mail_domains: vec![],
             dnssec_zones: vec![],
             web_settings: Default::default(),

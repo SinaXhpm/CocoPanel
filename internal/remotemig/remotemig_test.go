@@ -632,16 +632,18 @@ func TestLocalImportKeepsTheOriginal(t *testing.T) {
 	}
 }
 
-// The apps of an CocoPanel backup are set up when their files are there,
+// The settings of an CocoPanel backup are put back when the files are there,
 // once: a later sync keeps what changed on this server.
-func TestAppsFollowTheirFiles(t *testing.T) {
+func TestSettingsFollowTheirFiles(t *testing.T) {
 	home := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(home, "apps", "api"), 0o755)
 	_ = os.WriteFile(filepath.Join(home, "apps", "api", "main.rs"), []byte("fn main() {}"), 0o644)
 	b := &acctbackup.Bundle{Account: "erin", Owner: "root", PrimaryDomain: "erin.example", Shell: "sftp",
 		PasswordHash: "$6$saltsalt$" + strings.Repeat("a", 86),
 		Domains:      []acctbackup.Domain{{Name: "erin.example", Kind: "main", DocrootRel: "public_html"}},
-		Apps:         []acctbackup.App{{Name: "api", Kind: "rust", Root: "apps/api", Startup: "api", Domain: "erin.example", Path: "/", Env: map[string]string{"KEY": "k-123"}, Enabled: true}}}
+		Settings: acctbackup.Settings{Apps: []acctbackup.App{{Name: "api", Kind: "rust", Root: "apps/api", Startup: "api", Domain: "erin.example", Path: "/", Env: map[string]string{"KEY": "k-123"}, Enabled: true},
+			{Name: "cache", Kind: "container", Root: "apps/cache", Path: "/", Image: "redis:8", Enabled: true}},
+			GitRepos: []acctbackup.GitRepo{{Path: "repos/site"}}}}
 	dir := t.TempDir()
 	var arc bytes.Buffer
 	if _, err := acctbackup.Write(&arc, acctbackup.WriteOptions{Product: acctbackup.ProductNative, Bundle: b, HomeDir: home}); err != nil {
@@ -656,16 +658,31 @@ func TestAppsFollowTheirFiles(t *testing.T) {
 	opt.RunID, opt.Execute = "local", true
 	var calls []string
 	var fail error
-	opt.Apps = func(_ context.Context, account string, apps []acctbackup.App) ([]string, error) {
-		if ops := agent.opsFor(account); ops[len(ops)-1] != "start-restore" {
+	opt.Settings = func(_ context.Context, account string, set acctbackup.Settings) ([]string, error) {
+		apps := set.Apps
+		ops := agent.opsFor(account)
+		// Containers come before the files that may belong to their users.
+		if len(apps) == 1 && apps[0].Name == "cache" && len(set.GitRepos) == 0 {
+			calls = append(calls, fmt.Sprintf("cache:%d", strings.Count(strings.Join(ops, " "), "start-restore")))
+			return nil, fail
+		}
+		if len(set.GitRepos) != 1 || len(apps) != 2 {
+			t.Errorf("settings: %+v", set)
+		}
+		if ops[len(ops)-1] != "start-restore" {
 			t.Errorf("before the files: %v", ops)
 		}
 		calls = append(calls, account+":"+apps[0].Name+":"+apps[0].Env["KEY"])
 		return []string{"app " + apps[0].Name + ": set up as before"}, fail
 	}
+	var images []string
+	opt.Images = func(_ context.Context, account string, apps []string) []string {
+		images = append(images, account+":"+strings.Join(apps, ","))
+		return []string{"app cache: its images were fetched, and it runs with them"}
+	}
 	fail = errors.New("the agent did not answer")
 	reps, err := RunLocal(context.Background(), dir, opt)
-	if err != nil || reps[0].State != "migrated" || len(reps[0].Report.Apps) != 1 {
+	if err != nil || reps[0].State != "migrated" || len(reps[0].Report.Apps) != 2 {
 		t.Fatalf("%+v %v", reps, err)
 	}
 	if notes := strings.Join(reps[0].Notes, "\n"); !strings.Contains(notes, "the next sync tries again: the agent did not answer") {
@@ -674,14 +691,23 @@ func TestAppsFollowTheirFiles(t *testing.T) {
 	if all, _ := json.Marshal(reps); strings.Contains(string(all), "k-123") {
 		t.Fatal("an app's variables in the report")
 	}
+	if len(images) != 0 {
+		t.Fatalf("images before the settings: %v", images)
+	}
 	fail, opt.Resync = nil, true
-	for range 2 {
+	for i := range 2 {
 		if reps, err = RunLocal(context.Background(), dir, opt); err != nil || reps[0].State != "synced" {
 			t.Fatalf("sync: %+v %v", reps, err)
 		}
+		if got := strings.Contains(strings.Join(reps[0].Notes, "\n"), "app cache: its images were fetched"); got != (i == 0) {
+			t.Fatalf("sync %d: %v", i, reps[0].Notes)
+		}
 	}
-	if strings.Join(calls, " ") != "erin:api:k-123 erin:api:k-123" {
+	if strings.Join(calls, " ") != "cache:0 erin:api:k-123 cache:1 erin:api:k-123" {
 		t.Fatalf("once more after the failure, then no more: %v", calls)
+	}
+	if strings.Join(images, " ") != "erin:api,cache" {
+		t.Fatalf("images: %v", images)
 	}
 	if raw, _ := os.ReadFile(opt.statePath("erin")); len(raw) == 0 || strings.Contains(string(raw), "k-123") {
 		t.Fatalf("the progress file keeps what it no longer needs: %s", raw)

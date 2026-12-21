@@ -19,10 +19,12 @@ use coco_agent_core::account_backup::{
     archive_suffix, backup_id_at, render_bundle, shadow_hash, strip_definer, validate_backup_id,
     validate_incoming_name, BackupFormat, BackupInputs, ARCHIVE_SUFFIXES,
 };
+use coco_agent_core::apps::run_command;
 use coco_agent_core::db::DbEngine;
 use coco_agent_core::policy::AgentPolicy;
 use coco_agent_core::render::AccountPaths;
-use coco_agent_core::state::AccountRecord;
+use coco_agent_core::state::{AccountRecord, AccountStatus};
+use coco_agent_core::webprotect::{htpasswd_path, parse_htpasswd};
 use coco_agent_core::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,11 +42,15 @@ pub static JOB_CONTEXT: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
 
 const MAX_REPORT: u64 = 8 << 20;
 
+const CUT_OFF: &str = "the job was cut off before it ended; start it again";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobKind {
     Backup(BackupFormat),
     Inspect,
     Restore,
+    /// Runs after each restore, however that ended.
+    Restored,
     /// Copies an off-server snapshot back as a new local backup.
     Fetch(String),
 }
@@ -55,6 +61,7 @@ impl JobKind {
             JobKind::Backup(_) => "backup",
             JobKind::Inspect => "inspect",
             JobKind::Restore => "restore",
+            JobKind::Restored => "restored",
             JobKind::Fetch(_) => "fetch",
         }
     }
@@ -62,7 +69,7 @@ impl JobKind {
         match self {
             JobKind::Backup(_) | JobKind::Fetch(_) => "status.json",
             JobKind::Inspect => "inspect.json",
-            JobKind::Restore => "restore.json",
+            JobKind::Restore | JobKind::Restored => "restore.json",
         }
     }
     /// The job makes a new backup folder (and its archive).
@@ -87,6 +94,7 @@ pub fn parse_job(spec: &str) -> Result<(JobKind, String, String)> {
         }
         (Some("inspect"), 3) => JobKind::Inspect,
         (Some("restore"), 3) => JobKind::Restore,
+        (Some("restored"), 3) => JobKind::Restored,
         _ => return Err("invalid job specification".into()),
     };
     coco_agent_core::validate::validate_account_name(parts[1])?;
@@ -200,7 +208,7 @@ fn job_status(policy: &AgentPolicy, account: &str, dir: &Path, file: &str) -> Op
     let alive = || crate::apps::is_running(&job_unit(&st.kind, account, &st.id));
     if policy.manage_services && cut_off(&st, now(), alive) {
         st.state = "failed".into();
-        st.error = Some("the job was cut off before it ended; start it again".into());
+        st.error = Some(CUT_OFF.into());
     }
     Some(st)
 }
@@ -353,24 +361,31 @@ pub fn start(
     let state_arg = format!("-state={}", state_dir.display());
     let exe = exe.to_str().ok_or("non-UTF-8 agent path")?;
     if policy.manage_services {
+        let mut args = vec![
+            "--no-block",
+            "--collect",
+            "--quiet",
+            &unit,
+            "--property=RuntimeMaxSec=86400",
+            "--property=Nice=10",
+            "--property=IOSchedulingClass=idle",
+            "--property=Slice=coco-system.slice",
+        ];
+        let after = [
+            exe.to_string(),
+            policy_arg.clone(),
+            state_arg.clone(),
+            format!("-job={}:{}:{id}", JobKind::Restored.name(), rec.account),
+        ];
+        let after = format!("--property=ExecStopPost={}", run_command("-", &after));
+        if kind == JobKind::Restore {
+            args.push(&after);
+        }
+        args.extend(["--", exe, &policy_arg, &state_arg, &spec]);
         run_timeout(
             Instant::now() + Duration::from_secs(20),
             "/usr/bin/systemd-run",
-            &[
-                "--no-block",
-                "--collect",
-                "--quiet",
-                &unit,
-                "--property=RuntimeMaxSec=86400",
-                "--property=Nice=10",
-                "--property=IOSchedulingClass=idle",
-                "--property=Slice=coco-system.slice",
-                "--",
-                exe,
-                &policy_arg,
-                &state_arg,
-                &spec,
-            ],
+            &args,
             None,
         )?;
     }
@@ -431,6 +446,9 @@ pub fn delete(policy: &AgentPolicy, rec: &AccountRecord, id: &str) -> Result<Val
 /// Runs a job inside its transient unit.
 pub fn run_job(policy: &AgentPolicy, rec: &AccountRecord, kind: JobKind, id: &str) -> Result<()> {
     let dir = account_dir(policy, &rec.account).join(id);
+    if kind == JobKind::Restored {
+        return after_restore(policy, rec, &dir);
+    }
     let mut st = read_status(&dir, kind.status_file()).unwrap_or_default();
     st.id = id.to_string();
     st.kind = kind.name().into();
@@ -441,7 +459,7 @@ pub fn run_job(policy: &AgentPolicy, rec: &AccountRecord, kind: JobKind, id: &st
     let outcome = match &kind {
         JobKind::Backup(f) => backup(policy, rec, &dir, &staging, *f),
         JobKind::Inspect => inspect(policy, &dir),
-        JobKind::Restore => restore(policy, rec, &dir, &staging),
+        JobKind::Restore | JobKind::Restored => restore(policy, rec, &dir, &staging),
         JobKind::Fetch(snapshot) => fetch(policy, rec, &dir, snapshot),
     };
     let _ = fs::remove_dir_all(&staging);
@@ -489,7 +507,8 @@ pub(crate) fn random_hex(n: usize) -> Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-/// `systemd-run` arguments that run coco-backup as the account's user.
+/// `systemd-run` arguments that run coco-backup as the account's user, with
+/// the files of its containers' users in reach.
 pub(crate) fn tenant_cmd(
     policy: &AgentPolicy,
     rec: &AccountRecord,
@@ -502,7 +521,7 @@ pub(crate) fn tenant_cmd(
     } else {
         "BindReadOnlyPaths"
     };
-    vec![
+    let mut cmd: Vec<String> = vec![
         "--quiet".into(),
         "--wait".into(),
         "--pipe".into(),
@@ -520,8 +539,21 @@ pub(crate) fn tenant_cmd(
         "--property=Nice=10".into(),
         "--property=IOSchedulingClass=idle".into(),
         "--".into(),
-        policy.backup_bin.clone(),
-    ]
+    ];
+    cmd.extend(crate::containers::in_namespace(paths));
+    cmd.push(policy.backup_bin.clone());
+    cmd
+}
+
+/// Says which containers may have written while their files were copied.
+pub(crate) fn container_warning(rec: &AccountRecord) -> Option<String> {
+    let apps = crate::containers::apps_with_files(rec);
+    (!apps.is_empty()).then(|| {
+        format!(
+            "the files of these containers were copied while they ran, which a database may not survive: {}; have it write a dump of its own before the backup",
+            apps.join(", ")
+        )
+    })
 }
 
 fn run_capture(args: &[String], stdin: Option<File>, stdout: Option<File>) -> Result<Vec<u8>> {
@@ -628,8 +660,10 @@ fn backup(
         .open(&archive)?;
     let mut args = tenant_cmd(policy, rec, &paths, staging, false);
     args.extend(pack_args(format, &bundle_path, &paths, staging, false));
-    let stats = run_capture(&args, None, Some(out))?;
-    warnings.extend(pack_warnings(&String::from_utf8_lossy(&stats)));
+    let stats = run_capture(&args, None, Some(out));
+    crate::containers::leave_namespace(rec, &paths);
+    warnings.extend(pack_warnings(&String::from_utf8_lossy(&stats?)));
+    warnings.extend(container_warning(rec));
     let bytes = fs::metadata(&archive)?.len();
     Ok(Done {
         file: Some(name),
@@ -680,6 +714,34 @@ pub(crate) fn pack_warnings(stderr: &str) -> Vec<String> {
                 .unwrap_or_default()
         })
         .collect()
+}
+
+/// What only the panel knows about an account, from the panel's own program,
+/// run as the panel's user. It is data of the account for its backup, and is
+/// checked like any other when it is put back.
+fn panel_settings(policy: &AgentPolicy, account: &str) -> Result<Value> {
+    let uid = nix::unistd::Uid::from_raw(policy.panel_uid);
+    let user = nix::unistd::User::from_uid(uid)?.ok_or("the panel's user is missing")?;
+    let out = run_timeout(
+        Instant::now() + Duration::from_secs(60),
+        "/usr/sbin/runuser",
+        &[
+            "-u",
+            &user.name,
+            "--",
+            &policy.panel_bin,
+            "account-settings",
+            "-state",
+            &policy.panel_state_dir,
+            "-account",
+            account,
+        ],
+        None,
+    )?;
+    if out.len() as u64 > MAX_REPORT {
+        return Err("the panel's answer is too long".into());
+    }
+    Ok(serde_json::from_str(&out)?)
 }
 
 /// Dumps the databases and writes account.json into a fresh staging folder,
@@ -785,8 +847,26 @@ pub(crate) fn prepare_staging(
             }
         }
     }
+    for (domain, settings) in &rec.web_settings {
+        for d in &settings.protected_dirs {
+            let file = htpasswd_path(&paths.htpasswd_dir, domain, &d.path);
+            let text = read_optional_regular_bounded(Path::new(&file), 1 << 20)?;
+            inputs.dir_passwords.insert(
+                (domain.clone(), d.path.clone()),
+                parse_htpasswd(&String::from_utf8_lossy(&text)),
+            );
+        }
+    }
+    let mut lost = Vec::new();
+    match panel_settings(policy, &rec.account) {
+        Ok(v) => inputs.panel = v,
+        Err(e) => {
+            eprintln!("{}: settings from the panel: {e}", rec.account);
+            lost.push("mail filters and Git repositories are not in this backup: the panel did not answer".to_string());
+        }
+    }
     let bundle = render_bundle(rec, &inputs, now())?;
-    let warnings: Vec<String> = bundle["warnings"]
+    let mut warnings: Vec<String> = bundle["warnings"]
         .as_array()
         .map(|w| {
             w.iter()
@@ -794,6 +874,7 @@ pub(crate) fn prepare_staging(
                 .collect()
         })
         .unwrap_or_default();
+    warnings.extend(lost);
     let bundle_path = staging.join("account.json");
     let mut f = OpenOptions::new()
         .write(true)
@@ -988,6 +1069,45 @@ fn import_mysql(db: &str, dump: File) -> Result<()> {
     result
 }
 
+/// Starts containers again that a restore stopped: the units in `stopped`, or
+/// every one the account has turned on. A restore can take hours, so this
+/// asks what the account is now, and holds the state lock meanwhile: one that
+/// was suspended stays quiet.
+fn start_containers(policy: &AgentPolicy, account: &str, stopped: Option<&[String]>) -> Result<()> {
+    let (_, state_dir) = JOB_CONTEXT.get().ok_or("job context not set")?;
+    let (_lock, db) = crate::store::open_state(state_dir)?;
+    let snapshot = crate::store::load_snapshot(&db)?;
+    let Some(rec) = snapshot
+        .accounts
+        .get(account)
+        .filter(|r| r.status == AccountStatus::Active)
+    else {
+        return Ok(());
+    };
+    let paths = AccountPaths::for_account(policy, rec);
+    let mut units = crate::containers::units_turned_on(&paths, rec);
+    units.retain(|u| stopped.is_none_or(|s| s.contains(u)));
+    crate::apps::start_units(&units);
+    Ok(())
+}
+
+/// A restore that ended by itself has seen to everything. One that was cut
+/// off (its time was up, or the memory) left the containers stopped.
+fn after_restore(policy: &AgentPolicy, rec: &AccountRecord, dir: &Path) -> Result<()> {
+    let file = JobKind::Restore.status_file();
+    let Some(mut st) = read_status(dir, file) else {
+        return Ok(());
+    };
+    if st.state != "running" && st.state != "queued" {
+        return Ok(());
+    }
+    st.state = "failed".into();
+    st.error = Some(CUT_OFF.into());
+    st.finished = Some(now());
+    write_status_file(dir, file, &st)?;
+    start_containers(policy, &rec.account, None)
+}
+
 fn restore(policy: &AgentPolicy, rec: &AccountRecord, dir: &Path, staging: &Path) -> Result<Done> {
     let paths = AccountPaths::for_account(policy, rec);
     let archive = File::open(find_archive(dir)?)?;
@@ -1002,7 +1122,13 @@ fn restore(policy: &AgentPolicy, rec: &AccountRecord, dir: &Path, staging: &Path
         "--account".into(),
         rec.account.clone(),
     ]);
-    let report = run_capture(&args, Some(archive), None)?;
+    let stopped = crate::containers::stop_for_restore(&paths, rec);
+    let report = run_capture(&args, Some(archive), None);
+    crate::containers::leave_namespace(rec, &paths);
+    if !stopped.is_empty() {
+        start_containers(policy, &rec.account, Some(&stopped))?;
+    }
+    let report = report?;
     let v: Value =
         serde_json::from_slice(&report).map_err(|_| "backup helper returned invalid output")?;
     let mut warnings: Vec<String> = v["bundle"]["warnings"]

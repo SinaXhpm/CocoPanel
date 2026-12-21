@@ -70,6 +70,8 @@
       "MaxCronJobs": 10,
       "MaxFtpAccounts": 10,
       "MaxMailboxes": 25,
+      "MaxContainers": 2,
+      "MaxContainerStorageMiB": 1024,
       "MaxOutboundMailPerHour": 200
     },
     "pro": {
@@ -100,6 +102,8 @@
       "MaxCronJobs": 30,
       "MaxFtpAccounts": 25,
       "MaxMailboxes": 100,
+      "MaxContainers": 8,
+      "MaxContainerStorageMiB": 5120,
       "MaxOutboundMailPerHour": 500
     }
   }

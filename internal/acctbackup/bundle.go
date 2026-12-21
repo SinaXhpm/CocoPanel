@@ -113,41 +113,6 @@ type FTPAccount struct {
 	DirRel       string `json:"dir_rel"`
 }
 
-// App is a Node.js, Python, Rust or Laravel app of the account, in the form of
-// the panel's /api/v1/apps. Only CocoPanel's own format keeps apps. The
-// agent checks every setting again when an app is put back.
-type App struct {
-	Name    string `json:"name"`
-	Kind    string `json:"kind"` // node, python, rust or laravel
-	Root    string `json:"root"`
-	Startup string `json:"startup"`
-	Domain  string `json:"domain"`
-	Path    string `json:"path"`
-	// Env holds extra environment variables; a Laravel project has .env.
-	Env     map[string]string `json:"env"`
-	Enabled bool              `json:"enabled"`
-	// Listen is socket or port; empty leaves it to the kind (Rust: port).
-	Listen string `json:"listen,omitempty"`
-	// Args are the startup program's arguments (Rust and Node.js).
-	Args    []string    `json:"args,omitempty"`
-	Workers []AppWorker `json:"workers,omitempty"`
-	// PHP, Scheduler, Websockets and Migrate are for Laravel projects.
-	PHP        string `json:"php,omitempty"`
-	Scheduler  bool   `json:"scheduler,omitempty"`
-	Websockets bool   `json:"websockets,omitempty"`
-	Migrate    bool   `json:"migrate,omitempty"`
-}
-
-// AppWorker is a background program of an app, such as a queue worker.
-type AppWorker struct {
-	Name      string   `json:"name"`
-	Run       []string `json:"run"`
-	Processes int      `json:"processes"`
-}
-
-// MaxApps is more than an account can have; a backup with more is not ours.
-const MaxApps = 50
-
 // Bundle is one account in neutral form. Passwords of logins are hashes; an
 // app's environment variables are kept as its owner set them.
 type Bundle struct {
@@ -179,7 +144,8 @@ type Bundle struct {
 	// Sender lists for the spam filter: "user@domain" or "@domain".
 	MailAllow []string `json:"mail_allow,omitempty"`
 	MailBlock []string `json:"mail_block,omitempty"`
-	Apps      []App    `json:"apps,omitempty"`
+	// Settings are inlined: sites, mail_filters, git_repos and apps.
+	Settings
 
 	Warnings []string `json:"warnings,omitempty"`
 }
@@ -245,31 +211,6 @@ func (b *Bundle) addDomain(d Domain) {
 		d.Name = n
 		b.Domains = append(b.Domains, d)
 	}
-}
-
-// cleanApps drops entries that cannot be an app, so that one of them does not
-// stand in the way of the rest of the backup.
-func (b *Bundle) cleanApps() {
-	seen := map[string]bool{}
-	var kept []App
-	for _, a := range b.Apps {
-		if !appNameRe.MatchString(a.Name) || seen[a.Name] || len(kept) == MaxApps {
-			b.warn("an app of this backup was left out: its name is not valid or not its own")
-			continue
-		}
-		seen[a.Name] = true
-		kept = append(kept, a)
-	}
-	b.Apps = kept
-}
-
-// appNames lists the apps for a message.
-func (b *Bundle) appNames() string {
-	names := make([]string, len(b.Apps))
-	for i, a := range b.Apps {
-		names[i] = a.Name
-	}
-	return strings.Join(names, ", ")
 }
 
 // Validate checks the fields every writer and the restore planner rely on.

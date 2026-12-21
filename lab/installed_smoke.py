@@ -159,6 +159,47 @@ def main():
         check("www too", lambda: site(host="www." + DOMAIN)[0] == 200)
         check("a setting reaches the site", lambda: me("POST", "/api/v1/settings", account=NAME, set={"php.display_errors": True, "max_upload_mib": 128}))
 
+        def protection():
+            def get(path, **headers):
+                c = http.client.HTTPConnection("127.0.0.1", 80, timeout=20)
+                c.request("GET", path, headers={"Host": DOMAIN, **headers})
+                r = c.getresponse()
+                return r.status, r.read().decode(errors="replace")
+
+            def web(**settings):
+                me("POST", "/api/v1/web/settings", account=NAME, domain=DOMAIN, **{"protected_dirs": [], "deny_ips": [], "error_pages": [], **settings})
+
+            me("POST", "/api/v1/files/action", account=NAME, op="mkdir", path="public_html/staff")
+            for name, text in (("staff/plan.html", "the plan"), ("gone.html", "nothing here"), ("logo.png", "a picture")):
+                r, body = me.raw("PUT", f"/api/v1/files/content?account={NAME}&path=public_html/{name}", text.encode())
+                assert r.status == 200, body
+            key = secrets.token_urlsafe(12)
+            login = lambda pw: {"Authorization": "Basic " + base64.b64encode(f"eve:{pw}".encode()).decode()}
+            web(protected_dirs=[{"path": "/staff", "realm": "Staff", "users": [{"name": "eve", "password": key}]}],
+                error_pages=[{"code": 404, "path": "/gone.html"}],
+                hotlink={"extensions": ["png"], "allowed_sites": [], "allow_direct": True})
+            seen = {
+                "no password": get("/staff/plan.html")[0], "a wrong one": get("/staff/plan.html", **login("no-" + key))[0],
+                "the right one": get("/staff/plan.html", **login(key)), "the rest of the site": get("/gone.html")[0],
+                "a missing page": get("/nowhere.html")[0], "a picture here": get("/logo.png", Referer=f"http://{DOMAIN}/")[0],
+                "a picture on another site": get("/logo.png", Referer="http://other.example/")[0],
+            }
+            # A missing page is index.php's until the owner says otherwise.
+            me("POST", "/api/v1/settings", account=NAME, domain=DOMAIN, set={"rewrite": "off"})
+            seen["a missing page, with rewrite off"] = get("/nowhere.html")
+            me("POST", "/api/v1/settings", account=NAME, domain=DOMAIN, set={"rewrite": "auto"})
+            web(deny_ips=["127.0.0.1"])
+            seen["a blocked address"] = get("/gone.html")[0]
+            web()
+            seen["all of it off"] = get("/staff/plan.html")
+            assert seen == {
+                "no password": 401, "a wrong one": 401, "the right one": (200, "the plan"), "the rest of the site": 200,
+                "a missing page": 200, "a missing page, with rewrite off": (404, "nothing here"), "a picture here": 200, "a picture on another site": 403,
+                "a blocked address": 403, "all of it off": (200, "the plan"),
+            }, seen
+
+        check("a folder with a password, error pages, pictures and blocked addresses", protection)
+
         def database():
             for engine in ("mariadb", "postgresql"):
                 made = me("POST", "/api/v1/databases", account=NAME, op="add", name="test", engine=engine)
@@ -200,7 +241,7 @@ def main():
         def refused():
             for path, body in (("databases", {"op": "add", "name": "x"}), ("ftp", {"op": "add", "login": "x"})):
                 why = me("POST", f"/api/v1/{path}", want=400, account=NAME, **body)["error"]
-                assert "log" not in why, why
+                assert "in its log" not in why, why
                 print("     ", why)
 
         if args.web_only:

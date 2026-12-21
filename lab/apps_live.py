@@ -1,15 +1,17 @@
-"""Live test of Rust and Laravel apps through the root agent on Debian 13.
+"""Live test of Node.js, Rust and Laravel apps and of static sites through the
+root agent on Debian 13.
 
 Run as root in a disposable guest: python3 apps_live.py PATH_TO_COCO_AGENT.
-Needs nginx, php8.4-fpm, cargo, nftables and quota, and works offline. With
---backup=PATH_TO_COCO_BACKUP it also takes the apps through an account backup
-and back. With --laravel it installs a real Laravel project from Packagist
-instead.
+Needs nginx, php8.4-fpm, nodejs, npm, cargo, nftables and quota, and works
+offline. With --backup=PATH_TO_COCO_BACKUP it also takes the apps through an
+account backup and back. With --laravel it installs a real Laravel project
+from Packagist instead. Real Next.js and others are in containers_live.py.
 
 WSL does not do for the port checks: in mirrored mode it routes 127.0.0.1 past
 the loopback interface. A systemd-nspawn container with --private-network does.
 """
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -144,8 +146,12 @@ print("up", flush=True); time.sleep(60)
 
 
 class Lab:
-    def __init__(self, work, executable, backup_bin):
+    def __init__(self, work, executable, backup_bin, policy=None, plan=None, disk_gib=3, disk_in=None):
         self.work, self.executable, self.backup_bin = work, executable, backup_bin
+        self.policy, self.plan, self.disk_gib = policy or {}, plan or {}, disk_gib
+        # A folder for the homes' disk image, or a spare block device.
+        self.device = disk_in if disk_in and Path(disk_in).is_block_device() else None
+        self.image = Path(self.device or Path(disk_in or work) / "disk.img")
         self.panel = pwd.getpwnam("nobody")
         self.mount, self.units = work / "home", []
         self.gen = {"alice": 1, "bob": 1}
@@ -153,18 +159,21 @@ class Lab:
 
     def setup(self):
         work, mount = self.work, self.mount
+        subprocess.run(["systemctl", "reset-failed", "coco-*"], capture_output=True)  # an earlier run's
         mount.mkdir()
-        image = work / "disk.img"
-        with image.open("xb") as disk:
-            disk.truncate(3 << 30)
-        command("mkfs.ext4", "-q", "-O", "quota,project", "-E", "quotatype=prjquota", image)
-        command("mount", "-o", "loop,prjquota", image, mount)
+        image = self.image
+        if not self.device:
+            with image.open("xb") as disk:
+                disk.truncate(self.disk_gib << 30)
+        command("mkfs.ext4", "-q", "-F", "-O", "quota,project", "-E", "quotatype=prjquota", image)
+        command("mount", "-o", "prjquota" if self.device else "loop,prjquota", image, mount)
         volume = subprocess.check_output(["findmnt", "-n", "-o", "UUID", "--target", mount], text=True).strip()
         link = Path("/dev/disk/by-uuid") / volume
         if subprocess.run(["systemctl", "is-active", "--quiet", "systemd-udevd.service"]).returncode:
             link.parent.mkdir(parents=True, exist_ok=True)  # a container has no udev
-            link.symlink_to(subprocess.check_output(
-                ["findmnt", "-n", "-o", "SOURCE", "--target", mount], text=True).strip())
+            source = subprocess.check_output(["findmnt", "-n", "-o", "SOURCE", "--target", mount], text=True).strip()
+            with contextlib.suppress(FileExistsError):  # or its host has
+                link.symlink_to(source)
         wait_for("the volume's device link", link.exists, 10)
         for name in ("customer-sites", "account-nginx", "php-fpm"):
             (work / name).mkdir(mode=0o755)
@@ -190,7 +199,8 @@ class Lab:
             "PhpVersions": ["8.4"], "Plans": {"starter": {
                 "DiskMiB": 1200, "Inodes": 100000, "MemoryMaxMiB": 2048, "MemoryHighMiB": 1792, "CPUQuotaPercent": 400,
                 "TasksMax": 256, "PhpBudgetMiB": 512, "PhpReserveMiB": 64, "PhpWorkerMiB": 64, "PhpConcurrencyCap": 4,
-                "IOWriteMiBps": 0, "IOReadMiBps": 0, "IOReadIOPS": 0, "IOWriteIOPS": 0, "MaxShell": "sftp"}},
+                "IOWriteMiBps": 0, "IOReadMiBps": 0, "IOReadIOPS": 0, "IOWriteIOPS": 0, "MaxShell": "sftp", **self.plan}},
+            **self.policy,
         }))
         policy.chmod(0o600)
         self.unit("/run/systemd/system/coco-lab-agent.socket",
@@ -228,9 +238,9 @@ class Lab:
         return self.ok({"Action": "app-action", "Account": account, "Owner": "seller", "Name": name, "Verb": verb,
                         "Args": list(args), "Generation": self.gen[account]})
 
-    def job(self, account, name, verb, *args, seconds=60):
+    def job(self, account, name, verb, *args, seconds=60, status=None):
         self.act(account, name, verb, *args)
-        status = wait_for(f"{verb} of {name}", lambda: (s := self.act(account, name, f"{verb}-status"))
+        status = wait_for(f"{verb} of {name}", lambda: (s := self.act(account, name, f"{status or verb}-status"))
                           and not s["running"] and s, seconds)
         return status["exit"], status["log"]
 
@@ -261,7 +271,7 @@ class Lab:
 
     def close(self):
         for name in ("alice", "bob"):
-            if self.gen.get(name):
+            if self.gen.get(name) and Path(self.sock).exists():  # the set-up got that far
                 self.call({"Action": "terminate-account", "Account": name, "Owner": "seller", "Generation": 999})
         subprocess.run(["systemctl", "stop", "coco-lab-agent.socket", "coco-test-customer-nginx.service"], check=False)
         subprocess.run(["systemctl", "disable", "--now", "coco-app-ports.service"], check=False, capture_output=True)
@@ -271,6 +281,8 @@ class Lab:
             u.unlink(missing_ok=True)
         subprocess.run(["systemctl", "daemon-reload"], check=False)
         subprocess.run(["umount", self.mount], check=False)
+        if not self.device:
+            self.image.unlink(missing_ok=True)
 
 
 def get(path, host="alice.example.test"):
@@ -283,6 +295,127 @@ def page(path, host="alice.example.test"):
     if status != 200:
         raise ValueError(f"{status} {body[:200]}")
     return status, body
+
+
+# A framework in miniature: its build leaves a server where Nuxt and other
+# Nitro projects have theirs.
+NODE_BUILD = r"""
+const fs = require('fs');
+const out = process.argv[2];
+fs.rmSync(out, {recursive: true, force: true});
+if (fs.existsSync('broken')) { console.error('this build is broken'); process.exit(3); }
+const version = fs.readFileSync('version', 'utf8').trim();
+if (out === 'site') {
+  fs.mkdirSync('site/guide', {recursive: true});
+  fs.writeFileSync('site/index.html', 'home ' + version);
+  fs.writeFileSync('site/guide/index.html', 'guide ' + version);
+  fs.writeFileSync('site/about.html', 'about ' + version);
+  fs.writeFileSync('site/app.js', 'js ' + version);
+  fs.writeFileSync('site/.env', 'SECRET');
+  if (fs.existsSync('with404')) fs.writeFileSync('site/404.html', 'not here ' + version);
+  process.exit(0);
+}
+fs.mkdirSync(out + '/server', {recursive: true});
+fs.writeFileSync(out + '/server/index.mjs', `
+import http from 'node:http';
+import v8 from 'node:v8';
+const kept = [];
+http.createServer((req, res) => {
+  if (req.url === '/hog') setInterval(() => kept.push(Buffer.alloc(16 << 20, 1)), 10);
+  res.end(JSON.stringify({version: '${version}', url: req.url, host: process.env.HOST, greeting: process.env.GREETING,
+    built: '${process.env.GREETING} ${process.env.NODE_ENV}', heap: v8.getHeapStatistics().heap_size_limit >> 20}));
+}).listen(process.env.PORT, process.env.HOST, () => console.log('up'));
+`);
+"""
+
+
+def check_node(lab):
+    def project(root, version, out, start):
+        package = {"name": "x", "version": "1.0.0", "private": True, "scripts": {"build": f"node build.js {out}", "start": start}}
+        for rel, text in {"package.json": json.dumps(package), "build.js": NODE_BUILD, "version": version}.items():
+            lab.put(ALICE, f"apps/{root}/{rel}", text)
+    # "start" is a development server here, as many frameworks have it.
+    project("front", "1", ".output", "vite dev")
+    front = {"Name": "front", "Kind": "node", "Root": "apps/front", "Domain": "alice.example.test",
+             "Env": {"GREETING": "hello"}, "Limits": {"MemoryMiB": 128}}
+    lab.apps("alice", [front])
+    wait_for("what to do", lambda: lab.act("alice", "front", "status")["Reason"] == "there is nothing to start yet: run install")
+    code, log = lab.job("alice", "front", "install")
+    assert code == 0, log
+    shown = json.loads(wait_for("the Node.js app", lambda: page("/x"))[1])
+    assert shown["version"] == "1" and shown["host"] == "127.0.0.1" and shown["built"] == "hello production", shown
+    # Node.js sizes itself by the app's limit (its least is 256 MiB), not by
+    # the server, where it would take some GiB.
+    assert shown["heap"] < 300, shown
+    assert "Starting: node .output/server/index.mjs" in "\n".join(lab.act("alice", "front", "logs")["lines"])
+
+    lab.put(ALICE, "apps/front/broken", "")
+    lab.put(ALICE, "apps/front/version", "2")
+    code, log = lab.job("alice", "front", "install")
+    assert code not in (0, None) and "this build is broken" in log, log
+    lab.act("alice", "front", "restart")
+    assert json.loads(wait_for("the old version", lambda: page("/"))[1])["version"] == "1"
+    (lab.mount / "alice/apps/front/broken").unlink()
+    # Changes to other accounts reload systemd while the job runs.
+    lab.act("alice", "front", "install")
+    command("systemctl", "daemon-reload")
+    assert lab.act("alice", "front", "install-status")["running"], "the job ended too soon to see"
+    wait_for("version 2", lambda: json.loads(page("/")[1])["version"] == "2", 60)
+    assert not (lab.mount / "alice/apps/front/.coco-before").exists()
+    print("PASS: a Node.js framework: built and started by what it leaves, a failed build taken back", flush=True)
+
+    # An install cut off by a suspension starts nothing and is taken back.
+    lab.put(ALICE, "apps/front/coco-build.sh", "rm -rf .output; echo halfway; sleep 120\n")
+    lab.act("alice", "front", "install")
+    wait_for("the build", lambda: "halfway" in lab.act("alice", "front", "install-status")["log"])
+    for verb in ("suspend", "resume"):
+        lab.gen["alice"] += 1
+        lab.ok({"Action": f"{verb}-account", "Account": "alice", "Owner": "seller", "Generation": lab.gen["alice"],
+                **({"Reason": "test"} if verb == "suspend" else {})})
+        if verb == "suspend":
+            time.sleep(3)
+            states = [unit_state(f"coco-{u}-alice-front.service") for u in ("app", "install")]
+            assert "active" not in states and "activating" not in states, states
+    assert json.loads(wait_for("version 2 after it", lambda: page("/"))[1])["version"] == "2"
+    status = lab.act("alice", "front", "install-status")
+    assert not status["running"] and status["exit"] is None, status
+    (lab.mount / "alice/apps/front/coco-build.sh").unlink()
+    print("PASS: an install that a suspension cuts off starts nothing, and the old version comes back", flush=True)
+
+    try:
+        get("/hog")
+    except OSError:
+        pass
+    status = wait_for("the memory limit", lambda: (s := lab.act("alice", "front", "status"))["Usage"]["out_of_memory"] and s)
+    assert status["Usage"]["memory_limit_mib"] == 128 and status["Usage"]["memory_peak_bytes"] <= 129 << 20, status
+    wait_for("the app after its memory ran out", lambda: page("/"))
+    assert unit_state("coco-web-alice.service") == "active"
+    print("PASS: an app over its memory limit starts again by itself", flush=True)
+
+    project("docs", "1", "site", "")
+    docs = {"Name": "docs", "Kind": "static", "Root": "apps/docs", "Startup": "site", "Domain": "alice.example.test", "Path": "/docs"}
+    lab.apps("alice", [front, docs])
+    code, log = lab.job("alice", "docs", "install")
+    assert code == 0 and "The site is served from site." in log, log
+    for path, want in {"/docs/": "home 1", "/docs/guide": "guide 1", "/docs/guide/": "guide 1", "/docs/about": "about 1",
+                       "/docs/app.js": "js 1", "/docs/any/route": "home 1"}.items():
+        assert get(path) == (200, want), (path, get(path))
+    assert get("/docs/.env")[0] == 404 and get("/docs")[0] == 301 and json.loads(get("/other")[1])["url"] == "/other"
+    assert lab.act("alice", "docs", "status")["ActiveState"] == "active"
+    # With a page for it, an address that is not there is not there.
+    lab.put(ALICE, "apps/docs/with404", "")
+    lab.put(ALICE, "apps/docs/version", "2")
+    assert lab.job("alice", "docs", "install")[0] == 0
+    assert get("/docs/any/route") == (404, "not here 2") and get("/docs/") == (200, "home 2")
+    lab.put(ALICE, "apps/docs/broken", "")
+    code, log = lab.job("alice", "docs", "install")
+    assert code not in (0, None) and get("/docs/") == (200, "home 2"), log
+    copies = [p.name for p in (lab.mount / "alice/apps/docs").glob(".coco-site-*")]
+    assert len(copies) == 1, copies
+    lab.apps("alice", [])
+    left = [p.name for p in Path("/etc/systemd/system").glob("*alice-front*")] + [p.name for p in (lab.work / "apps-env").glob("alice-*")]
+    assert not left and get("/docs/")[0] == 404, left
+    print("PASS: a static site: pages, its own 404, a failed build and its removal", flush=True)
 
 
 def check_rust(lab):
@@ -459,7 +592,8 @@ def check_backup(lab, rust):
     wait_for("the new worker", lambda: unit_state(queue) == "active")
     wait_for("both apps", lambda: page("/api/") and "laravel" in page("/")[1])
     backup, status = lab.backup_job(None, "status", {"Action": "start-backup", "Format": "coco"})
-    assert not status.get("warnings"), status
+    # There is no panel here to ask for the rest of the settings.
+    assert [w for w in status.get("warnings", []) if "the panel did not answer" not in w] == [], status
     _, other = lab.backup_job(None, "status", {"Action": "start-backup", "Format": "cpanel"})
     assert any(w.endswith("set these up again after a restore: api, site") for w in other.get("warnings", [])), other
 
@@ -555,6 +689,7 @@ def main(executable, real, backup_bin):
             if real:
                 check_real_laravel(lab)
             else:
+                check_node(lab)
                 rust = check_rust(lab)
                 check_laravel(lab, rust)
                 if backup_bin:
@@ -565,7 +700,7 @@ def main(executable, real, backup_bin):
             raise
         finally:
             lab.close()
-    print("PASS: Rust and Laravel apps, live")
+    print("PASS: Node.js, Rust and Laravel apps and static sites, live")
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ use crate::validate::{
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
@@ -173,13 +173,20 @@ pub struct PlanPolicy {
     pub require_db_tls: bool,
     #[serde(default, rename = "MaxDatabaseMiB")]
     pub max_database_mib: u32,
+    /// Containers an account may run: each container app, its services and
+    /// its workers count as one. 0 means none. Node.js and Python apps with
+    /// a version of their own do not count.
     #[serde(default)]
     pub max_containers: u32,
+    /// What the account's images may take before no more are fetched. They
+    /// count against the disk space as well.
     #[serde(
         default = "default_container_storage_mib",
         rename = "MaxContainerStorageMiB"
     )]
     pub max_container_storage_mib: u32,
+    /// No longer used: a container's port is only ever open to its own
+    /// account. Kept so that plans saved before still load.
     #[serde(default)]
     pub allow_container_ports: bool,
     #[serde(default = "default_max_outbound_mail_per_hour")]
@@ -204,6 +211,7 @@ pub const PLAN_FEATURES: &[&str] = &[
     "processes",
     "terminal",
     "api-tokens",
+    "ai",
 ];
 
 impl PlanPolicy {
@@ -379,6 +387,9 @@ fn default_apps_env_dir() -> String {
 }
 fn default_app_ports_file() -> String {
     "/etc/coco/app-ports.nft".to_string()
+}
+fn default_containers_dir() -> String {
+    "/etc/coco/containers".to_string()
 }
 const fn default_app_port_range() -> IdRange {
     IdRange {
@@ -611,6 +622,14 @@ pub struct AgentPolicy {
     /// written by the agent.
     #[serde(default = "default_app_ports_file")]
     pub app_ports_file: String,
+    /// Podman's settings for accounts' containers, written by the agent.
+    #[serde(default = "default_containers_dir")]
+    pub containers_dir: String,
+    /// Other places to get a registry's images from, asked first: for
+    /// example `{"docker.io": ["mirror.example.com"]}` where Docker Hub is
+    /// slow, limited or blocked.
+    #[serde(default)]
+    pub registry_mirrors: BTreeMap<String, Vec<String>>,
     /// Zone transfer settings (secondary name servers), written by the agent.
     #[serde(default = "default_dns_transfers_file")]
     pub dns_transfers_file: String,
@@ -785,6 +804,7 @@ impl AgentPolicy {
             return Err("PanelUID must be non-zero".into());
         }
         validate_uuid(&policy.volume_uuid)?;
+        crate::containers::validate_mirrors(&policy.registry_mirrors)?;
         let dirs = [
             &policy.home_base,
             &policy.run_base,
@@ -863,6 +883,7 @@ impl AgentPolicy {
             (&policy.dns_transfers_file, "zone transfer settings"),
             (&policy.apps_env_dir, "app environment directory"),
             (&policy.app_ports_file, "app port rules"),
+            (&policy.containers_dir, "container settings directory"),
             (&policy.web_stats_dir, "visitor statistics directory"),
             (
                 &policy.pdns_transfers_conf,

@@ -1,7 +1,6 @@
 use crate::account_backup::{
     validate_backup_id, validate_incoming_name, BackupFormat, RestoreMode,
 };
-use crate::containers::{render_rootless_container_service, validate_container_workloads};
 use crate::cron::{validate_cron_jobs, CronJobSpec};
 use crate::db::{
     connection_share, render_connection_limit_sql, render_db_write_lock_sql,
@@ -128,7 +127,8 @@ pub struct AccountRecord {
     pub databases: Vec<DatabaseBinding>,
     #[serde(default)]
     pub cron_jobs: Vec<CronJobSpec>,
-    /// Node.js, Python, Rust and Laravel apps.
+    /// Node.js, Python, Rust and Laravel apps, sites of plain files and
+    /// containers.
     #[serde(default)]
     pub apps: Vec<crate::apps::AppSpec>,
     /// The TCP port on 127.0.0.1 of each app that has one, by app name.
@@ -142,8 +142,6 @@ pub struct AccountRecord {
     pub mailbox_addresses: Vec<String>,
     #[serde(default)]
     pub dns_zones: Vec<String>,
-    #[serde(default)]
-    pub container_names: Vec<String>,
     /// Domains whose mail is handled by another server (their MX points
     /// elsewhere): they are not local mail domains here, so mail sent from
     /// this server follows their MX.
@@ -257,16 +255,6 @@ pub struct RenderedPhpPool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RenderedContainerUnit {
-    pub name: String,
-    pub service_name: String,
-    pub service_path: String,
-    pub unit_body: String,
-    pub env_path: String,
-    pub env_body: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedConfigs {
     pub paths: AccountPaths,
     pub slice_unit: String,
@@ -283,8 +271,11 @@ pub struct RenderedConfigs {
     /// The file manager's socket and service units.
     pub files_socket_unit: String,
     pub files_service_unit: String,
-    /// Each app's settings file and units.
+    /// Each app's settings files, slice and units.
     pub apps: Vec<crate::apps::RenderedApp>,
+    /// The service that holds the account's container namespace, when an
+    /// app needs it.
+    pub containers_service: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,10 +345,6 @@ pub enum MutationKind {
         include_dns: bool,
         root_rel: String,
         required_subdirs: Vec<String>,
-    },
-    ConfigureContainers {
-        units: Vec<RenderedContainerUnit>,
-        removed_units: Vec<(String, String)>,
     },
     EnforceDbQuota {
         sql_ops: Vec<(DbEngine, String)>,
@@ -523,7 +510,7 @@ pub fn render_configs(
     let apps = rec
         .apps
         .iter()
-        .map(|app| crate::apps::render_app(policy, &paths, rec, app))
+        .map(|app| crate::apps::render_app(policy, plan, &paths, rec, app))
         .collect::<Result<_>>()?;
     Ok(RenderedConfigs {
         slice_unit: render_systemd_slice(&paths, rec, plan),
@@ -542,6 +529,10 @@ pub fn render_configs(
             None => None,
         },
         apps,
+        containers_service: paths
+            .containers_unit
+            .is_some()
+            .then(|| crate::containers::render_holder_service(policy, &paths, rec)),
         paths,
     })
 }
@@ -733,7 +724,6 @@ fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
         ftp_logins: Vec::new(),
         mailbox_addresses: Vec::new(),
         dns_zones: Vec::new(),
-        container_names: Vec::new(),
         remote_mail_domains: Vec::new(),
         dnssec_zones: Vec::new(),
         web_settings: Default::default(),
@@ -1119,6 +1109,7 @@ pub fn plan_mutation(
     | AgentRequest::DnsZoneRecords { .. }
     | AgentRequest::GitOp { .. }
     | AgentRequest::AppAction { .. }
+    | AgentRequest::RegistryLogin { .. }
     | AgentRequest::TerminalKey { .. } = req
     {
         return Err("plans and usage are answered without planning".into());
@@ -1308,7 +1299,6 @@ pub fn plan_mutation(
                 ftp_logins: Vec::new(),
                 mailbox_addresses: Vec::new(),
                 dns_zones: Vec::new(),
-                container_names: Vec::new(),
                 remote_mail_domains: Vec::new(),
                 dnssec_zones: Vec::new(),
                 web_settings: Default::default(),
@@ -1446,7 +1436,12 @@ pub fn plan_mutation(
                 || existing.ftp_logins.len() > plan_policy.max_ftp_accounts as usize
                 || existing.mailbox_addresses.len() > plan_policy.max_mailboxes as usize
                 || existing.cron_jobs.len() > plan_policy.max_cron_jobs as usize
-                || existing.container_names.len() > plan_policy.max_containers as usize
+                || existing
+                    .apps
+                    .iter()
+                    .map(crate::apps::AppSpec::container_count)
+                    .sum::<usize>()
+                    > plan_policy.max_containers as usize
             {
                 return Err("existing usage exceeds target plan limits".into());
             }
@@ -1719,7 +1714,7 @@ pub fn plan_mutation(
                 .plans
                 .get(&existing.plan)
                 .ok_or("account plan missing from policy")?;
-            crate::apps::validate_apps(policy, existing, apps)?;
+            crate::apps::validate_apps(policy, plan_policy, existing, apps)?;
             let fp = build_fingerprint(&[owner, &serde_json::to_string(apps)?]);
             let completed = check_generation(store, account, generation, op_name, &fp)?;
             let mut next_record = existing.clone();
@@ -2618,6 +2613,7 @@ pub fn plan_mutation(
         | AgentRequest::DnsZoneRecords { .. }
         | AgentRequest::GitOp { .. }
         | AgentRequest::AppAction { .. }
+        | AgentRequest::RegistryLogin { .. }
         | AgentRequest::TerminalKey { .. }
         | AgentRequest::TraceMail { .. }
         | AgentRequest::MailImportStatus { .. }
@@ -2775,91 +2771,6 @@ pub fn plan_mutation(
                 kind: MutationKind::ConfigureDnsZone {
                     domain: norm_dom,
                     rendered_zone,
-                },
-                op_name,
-                fingerprint: fp,
-                is_idempotent_noop: completed,
-                disk_mib: plan_policy.disk_mib,
-                inodes: plan_policy.inodes,
-                web_enabled: existing.status == AccountStatus::Active,
-                next_record,
-                configs: None,
-            })
-        }
-        AgentRequest::ConfigureContainers {
-            account,
-            owner,
-            workloads,
-            ..
-        } => {
-            let existing = active_account(store, account, owner)?;
-            let plan_policy = policy
-                .plans
-                .get(&existing.plan)
-                .ok_or("account plan missing from policy")?;
-            validate_container_workloads(workloads, plan_policy)?;
-            if workloads
-                .iter()
-                .flat_map(|w| &w.ports)
-                .any(|p| policy.app_port_range.contains(u32::from(p.host_port)))
-            {
-                return Err(format!(
-                    "host ports {} to {} are kept for apps",
-                    policy.app_port_range.first, policy.app_port_range.last
-                )
-                .into());
-            }
-            // Never embed container Env values in SQLite fingerprints.
-            let non_secret_summary: Vec<String> = workloads
-                .iter()
-                .map(|w| {
-                    format!(
-                        "{}:{}@{}m/{}%/{}p",
-                        w.name, w.image, w.memory_max_mib, w.cpu_quota_percent, w.pids_limit
-                    )
-                })
-                .collect();
-            let marker = non_secret_summary.join(",");
-            let fp = build_fingerprint(&[owner, &marker]);
-            let completed = check_generation(store, account, generation, op_name, &fp)?;
-
-            let old_paths = AccountPaths::for_account(policy, existing);
-            let mut next_record = existing.clone();
-            next_record.container_names = workloads.iter().map(|w| w.name.clone()).collect();
-            next_record.generation = generation;
-            let new_paths = AccountPaths::for_account(policy, &next_record);
-
-            let mut units = Vec::with_capacity(workloads.len());
-            for (spec, (svc_name, svc_path)) in workloads.iter().zip(new_paths.container_units) {
-                let (unit_body, env_body) = render_rootless_container_service(
-                    account,
-                    &new_paths.home_dir,
-                    &new_paths.run_dir,
-                    &new_paths.slice_name,
-                    spec,
-                )?;
-                let env_path = format!("{}/ctr-{}.env", new_paths.run_dir, spec.name);
-                units.push(RenderedContainerUnit {
-                    name: spec.name.clone(),
-                    service_name: svc_name,
-                    service_path: svc_path,
-                    unit_body,
-                    env_path,
-                    env_body,
-                });
-            }
-            let new_service_names: std::collections::HashSet<&str> =
-                units.iter().map(|u| u.service_name.as_str()).collect();
-            let removed_units = old_paths
-                .container_units
-                .into_iter()
-                .filter(|(svc_name, _)| !new_service_names.contains(svc_name.as_str()))
-                .collect();
-
-            Ok(PlannedMutation {
-                kind: MutationKind::ConfigureContainers {
-                    units,
-                    removed_units,
                 },
                 op_name,
                 fingerprint: fp,
@@ -3435,7 +3346,7 @@ mod tests {
             .service
             .contains("ExecStart=/usr/bin/node /home/alice/apps/shop/server.js\n"));
         assert_eq!(
-            cfg.apps[0].env.as_ref().unwrap().1,
+            cfg.apps[0].envs[0].text,
             "NODE_OPTIONS=\"--max-old-space-size=256\"\n"
         );
         assert!(cfg.account_nginx_conf.contains("app-shop.sock"));
@@ -3955,39 +3866,57 @@ mod tests {
         }
         apply_to_snapshot(&mut store, &p_db);
 
-        // ConfigureContainers validates plan bounds and redacts Env secrets from fingerprint.
+        // Containers are apps: the plan says how many, and the server must
+        // have Podman. The sample plan has none.
         let ctr_req = AgentRequest::parse(
             br#"{
-                "Action": "configure-containers",
+                "Action": "configure-apps",
                 "Account": "alice",
                 "Owner": "seller",
-                "Workloads": [{
-                    "Name": "worker",
-                    "Image": "docker.io/library/alpine:3.20",
-                    "MemoryMaxMiB": 128,
-                    "CPUQuotaPercent": 50,
-                    "PidsLimit": 16,
-                    "StorageMiB": 256,
-                    "Env": {"API_SECRET": "top-secret-never-logged"}
-                }],
+                "Apps": [{"Name": "cache", "Kind": "container", "Root": "apps/cache",
+                          "Image": "redis:8", "Port": 6379, "Limits": {"MemoryMiB": 128}}],
                 "Generation": 7
             }"#,
         )
         .unwrap();
-        // Sample policy starter plan defaults MaxContainers=0, so this rejects cleanly until enabled.
-        assert!(plan_mutation(&policy, &store, &ctr_req).is_err());
-
         let mut ctr_policy = policy.clone();
+        for (change, why) in [
+            (
+                (|_| ()) as fn(&mut AgentPolicy),
+                "this server runs no containers",
+            ),
+            (
+                |p| p.manage_containers = true,
+                "this plan has no containers",
+            ),
+        ] {
+            change(&mut ctr_policy);
+            let e = plan_mutation(&ctr_policy, &store, &ctr_req).unwrap_err();
+            assert!(e.to_string().starts_with(why), "{e}");
+        }
         ctr_policy.plans.get_mut("starter").unwrap().max_containers = 1;
         let p_ctr = plan_mutation(&ctr_policy, &store, &ctr_req).unwrap();
-        assert!(!p_ctr.fingerprint.contains("top-secret-never-logged"));
-        match &p_ctr.kind {
-            MutationKind::ConfigureContainers { units, .. } => {
-                assert_eq!(units.len(), 1);
-                assert!(units[0].unit_body.contains("Slice=coco-acct-alice.slice"));
-            }
-            _ => panic!("expected ConfigureContainers"),
-        }
+        let cfg = p_ctr.configs.as_ref().unwrap();
+        let (_, slice) = cfg.apps[0].slice.as_ref().unwrap();
+        assert!(slice.contains("MemoryMax=128M\n"));
+        assert!(cfg
+            .containers_service
+            .as_ref()
+            .unwrap()
+            .contains("ExecStart=/usr/bin/podman unshare /bin/true\n"));
+        // It answers no address, but the account's programs reach its port.
+        assert_eq!(p_ctr.next_record.app_ports["cache"], 12000);
+        assert!(!cfg.account_nginx_conf.contains("12000"));
+        // A smaller plan has no room for it.
+        apply_to_snapshot(&mut store, &p_ctr);
+        let mut none = ctr_policy.plans["starter"].clone();
+        none.max_containers = 0;
+        ctr_policy.plans.insert("none".into(), none);
+        let change = AgentRequest::parse(
+            br#"{"Action":"change-plan","Account":"alice","Owner":"seller","Plan":"none","Generation":8}"#,
+        )
+        .unwrap();
+        assert!(plan_mutation(&ctr_policy, &store, &change).is_err());
 
         // Multi-PHP budget division prevents overcommit across concurrent PHP pools.
         let starter_plan = &ctr_policy.plans["starter"];
@@ -4002,7 +3931,7 @@ mod tests {
                 "Account": "alice",
                 "Owner": "seller",
                 "ReadOnly": true,
-                "Generation": 7
+                "Generation": 8
             }"#,
         )
         .unwrap();

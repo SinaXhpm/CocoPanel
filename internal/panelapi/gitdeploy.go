@@ -91,7 +91,11 @@ func validHomePath(p string) bool {
 }
 
 func (s *Server) loadGitRepos(ctx context.Context, account string) ([]gitRepo, error) {
-	raw, err := s.cfg.Auth.GetMeta(ctx, gitMetaKey(account))
+	return readGitRepos(ctx, s.cfg.Auth, account)
+}
+
+func readGitRepos(ctx context.Context, store *panelauth.Store, account string) ([]gitRepo, error) {
+	raw, err := store.GetMeta(ctx, gitMetaKey(account))
 	if err != nil || raw == "" {
 		return nil, err
 	}
@@ -104,7 +108,11 @@ func (s *Server) loadGitRepos(ctx context.Context, account string) ([]gitRepo, e
 func (s *Server) updateGitRepos(ctx context.Context, account string, change func([]gitRepo) ([]gitRepo, error)) error {
 	s.git.mu.Lock()
 	defer s.git.mu.Unlock()
-	list, err := s.loadGitRepos(ctx, account)
+	return changeGitRepos(ctx, s.cfg.Auth, account, change)
+}
+
+func changeGitRepos(ctx context.Context, store *panelauth.Store, account string, change func([]gitRepo) ([]gitRepo, error)) error {
+	list, err := readGitRepos(ctx, store, account)
 	if err != nil {
 		return err
 	}
@@ -115,7 +123,7 @@ func (s *Server) updateGitRepos(ctx context.Context, account string, change func
 	if err != nil {
 		return err
 	}
-	return s.cfg.Auth.SetMeta(ctx, gitMetaKey(account), string(raw))
+	return store.SetMeta(ctx, gitMetaKey(account), string(raw))
 }
 
 func findGitRepo(list []gitRepo, id string) int {

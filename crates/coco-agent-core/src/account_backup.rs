@@ -4,7 +4,8 @@
 //! The JSON matches `internal/acctbackup.Bundle` in the Go code. Everything
 //! here is pure; the agent reads the files and runs the jobs.
 
-use crate::apps::AppSpec;
+use crate::apps::{AppKind, AppSpec};
+use crate::containers::{AppLimits, VolumeSpec};
 use crate::db::DbEngine;
 use crate::policy::ShellMode;
 use crate::protocol::DomainKind;
@@ -137,6 +138,10 @@ pub struct BackupInputs {
     pub db_hashes: BTreeMap<(String, String), String>,
     /// Database names with a dump in the staging directory.
     pub dumped: Vec<String>,
+    /// (domain, folder) -> its password file, as names and hashes.
+    pub dir_passwords: BTreeMap<(String, String), BTreeMap<String, String>>,
+    /// What only the panel knows: `coco-panel account-settings`.
+    pub panel: Value,
 }
 
 fn kind_name(k: DomainKind) -> &'static str {
@@ -194,12 +199,105 @@ fn app_value(a: &AppSpec) -> Value {
         .iter()
         .map(|w| json!({"name": w.name, "run": w.run, "processes": w.processes}))
         .collect();
-    json!({
+    let volumes = |list: &[VolumeSpec]| -> Vec<Value> {
+        list.iter()
+            .map(|v| json!({"from": v.from, "to": v.to, "read_only": v.read_only}))
+            .collect()
+    };
+    let limits = |l: &Option<AppLimits>| {
+        l.map(|l| {
+            json!({"memory_mib": l.memory_mib, "cpu_percent": l.cpu_percent, "processes": l.processes})
+        })
+    };
+    let mut app = json!({
         "name": a.name, "kind": a.kind, "root": a.root, "startup": a.startup,
         "domain": a.domain, "path": a.path, "env": a.env, "enabled": a.enabled,
         "listen": a.listen, "args": a.args, "workers": workers, "php": a.php,
         "scheduler": a.scheduler, "websockets": a.websockets, "migrate": a.migrate,
-    })
+    });
+    if a.version.is_some() {
+        app["version"] = json!(a.version);
+    }
+    if a.limits.is_some() {
+        app["limits"] = json!(limits(&a.limits));
+    }
+    if a.kind == AppKind::Container || !a.volumes.is_empty() {
+        let services: Vec<Value> = a
+            .services
+            .iter()
+            .map(|s| {
+                json!({
+                    "name": s.name, "image": s.image, "args": s.args, "entrypoint": s.entrypoint,
+                    "env": s.env, "user": s.user, "workdir": s.workdir,
+                    "volumes": volumes(&s.volumes), "limits": limits(&s.limits),
+                })
+            })
+            .collect();
+        for (k, v) in [
+            ("image", json!(a.image)),
+            ("port", json!(a.port)),
+            ("entrypoint", json!(a.entrypoint)),
+            ("user", json!(a.user)),
+            ("workdir", json!(a.workdir)),
+            ("volumes", json!(volumes(&a.volumes))),
+            ("services", json!(services)),
+        ] {
+            app[k] = v;
+        }
+    }
+    app
+}
+
+/// The settings of every domain that has some of its own, in the panel's
+/// form. Passwords of folders are hashes.
+fn site_values(rec: &AccountRecord, inp: &BackupInputs, warnings: &mut Vec<String>) -> Vec<Value> {
+    let mut out = Vec::new();
+    for d in rec.all_domains() {
+        let mut site = json!({"domain": d.domain});
+        if d.kind == DomainKind::Redirect && d.redirect_status != 301 {
+            site["redirect_status"] = json!(d.redirect_status);
+        }
+        if let Some(s) = rec.site_settings.get(&d.domain) {
+            site["options"] = json!({
+                "www": s.www, "rewrite": s.rewrite, "directory_listing": s.directory_listing,
+                "index_files": s.index_files, "max_upload_mib": s.max_upload_mib,
+                "max_seconds": s.max_seconds, "cache_days": s.cache_days,
+                "compress": s.compress, "php": s.php,
+            });
+        }
+        if let Some(w) = rec.web_settings.get(&d.domain) {
+            let mut dirs = Vec::new();
+            for p in &w.protected_dirs {
+                let file = inp.dir_passwords.get(&(d.domain.clone(), p.path.clone()));
+                let mut users = Vec::new();
+                for u in &p.users {
+                    match file.and_then(|f| f.get(&u.name)) {
+                        Some(hash) => users.push(json!({"name": u.name, "password_hash": hash})),
+                        None => warnings.push(format!(
+                            "{}{}: {} has no password file entry and is not in this backup",
+                            d.domain, p.path, u.name
+                        )),
+                    }
+                }
+                dirs.push(json!({"path": p.path, "realm": p.realm, "users": users}));
+            }
+            site["protection"] = json!({
+                "protected_dirs": dirs,
+                "hotlink": w.hotlink.as_ref().map(|h| json!({
+                    "extensions": h.extensions, "allowed_sites": h.allowed_sites,
+                    "allow_direct": h.allow_direct,
+                })),
+                "deny_ips": w.deny_ips,
+                "error_pages": w.error_pages.iter()
+                    .map(|e| json!({"code": e.code, "path": e.path}))
+                    .collect::<Vec<_>>(),
+            });
+        }
+        if site.as_object().is_some_and(|o| o.len() > 1) {
+            out.push(site);
+        }
+    }
+    out
 }
 
 /// Builds the account description in the JSON format coco-backup reads.
@@ -304,6 +402,11 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
         .collect();
     let cron = cron_lines(rec, &mut warnings);
     let apps: Vec<Value> = rec.apps.iter().map(app_value).collect();
+    let sites = site_values(rec, inp, &mut warnings);
+    let from_panel = |key: &str| match &inp.panel[key] {
+        Value::Array(list) => list.clone(),
+        _ => Vec::new(),
+    };
 
     Ok(json!({
         "format_version": 1,
@@ -326,6 +429,11 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
         "cron": cron,
         "ftp": ftp,
         "apps": apps,
+        "sites": sites,
+        "mail_allow": rec.mail_policy.allowlist_senders,
+        "mail_block": rec.mail_policy.blocklist_senders,
+        "mail_filters": from_panel("mail_filters"),
+        "git_repos": from_panel("git_repos"),
         "warnings": warnings,
     }))
 }
@@ -471,16 +579,66 @@ mod tests {
         let mut r = rec();
         r.apps = serde_json::from_str(
             r#"[{"Name":"site","Kind":"laravel","Root":"apps/site","Startup":"","Domain":"alice.example.test","Path":"/","Env":{},"Enabled":true,"Workers":[{"Name":"queue","Run":["queue:work","--tries=3"],"Processes":2}],"Php":"8.4","Scheduler":true,"Websockets":true,"Migrate":true},
-            {"Name":"api","Kind":"rust","Root":"apps/api","Startup":"shop-api","Domain":"alice.example.test","Path":"/api","Env":{"KEY":"k-123"},"Enabled":false,"Listen":"socket","Args":["start"]}]"#,
+            {"Name":"api","Kind":"rust","Root":"apps/api","Startup":"shop-api","Domain":"alice.example.test","Path":"/api","Env":{"KEY":"k-123"},"Enabled":false,"Listen":"socket","Args":["start"]},
+            {"Name":"next","Kind":"node","Root":"apps/next","Startup":"","Domain":"alice.example.test","Path":"/next","Env":{},"Enabled":true,"Version":"24"},
+            {"Name":"blog","Kind":"container","Root":"apps/blog","Startup":"","Domain":"alice.example.test","Path":"/blog","Env":{"url":"https://alice.example.test/blog"},"Enabled":true,"Args":["node","index.js"],"Image":"ghost:5","Port":2368,"Entrypoint":["docker-entrypoint.sh"],"User":"node","Workdir":"/var/lib/ghost","Volumes":[{"From":"content","To":"/var/lib/ghost/content"},{"From":"~/shared","To":"/shared","ReadOnly":true}],"Services":[{"Name":"db","Image":"mysql:8.4","Env":{"MYSQL_ROOT_PASSWORD":"s3cret"},"Volumes":[{"From":"db","To":"/var/lib/mysql"}],"Limits":{"MemoryMiB":256,"CPUPercent":0,"Processes":0}}],"Limits":{"MemoryMiB":512,"CPUPercent":50,"Processes":100}}]"#,
         )
         .unwrap();
         let b = render_bundle(&r, &BackupInputs::default(), 1).unwrap();
         let want: Value = serde_json::from_str(
             r#"[{"name":"site","kind":"laravel","root":"apps/site","startup":"","domain":"alice.example.test","path":"/","env":{},"enabled":true,"listen":null,"args":[],"workers":[{"name":"queue","run":["queue:work","--tries=3"],"processes":2}],"php":"8.4","scheduler":true,"websockets":true,"migrate":true},
-            {"name":"api","kind":"rust","root":"apps/api","startup":"shop-api","domain":"alice.example.test","path":"/api","env":{"KEY":"k-123"},"enabled":false,"listen":"socket","args":["start"],"workers":[],"php":null,"scheduler":false,"websockets":false,"migrate":false}]"#,
+            {"name":"api","kind":"rust","root":"apps/api","startup":"shop-api","domain":"alice.example.test","path":"/api","env":{"KEY":"k-123"},"enabled":false,"listen":"socket","args":["start"],"workers":[],"php":null,"scheduler":false,"websockets":false,"migrate":false},
+            {"name":"next","kind":"node","root":"apps/next","startup":"","domain":"alice.example.test","path":"/next","env":{},"enabled":true,"listen":null,"args":[],"workers":[],"php":null,"scheduler":false,"websockets":false,"migrate":false,"version":"24"},
+            {"name":"blog","kind":"container","root":"apps/blog","startup":"","domain":"alice.example.test","path":"/blog","env":{"url":"https://alice.example.test/blog"},"enabled":true,"listen":null,"args":["node","index.js"],"workers":[],"php":null,"scheduler":false,"websockets":false,"migrate":false,"image":"ghost:5","port":2368,"entrypoint":["docker-entrypoint.sh"],"user":"node","workdir":"/var/lib/ghost","volumes":[{"from":"content","to":"/var/lib/ghost/content","read_only":false},{"from":"~/shared","to":"/shared","read_only":true}],"services":[{"name":"db","image":"mysql:8.4","args":[],"entrypoint":[],"env":{"MYSQL_ROOT_PASSWORD":"s3cret"},"user":"","workdir":"","volumes":[{"from":"db","to":"/var/lib/mysql","read_only":false}],"limits":{"memory_mib":256,"cpu_percent":0,"processes":0}}],"limits":{"memory_mib":512,"cpu_percent":50,"processes":100}}]"#,
         )
         .unwrap();
         assert_eq!(b["apps"], want);
+    }
+
+    /// The panel puts these back (internal/panelapi/settingsrestore_test.go,
+    /// settingsInBackup).
+    #[test]
+    fn bundle_has_the_settings_of_sites_mail_and_git() {
+        let mut r = rec();
+        r.extra_domains = serde_json::from_str(
+            r#"[{"domain":"old.example.com","kind":"redirect","docroot_rel":"","php_version":null,"htaccess":null,"redirect_target":"https://example.com/","redirect_status":302},
+                {"domain":"plain.example.com","kind":"subdomain","docroot_rel":"plain","php_version":null,"htaccess":null}]"#,
+        )
+        .unwrap();
+        r.site_settings.insert(
+            "example.com".into(),
+            serde_json::from_str(r#"{"Www":"bare","Rewrite":"single-page","DirectoryListing":false,"IndexFiles":["index.html"],"MaxUploadMiB":256,"MaxSeconds":120,"CacheDays":30,"Compress":true,"Php":{"memory_limit":"256M"}}"#).unwrap(),
+        );
+        r.web_settings.insert(
+            "example.com".into(),
+            serde_json::from_str(r#"{"ProtectedDirs":[{"Path":"/admin","Realm":"Staff","Users":[{"Name":"eve"},{"Name":"lost"}]}],"Hotlink":{"Extensions":["jpg"],"AllowedSites":["partner.example"],"AllowDirect":true},"DenyIps":["192.0.2.0/24"],"ErrorPages":[{"Code":404,"Path":"/404.html"}]}"#).unwrap(),
+        );
+        r.mail_policy.blocklist_senders = vec!["@spam.example".into()];
+        let mut inp = BackupInputs {
+            panel: serde_json::json!({"mail_filters": [{"email": "info@example.com", "filters": {"Rules": []}}], "git_repos": "broken", "other": [1]}),
+            ..Default::default()
+        };
+        inp.dir_passwords.insert(
+            ("example.com".into(), "/admin".into()),
+            BTreeMap::from([("eve".into(), "$6$s$h".into())]),
+        );
+        let b = render_bundle(&r, &inp, 1).unwrap();
+        let want: Value = serde_json::from_str(
+            r#"[{"domain":"example.com","options":{"www":"bare","rewrite":"single-page","directory_listing":false,"index_files":["index.html"],"max_upload_mib":256,"max_seconds":120,"cache_days":30,"compress":true,"php":{"memory_limit":"256M"}},
+                 "protection":{"protected_dirs":[{"path":"/admin","realm":"Staff","users":[{"name":"eve","password_hash":"$6$s$h"}]}],"hotlink":{"extensions":["jpg"],"allowed_sites":["partner.example"],"allow_direct":true},"deny_ips":["192.0.2.0/24"],"error_pages":[{"code":404,"path":"/404.html"}]}},
+                {"domain":"old.example.com","redirect_status":302}]"#,
+        )
+        .unwrap();
+        assert_eq!(b["sites"], want);
+        assert_eq!(b["mail_block"][0], "@spam.example");
+        assert_eq!(b["mail_filters"][0]["email"], "info@example.com");
+        assert_eq!(b["git_repos"], json!([]), "only lists are taken over");
+        assert!(b.get("other").is_none());
+        let said = b["warnings"].to_string();
+        assert!(
+            said.contains("example.com/admin: lost has no password"),
+            "{said}"
+        );
     }
 
     #[test]

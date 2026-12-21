@@ -7,17 +7,20 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/coco-panel/cocopanel/internal/acctbackup"
 	"github.com/coco-panel/cocopanel/internal/agentclient"
 	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
-// Node.js, Python, Rust and Laravel apps (cPanel's "Setup Node.js App" and
-// "Setup Python App", and its Laravel toolkit). The agent runs the parts of
-// each as services of the account's user, passes a path of one of its
-// domains to it, and checks every setting. The panel keeps a copy of the
-// list in panel_meta "apps:<account>".
+// Node.js, Python, Rust and Laravel apps, sites of plain files and
+// containers (cPanel's "Setup Node.js App" and "Setup Python App", its
+// Laravel toolkit, and what it has no tool for). The agent runs the parts of
+// each as services of the account's user with limits of their own, passes a
+// path of one of its domains to it, and checks every setting. The panel keeps
+// a copy of the list in panel_meta "apps:<account>".
 
 // appSettings is an app in the API and in account backups.
 type appSettings acctbackup.App
@@ -54,6 +57,15 @@ type agentApp struct {
 	Scheduler  bool              `json:"Scheduler,omitempty"`
 	Websockets bool              `json:"Websockets,omitempty"`
 	Migrate    bool              `json:"Migrate,omitempty"`
+	Version    string            `json:"Version,omitempty"`
+	Image      string            `json:"Image,omitempty"`
+	Port       int               `json:"Port,omitempty"`
+	Entrypoint []string          `json:"Entrypoint,omitempty"`
+	User       string            `json:"User,omitempty"`
+	Workdir    string            `json:"Workdir,omitempty"`
+	Volumes    []agentVolume     `json:"Volumes,omitempty"`
+	Services   []agentService    `json:"Services,omitempty"`
+	Limits     *agentLimits      `json:"Limits,omitempty"`
 }
 
 type agentWorker struct {
@@ -62,12 +74,49 @@ type agentWorker struct {
 	Processes int      `json:"Processes"`
 }
 
+type agentVolume struct {
+	From     string `json:"From"`
+	To       string `json:"To"`
+	ReadOnly bool   `json:"ReadOnly,omitempty"`
+}
+
+type agentLimits struct {
+	MemoryMiB  int `json:"MemoryMiB"`
+	CPUPercent int `json:"CPUPercent"`
+	Processes  int `json:"Processes"`
+}
+
+type agentService struct {
+	Name       string            `json:"Name"`
+	Image      string            `json:"Image"`
+	Args       []string          `json:"Args,omitempty"`
+	Entrypoint []string          `json:"Entrypoint,omitempty"`
+	Env        map[string]string `json:"Env,omitempty"`
+	User       string            `json:"User,omitempty"`
+	Workdir    string            `json:"Workdir,omitempty"`
+	Volumes    []agentVolume     `json:"Volumes,omitempty"`
+	Limits     *agentLimits      `json:"Limits,omitempty"`
+}
+
+func agentVolumes(list []acctbackup.AppVolume) (out []agentVolume) {
+	for _, v := range list {
+		out = append(out, agentVolume(v))
+	}
+	return out
+}
+
 func (a appSettings) forAgent() agentApp {
 	out := agentApp{Name: a.Name, Kind: a.Kind, Root: a.Root, Startup: a.Startup, Domain: a.Domain, Path: a.Path,
 		Env: a.Env, Enabled: a.Enabled, Listen: a.Listen, Args: a.Args, PHP: a.PHP,
-		Scheduler: a.Scheduler, Websockets: a.Websockets, Migrate: a.Migrate}
+		Scheduler: a.Scheduler, Websockets: a.Websockets, Migrate: a.Migrate,
+		Version: a.Version, Image: a.Image, Port: a.Port, Entrypoint: a.Entrypoint, User: a.User, Workdir: a.Workdir,
+		Volumes: agentVolumes(a.Volumes), Limits: (*agentLimits)(a.Limits)}
 	for _, w := range a.Workers {
 		out.Workers = append(out.Workers, agentWorker(w))
+	}
+	for _, s := range a.Services {
+		out.Services = append(out.Services, agentService{Name: s.Name, Image: s.Image, Args: s.Args, Entrypoint: s.Entrypoint,
+			Env: s.Env, User: s.User, Workdir: s.Workdir, Volumes: agentVolumes(s.Volumes), Limits: (*agentLimits)(s.Limits)})
 	}
 	return out
 }
@@ -147,6 +196,96 @@ func configureApps(ctx context.Context, store *panelauth.Store, apply ApplyFunc,
 		return errAppsNotSaved
 	}
 	return nil
+}
+
+// runsInContainers: the app needs images, which no backup holds.
+func (a appSettings) runsInContainers() bool {
+	return a.Kind == "container" || (a.Version != "" && (a.Kind == "node" || a.Kind == "python"))
+}
+
+// FetchImages starts getting the images of those apps in names that are on
+// and run in containers, each in the background as an install does. A
+// backup holds no images, so after a restore on another server they are what
+// is still missing. Images that are here already stay as they are, and
+// nothing is built again but an image of the app's own Dockerfile: the apps
+// run what they ran before. Each answer has an error when the agent refused.
+func FetchImages(ctx context.Context, store *panelauth.Store, apply ApplyFunc, account string, names []string) ([]AppRestore, error) {
+	acct, err := store.GetManagedAccount(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	list, err := readApps(ctx, store, account)
+	if err != nil {
+		return nil, err
+	}
+	var out []AppRestore
+	for _, a := range list {
+		if !slices.Contains(names, a.Name) || !a.Enabled || !a.runsInContainers() {
+			continue
+		}
+		r := AppRestore{Name: a.Name, Restored: true}
+		_, err := apply(ctx, appActionRequest{Action: "app-action", Account: account, Owner: acct.Owner, Name: a.Name, Verb: "images", Generation: acct.Gen})
+		var refused *agentclient.Rejected
+		switch {
+		case errors.As(err, &refused):
+			r.Restored, r.Error = false, refused.Reason
+		case err != nil:
+			return out, err
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// FetchImagesAndWait gets the images as FetchImages does, waits at most
+// until the time is up, and says how it went for each app.
+func FetchImagesAndWait(ctx context.Context, store *panelauth.Store, apply ApplyFunc, account string, names []string, most, every time.Duration) []string {
+	what := func(name, how string) string { return "app " + name + ": " + how }
+	started, err := FetchImages(ctx, store, apply, account, names)
+	if err != nil {
+		return []string{"the images of apps were not fetched: " + err.Error() + "; use the action images of each app"}
+	}
+	var notes []string
+	until := time.Now().Add(most)
+	for _, a := range started {
+		if a.Error != "" {
+			notes = append(notes, what(a.Name, "its images were not fetched: "+a.Error))
+			continue
+		}
+		for {
+			var job struct {
+				Running bool   `json:"running"`
+				Exit    *int   `json:"exit"`
+				Log     string `json:"log"`
+			}
+			acct, err := store.GetManagedAccount(ctx, account)
+			if err == nil {
+				var resp agentclient.Response
+				resp, err = apply(ctx, appActionRequest{Action: "app-action", Account: account, Owner: acct.Owner, Name: a.Name, Verb: "install-status", Generation: acct.Gen})
+				if err == nil {
+					err = json.Unmarshal(resp.Details, &job)
+				}
+			}
+			switch {
+			case err == nil && !job.Running && job.Exit != nil && *job.Exit == 0:
+				notes = append(notes, what(a.Name, "its images were fetched, and it runs with them"))
+			case err == nil && !job.Running:
+				lines := strings.Split(strings.TrimSpace(job.Log), "\n")
+				why := lines[max(0, len(lines)-2)]
+				notes = append(notes, what(a.Name, "its images could not be fetched ("+why+"); it starts once the action images or install has them"))
+			case time.Now().After(until) || ctx.Err() != nil:
+				notes = append(notes, what(a.Name, "its images are still being fetched; its install log says how far"))
+			default:
+				select {
+				case <-ctx.Done():
+				case <-time.After(every):
+				}
+				continue
+			}
+			break
+		}
+	}
+	return notes
 }
 
 // AppRestore says what became of one app of a backup.
@@ -299,8 +438,10 @@ func appParts(status map[string]any) []map[string]any {
 	return parts
 }
 
-// GET /api/v1/apps?account=: the apps with their state now, and that of
-// their parts (workers, scheduler, WebSockets).
+// GET /api/v1/apps?account=: the apps with their state now, why one does not
+// run, what it uses and may use, where the account's own programs reach it
+// (address), and the state of its parts (workers, scheduler, WebSockets,
+// services).
 func (s *Server) handleListApps(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
 	acct, ok := s.managedAccountFor(w, r, sess, r.URL.Query().Get("account"))
 	if !ok {
@@ -314,7 +455,10 @@ func (s *Server) handleListApps(w http.ResponseWriter, r *http.Request, sess pan
 	type appView struct {
 		appSettings
 		State    any              `json:"state,omitempty"`
+		Reason   any              `json:"reason,omitempty"`
 		Restarts any              `json:"restarts,omitempty"`
+		Address  any              `json:"address,omitempty"`
+		Usage    any              `json:"usage,omitempty"`
 		Parts    []map[string]any `json:"parts,omitempty"`
 	}
 	out := make([]appView, 0, len(list))
@@ -323,7 +467,8 @@ func (s *Server) handleListApps(w http.ResponseWriter, r *http.Request, sess pan
 		v := appView{appSettings: a}
 		if ready {
 			if st, err := s.appAction(r.Context(), acct, a.Name, "status"); err == nil {
-				v.State, v.Restarts, v.Parts = st["ActiveState"], st["NRestarts"], appParts(st)
+				v.State, v.Reason, v.Restarts, v.Parts = st["ActiveState"], st["Reason"], st["NRestarts"], appParts(st)
+				v.Address, v.Usage = st["Address"], st["Usage"]
 			}
 		}
 		out = append(out, v)
@@ -396,10 +541,12 @@ func (s *Server) handleSaveApps(w http.ResponseWriter, r *http.Request, sess pan
 }
 
 // POST /api/v1/apps/action {account, name, action, args}: start, stop or
-// restart; install, the dependencies and build of the app, which restarts
-// it when that went well; or run, one command of the app in args (Laravel:
-// ["migrate", "--force"]). install and run work in the background; see
-// GET /api/v1/apps/install and /api/v1/apps/run.
+// restart; install, the dependencies and build of the app or its images,
+// which restarts it when that went well; images, only the images that are
+// not here, as after a restore on another server; run, one command of the
+// app in args (Laravel: ["migrate", "--force"]); or fix-ownership, which
+// gives the files a container made to the account. All but the first three
+// work in the background; see GET /api/v1/apps/install and /api/v1/apps/run.
 func (s *Server) handleAppAction(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
 	var body struct {
 		Account string   `json:"account"`
@@ -411,8 +558,8 @@ func (s *Server) handleAppAction(w http.ResponseWriter, r *http.Request, sess pa
 		writeErr(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	if !slices.Contains([]string{"start", "stop", "restart", "install", "run"}, body.Action) {
-		writeErr(w, http.StatusBadRequest, "action must be start, stop, restart, install or run")
+	if !slices.Contains([]string{"start", "stop", "restart", "install", "images", "run", "fix-ownership"}, body.Action) {
+		writeErr(w, http.StatusBadRequest, "action must be start, stop, restart, install, images, run or fix-ownership")
 		return
 	}
 	if (body.Action == "run") != (len(body.Args) > 0) {
@@ -469,4 +616,129 @@ func (s *Server) appCall(w http.ResponseWriter, r *http.Request, sess panelauth.
 	}
 	out["ok"] = true
 	writeJSON(w, http.StatusOK, out)
+}
+
+// registryRequest lists the account's logins to image registries, keeps one
+// (with a user name and password) or forgets it (without).
+type registryRequest struct {
+	Action     string `json:"Action"` // registry-login
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Registry   string `json:"Registry,omitempty"`
+	Username   string `json:"Username,omitempty"`
+	Password   string `json:"Password,omitempty"`
+	Generation int64  `json:"Generation"`
+}
+
+func (s *Server) registryCall(w http.ResponseWriter, r *http.Request, acct panelauth.ManagedAccount, registry, username, password string) bool {
+	if err := s.agentReady(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return false
+	}
+	resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, registryRequest{Action: "registry-login", Account: acct.Account,
+		Owner: acct.Owner, Registry: registry, Username: username, Password: password, Generation: acct.Gen})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	var d struct {
+		Registries map[string]string `json:"registries"`
+	}
+	_ = json.Unmarshal(resp.Details, &d)
+	type login struct {
+		Registry string `json:"registry"`
+		Username string `json:"username"`
+	}
+	logins := []login{}
+	for name, user := range d.Registries {
+		logins = append(logins, login{name, user})
+	}
+	slices.SortFunc(logins, func(a, b login) int { return strings.Compare(a.Registry, b.Registry) })
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "registries": logins})
+	return true
+}
+
+// GET /api/v1/apps/registries?account=: where the account is logged in for
+// private images, and as whom. Passwords are never shown.
+func (s *Server) handleListRegistries(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	if acct, ok := s.managedAccountFor(w, r, sess, r.URL.Query().Get("account")); ok {
+		s.registryCall(w, r, acct, "", "", "")
+	}
+}
+
+// POST /api/v1/apps/registries {account, op: save|delete, registry, username,
+// password}: a login for private images. The password (better: a token that
+// can only read) is kept in the account's home, where Podman looks for it,
+// and nowhere in the panel.
+func (s *Server) handleSaveRegistry(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
+	var body struct {
+		Account  string `json:"account"`
+		Op       string `json:"op"`
+		Registry string `json:"registry"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, 16<<10, &body); err != nil || body.Registry == "" || body.Op != "save" && body.Op != "delete" {
+		writeErr(w, http.StatusBadRequest, "need an account, a registry such as ghcr.io, and op save or delete")
+		return
+	}
+	if body.Op == "delete" {
+		body.Username, body.Password = "", ""
+	} else if body.Username == "" || body.Password == "" {
+		writeErr(w, http.StatusBadRequest, "a login needs a user name and a password or token")
+		return
+	}
+	acct, ok := s.managedAccountFor(w, r, sess, body.Account)
+	if !ok {
+		return
+	}
+	result := "failed"
+	if s.registryCall(w, r, acct, body.Registry, body.Username, body.Password) {
+		result = "ok"
+	}
+	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "registry-"+body.Op, acct.Account+":"+body.Registry, peerIP(r).String(), result)
+}
+
+// containerApp is the app behind a container of the short form that
+// /api/v1/services takes: an image without a website, whose folders are
+// given from the home.
+func containerApp(c agentclient.ContainerWorkloadSpec) appSettings {
+	name := strings.Trim(strings.ReplaceAll(c.Name, "_", "-"), "-")
+	a := appSettings{Name: name, Kind: "container", Root: "apps/" + name, Image: c.Image, Enabled: true, Env: c.Env,
+		Limits: &acctbackup.AppLimits{MemoryMiB: int(c.MemoryMaxMiB), CPUPercent: int(c.CPUQuotaPercent), Processes: int(c.PidsLimit)}}
+	for _, m := range c.Mounts {
+		a.Volumes = append(a.Volumes, acctbackup.AppVolume{From: "~/" + m.SourceRel, To: m.Target, ReadOnly: m.ReadOnly})
+	}
+	if len(c.Ports) > 0 {
+		a.Port = int(c.Ports[0].ContainerPort)
+	}
+	a.fillIn()
+	return a
+}
+
+// deployContainers makes those containers apps of the account, next to the
+// ones it has, and gets their images, which starts them.
+func (s *Server) deployContainers(ctx context.Context, acct panelauth.ManagedAccount, list []agentclient.ContainerWorkloadSpec) error {
+	apps, err := s.loadApps(ctx, acct.Account)
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		return errors.New("name a container")
+	}
+	for _, c := range list {
+		apps, _ = withApp(apps, containerApp(c))
+	}
+	if err := configureApps(ctx, s.cfg.Auth, s.agentApply(), acct.Account, apps); err != nil {
+		return err
+	}
+	if acct, err = s.cfg.Auth.GetManagedAccount(ctx, acct.Account); err != nil {
+		return err
+	}
+	for _, c := range list {
+		if _, err := s.appAction(ctx, acct, containerApp(c).Name, "install"); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -200,3 +200,71 @@ func TestExportMetadataRoundTrips(t *testing.T) {
 		})
 	}
 }
+
+// A second run of the installer gives the admin login it made a new
+// password, until somebody has signed in with it.
+func TestBootstrapAgain(t *testing.T) {
+	dir := t.TempDir()
+	var out bytes.Buffer
+	boot := func(password string, args ...string) error {
+		t.Setenv("COCO_PANEL_PASSWORD", password)
+		out.Reset()
+		return run(append([]string{"bootstrap", "-state", dir, "-username", "admin"}, args...), &out)
+	}
+	if err := boot("first-password-1"); err != nil {
+		t.Fatal(err)
+	}
+	var made struct {
+		URI string `json:"totp_uri"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &made); err != nil {
+		t.Fatal(err)
+	}
+	_, secret, _ := strings.Cut(made.URI, "secret=")
+	secret, _, _ = strings.Cut(secret, "&")
+	if err := boot("second-password-2"); err == nil {
+		t.Fatal("a second login of the same name was made")
+	}
+	if err := boot("second-password-2", "-again"); err != nil {
+		t.Fatal(err)
+	}
+	if err := boot("x", "-again"); err == nil {
+		t.Fatal("a short password was taken")
+	}
+	ctx := context.Background()
+	store, err := panelauth.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !store.CheckUserPassword(ctx, "admin", "second-password-2") || store.CheckUserPassword(ctx, "admin", "first-password-1") {
+		t.Fatal("the password was not changed")
+	}
+	// Once it has signed in with two factors, it is somebody's login.
+	code, err := panelauth.ComputeTOTP(secret, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnableTOTP(ctx, "admin", code); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	if err := boot("third-password-3", "-again"); err != nil || !strings.Contains(out.String(), `"password":"kept"`) {
+		t.Fatalf("a login in use: %v %s", err, out.String())
+	}
+	if err := boot("third-password-3", "-again", "-role", "reseller"); err == nil {
+		t.Fatal("a login of another role got a new password")
+	}
+	store, err = panelauth.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if !store.CheckUserPassword(ctx, "admin", "second-password-2") {
+		t.Fatal("a login in use got a new password")
+	}
+	// Without a login yet, -again makes it.
+	t.Setenv("COCO_PANEL_PASSWORD", "fourth-password-4")
+	if err := run([]string{"bootstrap", "-state", t.TempDir(), "-username", "admin", "-again"}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+}

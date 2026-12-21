@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -299,6 +300,23 @@ func NormalizeSender(raw string) string {
 		return "@" + nd
 	}
 	return ""
+}
+
+// TidySenders brings the sender lists into their normal form, so that an odd
+// entry does not stop a backup, and returns the entries it had to leave out.
+func (b *Bundle) TidySenders() (dropped []string) {
+	for _, list := range []*[]string{&b.MailAllow, &b.MailBlock} {
+		var kept []string
+		for _, s := range *list {
+			if n := NormalizeSender(s); n == "" || len(kept) == MaxSenderList {
+				dropped = append(dropped, s)
+			} else if !slices.Contains(kept, n) {
+				kept = append(kept, n)
+			}
+		}
+		*list = kept
+	}
+	return dropped
 }
 
 // parseSpamAssassinPrefs reads whitelist/welcomelist and blacklist/blocklist

@@ -150,12 +150,17 @@ func (c *counter) entry() error {
 type Sink struct {
 	home  *os.Root
 	dumps *os.Root
+	// chown is nil where files can only become the account's (see owner.go).
+	chown func(root *os.Root, rel string, uid, gid int) error
 }
 
 // NewSink opens the destination directories. Either may be empty to drop
 // that kind of data.
 func NewSink(homeDir, dumpDir string) (*Sink, error) {
 	s := &Sink{}
+	if inNamespace() {
+		s.chown = (*os.Root).Lchown
+	}
 	var err error
 	if homeDir != "" {
 		if s.home, err = os.OpenRoot(homeDir); err != nil {
@@ -225,6 +230,7 @@ func (s *Sink) writeEntry(dumps bool, rel string, hdr *tar.Header, r io.Reader, 
 			return false, err
 		}
 		_ = root.Chmod(rel, mode|0o700)
+		s.giveBack(root, rel, hdr)
 		return true, nil
 	case tar.TypeSymlink:
 		if !linkStaysInside(rel, hdr.Linkname) {
@@ -239,7 +245,11 @@ func (s *Sink) writeEntry(dumps bool, rel string, hdr *tar.Header, r io.Reader, 
 			}
 			_ = root.Remove(rel)
 		}
-		return true, root.Symlink(hdr.Linkname, rel)
+		if err := root.Symlink(hdr.Linkname, rel); err != nil {
+			return true, err
+		}
+		s.giveBack(root, rel, hdr)
+		return true, nil
 	case tar.TypeReg, tar.TypeRegA:
 	default:
 		return false, nil // hard links, devices, FIFOs
@@ -270,6 +280,7 @@ func (s *Sink) writeEntry(dumps bool, rel string, hdr *tar.Header, r io.Reader, 
 	if !hdr.ModTime.IsZero() {
 		_ = root.Chtimes(rel, time.Time{}, hdr.ModTime)
 	}
+	s.giveBack(root, rel, hdr)
 	return true, nil
 }
 

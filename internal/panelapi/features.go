@@ -25,7 +25,7 @@ var planFeatures = []planFeature{
 	{"files", "File manager", []string{"/api/v1/files"}},
 	{"web-disk", "Web Disk (the files as a network drive)", []string{"/api/v1/webdisk"}},
 	{"git", "Git deployment", []string{"/api/v1/git"}},
-	{"apps", "Node.js, Python, Rust and Laravel apps", []string{"/api/v1/apps"}},
+	{"apps", "Node.js, Python, Rust and Laravel apps, static sites and containers", []string{"/api/v1/apps"}},
 	{"backups", "Backups and restores", []string{"/api/v1/backups"}},
 	{"logs", "Logs and statistics", []string{"/api/v1/logs", "/api/v1/stats"}},
 	{"web-settings", "Protected folders, hotlink protection, IP blocker and error pages", []string{"/api/v1/web/settings"}},
@@ -33,6 +33,7 @@ var planFeatures = []planFeature{
 	{"processes", "Process list", []string{"/api/v1/system/processes"}},
 	{"terminal", "Terminal (for plans with a shell)", []string{"/api/v1/terminal"}},
 	{"api-tokens", "API tokens", []string{"/api/v1/tokens"}},
+	{"ai", "AI assistant", []string{"/api/v1/ai"}},
 }
 
 // featureForPath names the feature an API path belongs to, if any.
@@ -88,6 +89,22 @@ func (s *Server) featureGate(next authedHandler) authedHandler {
 		}
 		next(w, r, sess, token)
 	}
+}
+
+// leftOut refuses a customer what their plan leaves out, for an address that
+// serves more than one feature.
+func (s *Server) leftOut(w http.ResponseWriter, r *http.Request, sess panelauth.Session, name string) bool {
+	if sess.Role != panelauth.RoleUser || !slices.Contains(s.disabledFeatures(r.Context(), sess.Username), name) {
+		return false
+	}
+	title := name
+	for _, f := range planFeatures {
+		if f.Name == name {
+			title = f.Title
+		}
+	}
+	writeErr(w, http.StatusForbidden, "your hosting plan does not include this: "+title)
+	return true
 }
 
 // GET /api/v1/plans/features: the features a plan can leave out.

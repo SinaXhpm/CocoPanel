@@ -420,6 +420,8 @@ type ContainerPortSpec struct {
 	UDP           bool   `json:"Udp,omitempty"`
 }
 
+// ContainerWorkloadSpec is a container in the short form of the panel's
+// /api/v1/services. It becomes a container app.
 type ContainerWorkloadSpec struct {
 	Name            string               `json:"Name"`
 	Image           string               `json:"Image"`
@@ -433,14 +435,6 @@ type ContainerWorkloadSpec struct {
 	Mounts          []ContainerMountSpec `json:"Mounts,omitempty"`
 	Ports           []ContainerPortSpec  `json:"Ports,omitempty"`
 	Env             map[string]string    `json:"Env,omitempty"`
-}
-
-type ConfigureContainersRequest struct {
-	Action     string                  `json:"Action"`
-	Account    string                  `json:"Account"`
-	Owner      string                  `json:"Owner"`
-	Workloads  []ContainerWorkloadSpec `json:"Workloads"`
-	Generation int64                   `json:"Generation"`
 }
 
 type EnforceDbQuotaRequest struct {

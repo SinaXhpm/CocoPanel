@@ -93,3 +93,4 @@ What differs:
 | AutoSSL | Let's Encrypt | Automatic certificates |
 | Zone Editor | DNS Management | DNS records |
 | MultiPHP Manager | PHP version selector | PHP version of a domain |
+| Setup Node.js App, Setup Python App | Setup Node.js App | Apps, which are also Rust and Laravel projects, static sites and containers |

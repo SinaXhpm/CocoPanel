@@ -495,6 +495,11 @@ func (rd *reader) toHome(rel string, hdr *tar.Header, r io.Reader) error {
 	if !rd.mail.see(rel, regular) {
 		return nil // a Dovecot cache file, rebuilt on the new server
 	}
+	if rd.product != ProductNative && (hdr.Uid != 0 || hdr.Gid != 0) {
+		h := *hdr
+		h.Uid, h.Gid = 0, 0 // users of the other server
+		hdr = &h
+	}
 	if regular && rel == ".spamassassin/user_prefs" && hdr.Size <= rd.c.lim.MaxMetaBytes {
 		v, err := readMeta(r, &rd.c)
 		if err != nil {

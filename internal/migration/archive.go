@@ -31,8 +31,13 @@ type ArchiveInputs struct {
 	Files       map[string]string `json:"files,omitempty"`
 	TreePaths   []string          `json:"tree_paths,omitempty"`
 	Apps        []MigratedApp     `json:"apps,omitempty"`
-	EntriesRead int               `json:"entries_read"`
-	TotalBytes  int64             `json:"total_bytes"`
+	// Names only: domains with settings of their own, mailboxes with filters,
+	// and folders of Git repositories.
+	Sites       []string `json:"sites,omitempty"`
+	MailFilters []string `json:"mail_filters,omitempty"`
+	GitRepos    []string `json:"git_repos,omitempty"`
+	EntriesRead int      `json:"entries_read"`
+	TotalBytes  int64    `json:"total_bytes"`
 }
 
 func validateSafeArchivePath(raw string, isDirectory bool) (string, []string, error) {

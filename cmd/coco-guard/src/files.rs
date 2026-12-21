@@ -28,6 +28,10 @@ pub const QUARANTINE_DIR: &str = ".coco-quarantine";
 /// Top-level directories that are never scanned: mail is filtered by the
 /// mail stack, logs are written by the server.
 const SKIP_TOP: [&str; 3] = ["mail", "logs", QUARANTINE_DIR];
+/// The images of the account's containers are not scanned either: no web
+/// server sends them, and one file in quarantine would break an image. What
+/// containers keep is in their apps' folders.
+const SKIP_IMAGES: &str = ".local/share/containers";
 const MAX_SCAN_BYTES: u64 = 8 << 20;
 const MAX_ACTION_BYTES: u64 = 64 << 20;
 const MAX_ENTRIES: u64 = 1_000_000;
@@ -456,6 +460,9 @@ pub fn scan_tree(root_path: &str, budget: Duration, threads: usize) -> Result<Va
                 } else {
                     format!("{rel_dir}/{name}")
                 };
+                if rel == SKIP_IMAGES {
+                    continue;
+                }
                 let Ok(pinned) = open_path_nofollow(&dir, name) else {
                     continue;
                 };

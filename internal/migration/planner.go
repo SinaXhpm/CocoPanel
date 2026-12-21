@@ -109,12 +109,17 @@ type DryRunReport struct {
 	CronJobsCount        int                            `json:"cron_jobs_count"`
 	SSHKeysCount         int                            `json:"ssh_keys_count"`
 	Databases            []DatabaseCompatibilitySummary `json:"databases"`
-	Apps                 []MigratedApp                  `json:"apps,omitempty"` // set up after the files, not by the operations
-	WHMCSCandidates      []WHMCCandidate                `json:"whmcs_candidates"`
-	Warnings             []string                       `json:"warnings"`
-	Holds                []string                       `json:"holds"`
-	ReadyToExecute       bool                           `json:"ready_to_execute"`
-	CustomerNotice       string                         `json:"customer_notice"`
+	// Put back after the files, not by the operations: apps, and the names of
+	// sites with settings, mailboxes with filters and Git repositories.
+	Apps            []MigratedApp   `json:"apps,omitempty"`
+	Sites           []string        `json:"sites,omitempty"`
+	MailFilters     []string        `json:"mail_filters,omitempty"`
+	GitRepos        []string        `json:"git_repos,omitempty"`
+	WHMCSCandidates []WHMCCandidate `json:"whmcs_candidates"`
+	Warnings        []string        `json:"warnings"`
+	Holds           []string        `json:"holds"`
+	ReadyToExecute  bool            `json:"ready_to_execute"`
+	CustomerNotice  string          `json:"customer_notice"`
 }
 
 // PlanResult bundles the secret-free DryRunReport with compiled AgentRequests for execution.
@@ -1076,7 +1081,8 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 		TargetPlan: targetPlan, Settings: settings, Domains: domains, DNSZones: dnsZones,
 		FTPAccountsPreserved: len(ftpAccounts), MailboxesPreserved: len(mailboxes), ForwardersCount: len(forwarders),
 		TLSCertsCount: len(tlsReqs), CronJobsCount: len(cronJobs), SSHKeysCount: len(sshKeys),
-		Databases: dbSummaries, Apps: inputs.Apps, WHMCSCandidates: whmcs, Warnings: warnings, Holds: holds,
+		Databases: dbSummaries, Apps: inputs.Apps, Sites: inputs.Sites, MailFilters: inputs.MailFilters, GitRepos: inputs.GitRepos,
+		WHMCSCandidates: whmcs, Warnings: warnings, Holds: holds,
 		ReadyToExecute: len(holds) == 0, CustomerNotice: notice,
 	}
 	res.Operations = ops

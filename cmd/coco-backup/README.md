@@ -21,7 +21,8 @@ alice/
   README.txt        what each folder is
   account.json      settings: domains, mailboxes, forwarders, databases and
                     their users, FTP accounts, SSH keys (passwords as hashes only),
-                    and the apps with their environment variables as set
+                    settings of sites, mail filters, Git deployment, and the
+                    apps with their environment variables as set
   home/             an exact copy of /home/alice: websites in their document
                     roots (home/public_html), mailboxes in home/mail/<domain>/<user>/
   databases/<name>.sql     one SQL dump per database (<name>.pg.sql for PostgreSQL)
@@ -38,9 +39,13 @@ The file is `alice-backup.tar.zst` inside `<backup_dir>/alice/<id>/`. Look insid
 
 Restores keep mail folders, flags and IMAP UIDs. Dovecot's index, cache and quota files are left out, and an old panel's spam folder becomes `Junk` (see the [migration guide](../../MIGRATION.md#moving-accounts-from-a-live-server)). The spam filter's allow and block lists travel in `account.json`; SpamAssassin's `user_prefs` lists are read from other panels' backups. `inspect` and `unpack` report the mailboxes, folders and messages found.
 
-## Apps in backups
+## Settings in backups
 
-`account.json` also holds the settings of the account's Node.js, Python, Rust and Laravel apps; their files are in `home/`. Only CocoPanel's own format has a place for them, and `pack` and `convert` to another format warn about apps they leave out. `inspect` lists the apps; the planner's inputs never contain their variables. Restoring files sets up no app: the panel does that afterwards, through the agent, which checks every setting again ([how](../coco-panel/README.md#apps-nodejs-python-rust-and-laravel)).
+`account.json` also holds what other panels have no place for: the settings and folder passwords of sites, filters and autoreplies of mailboxes, Git deployment, and the apps with their services and limits. Passwords of folders are hashes. The agent knows most of it; mail filters and Git repositories it gets from `coco-panel account-settings`, run as the panel's user. When the panel does not answer, the backup is made without them and says so.
+
+Only CocoPanel's own format keeps these settings, and `pack` and `convert` to another format warn about what they leave out. The planner's inputs contain names only, never variables, hashes or filter texts. Restoring files changes no setting: the panel does that afterwards, through the agent, which checks every one again ([how](../coco-panel/README.md#settings-in-backups)).
+
+Images of containers are left out (`.local/share/containers`): the action `images` gets or builds those that are missing, and a restore of the settings or a move with `coco-panel migrate` starts it by itself. The files that programs in containers wrote are in the backup, and a restore gives them back to the same user of the container, such as `www-data`. That takes an account that has the container app already, so set it up before you restore its files; `coco-panel migrate -from local` does. Without it the files are the account's.
 
 ## How a backup or restore runs
 
@@ -48,7 +53,7 @@ The panel asks the root agent to start a job. Backups can take a long time, so t
 
 - **Backup:** root dumps each database and writes `account.json`. `coco-backup pack` then runs **as the account's own user**, in its slice, with no network. Only the account's home (read-only) and its staging folder are visible. The archive is stored root-only in `<backup_dir>/<account>/<id>/`.
 - **Check (inspect):** `coco-backup inspect` reads the backup as a throwaway user (`DynamicUser`) and changes nothing. The panel turns the result into the restore planner's dry-run report: what will be restored, what changes and what cannot move.
-- **Restore (unpack):** `coco-backup unpack` runs as the account's user and writes files and mail into the home. Root then imports each dump, but only into databases the account already owns, and only through a temporary database user limited to that one database. `DEFINER` clauses are removed during import. At the end the account's running apps start again, with the restored files.
+- **Restore (unpack):** `coco-backup unpack` runs as the account's user and writes files and mail into the home. Root then imports each dump, but only into databases the account already owns, and only through a temporary database user limited to that one database. `DEFINER` clauses are removed during import. The account's containers stop while their files are replaced. At the end the account's running apps start again, with the restored files, and so do its containers: unless the account was suspended in the meantime, also when the restore was cut off (its time was up, or the memory).
 
 - **Upload:** the panel receives a backup file in chunks into the agent's incoming folder, and the agent moves it, as root, into `<backup_dir>/<account>/<id>/` (only a plain file of the panel's user with one link). It is then checked and restored like any other backup.
 

@@ -51,8 +51,25 @@ if [[ -r /etc/os-release ]]; then
   fi
 fi
 
+# An installation that stopped before its end (a download that hung, a lost
+# connection) leaves this file. Running the installer again goes on with it.
+unfinished=/etc/coco/install-unfinished
+again=false
+if [[ -f "$unfinished" ]]; then
+  first_profile="$(cat "$unfinished")"
+  [[ "$first_profile" == "$COCO_PROFILE" ]] || die "The installation that stopped here used --profile ${first_profile}. Run it again with --profile ${first_profile}."
+  again=true
+  echo "An earlier run of the installer stopped before its end; this one goes on with it."
+elif [[ -f /etc/coco/agent.json && -x /usr/local/bin/coco-panel ]]; then
+  die "CocoPanel is installed here already. To bring it up to date: bash deploy/update.sh"
+fi
+
 # 1. Refuse to install over existing conflicting web, mail, DB, or panel stacks.
+# A second run accepts what the first one installed.
 for svc in nginx apache2 httpd lsws postfix exim4 dovecot pdns mariadb postgresql cpanel directadmin coco-panel; do
+  case " nginx postfix dovecot pdns mariadb postgresql coco-panel " in
+    *" $svc "*) ! $again || continue ;;
+  esac
   if systemctl is-active --quiet "$svc" 2>/dev/null || [[ -f "/etc/systemd/system/${svc}.service" ]]; then
     echo "ERROR: Existing service detected ($svc). CocoPanel requires a clean server." >&2
     exit 1
@@ -60,7 +77,7 @@ for svc in nginx apache2 httpd lsws postfix exim4 dovecot pdns mariadb postgresq
 done
 
 for port in 80 443 2078 2080 2082 2083 2086 2087 2096 2222 21 25 465 587 993 4190 53 3306 5432; do
-  if ss -H -ltn "sport = :${port}" 2>/dev/null | grep -q .; then
+  if ! $again && ss -H -ltn "sport = :${port}" 2>/dev/null | grep -q .; then
     echo "ERROR: Required port ${port}/tcp is already in use." >&2
     exit 1
   fi
@@ -111,8 +128,9 @@ EOF
   exit 1
 fi
 
-# The SSH/SFTP account jail (bubblewrap) runs without privileges and needs
-# unprivileged user namespaces, which Debian 13 allows by default.
+# The SSH/SFTP account jail (bubblewrap) and accounts' containers (Podman) run
+# without privileges and need unprivileged user namespaces, which Debian 13
+# allows by default.
 if [[ "$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || echo 1)" != "1" \
    || "$(sysctl -n user.max_user_namespaces 2>/dev/null || echo 1)" == "0" ]]; then
   echo "ERROR: Unprivileged user namespaces are disabled; the SSH/SFTP account jail needs them." >&2
@@ -123,12 +141,17 @@ fi
 build=false
 programs_ready bin || build=true
 
+install -d -m 0755 /etc/coco
+printf '%s\n' "$COCO_PROFILE" > "$unfinished"
+
 echo "==> Installing base Debian packages..."
 export DEBIAN_FRONTEND=noninteractive
+# Packages that a stopped run left half set up.
+if $again; then dpkg --configure -a; fi
 apt-get -o Acquire::Retries=2 update
 base_pkgs=(nginx "${php_pkgs[@]}" openssl acl quota e2fsprogs libsqlite3-0 nftables openssh-server openssh-sftp-server openssh-client bubblewrap logrotate cron ca-certificates curl restic git bind9-dnsutils)
 if [[ "$COCO_PROFILE" == "full" ]]; then
-  base_pkgs+=(mariadb-server postgresql pdns-server pdns-backend-sqlite3 postfix postfix-pcre postsrsd dovecot-imapd dovecot-pop3d pure-ftpd unbound dns-root-data podman "${project_pkgs[@]}")
+  base_pkgs+=(mariadb-server postgresql pdns-server pdns-backend-sqlite3 postfix postfix-pcre postsrsd dovecot-imapd dovecot-pop3d pure-ftpd unbound dns-root-data "${container_pkgs[@]}" "${project_pkgs[@]}")
 fi
 if $build; then base_pkgs+=("${build_pkgs[@]}"); fi
 apt-get install -y --no-install-recommends "${base_pkgs[@]}"
@@ -391,14 +414,17 @@ if [[ -z "$admin_password" ]]; then
   admin_password="$(head -c 400 /dev/urandom | tr -dc 'a-km-zA-HJ-NP-Z2-9' | cut -c1-20)"
   shown_password="$admin_password   (shown only now)"
 fi
-# Through a pipe, so the password is in no process list.
-printf '%s' "$admin_password" | runuser -u coco-panel -- \
-  /usr/local/bin/coco-panel bootstrap -state /var/lib/coco-panel -username "$COCO_ADMIN_USER" -role admin -owner root > /dev/null
+# Through a pipe, so the password is in no process list. A login that a
+# stopped run made, and nobody used, gets this password.
+made="$(printf '%s' "$admin_password" | runuser -u coco-panel -- \
+  /usr/local/bin/coco-panel bootstrap -state /var/lib/coco-panel -username "$COCO_ADMIN_USER" -role admin -owner root -again)"
+[[ "$made" != *'"password":"kept"'* ]] || shown_password="the one it had: it was in use already"
 
 echo "==> Running post-install health verification..."
 curl -kfsS https://127.0.0.1:2087/api/v1/health
 echo ""
 bash deploy/configure-upgrades.sh "$COCO_REBOOT_POLICY"
+rm -f "$unfinished"
 cat <<EOF
 
 CocoPanel is installed.

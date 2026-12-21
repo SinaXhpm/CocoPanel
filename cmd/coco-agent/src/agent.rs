@@ -33,7 +33,7 @@ use coco_agent_core::snapshot::{plan_snapshot_paths, PreMigrationSnapshotManifes
 use coco_agent_core::spamfilter::RenderedSpamFilter;
 use coco_agent_core::state::{
     plan_mutation, render_configs, AccountRecord, AccountStatus, MutationKind, PlannedMutation,
-    RenderedConfigs, RenderedContainerUnit, StoreSnapshot,
+    RenderedConfigs, StoreSnapshot,
 };
 use coco_agent_core::usage::{
     accumulate_traffic, build_account_usage, parse_cgroup_cpu_stat, parse_cgroup_io_stat,
@@ -42,7 +42,7 @@ use coco_agent_core::usage::{
 };
 use coco_agent_core::Result;
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
-use nix::unistd::{chown, Gid, Uid};
+use nix::unistd::{chown, Uid};
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::DirBuilder;
@@ -452,12 +452,13 @@ fn write_htpasswd_files(
     let gid: Gid = Group::from_name(&policy.customer_nginx_group)?
         .ok_or("the front web server's group is missing")?
         .gid;
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(&policy.htpasswd_dir)?;
+    // The front web server's workers read these, so the modes are set after
+    // the agent's umask (0077) took its part.
     let dir = Path::new(&paths.htpasswd_dir);
-    DirBuilder::new().recursive(true).mode(0o750).create(dir)?;
+    for (path, mode) in [(Path::new(&policy.htpasswd_dir), 0o755), (dir, 0o750)] {
+        DirBuilder::new().recursive(true).mode(mode).create(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
     chown(dir, Some(Uid::from_raw(0)), Some(gid))?;
     let mut tx = ConfigTransaction::default();
     let mut keep = Vec::new();
@@ -637,6 +638,7 @@ fn apply_configs_tx(
 
     let mut tx = ConfigTransaction::default();
     let mut changed_apps: Vec<String> = Vec::new();
+    let mut new_namespace = false;
     let mut files_changed = false;
     // Services whose files stay the same keep running untouched, so one
     // change does not cut off the visitors of everything else.
@@ -750,22 +752,40 @@ fn apply_configs_tx(
         // The file manager: its socket listens, and the service behind it
         // starts with the first request.
         files_changed = crate::files::write_units(&mut tx, cfg)?;
+        if let (Some((_, path)), Some(text)) = (&cfg.paths.containers_unit, &cfg.containers_service)
+        {
+            new_namespace = crate::containers::prepare(deadline, policy, rec, &mut tx)?;
+            new_namespace |= !same(path, text);
+            tx.write_atomic(path, text.as_bytes(), 0o644)?;
+        }
         // Apps: restarted below only when their unit or settings changed.
         if !cfg.apps.is_empty() {
-            crate::backupjob::root_dir(Path::new(&policy.apps_env_dir))?;
+            crate::backupjob::traverse_dir(Path::new(&policy.apps_env_dir))?;
         }
         for app in &cfg.apps {
-            let mut env_changed = false;
-            if let Some((path, text)) = &app.env {
-                env_changed = !same(path, text);
-                tx.write_atomic(path, text.as_bytes(), 0o600)?;
+            if let Some((path, text)) = &app.slice {
+                tx.write_atomic(path, text.as_bytes(), 0o644)?;
+            }
+            let mut changed_envs = Vec::new();
+            for env in &app.envs {
+                if !same(&env.path, &env.text) {
+                    changed_envs.push(&env.path);
+                }
+                // Podman reads the variables as the account's user.
+                if env.for_podman {
+                    tx.write_for_group(&env.path, env.text.as_bytes(), 0o640, rec.uid)?;
+                } else {
+                    tx.write_atomic(&env.path, env.text.as_bytes(), 0o600)?;
+                }
             }
             for unit in &app.units {
                 let mut files = vec![(&unit.paths.service_path, &unit.service)];
                 if let (Some((_, path)), Some(text)) = (&unit.paths.timer, &unit.timer) {
                     files.push((path, text));
                 }
-                if env_changed || files.iter().any(|(path, text)| !same(path, text)) {
+                if changed_envs.contains(&&unit.paths.env_path)
+                    || files.iter().any(|(path, text)| !same(path, text))
+                {
                     changed_apps.push(unit.paths.control_name().to_string());
                 }
                 for (path, text) in files {
@@ -854,7 +874,12 @@ fn apply_configs_tx(
                 if let Err(e) = crate::files::open(deadline, &cfg.paths, files_changed) {
                     eprintln!("{}: file manager: {e}", rec.account);
                 }
-                crate::apps::switch_units(&cfg.apps, &changed_apps);
+                let holder = cfg.paths.containers_unit.as_ref();
+                crate::apps::switch_units(
+                    &cfg.apps,
+                    &changed_apps,
+                    holder.filter(|_| new_namespace).map(|(name, _)| &**name),
+                );
             }
         }
         Ok(())
@@ -898,25 +923,51 @@ fn remove_stale_apps(
     let Some(old) = snapshot.accounts.get(&rec.account) else {
         return Ok(());
     };
-    let current = AccountPaths::for_account(policy, rec).app_units;
-    let mut stale = AccountPaths::for_account(policy, old).app_units;
-    stale.retain(|a| !current.iter().any(|c| c.service_name == a.service_name));
+    let (now, before) = (
+        AccountPaths::for_account(policy, rec),
+        AccountPaths::for_account(policy, old),
+    );
+    let mut stale = before.app_units;
+    stale.retain(|a| {
+        !now.app_units
+            .iter()
+            .any(|c| c.service_name == a.service_name)
+    });
+    let mut slices = before.app_slices;
+    slices.retain(|a| !now.app_slices.contains(a));
+    let holder = before
+        .containers_unit
+        .filter(|_| now.containers_unit.is_none());
+    let mut names: Vec<&str> = stale.iter().map(|a| a.control_name()).collect();
+    names.extend(slices.iter().map(|s| s.name.as_str()));
+    names.extend(holder.iter().map(|(name, _)| name.as_str()));
+    let mut jobs = Vec::new();
     if policy.manage_services {
-        let names: Vec<&str> = stale.iter().map(|a| a.control_name()).collect();
         crate::apps::stop_units(&names);
+        jobs = crate::apps::stop_jobs(old, rec);
     }
+    names.extend(jobs.iter().map(String::as_str));
     for unit in &stale {
         let _ = fs::remove_file(&unit.service_path);
         if let Some((_, timer_path)) = &unit.timer {
             let _ = fs::remove_file(timer_path);
         }
-        // The parts of an app share its settings file.
-        if !current.iter().any(|c| c.env_path == unit.env_path) {
-            let _ = fs::remove_file(&unit.env_path);
-        }
+    }
+    for path in slices
+        .iter()
+        .map(|s| &s.path)
+        .chain(holder.iter().map(|(_, path)| path))
+    {
+        let _ = fs::remove_file(path);
+    }
+    for path in before.app_envs.iter().filter(|p| !now.app_envs.contains(p)) {
+        let _ = fs::remove_file(path);
     }
     if policy.manage_services {
         let _ = run_timeout(deadline, "/usr/bin/systemctl", &["daemon-reload"], None);
+        if let Err(e) = crate::containers::clean_up(policy, old, rec, &names) {
+            eprintln!("{}: containers: {e}", rec.account);
+        }
     }
     Ok(())
 }
@@ -977,7 +1028,6 @@ fn stop_account_services(
         return Ok(());
     }
     let mut units: Vec<&str> = Vec::new();
-    units.extend(paths.container_units.iter().map(|(svc, _)| svc.as_str()));
     units.extend(paths.cron_units.iter().map(|c| c.timer_name.as_str()));
     units.push(&paths.web_service_name);
     units.extend(paths.php_pools.iter().map(|p| p.service_name.as_str()));
@@ -1091,15 +1141,22 @@ fn cleanup_terminated_account(
         }
         for app in &paths.app_units {
             tx.remove_if_exists(&app.service_path)?;
-            tx.remove_if_exists(&app.env_path)?;
             if let Some((_, timer_path)) = &app.timer {
                 tx.remove_if_exists(timer_path)?;
             }
         }
-        tx.remove_if_exists(crate::weblogs::history_path(policy, &rec.account))?;
-        for (svc_name, _) in &paths.container_units {
-            let _ = run_timeout(deadline, "/usr/bin/systemctl", &["stop", svc_name], None);
+        for path in &paths.app_envs {
+            tx.remove_if_exists(path)?;
         }
+        for path in paths
+            .app_slices
+            .iter()
+            .map(|s| &s.path)
+            .chain(paths.containers_unit.iter().map(|(_, path)| path))
+        {
+            tx.remove_if_exists(path)?;
+        }
+        tx.remove_if_exists(crate::weblogs::history_path(policy, &rec.account))?;
         for cron in &paths.cron_units {
             if policy.manage_services {
                 let _ = run_timeout(
@@ -1111,17 +1168,6 @@ fn cleanup_terminated_account(
             }
             tx.remove_if_exists(&cron.timer_path)?;
             tx.remove_if_exists(&cron.service_path)?;
-        }
-        for (svc_name, svc_path) in &paths.container_units {
-            if policy.manage_services {
-                let _ = run_timeout(
-                    deadline,
-                    "/usr/bin/systemctl",
-                    &["disable", "--now", svc_name],
-                    None,
-                );
-            }
-            tx.remove_if_exists(svc_path)?;
         }
         tx.remove_if_exists(&paths.user_slice_dropin_path)?;
         tx.remove_if_exists(&paths.slice_unit_path)?;
@@ -2016,13 +2062,19 @@ fn execute_pre_migration_snapshot(
     let agent_db_dest = snap_dir.join("agent.sqlite3");
     backup_agent_db_to(db, &agent_db_dest)?;
 
+    // A deleted account's record still names its databases and zones, which
+    // are gone with it.
+    let targets: Vec<&AccountRecord> = match spec.scope {
+        SnapshotScope::SingleAccount(acct) => snapshot.accounts.get(acct).into_iter().collect(),
+        SnapshotScope::SystemAndAllAccounts => snapshot.accounts.values().collect(),
+    };
+    let targets: Vec<&AccountRecord> = targets
+        .into_iter()
+        .filter(|r| r.status != AccountStatus::Terminated)
+        .collect();
     let mut backed_up_dbs = Vec::new();
     if spec.include_databases && policy.manage_databases {
-        let targets: Vec<&AccountRecord> = match spec.scope {
-            SnapshotScope::SingleAccount(acct) => snapshot.accounts.get(acct).into_iter().collect(),
-            SnapshotScope::SystemAndAllAccounts => snapshot.accounts.values().collect(),
-        };
-        for rec in targets {
+        for rec in &targets {
             for binding in &rec.databases {
                 let dump_sql = match binding.engine {
                     DbEngine::MariaDb => run_timeout(
@@ -2063,11 +2115,7 @@ fn execute_pre_migration_snapshot(
 
     let mut backed_up_zones = Vec::new();
     if spec.include_dns && policy.manage_dns {
-        let targets: Vec<&AccountRecord> = match spec.scope {
-            SnapshotScope::SingleAccount(acct) => snapshot.accounts.get(acct).into_iter().collect(),
-            SnapshotScope::SystemAndAllAccounts => snapshot.accounts.values().collect(),
-        };
-        for rec in targets {
+        for rec in &targets {
             for zdom in &rec.dns_zones {
                 let src = Path::new(&policy.dns_zone_dir).join(format!("{zdom}.zone"));
                 let bytes = read_optional_regular_bounded(&src, 4 << 20)?;
@@ -2126,6 +2174,11 @@ fn execute_mutation(
     match &planned.kind {
         MutationKind::Create { ssh_keys, .. } => {
             let dev = verify_ext4_prjquota(deadline, &policy.volume_uuid, &policy.home_base)?;
+            // What the account may reach on this server, before it runs
+            // anything.
+            if policy.manage_services {
+                crate::apps::refresh_port_rules(policy, snapshot, Some(rec))?;
+            }
             ensure_os_identity(deadline, rec, &paths)?;
             if let AgentRequest::CreateAccount {
                 password_hash: Some(hash),
@@ -2214,17 +2267,6 @@ fn execute_mutation(
                 .ok_or("missing rendered configs for resume")?;
             apply_configs_tx(deadline, policy, rec, configs, true, None, &[])?;
             refresh_ftp_logins(deadline, policy, rec, None)?;
-            // Suspension disabled the containers; bring them back.
-            if policy.manage_containers && policy.manage_services {
-                for (svc_name, _) in &paths.container_units {
-                    run_timeout(
-                        deadline,
-                        "/usr/bin/systemctl",
-                        &["enable", "--now", svc_name],
-                        None,
-                    )?;
-                }
-            }
         }
 
         MutationKind::ChangePlan { db_limits } => {
@@ -2467,23 +2509,6 @@ fn execute_mutation(
                     include_dns: *include_dns,
                 },
             )?;
-        }
-
-        MutationKind::ConfigureContainers {
-            units,
-            removed_units,
-        } => {
-            if policy.manage_containers {
-                apply_containers_tx(
-                    deadline,
-                    policy,
-                    rec,
-                    &paths,
-                    units,
-                    removed_units,
-                    rec.status == AccountStatus::Active,
-                )?;
-            }
         }
 
         MutationKind::EnforceDbQuota { sql_ops } => {
@@ -2963,72 +2988,6 @@ fn reconcile_one(policy: &AgentPolicy, rec: &AccountRecord) -> Result<()> {
     Ok(())
 }
 
-fn apply_containers_tx(
-    deadline: Instant,
-    policy: &AgentPolicy,
-    rec: &AccountRecord,
-    paths: &AccountPaths,
-    units: &[RenderedContainerUnit],
-    removed: &[(String, String)],
-    start_units: bool,
-) -> Result<()> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o711)
-        .create(&paths.run_dir)?;
-    let mut tx = ConfigTransaction::default();
-    let res = (|| -> Result<()> {
-        for u in units {
-            let mut env_file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&u.env_path)?;
-            env_file.write_all(u.env_body.as_bytes())?;
-            env_file.sync_all()?;
-            drop(env_file);
-            chown(
-                Path::new(&u.env_path),
-                Some(Uid::from_raw(rec.uid)),
-                Some(Gid::from_raw(rec.uid)),
-            )?;
-            tx.write_atomic(&u.service_path, u.unit_body.as_bytes(), 0o644)?;
-        }
-        for (svc_name, svc_path) in removed {
-            if policy.manage_services {
-                let _ = run_timeout(
-                    deadline,
-                    "/usr/bin/systemctl",
-                    &["disable", "--now", svc_name],
-                    None,
-                );
-            }
-            tx.remove_if_exists(svc_path)?;
-        }
-        if policy.manage_services {
-            run_timeout(deadline, "/usr/bin/systemctl", &["daemon-reload"], None)?;
-            if start_units {
-                start_slice(deadline, &paths.slice_name)?;
-                for u in units {
-                    run_timeout(
-                        deadline,
-                        "/usr/bin/systemctl",
-                        &["enable", "--now", &u.service_name],
-                        None,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    })();
-    if let Err(e) = res {
-        let _ = tx.rollback();
-        return Err(e);
-    }
-    Ok(())
-}
-
 struct HostTuningFiles<'a> {
     mariadb_cnf: Option<&'a str>,
     postgres_cnf: Option<&'a str>,
@@ -3147,7 +3106,7 @@ fn measure_dir_bytes_bounded(root: &Path, max_entries: usize) -> u64 {
     total
 }
 
-fn read_cgroup_slice_usage(slice_name: &str) -> Option<CgroupSliceUsage> {
+pub(crate) fn read_cgroup_slice_usage(slice_name: &str) -> Option<CgroupSliceUsage> {
     // systemd nests `coco-acct-<a>.slice` under `coco.slice/coco-acct.slice/`.
     let base = Path::new("/sys/fs/cgroup").join(slice_cgroup_relpath(slice_name)?);
     if !base.is_dir() {
@@ -3411,7 +3370,7 @@ fn collect_usage(
             monthly_bandwidth_bytes: bw,
             traffic_limit_mib: plan_policy.monthly_traffic_mib,
             cgroup,
-            container_count: rec.container_names.len() as u32,
+            container_count: rec.apps.iter().map(|a| a.container_count() as u32).sum(),
             container_storage_bytes,
         }));
     }
@@ -3933,6 +3892,23 @@ pub fn run() -> Result<RunOutput> {
                 } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
                     crate::apps::app_action(&policy, a.ok_or("unknown account")?, name, verb, args)
                         .map_err(shown)
+                })),
+                AgentRequest::RegistryLogin {
+                    account,
+                    owner,
+                    registry,
+                    username,
+                    password,
+                    ..
+                } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
+                    crate::containers::registry_login(
+                        &policy,
+                        a.ok_or("unknown account")?,
+                        registry.as_deref(),
+                        username.as_deref(),
+                        password.as_deref(),
+                    )
+                    .map_err(shown)
                 })),
                 AgentRequest::AccountLogs {
                     account,

@@ -4,6 +4,7 @@
 //! configuration rendering logic shared by CocoPanel's privileged Linux agents.
 
 pub mod account_backup;
+pub mod appjobs;
 pub mod apps;
 pub mod backup;
 pub mod containers;

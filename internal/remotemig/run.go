@@ -54,9 +54,13 @@ type Options struct {
 	// SenderLists applies the spam filter lists carried over from the old
 	// server (SpamAssassin's whitelist_from and blacklist_from).
 	SenderLists func(ctx context.Context, account string, allow, block []string) error
-	// Apps sets up the apps of an CocoPanel backup once their files are
-	// there; the notes say which ones do not fit this server.
-	Apps                      func(ctx context.Context, account string, apps []acctbackup.App) (notes []string, err error)
+	// Settings puts back the settings of an CocoPanel backup (sites, mail
+	// filters, apps, Git repositories) once the files are there; the notes
+	// say what does not fit this server.
+	Settings func(ctx context.Context, account string, set acctbackup.Settings) (notes []string, err error)
+	// Images gets what a backup leaves out, the images of the apps that run
+	// in containers, once their settings are back; the notes say how it went.
+	Images                    func(ctx context.Context, account string, apps []string) (notes []string)
 	Audit                     func(action, target, status string)
 	Log                       func(format string, args ...any)
 	WaitRestore, PollInterval time.Duration
@@ -80,9 +84,9 @@ type accountState struct {
 	Created  bool   `json:"created"`
 	BackupID string `json:"backup_id,omitempty"`
 	Restored int64  `json:"restored_at,omitempty"`
-	// Apps wait here for the files; they are set up once, so that a later
-	// sync keeps what changed on this server.
-	Apps []acctbackup.App `json:"apps,omitempty"`
+	// Settings wait here for the files; they are put back once, so that a
+	// later sync keeps what changed on this server.
+	Settings *acctbackup.Settings `json:"settings,omitempty"`
 }
 
 // RunIDs are short so snapshot and file names stay within the agent's limits.
@@ -466,7 +470,10 @@ func (r *runner) process(ctx context.Context, user string, st accountState, rep 
 		if err := r.create(ctx, user, plan, bundle); err != nil {
 			return fail("%v", err)
 		}
-		st.Created, st.Apps = true, bundle.Apps
+		st.Created = true
+		if !bundle.Settings.Empty() {
+			st.Settings = &bundle.Settings
+		}
 		if err := opt.saveState(user, st); err != nil {
 			return fail("%v", err)
 		}
@@ -495,6 +502,11 @@ func (r *runner) process(ctx context.Context, user string, st accountState, rep 
 		_ = opt.saveState(user, st)
 	}
 	rep.BackupID = st.BackupID
+	// Containers first, so that files of their users find them. What does not
+	// work here is tried again, and reported, with the other settings.
+	if apps := st.Settings.Containers(); len(apps) > 0 && opt.Settings != nil {
+		_, _ = opt.Settings(ctx, user, acctbackup.Settings{Apps: apps})
+	}
 	opt.Log("%s: restoring files, mail and databases (backup %s)", user, st.BackupID)
 	if _, err := r.send(ctx, user, func(acct panelauth.ManagedAccount, gen int64) any {
 		return agentclient.StartRestoreRequest{Action: "start-restore", Account: user, Owner: acct.Owner, BackupID: st.BackupID, Mode: "unpack", Generation: gen}
@@ -504,13 +516,20 @@ func (r *runner) process(ctx context.Context, user string, st accountState, rep 
 	if state, msg := r.waitRestore(ctx, user, st.BackupID); state != "done" {
 		return fail("restore %s: %s", state, msg)
 	}
-	if len(st.Apps) > 0 && opt.Apps != nil {
-		notes, err := opt.Apps(ctx, user, st.Apps)
+	if st.Settings != nil && opt.Settings != nil {
+		notes, err := opt.Settings(ctx, user, *st.Settings)
 		rep.Notes = append(rep.Notes, notes...)
 		if err != nil {
-			rep.Notes = append(rep.Notes, "the apps were not set up, the next sync tries again: "+err.Error())
+			rep.Notes = append(rep.Notes, "not all settings were put back, the next sync tries again: "+err.Error())
 		} else {
-			st.Apps = nil
+			if opt.Images != nil && len(st.Settings.Apps) > 0 {
+				var names []string
+				for _, a := range st.Settings.Apps {
+					names = append(names, a.Name)
+				}
+				rep.Notes = append(rep.Notes, opt.Images(ctx, user, names)...)
+			}
+			st.Settings = nil
 		}
 	}
 	resynced := st.Restored != 0 || opt.Resync

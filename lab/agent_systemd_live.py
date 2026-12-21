@@ -163,6 +163,7 @@ def check(executable):
                         "TlsDir": str(work / "tls"),
                         "FirewallPath": str(work / "coco.nft"),
                         "SshdDropinDir": str(work / "sshd.d"),
+                        "AppPortsFile": str(work / "app-ports.nft"),
                         "CustomerNginxUnit": "coco-test-customer-nginx.service",
                         "CustomerNginxConf": str(customer_conf),
                         "CustomerHttpPort": 18080,
@@ -346,6 +347,11 @@ def check(executable):
                 ["systemctl", "stop", "coco-lab-agent.socket", "coco-test-customer-nginx.service", "coco-test-mgmt-nginx.service"],
                 check=False,
             )
+            # The first account brings the rules that keep accounts off the
+            # server's own services; they stay when the last one goes.
+            subprocess.run(["systemctl", "disable", "--now", "coco-app-ports.service"], check=False, capture_output=True)
+            subprocess.run(["nft", "delete", "table", "inet", "coco_apps"], check=False, capture_output=True)
+            unit_files.append(Path("/etc/systemd/system/coco-app-ports.service"))
             for u in unit_files:
                 u.unlink(missing_ok=True)
             subprocess.run(["systemctl", "daemon-reload"], check=False)

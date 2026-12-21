@@ -68,6 +68,7 @@ pub fn account_details(policy: &AgentPolicy, rec: &AccountRecord, ftp: &[FtpAcco
             "ftp": policy.manage_ftp,
             "mail": policy.manage_mail,
             "dns": policy.manage_dns,
+            "containers": policy.manage_containers,
         },
         "php_versions": policy.php_versions,
         "php_settings": php_settings,
@@ -83,7 +84,6 @@ pub fn account_details(policy: &AgentPolicy, rec: &AccountRecord, ftp: &[FtpAcco
             "own": f.username == rec.account,
         })).collect::<Vec<_>>(),
         "mailboxes": rec.mailbox_addresses,
-        "containers": rec.container_names,
         "apps": rec.apps.iter().map(|a| &a.name).collect::<Vec<_>>(),
     })
 }

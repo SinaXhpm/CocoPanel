@@ -14,12 +14,13 @@ cd "$(dirname "$0")/.."
 # shellcheck source=deploy/lib.sh
 . deploy/lib.sh
 [[ "$(id -u)" -eq 0 ]] || die "run this as root."
+[[ ! -f /etc/coco/install-unfinished ]] || die "The installation has not finished. Run it again to finish it: bash deploy/install.sh --profile $(cat /etc/coco/install-unfinished)"
 [[ -f /etc/coco/agent.json && -x /usr/local/bin/coco-panel ]] || die "CocoPanel is not installed here; use deploy/install.sh."
 
 # Packages that came with a later version than the one installed here. Only
-# the full profile has the FTP server, and the tools for projects.
+# the full profile has the FTP server, containers and the tools for projects.
 wanted=("${php_pkgs[@]}")
-[[ ! -x /usr/sbin/pure-ftpd ]] || wanted+=("${project_pkgs[@]}")
+[[ ! -x /usr/sbin/pure-ftpd ]] || wanted+=("${container_pkgs[@]}" "${project_pkgs[@]}")
 mapfile -t missing < <(missing_pkgs "${wanted[@]}")
 if (( ${#missing[@]} )); then
   echo "==> Installing packages this version adds: ${missing[*]}"
@@ -28,7 +29,7 @@ if (( ${#missing[@]} )); then
     # The accounts' PHP has new extensions after a reload.
     systemctl try-reload-or-restart 'coco-fpm-*.service' || true
   else
-    echo "WARN: they could not be installed; apps and PHP extensions that need them do not work until 'apt-get install ${missing[*]}' succeeds. The update goes on." >&2
+    echo "WARN: they could not be installed; apps, containers and PHP extensions that need them do not work until 'apt-get install ${missing[*]}' succeeds. The update goes on." >&2
   fi
 fi
 
@@ -93,6 +94,13 @@ if [[ -x /usr/sbin/pure-ftpd ]]; then
   [[ ! -r /etc/coco/panel.env ]] || . /etc/coco/panel.env
   setup_ftp "${COCO_PUBLIC_IPS:-}"
 fi
+# An earlier version gave containers units of their own; now they are apps.
+for unit in /etc/systemd/system/coco-ctr-*.service; do
+  [[ -e "$unit" ]] || continue
+  echo "Removing ${unit##*/}: containers are apps now; set it up again there."
+  systemctl disable --now "${unit##*/}" || true
+  rm -f "$unit"
+done
 echo "==> Bringing the accounts' files up to date..."
 # The web server and service files this version writes for each account.
 # What stays the same is not restarted.

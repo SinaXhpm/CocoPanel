@@ -16,6 +16,10 @@ php_pkgs=(php8.4-fpm php8.4-mysql php8.4-pgsql php8.4-sqlite3 php8.4-mbstring ph
 # built with; the last three are for what common crates compile.
 project_pkgs=(nodejs npm gunicorn python3-venv composer unzip cargo rustc g++ make pkg-config libssl-dev)
 
+# Containers: rootless Podman, its user namespaces and network, and the small
+# program that is a container's first process.
+container_pkgs=(podman uidmap passt catatonit)
+
 die() { echo "ERROR: $*" >&2; exit 1; }
 
 # missing_pkgs PACKAGE...: those this server does not have, one per line.
