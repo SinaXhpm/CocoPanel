@@ -527,6 +527,25 @@ func (c *pleskCreds) mysql(p *pleskPassword, what string) string {
 	return ""
 }
 
+// postgres returns a PostgreSQL password hash for a database user: a plain
+// password becomes a SCRAM-SHA-256 secret, and a stored SCRAM-SHA-256 or
+// MD5 hash is kept for the planner to judge. Without one it returns "", and
+// the planner leaves the user out with a warning. Such users are not listed
+// with the sealed passwords, which hold the restore: a PostgreSQL user does
+// not.
+func (c *pleskCreds) postgres(p *pleskPassword) string {
+	if pw, ok := p.clear(); ok {
+		return c.scram(pw)
+	}
+	if p != nil && p.Type == "encrypted" {
+		h := strings.TrimSpace(p.Text)
+		if len(h) <= 256 && (strings.HasPrefix(h, "SCRAM-SHA-256$") || strings.HasPrefix(h, "md5")) {
+			return h
+		}
+	}
+	return ""
+}
+
 // mysqlNative is MySQL's mysql_native_password hash: *UPPER(HEX(SHA1(SHA1(pw)))).
 func mysqlNative(pw string) string {
 	a := sha1.Sum([]byte(pw))
@@ -1182,11 +1201,13 @@ func (rd *reader) pleskDatabases(b *Bundle, dbs []pleskDB, dir string, creds *pl
 		}
 		out := Database{Engine: engine, Name: db.Name}
 		for _, u := range db.Users {
-			hash := ""
+			hash, hosts := "", u.Hosts
 			if engine == "mysql" {
 				hash = creds.mysql(u.Password, "database user "+clip(u.Name))
+			} else {
+				// PostgreSQL roles have no client host.
+				hash, hosts = creds.postgres(u.Password), nil
 			}
-			hosts := u.Hosts
 			if len(hosts) == 0 {
 				hosts = []string{"localhost"}
 			}

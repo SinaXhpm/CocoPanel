@@ -834,8 +834,9 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 		// PostgreSQL (`pgsql_grants.txt` and `pgsql_databases.txt`, which
 		// only acctbackup.PlannerInputs writes): `db|user|hash`, as
 		// PostgreSQL users have no client host. Unlike MariaDB's, a user
-		// without a usable hash does not hold the restore: Plesk backups
-		// never have PostgreSQL hashes. The user is left out and reported.
+		// without a usable hash does not hold the restore: Plesk backups have
+		// one only for users with a plain password, and recent Hestia
+		// backups none. The user is left out and reported.
 		pgCreated := map[string]bool{}
 		pgListed := map[string]bool{}
 		if grants, ok := findMetaFile(inputs.Files, "pgsql_grants.txt"); ok {
