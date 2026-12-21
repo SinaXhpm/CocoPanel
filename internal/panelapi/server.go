@@ -63,6 +63,8 @@ type Config struct {
 	ACMEDNSWait time.Duration
 	// CloudflareAPI replaces https://api.cloudflare.com/client/v4 (tests).
 	CloudflareAPI string
+	// DigitalOceanAPI replaces https://api.digitalocean.com/v2 (tests).
+	DigitalOceanAPI string
 	// IncomingDir is the agent's incoming backup folder, owned by the panel's
 	// user; uploads grow there. Empty turns uploads off.
 	IncomingDir string
@@ -109,8 +111,8 @@ type Server struct {
 	disks    webDiskState
 	lists    uploadLocks // one change at a time of lists sent whole
 	ai       aiState
-	// cloudflare tracks DNS-01 records added at Cloudflare.
-	cloudflare cloudflareState
+	// dnsHosts tracks DNS-01 records added at outside DNS hosts.
+	dnsHosts dnsHostState
 	// firewallNotes serialises copying the agent's own firewall undos
 	// into the audit log.
 	firewallNotes sync.Mutex
@@ -343,8 +345,11 @@ func (s *Server) registerRoutes() {
 	s.route("POST /api/v1/sublogins", s.withSession(true, s.handleSetSubLogin))
 	s.route("GET /api/v1/monitoring/prometheus", s.withSession(false, s.handleGetPrometheus))
 	s.route("POST /api/v1/monitoring/prometheus", s.withSession(true, s.handleSetPrometheus))
-	s.route("GET /api/v1/ssl/cloudflare", s.withSession(false, s.handleGetCloudflare))
-	s.route("POST /api/v1/ssl/cloudflare", s.withSession(true, s.handleSetCloudflare))
+	for i := range dnsProviders {
+		p := &dnsProviders[i]
+		s.route("GET /api/v1/ssl/"+p.id, s.withSession(false, s.handleGetDNSToken(p)))
+		s.route("POST /api/v1/ssl/"+p.id, s.withSession(true, s.handleSetDNSToken(p)))
+	}
 	s.route("GET /api/v1/firewall", s.withSession(false, s.handleGetFirewall))
 	s.route("POST /api/v1/firewall", s.withSession(true, s.handleApplyFirewall))
 	s.route("POST /api/v1/firewall/confirm", s.withSession(true, s.handleConfirmFirewall))

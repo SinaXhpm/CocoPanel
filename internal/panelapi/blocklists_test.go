@@ -29,6 +29,7 @@ type listsDNS struct {
 
 func (d *listsDNS) LookupMX(_ context.Context, n string) ([]*net.MX, error) { return nil, notFound(n) }
 func (d *listsDNS) LookupTXT(_ context.Context, n string) ([]string, error) { return nil, notFound(n) }
+func (d *listsDNS) LookupNS(_ context.Context, n string) ([]*net.NS, error) { return nil, notFound(n) }
 func (d *listsDNS) LookupHost(_ context.Context, n string) ([]string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

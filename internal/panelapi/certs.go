@@ -26,7 +26,7 @@ import (
 // with the same install-tls-certificate action a manual upload uses.
 // Wildcard certificates are checked over DNS instead (DNS-01): the agent
 // puts the answer into the domain's zone on this server's PowerDNS, or the
-// panel adds it at Cloudflare (certs_cloudflare.go).
+// panel adds it at Cloudflare or DigitalOcean (certs_dnshosts.go).
 
 const (
 	certRetryAfter  = 12 * time.Hour

@@ -26,6 +26,8 @@ type DNSResolver interface {
 	LookupMX(ctx context.Context, name string) ([]*net.MX, error)
 	LookupTXT(ctx context.Context, name string) ([]string, error)
 	LookupHost(ctx context.Context, host string) ([]string, error)
+	// LookupNS is used by DNS-01 checks at outside DNS hosts.
+	LookupNS(ctx context.Context, name string) ([]*net.NS, error)
 }
 
 // SpamResolverAddr is the spam filter's own Unbound resolver, which public
