@@ -3,12 +3,14 @@ package panelapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/netip"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/coco-panel/cocopanel/internal/agentclient"
 	"github.com/coco-panel/cocopanel/internal/panelauth"
@@ -103,7 +105,7 @@ func TestMailDoctor(t *testing.T) {
 				"_dmarc.alice.example.test": {"v=DMARC1; p=none"},
 			},
 		},
-		BlocklistDNS: fakeDNS{host: map[string][]string{"10.113.0.203.zen.spamhaus.org": {"127.0.0.2"}}},
+		BlocklistDNS: fakeDNS{host: map[string][]string{"10.113.0.203.zen.spamhaus.org.": {"127.0.0.2"}}},
 		LocalIPs:     func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("203.0.113.10")} },
 	})
 	alice := login(t, srv.Handler(), "alice", "Password-1234!", "")
@@ -184,6 +186,89 @@ func TestMailDoctor(t *testing.T) {
 		if code, _ := alice.do("POST", "/api/v1/email/doctor", body); code == 200 {
 			t.Fatalf("accepted %v", body)
 		}
+	}
+}
+
+// The Mail Doctor asks Spamhaus as the hourly blocklist checks do: through
+// DQS when the spam filter has a key, which it never shows. Why a check
+// failed is told to admins only.
+func TestMailDoctorSpamhausDQS(t *testing.T) {
+	auth, err := panelauth.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auth.Close()
+	ctx := context.Background()
+	rootSecret, _ := auth.CreateUser(ctx, "root", panelauth.RoleAdmin, "root", "Password-1234!", "")
+	now, _ := panelauth.ComputeTOTP(rootSecret, time.Now())
+	_ = auth.EnableTOTP(ctx, "root", now)
+	if _, err := auth.CreateUser(ctx, "alice", panelauth.RoleUser, "seller1", "Password-1234!", ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = auth.UpsertManagedAccount(ctx, panelauth.ManagedAccount{Account: "alice", Owner: "seller1", Domain: "alice.example.test", Plan: "starter", Shell: "sftp", Gen: 3})
+	_ = auth.UpsertMailbox(ctx, panelauth.MailboxRecord{Email: "info@alice.example.test", Account: "alice", Owner: "seller1", Domain: "alice.example.test"})
+	const key = "abcdefghijklmnop1234567890"
+	if err := auth.SaveSpamFilter(ctx, panelauth.SpamFilterSettings{DQSKey: key, DQSKeyGen: 1}); err != nil {
+		t.Fatal(err)
+	}
+	zone := key + "." + dqsZone
+	test, dq, pub := "2.0.0.127."+zone, "10.113.0.203."+zone, "10.113.0.203.zen.spamhaus.org."
+	dns := &listsDNS{}
+	dns.set(test, []string{"127.0.0.2", "127.0.0.4", "127.0.0.10"}, nil)
+	dns.set(dq, []string{"127.0.0.4"}, nil)
+	dns.set(pub, []string{"127.0.0.2"}, nil)
+	srv, _ := NewServer(Config{
+		Auth: auth, AgentSocket: "/run/coco-agent.sock",
+		ApplyAgent: func(context.Context, string, any) (agentclient.Response, error) {
+			return agentclient.Response{}, errors.New("no agent in this test")
+		},
+		DoctorDNS: fakeDNS{}, BlocklistDNS: dns,
+		LocalIPs: func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("203.0.113.10")} },
+	})
+	h := srv.Handler()
+	alice := login(t, h, "alice", "Password-1234!", "")
+	next, _ := panelauth.ComputeTOTP(rootSecret, time.Now().Add(30*time.Second))
+	root := login(t, h, "root", "Password-1234!", next)
+	check := func(who *testClient) map[string]any {
+		t.Helper()
+		code, out := who.do("POST", "/api/v1/email/doctor", map[string]any{"address": "info@alice.example.test", "problem": "send"})
+		if raw := mustJSON(out); code != 200 || strings.Contains(raw, key) {
+			t.Fatalf("doctor: %d %s", code, raw)
+		}
+		for _, c := range out["checks"].([]any) {
+			if c := c.(map[string]any); c["id"] == "blocklist" {
+				return c
+			}
+		}
+		t.Fatalf("no blocklist check: %v", out["checks"])
+		return nil
+	}
+
+	// Listed on DQS. The public list, which answers otherwise, is not asked.
+	if c := check(alice); c["level"] != "fail" || !strings.Contains(c["detail"].(string), "XBL (127.0.0.4)") {
+		t.Fatalf("DQS listing: %v", c)
+	}
+	if asked := dns.names(); !slices.Equal(asked, []string{test, dq}) {
+		t.Fatalf("asked %v", asked)
+	}
+
+	// Spamhaus disabled the key: not checked, and no address is asked.
+	dns.set(test, []string{"127.255.255.250"}, nil)
+	before := len(dns.names())
+	if c := check(alice); c["level"] != "info" || c["detail"] != nil {
+		t.Fatalf("an owner is told why: %v", c)
+	}
+	if c := check(root); c["level"] != "info" || !strings.Contains(c["detail"].(string), "the DQS key is disabled") {
+		t.Fatalf("admin: %v", c)
+	}
+	if asked := dns.names()[before:]; !slices.Equal(asked, []string{test, test}) {
+		t.Fatalf("asked %v", asked)
+	}
+
+	// Without a key, the public list.
+	_ = auth.SaveSpamFilter(ctx, panelauth.SpamFilterSettings{DQSKeyGen: 2})
+	if c := check(alice); c["level"] != "fail" || !strings.Contains(c["detail"].(string), "SBL (127.0.0.2)") {
+		t.Fatalf("public listing: %v", c)
 	}
 }
 

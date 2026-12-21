@@ -2,8 +2,7 @@
 //! socket, so requests are short and well-formed; anything else is rejected.
 
 use crate::shared::Shared;
-use coco_guard_core::engine::WebVerdict;
-use coco_guard_core::gate::{self, VerifyError, TOKEN_BYTES};
+use coco_guard_core::gate::{self, Answer, VerifyError, TOKEN_BYTES};
 use std::net::IpAddr;
 
 pub const MAX_HEAD: usize = 8192;
@@ -160,31 +159,32 @@ pub fn route<R: FnMut() -> Option<[u8; TOKEN_BYTES]>>(
     };
     let secure = req.header("X-Coco-Proto") == Some("https");
 
+    let verdict = |v: &str| {
+        let mut r = Response::new(403);
+        r.headers.push(("X-Coco-Verdict", v.into()));
+        r
+    };
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/check") => {
-            let login = req.header("X-Coco-Login") == Some("1");
-            match s.engine.web_verdict(ip, host, login, now) {
-                WebVerdict::Allow => Response::new(204),
-                WebVerdict::Challenge => {
-                    if s.gate
-                        .has_pass(req.header("Cookie").unwrap_or(""), ip, host, now)
-                    {
-                        Response::new(204)
-                    } else {
-                        Response::new(401)
-                    }
-                }
-                WebVerdict::Delay(secs) => {
-                    let mut r = Response::new(403);
-                    r.headers.push(("X-Coco-Verdict", "delay".into()));
+            let ask = gate::Ask {
+                ip,
+                host,
+                login: req.header("X-Coco-Login") == Some("1"),
+                whole_site: req.header(gate::SITE_HEADER) == Some("1"),
+                cookie: req.header("Cookie").unwrap_or(""),
+            };
+            match s.gate.answer(&s.engine, &ask, now) {
+                Answer::Pass => Response::new(204),
+                // On a site in under-attack mode a 401 is a protected
+                // folder's password prompt, so the challenge is a 403.
+                Answer::Challenge if ask.whole_site => verdict("challenge"),
+                Answer::Challenge => Response::new(401),
+                Answer::Delay(secs) => {
+                    let mut r = verdict("delay");
                     r.headers.push(("Retry-After", secs.max(1).to_string()));
                     r
                 }
-                WebVerdict::Block => {
-                    let mut r = Response::new(403);
-                    r.headers.push(("X-Coco-Verdict", "block".into()));
-                    r
-                }
+                Answer::Block => verdict("block"),
             }
         }
         ("GET", "/challenge") => {
@@ -193,7 +193,7 @@ pub fn route<R: FnMut() -> Option<[u8; TOKEN_BYTES]>>(
             };
             s.stats.challenges += 1;
             let token = s.gate.issue(ip, host, now, rnd);
-            Response::html(403, gate::challenge_page(&token, wait_secs))
+            Response::html(403, gate::challenge_page(&token, wait_secs, false))
         }
         ("POST", "/verify") => {
             let body = std::str::from_utf8(&req.body).unwrap_or("");
@@ -217,8 +217,8 @@ pub fn route<R: FnMut() -> Option<[u8; TOKEN_BYTES]>>(
                 Err(_) => Response::new(403),
             }
         }
-        ("GET", "/denied") => {
-            if req.header("X-Coco-Verdict") == Some("delay") {
+        ("GET", "/denied") => match req.header("X-Coco-Verdict") {
+            Some("delay") => {
                 let retry: u32 = req
                     .header("X-Coco-Retry")
                     .and_then(|v| v.parse().ok())
@@ -233,16 +233,33 @@ pub fn route<R: FnMut() -> Option<[u8; TOKEN_BYTES]>>(
                 );
                 r.headers.push(("Retry-After", retry.to_string()));
                 r
-            } else {
-                Response::html(
-                    403,
-                    simple_page(
-                        "Access blocked",
-                        "Your address is blocked after repeated failed logins. The site owner can lift the block in the control panel.",
-                    ),
-                )
             }
-        }
+            // A site in under-attack mode: 503, so crawlers and feed
+            // readers come back later.
+            Some("challenge") => {
+                let Some(rnd) = random() else {
+                    return Response::new(503);
+                };
+                s.stats.challenges += 1;
+                let token = s.gate.issue(ip, host, now, rnd);
+                let mut r = Response::html(503, gate::challenge_page(&token, wait_secs, true));
+                r.headers
+                    .push(("Retry-After", gate::SITE_RETRY_SECS.to_string()));
+                r
+            }
+            Some("block") => Response::html(
+                403,
+                simple_page(
+                    "Access blocked",
+                    "Your address is blocked after repeated failed logins. The site owner can lift the block in the control panel.",
+                ),
+            ),
+            // Another 403 of the site, such as a blocked address.
+            _ => Response::html(
+                403,
+                simple_page("Access denied", "You may not open this page."),
+            ),
+        },
         _ => Response::new(404),
     }
 }
@@ -399,6 +416,91 @@ mod tests {
             .status,
             204
         );
+    }
+
+    #[test]
+    fn whole_site_flow() {
+        let mut s = shared();
+        let mut n = 0u8;
+        let mut rnd = || {
+            n += 1;
+            Some([n; 16])
+        };
+        let h = [
+            ("X-Coco-IP", "203.0.113.5"),
+            ("X-Coco-Host", "shop.example"),
+            ("X-Coco-Site", "1"),
+            ("X-Coco-Proto", "https"),
+        ];
+        // No pass: a 403 asking for the challenge, never a 401, which is a
+        // protected folder's password prompt.
+        let r = route(&mut s, &req("GET", "/check", &h, ""), 100, &mut rnd, 3);
+        assert_eq!(r.status, 403);
+        assert!(r
+            .headers
+            .iter()
+            .any(|(k, v)| *k == "X-Coco-Verdict" && v == "challenge"));
+        // nginx shows it through @coco_denied: a 503 challenge page.
+        let mut denied = h.to_vec();
+        denied.push(("X-Coco-Verdict", "challenge"));
+        let page = route(
+            &mut s,
+            &req("GET", "/denied", &denied, ""),
+            100,
+            &mut rnd,
+            3,
+        );
+        assert_eq!(page.status, 503);
+        assert!(page
+            .headers
+            .iter()
+            .any(|(k, v)| *k == "Retry-After" && v == "300"));
+        let body = String::from_utf8(page.body).unwrap();
+        assert!(body.contains("protecting itself from an attack"));
+        let token = body
+            .split("data-token=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        let ok = route(
+            &mut s,
+            &req("POST", "/verify", &h, &format!("token={token}")),
+            104,
+            &mut rnd,
+            3,
+        );
+        assert_eq!(ok.status, 204);
+        let cookie = ok
+            .headers
+            .iter()
+            .find(|(k, _)| *k == "Set-Cookie")
+            .unwrap()
+            .1
+            .clone();
+        assert!(cookie.contains("; HttpOnly; SameSite=Lax") && cookie.ends_with("; Secure"));
+        let pass = cookie.split(';').next().unwrap();
+        let mut with = h.to_vec();
+        with.push(("Cookie", pass));
+        assert_eq!(
+            route(&mut s, &req("GET", "/check", &with, ""), 105, &mut rnd, 3).status,
+            204
+        );
+        // Not on another site.
+        let mut other = with.clone();
+        other[1] = ("X-Coco-Host", "blog.example");
+        assert_eq!(
+            route(&mut s, &req("GET", "/check", &other, ""), 105, &mut rnd, 3).status,
+            403
+        );
+        // Another 403 of the site, such as a blocked address: a plain page.
+        let plain = route(&mut s, &req("GET", "/denied", &h, ""), 105, &mut rnd, 3);
+        assert_eq!(plain.status, 403);
+        assert!(String::from_utf8(plain.body)
+            .unwrap()
+            .contains("Access denied"));
     }
 
     #[test]

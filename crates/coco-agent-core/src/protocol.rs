@@ -203,10 +203,60 @@ pub enum AgentRequest {
         keep_keys: bool,
         generation: i64,
     },
+    /// Puts firewall rules in force on trial: they are undone after
+    /// `firewall::TRIAL_SECS` unless confirmed. `DryRun` only checks them.
+    /// `ClientIp` and `ClientPort` are the admin's address and panel port,
+    /// checked against the rules; a change that shuts them out needs
+    /// `AcceptLockout`. Trials replace generations here.
     #[serde(rename_all = "PascalCase")]
     ApplyFirewall {
         owner: String,
         spec: FirewallSpec,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        client_ip: Option<String>,
+        #[serde(default)]
+        client_port: Option<u16>,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        accept_lockout: bool,
+        #[serde(default)]
+        generation: i64,
+    },
+    /// Keeps the firewall change on trial, when its rules let the
+    /// confirming address reach the panel.
+    #[serde(rename_all = "PascalCase")]
+    ConfirmFirewall {
+        owner: String,
+        trial: String,
+        client_ip: String,
+        client_port: u16,
+        #[serde(default)]
+        generation: i64,
+    },
+    /// Takes the firewall change on trial back now.
+    #[serde(rename_all = "PascalCase")]
+    UndoFirewall {
+        owner: String,
+        trial: String,
+        #[serde(default)]
+        generation: i64,
+    },
+    /// The firewall's rules, trial and country data. Read-only, except that
+    /// a trial left past its deadline is undone first.
+    #[serde(rename_all = "PascalCase")]
+    FirewallStatus {
+        owner: String,
+        #[serde(default)]
+        generation: i64,
+    },
+    /// Starts downloading the country data in the background.
+    #[serde(rename_all = "PascalCase")]
+    UpdateCountries {
+        owner: String,
+        #[serde(default)]
         generation: i64,
     },
     #[serde(rename_all = "PascalCase")]
@@ -378,6 +428,14 @@ pub enum AgentRequest {
         spec: WafSpec,
         generation: i64,
     },
+    /// Under-attack mode for every site of the server at once; a site's own
+    /// switch is in its web settings (`ConfigureWebProtection`).
+    #[serde(rename_all = "PascalCase")]
+    SetUnderAttackAll {
+        owner: String,
+        on: bool,
+        generation: i64,
+    },
     /// Mail Doctor: what happened to recent mail of one address (read-only).
     #[serde(rename_all = "PascalCase")]
     TraceMail {
@@ -434,13 +492,17 @@ pub enum AgentRequest {
         generation: i64,
     },
     /// Starts a background job that reads (inspect) or restores (unpack) a
-    /// backup stored under the account's backup folder.
+    /// backup stored under the account's backup folder. A restore needs a
+    /// current check of the backup without holds, unless `skip_check`: the
+    /// migration tool plans and holds accounts itself.
     #[serde(rename_all = "PascalCase")]
     StartRestore {
         account: String,
         owner: String,
         backup_id: String,
         mode: RestoreMode,
+        #[serde(default)]
+        skip_check: bool,
         generation: i64,
     },
     /// Lists the account's backups and job states. Read-only.
@@ -563,6 +625,42 @@ pub enum AgentRequest {
         account: String,
         owner: String,
         domain: String,
+        generation: i64,
+    },
+    /// A signed zone's keys as PowerDNS has them, and the TTLs a key
+    /// rollover waits for. Read-only.
+    #[serde(rename_all = "PascalCase")]
+    DnssecKeys {
+        account: String,
+        owner: String,
+        domain: String,
+        generation: i64,
+    },
+    /// One step of a key rollover in a signed zone: add a key (published,
+    /// not signing), activate one (retiring another), deactivate, unpublish
+    /// or remove one. Keys live only in PowerDNS and the record does not
+    /// change, so this bypasses generations; `dnssec::plan_key_op` keeps
+    /// each step safe.
+    #[serde(rename_all = "PascalCase")]
+    DnssecKey {
+        account: String,
+        owner: String,
+        domain: String,
+        key_op: crate::dnssec::KeyOp,
+        #[serde(default)]
+        key_id: Option<u32>,
+        #[serde(default)]
+        retire: Option<u32>,
+        generation: i64,
+    },
+    /// Signs a hosted zone with the keys a backup brought, when it has no
+    /// keys here yet. A zone already signed here keeps its own keys.
+    #[serde(rename_all = "PascalCase")]
+    ImportDnssecKeys {
+        account: String,
+        owner: String,
+        domain: String,
+        keys: Vec<crate::dnssec::KeyMaterial>,
         generation: i64,
     },
     /// Lets the panel's web terminal log in to the account over SSH once:
@@ -882,10 +980,18 @@ impl AgentRequest {
             | AgentRequest::CreateDefaultZone { account, .. }
             | AgentRequest::ConfigureDnssec { account, .. }
             | AgentRequest::DnssecDs { account, .. }
+            | AgentRequest::DnssecKeys { account, .. }
+            | AgentRequest::DnssecKey { account, .. }
+            | AgentRequest::ImportDnssecKeys { account, .. }
             | AgentRequest::TraceMail { account, .. }
             | AgentRequest::ConfigureMailFilters { account, .. } => account,
-            AgentRequest::ApplyFirewall { .. } => "__host_firewall__",
+            AgentRequest::ApplyFirewall { .. }
+            | AgentRequest::ConfirmFirewall { .. }
+            | AgentRequest::UndoFirewall { .. }
+            | AgentRequest::FirewallStatus { .. }
+            | AgentRequest::UpdateCountries { .. } => "__host_firewall__",
             AgentRequest::ConfigureWaf { .. } => "__host_waf__",
+            AgentRequest::SetUnderAttackAll { .. } => "__host_under_attack__",
             AgentRequest::ConfigureSpamFilter { .. } => "__host_spam__",
             AgentRequest::ConfigureOffsiteBackup { .. }
             | AgentRequest::RunOffsiteBackup { .. }
@@ -930,6 +1036,10 @@ impl AgentRequest {
             | AgentRequest::ConfigureCron { owner, .. }
             | AgentRequest::ConfigureSsh { owner, .. }
             | AgentRequest::ApplyFirewall { owner, .. }
+            | AgentRequest::ConfirmFirewall { owner, .. }
+            | AgentRequest::UndoFirewall { owner, .. }
+            | AgentRequest::FirewallStatus { owner, .. }
+            | AgentRequest::UpdateCountries { owner, .. }
             | AgentRequest::ConfigureFtp { owner, .. }
             | AgentRequest::ConfigureMail { owner, .. }
             | AgentRequest::ConfigureDnsZone { owner, .. }
@@ -944,6 +1054,7 @@ impl AgentRequest {
             | AgentRequest::MailQueueAction { owner, .. }
             | AgentRequest::ApplyHostTuning { owner, .. }
             | AgentRequest::ConfigureWaf { owner, .. }
+            | AgentRequest::SetUnderAttackAll { owner, .. }
             | AgentRequest::ConfigureSpamFilter { owner, .. }
             | AgentRequest::ConfigurePhpGuard { owner, .. }
             | AgentRequest::ScanMalware { owner, .. }
@@ -990,6 +1101,9 @@ impl AgentRequest {
             | AgentRequest::CreateDefaultZone { owner, .. }
             | AgentRequest::ConfigureDnssec { owner, .. }
             | AgentRequest::DnssecDs { owner, .. }
+            | AgentRequest::DnssecKeys { owner, .. }
+            | AgentRequest::DnssecKey { owner, .. }
+            | AgentRequest::ImportDnssecKeys { owner, .. }
             | AgentRequest::TraceMail { owner, .. }
             | AgentRequest::ConfigureMailFilters { owner, .. } => owner,
         }
@@ -1012,6 +1126,10 @@ impl AgentRequest {
             | AgentRequest::ConfigureCron { generation, .. }
             | AgentRequest::ConfigureSsh { generation, .. }
             | AgentRequest::ApplyFirewall { generation, .. }
+            | AgentRequest::ConfirmFirewall { generation, .. }
+            | AgentRequest::UndoFirewall { generation, .. }
+            | AgentRequest::FirewallStatus { generation, .. }
+            | AgentRequest::UpdateCountries { generation, .. }
             | AgentRequest::ConfigureFtp { generation, .. }
             | AgentRequest::ConfigureMail { generation, .. }
             | AgentRequest::ConfigureDnsZone { generation, .. }
@@ -1026,6 +1144,7 @@ impl AgentRequest {
             | AgentRequest::MailQueueAction { generation, .. }
             | AgentRequest::ApplyHostTuning { generation, .. }
             | AgentRequest::ConfigureWaf { generation, .. }
+            | AgentRequest::SetUnderAttackAll { generation, .. }
             | AgentRequest::ConfigureSpamFilter { generation, .. }
             | AgentRequest::ConfigurePhpGuard { generation, .. }
             | AgentRequest::ScanMalware { generation, .. }
@@ -1072,6 +1191,9 @@ impl AgentRequest {
             | AgentRequest::CreateDefaultZone { generation, .. }
             | AgentRequest::ConfigureDnssec { generation, .. }
             | AgentRequest::DnssecDs { generation, .. }
+            | AgentRequest::DnssecKeys { generation, .. }
+            | AgentRequest::DnssecKey { generation, .. }
+            | AgentRequest::ImportDnssecKeys { generation, .. }
             | AgentRequest::TraceMail { generation, .. }
             | AgentRequest::ConfigureMailFilters { generation, .. } => *generation,
         }
@@ -1094,6 +1216,10 @@ impl AgentRequest {
             AgentRequest::ConfigureCron { .. } => "configure-cron",
             AgentRequest::ConfigureSsh { .. } => "configure-ssh",
             AgentRequest::ApplyFirewall { .. } => "apply-firewall",
+            AgentRequest::ConfirmFirewall { .. } => "confirm-firewall",
+            AgentRequest::UndoFirewall { .. } => "undo-firewall",
+            AgentRequest::FirewallStatus { .. } => "firewall-status",
+            AgentRequest::UpdateCountries { .. } => "update-countries",
             AgentRequest::ConfigureFtp { .. } => "configure-ftp",
             AgentRequest::ConfigureMail { .. } => "configure-mail",
             AgentRequest::ConfigureDnsZone { .. } => "configure-dns-zone",
@@ -1108,6 +1234,7 @@ impl AgentRequest {
             AgentRequest::MailQueueAction { .. } => "mail-queue-action",
             AgentRequest::ApplyHostTuning { .. } => "apply-host-tuning",
             AgentRequest::ConfigureWaf { .. } => "configure-waf",
+            AgentRequest::SetUnderAttackAll { .. } => "set-under-attack-all",
             AgentRequest::ConfigureSpamFilter { .. } => "configure-spam-filter",
             AgentRequest::ConfigurePhpGuard { .. } => "configure-php-guard",
             AgentRequest::ScanMalware { .. } => "scan-malware",
@@ -1154,6 +1281,9 @@ impl AgentRequest {
             AgentRequest::CreateDefaultZone { .. } => "create-default-zone",
             AgentRequest::ConfigureDnssec { .. } => "configure-dnssec",
             AgentRequest::DnssecDs { .. } => "dnssec-ds",
+            AgentRequest::DnssecKeys { .. } => "dnssec-keys",
+            AgentRequest::DnssecKey { .. } => "dnssec-key",
+            AgentRequest::ImportDnssecKeys { .. } => "import-dnssec-keys",
             AgentRequest::TraceMail { .. } => "trace-mail",
             AgentRequest::ConfigureMailFilters { .. } => "configure-mail-filters",
         }
@@ -1311,6 +1441,49 @@ mod tests {
         }
     }
 
+    /// The exact JSON the Go panel client produces for under-attack mode
+    /// (internal/panelapi/underattack_test.go).
+    #[test]
+    fn parses_go_client_under_attack_requests() {
+        let all = AgentRequest::parse(
+            br#"{"Action":"set-under-attack-all","Owner":"root","On":true,"Generation":7}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (all.op_name(), all.account(), all.owner(), all.generation()),
+            ("set-under-attack-all", "__host_under_attack__", "root", 7)
+        );
+        assert!(matches!(
+            all,
+            AgentRequest::SetUnderAttackAll { on: true, .. }
+        ));
+        let site = AgentRequest::parse(
+            br#"{"Action":"configure-web-protection","Account":"alice","Owner":"seller1","Domain":"shop.example","Settings":{"ProtectedDirs":[],"DenyIps":[],"ErrorPages":[],"UnderAttack":{"On":true,"ExemptPaths":["/api","/hooks/pay"]}},"Generation":9}"#,
+        )
+        .unwrap();
+        let AgentRequest::ConfigureWebProtection { settings, .. } = &site else {
+            panic!("wrong request");
+        };
+        settings.validate().unwrap();
+        assert!(settings.under_attack_on());
+        assert_eq!(settings.exempt_paths(), ["/api", "/hooks/pay"]);
+        // Settings from a panel that does not know the mode.
+        let before = AgentRequest::parse(
+            br#"{"Action":"configure-web-protection","Account":"alice","Owner":"seller1","Domain":"shop.example","Settings":{"ProtectedDirs":[],"DenyIps":[],"ErrorPages":[]},"Generation":9}"#,
+        )
+        .unwrap();
+        let AgentRequest::ConfigureWebProtection { settings, .. } = &before else {
+            panic!("wrong request");
+        };
+        assert!(settings.under_attack.is_none());
+        for bad in [
+            r#"{"Action":"set-under-attack-all","Owner":"root","Generation":7}"#,
+            r#"{"Action":"set-under-attack-all","Owner":"root","On":"yes","Generation":7}"#,
+        ] {
+            assert!(AgentRequest::parse(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
     /// The exact JSON the Go panel sends for backups (internal/panelapi/backups_test.go).
     #[test]
     fn parses_go_client_backup_requests() {
@@ -1321,6 +1494,10 @@ mod tests {
             ),
             (
                 r#"{"Action":"start-restore","Account":"alice","Owner":"seller1","BackupId":"20261214-100000","Mode":"inspect","Generation":12}"#,
+                "start-restore",
+            ),
+            (
+                r#"{"Action":"start-restore","Account":"alice","Owner":"seller1","BackupId":"imp-1","Mode":"unpack","SkipCheck":true,"Generation":18}"#,
                 "start-restore",
             ),
             (
@@ -1347,6 +1524,17 @@ mod tests {
             let req = AgentRequest::parse(json.as_bytes()).unwrap();
             assert_eq!((req.op_name(), req.account()), (op, "alice"));
         }
+        // Only the migration tool (internal/remotemig) skips the check.
+        let skips = |json: &str| match AgentRequest::parse(json.as_bytes()).unwrap() {
+            AgentRequest::StartRestore { skip_check, .. } => skip_check,
+            _ => panic!("wrong variant"),
+        };
+        assert!(!skips(
+            r#"{"Action":"start-restore","Account":"alice","Owner":"seller1","BackupId":"20261214-100000","Mode":"unpack","Generation":19}"#
+        ));
+        assert!(skips(
+            r#"{"Action":"start-restore","Account":"alice","Owner":"seller1","BackupId":"imp-1","Mode":"unpack","SkipCheck":true,"Generation":18}"#
+        ));
     }
 
     /// The exact JSON the Go panel sends (internal/panelapi/gitdeploy.go).
@@ -1508,6 +1696,172 @@ mod tests {
             let req = AgentRequest::parse(json.as_bytes()).unwrap();
             assert_eq!((req.op_name(), req.account()), (op, account), "{json}");
         }
+    }
+
+    /// The exact JSON the Go panel sends for DNSSEC keys
+    /// (internal/agentclient/client_test.go).
+    #[test]
+    fn parses_go_client_dnssec_key_requests() {
+        use crate::dnssec::KeyOp;
+        let keys = r#"{"Action":"dnssec-keys","Account":"alice","Owner":"seller1","Domain":"alice.example.test","Generation":4}"#;
+        let req = AgentRequest::parse(keys.as_bytes()).unwrap();
+        assert_eq!(
+            (req.op_name(), req.account(), req.owner(), req.generation()),
+            ("dnssec-keys", "alice", "seller1", 4)
+        );
+
+        let step = r#"{"Action":"dnssec-key","Account":"alice","Owner":"seller1","Domain":"alice.example.test","KeyOp":"activate","KeyId":3,"Retire":2,"Generation":4}"#;
+        let req = AgentRequest::parse(step.as_bytes()).unwrap();
+        assert_eq!(req.op_name(), "dnssec-key");
+        let AgentRequest::DnssecKey {
+            key_op,
+            key_id,
+            retire,
+            ..
+        } = req
+        else {
+            panic!("wrong variant")
+        };
+        assert_eq!(
+            (key_op, key_id, retire),
+            (KeyOp::Activate, Some(3), Some(2))
+        );
+
+        let add = r#"{"Action":"dnssec-key","Account":"alice","Owner":"seller1","Domain":"alice.example.test","KeyOp":"add-zsk","Generation":4}"#;
+        let AgentRequest::DnssecKey {
+            key_op,
+            key_id,
+            retire,
+            ..
+        } = AgentRequest::parse(add.as_bytes()).unwrap()
+        else {
+            panic!("wrong variant")
+        };
+        assert_eq!((key_op, key_id, retire), (KeyOp::AddZsk, None, None));
+        for op in ["add-ksk", "deactivate", "unpublish", "remove"] {
+            let json = add.replace("add-zsk", op);
+            assert!(AgentRequest::parse(json.as_bytes()).is_ok(), "{op}");
+        }
+        assert!(AgentRequest::parse(add.replace("add-zsk", "rollover").as_bytes()).is_err());
+
+        let import = r#"{"Action":"import-dnssec-keys","Account":"alice","Owner":"seller1","Domain":"alice.example.test","Keys":[{"Flags":257,"Algorithm":13,"Active":true,"Published":true,"Private":"Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"}],"Generation":7}"#;
+        let req = AgentRequest::parse(import.as_bytes()).unwrap();
+        assert_eq!(
+            (req.op_name(), req.account(), req.generation()),
+            ("import-dnssec-keys", "alice", 7)
+        );
+        let AgentRequest::ImportDnssecKeys { keys, .. } = req else {
+            panic!("wrong variant")
+        };
+        assert_eq!((keys[0].flags, keys[0].algorithm), (257, 13));
+        crate::dnssec::validate_import(&keys).unwrap();
+        // A key with a field the agent does not know is refused whole.
+        let extra = import.replace(r#""Published":true"#, r#""Published":true,"Engine":"x""#);
+        assert!(AgentRequest::parse(extra.as_bytes()).is_err());
+    }
+
+    /// The exact JSON the Go panel client produces (TestFirewallRequestsWire
+    /// in internal/agentclient/client_test.go).
+    #[test]
+    fn parses_go_client_firewall_requests() {
+        use crate::firewall::CountryScope;
+        let apply = br#"{"Action":"apply-firewall","Owner":"root","Spec":{"SshPort":22,"UserPanelPort":2083,"AdminPanelPort":2087,"WebmailPort":2096,"AdminAllowCidrs":["203.0.113.0/24"],"TcpPorts":[25,80,443],"UdpPorts":[443],"EnableFtpPassive":true,"RestrictOutboundSmtp":false,"BlockedCountries":["CN","RU"],"CountryScope":"logins","CountryAllowCidrs":["198.51.100.0/24"]},"Label":"lockdown","ClientIp":"192.0.2.1","ClientPort":2087,"AcceptLockout":true,"Generation":0}"#;
+        let req = AgentRequest::parse(apply).unwrap();
+        assert_eq!(
+            (req.op_name(), req.account(), req.owner()),
+            ("apply-firewall", "__host_firewall__", "root")
+        );
+        let AgentRequest::ApplyFirewall {
+            spec,
+            label,
+            client_ip,
+            client_port,
+            dry_run,
+            accept_lockout,
+            ..
+        } = req
+        else {
+            panic!("wrong variant")
+        };
+        assert!(!spec.restrict_outbound_smtp && spec.enable_ftp_passive);
+        assert_eq!(spec.blocked_countries, ["CN", "RU"]);
+        assert_eq!(spec.country_scope, CountryScope::Logins);
+        assert_eq!(spec.country_allow_cidrs, ["198.51.100.0/24"]);
+        assert_eq!(spec.dav_port, 2080);
+        assert_eq!(label.as_deref(), Some("lockdown"));
+        assert_eq!(
+            (client_ip.as_deref(), client_port),
+            (Some("192.0.2.1"), Some(2087))
+        );
+        assert!(!dry_run && accept_lockout);
+
+        // An empty spec takes the defaults, outgoing SMTP limited included.
+        let dry =
+            br#"{"Action":"apply-firewall","Owner":"root","Spec":{},"DryRun":true,"Generation":0}"#;
+        let AgentRequest::ApplyFirewall {
+            spec,
+            dry_run,
+            client_ip,
+            ..
+        } = AgentRequest::parse(dry).unwrap()
+        else {
+            panic!("wrong variant")
+        };
+        assert!(dry_run && client_ip.is_none() && spec.restrict_outbound_smtp);
+        assert_eq!(
+            (spec.ssh_port, spec.admin_panel_port, spec.country_scope),
+            (22, 2087, CountryScope::All)
+        );
+        // What older panels sent still parses.
+        let old =
+            br#"{"Action":"apply-firewall","Owner":"root","Spec":{"SshPort":22},"Generation":3}"#;
+        assert_eq!(AgentRequest::parse(old).unwrap().generation(), 3);
+
+        let confirm = br#"{"Action":"confirm-firewall","Owner":"root","Trial":"00112233445566aa","ClientIp":"2001:db8::1","ClientPort":2087,"Generation":0}"#;
+        let AgentRequest::ConfirmFirewall {
+            trial,
+            client_ip,
+            client_port,
+            ..
+        } = AgentRequest::parse(confirm).unwrap()
+        else {
+            panic!("wrong variant")
+        };
+        assert_eq!(
+            (trial.as_str(), client_ip.as_str(), client_port),
+            ("00112233445566aa", "2001:db8::1", 2087)
+        );
+        let undo = br#"{"Action":"undo-firewall","Owner":"root","Trial":"00112233445566aa","Generation":0}"#;
+        assert_eq!(
+            AgentRequest::parse(undo).unwrap().op_name(),
+            "undo-firewall"
+        );
+        for (json, op) in [
+            (
+                &br#"{"Action":"firewall-status","Owner":"root","Generation":1}"#[..],
+                "firewall-status",
+            ),
+            (
+                br#"{"Action":"update-countries","Owner":"root","Generation":1}"#,
+                "update-countries",
+            ),
+        ] {
+            let req = AgentRequest::parse(json).unwrap();
+            assert_eq!((req.op_name(), req.account()), (op, "__host_firewall__"));
+        }
+        // A confirmation names its address; unknown fields are refused.
+        assert!(AgentRequest::parse(
+            br#"{"Action":"confirm-firewall","Owner":"root","Trial":"00112233445566aa","Generation":0}"#
+        )
+        .is_err());
+        assert!(AgentRequest::parse(
+            br#"{"Action":"undo-firewall","Owner":"root","Trial":"00112233445566aa","Force":true}"#
+        )
+        .is_err());
+        assert!(AgentRequest::parse(
+            br#"{"Action":"apply-firewall","Owner":"root","Spec":{"CountryScope":"web"}}"#
+        )
+        .is_err());
     }
 
     #[test]

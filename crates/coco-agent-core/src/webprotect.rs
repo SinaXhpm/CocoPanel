@@ -1,11 +1,12 @@
 //! Per-domain web settings: folders behind a password (cPanel's Directory
-//! Privacy), hotlink protection, blocked addresses (IP Blocker) and custom
-//! error pages. Protection is rendered into the front web server, which an
-//! account's own configuration cannot change; error pages go into the
-//! account's web server, which serves the files.
+//! Privacy), hotlink protection, blocked addresses (IP Blocker), custom
+//! error pages and under-attack mode. Protection is rendered into the front
+//! web server, which an account's own configuration cannot change; error
+//! pages go into the account's web server, which serves the files.
 
 use crate::validate::normalize_domain;
 use crate::Result;
+use coco_guard_core::gate::{valid_exempt_path, MAX_EXEMPT_PATHS};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -21,6 +22,21 @@ pub struct DomainWebSettings {
     pub deny_ips: Vec<String>,
     #[serde(default)]
     pub error_pages: Vec<ErrorPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub under_attack: Option<UnderAttack>,
+}
+
+/// Under-attack mode: every request to the site passes the guard's browser
+/// check first (see `coco_guard_core::gate`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+pub struct UnderAttack {
+    #[serde(default)]
+    pub on: bool,
+    /// Paths that skip the check, such as `/api` for an app or webhooks
+    /// from other servers. Kept while the mode is off.
+    #[serde(default)]
+    pub exempt_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -178,16 +194,60 @@ impl DomainWebSettings {
                 return Err(format!("{:?} is not a page such as /404.html", p.path).into());
             }
         }
+        if let Some(u) = &self.under_attack {
+            if u.exempt_paths.len() > MAX_EXEMPT_PATHS {
+                return Err(
+                    format!("at most {MAX_EXEMPT_PATHS} paths may skip the browser check").into(),
+                );
+            }
+            for (i, p) in u.exempt_paths.iter().enumerate() {
+                if !valid_exempt_path(p) {
+                    return Err(format!(
+                        "{p:?} is not a path such as /api that may skip the browser check (/.well-known/ always does; login pages never do)"
+                    )
+                    .into());
+                }
+                if u.exempt_paths[..i].contains(p) {
+                    return Err(format!("{p} is listed twice").into());
+                }
+                // Its own location would win over the folder's password.
+                if let Some(d) = self.protected_dirs.iter().find(|d| {
+                    d.path != "/" && (*p == d.path || p.starts_with(&format!("{}/", d.path)))
+                }) {
+                    return Err(format!(
+                        "{p} is in the protected folder {}, which cannot skip the browser check",
+                        d.path
+                    )
+                    .into());
+                }
+            }
+        }
         Ok(())
     }
 
-    /// The settings as the account record keeps them: without passwords.
+    /// Whether the site is in under-attack mode by its own setting.
+    pub fn under_attack_on(&self) -> bool {
+        self.under_attack.as_ref().is_some_and(|u| u.on)
+    }
+
+    /// The paths that skip the browser check.
+    pub fn exempt_paths(&self) -> &[String] {
+        self.under_attack
+            .as_ref()
+            .map_or(&[], |u| u.exempt_paths.as_slice())
+    }
+
+    /// The settings as the account record keeps them: without passwords,
+    /// and without an under-attack mode that is off with no paths.
     pub fn without_secrets(&self) -> Self {
         let mut s = self.clone();
         for d in &mut s.protected_dirs {
             for u in &mut d.users {
                 u.password_hash = None;
             }
+        }
+        if s.under_attack == Some(UnderAttack::default()) {
+            s.under_attack = None;
         }
         s
     }
@@ -236,12 +296,15 @@ pub fn render_htpasswd(users: &[(String, String)]) -> String {
 
 /// Front-server lines for a domain: server-level lines (blocked addresses,
 /// a password on the whole site) and locations to put before the site's
-/// own `location /`. `proxy` is the body that passes a request on.
+/// own `location /`. `proxy` is the body that passes a request on; `check`
+/// starts every location (the browser check in under-attack mode, else
+/// empty).
 pub fn render_front(
     s: &DomainWebSettings,
     domain: &str,
     htpasswd_dir: &str,
     proxy: &str,
+    check: &str,
 ) -> (String, String) {
     let mut server = String::new();
     for ip in &s.deny_ips {
@@ -262,7 +325,7 @@ pub fn render_front(
         }
         for (kind, path) in [("^~", format!("{}/", d.path)), ("=", d.path.clone())] {
             locations.push_str(&format!(
-                "    location {kind} {path} {{\n        {auth}{proxy}    }}\n"
+                "    location {kind} {path} {{\n{check}        {auth}{proxy}    }}\n"
             ));
         }
     }
@@ -283,7 +346,7 @@ pub fn render_front(
             }
         }
         locations.push_str(&format!(
-            "    location ~* \\.({exts})$ {{\n        valid_referers {referers};\n        if ($invalid_referer) {{ return 403; }}\n{proxy}    }}\n",
+            "    location ~* \\.({exts})$ {{\n{check}        valid_referers {referers};\n        if ($invalid_referer) {{ return 403; }}\n{proxy}    }}\n",
             exts = h.extensions.join("|"),
         ));
     }
@@ -323,6 +386,7 @@ mod tests {
                 code: 404,
                 path: "/missing.html".into(),
             }],
+            under_attack: None,
         }
     }
 
@@ -335,6 +399,7 @@ mod tests {
             "shop.example",
             "/etc/coco/htpasswd/alice",
             "        PROXY\n",
+            "",
         );
         assert_eq!(server, "    deny 198.51.100.7;\n    deny 2001:db8::/32;\n");
         assert!(locations.contains("location ^~ /admin/ {\n        auth_basic \"Staff only\";\n        auth_basic_user_file /etc/coco/htpasswd/alice/shop.example_admin.htpasswd;\n        PROXY\n    }"));
@@ -360,13 +425,19 @@ mod tests {
             "a.example".into(),
             "A.example".into(),
         ];
-        let (_, loc) = render_front(&twice, "shop.example", "/h", "P\n");
+        let (_, loc) = render_front(&twice, "shop.example", "/h", "P\n", "");
         assert!(loc.contains("valid_referers none blocked server_names *.shop.example a.example;"));
         // A password on the whole site goes on the server.
         let mut whole = sample();
         whole.protected_dirs[0].path = "/".into();
-        let (server, locations) = render_front(&whole, "shop.example", "/h", "P\n");
+        let (server, locations) = render_front(&whole, "shop.example", "/h", "P\n", "");
         assert!(server.contains("auth_basic \"Staff only\";") && !locations.contains("auth_basic"));
+        // In under-attack mode every location starts with the check.
+        let (_, locations) = render_front(&s, "shop.example", "/h", "P\n", "        CHECK\n");
+        assert!(locations.contains("location ^~ /admin/ {\n        CHECK\n        auth_basic"));
+        assert!(locations.contains("location = /admin {\n        CHECK\n        auth_basic"));
+        assert!(locations
+            .contains("location ~* \\.(jpg|png)$ {\n        CHECK\n        valid_referers"));
         // Passwords never reach the record.
         assert!(s.without_secrets().protected_dirs[0].users[0]
             .password_hash
@@ -408,5 +479,71 @@ mod tests {
             f(&mut s);
             assert!(s.validate().is_err(), "case {i}");
         }
+    }
+
+    #[test]
+    fn under_attack_settings() {
+        let mut s = sample();
+        s.under_attack = Some(UnderAttack {
+            on: true,
+            exempt_paths: vec!["/api".into(), "/hooks/pay".into(), "/administrator".into()],
+        });
+        s.validate().unwrap();
+        assert!(s.under_attack_on());
+        assert_eq!(s.exempt_paths().len(), 3);
+        // Records from before the mode have no field and stay the same.
+        let old: DomainWebSettings = serde_json::from_str(r#"{"DenyIps":["192.0.2.1"]}"#).unwrap();
+        assert!(old.under_attack.is_none() && !old.under_attack_on());
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"ProtectedDirs":[],"Hotlink":null,"DenyIps":["192.0.2.1"],"ErrorPages":[]}"#
+        );
+        let off: DomainWebSettings =
+            serde_json::from_str(r#"{"UnderAttack":{"On":false,"ExemptPaths":["/api"]}}"#).unwrap();
+        assert!(!off.under_attack_on() && !off.is_empty());
+        assert_eq!(off.without_secrets(), off);
+        // Off with no paths: the record stays as it was before the mode.
+        let unused: DomainWebSettings =
+            serde_json::from_str(r#"{"UnderAttack":{"On":false,"ExemptPaths":[]}}"#).unwrap();
+        assert!(!unused.is_empty() && unused.without_secrets().is_empty());
+        assert!(
+            serde_json::from_str::<DomainWebSettings>(r#"{"UnderAttack":{"Of":true}}"#).is_err()
+        );
+
+        let mut bad: Vec<Vec<String>> = [
+            &["/"][..],
+            &["/a b"],
+            &["/a;b"],
+            &["/a{ return 200; }"],
+            &["/a$host"],
+            &["/../etc"],
+            &["/.well-known/x"],
+            &["/__coco/verify"],
+            &["/wp-login.php"],
+            &["/api", "/api"],
+            // Inside the protected folder /admin: it would skip the password.
+            &["/admin"],
+            &["/admin/api"],
+        ]
+        .iter()
+        .map(|v| v.iter().map(|p| p.to_string()).collect())
+        .collect();
+        bad.push((0..=MAX_EXEMPT_PATHS).map(|i| format!("/p{i}")).collect());
+        for paths in bad {
+            let mut s = sample();
+            s.under_attack = Some(UnderAttack {
+                on: true,
+                exempt_paths: paths.clone(),
+            });
+            assert!(s.validate().is_err(), "{paths:?} was accepted");
+        }
+        // A password on the whole site applies everywhere anyway.
+        let mut whole = sample();
+        whole.protected_dirs[0].path = "/".into();
+        whole.under_attack = Some(UnderAttack {
+            on: true,
+            exempt_paths: vec!["/api".into()],
+        });
+        whole.validate().unwrap();
     }
 }

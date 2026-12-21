@@ -12,9 +12,13 @@ mod backupjob;
 #[cfg(unix)]
 mod containers;
 #[cfg(unix)]
+mod countries;
+#[cfg(unix)]
 mod exec;
 #[cfg(unix)]
 mod files;
+#[cfg(unix)]
+mod firewall;
 #[cfg(unix)]
 mod fs_ops;
 #[cfg(unix)]
@@ -45,6 +49,8 @@ mod terminal;
 mod training;
 #[cfg(unix)]
 mod tx;
+#[cfg(unix)]
+mod underattack;
 #[cfg(unix)]
 mod userdomains;
 #[cfg(unix)]

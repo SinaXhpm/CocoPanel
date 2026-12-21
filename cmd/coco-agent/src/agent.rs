@@ -9,8 +9,8 @@ use crate::fs_ops::{
 };
 use crate::scanner::scan_document_root;
 use crate::store::{
-    backup_agent_db_to, load_firewall_ruleset, load_snapshot, load_traffic_ledger, open_state,
-    record_applied, record_failed, record_planned, save_traffic_ledger,
+    backup_agent_db_to, load_snapshot, load_traffic_ledger, open_state, record_applied,
+    record_failed, record_planned, save_traffic_ledger,
 };
 use crate::tx::ConfigTransaction;
 use coco_agent_core::account_backup::RestoreMode;
@@ -308,33 +308,6 @@ fn run_db_watchdog(policy: &AgentPolicy, snapshot: &StoreSnapshot) -> Result<()>
     Ok(())
 }
 
-fn apply_firewall_tx(deadline: Instant, policy: &AgentPolicy, ruleset: &str) -> Result<()> {
-    let mut tx = ConfigTransaction::default();
-    let res = (|| -> Result<()> {
-        tx.write_atomic(&policy.firewall_path, ruleset.as_bytes(), 0o600)?;
-        if policy.manage_firewall {
-            run_timeout(
-                deadline,
-                "/usr/sbin/nft",
-                &["-c", "-f", &policy.firewall_path],
-                None,
-            )?;
-            run_timeout(
-                deadline,
-                "/usr/sbin/nft",
-                &["-f", &policy.firewall_path],
-                None,
-            )?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = res {
-        let _ = tx.rollback();
-        return Err(e);
-    }
-    Ok(())
-}
-
 fn apply_waf_tx(deadline: Instant, policy: &AgentPolicy, rules: &str, snippet: &str) -> Result<()> {
     if let Some(dir) = Path::new(&policy.waf_audit_log).parent() {
         // The nginx master opens the audit log as root before dropping
@@ -419,8 +392,7 @@ fn run_tenant_guard(
 fn php_guard_status(deadline: Instant, cfg: &RenderedConfigs) -> serde_json::Value {
     let mut loaded = serde_json::Map::new();
     for pool in &cfg.php_pools {
-        let bin = format!("/usr/sbin/php-fpm{}", pool.paths.version);
-        let present = run_timeout(deadline, &bin, &["-m"], None)
+        let present = run_timeout(deadline, &pool.paths.fpm_binary, &["-m"], None)
             .map(|out| {
                 out.lines()
                     .any(|l| l.trim().eq_ignore_ascii_case("snuffleupagus"))
@@ -528,7 +500,7 @@ fn start_apply_plan(policy: &AgentPolicy, plan: &str) -> Result<()> {
 
 /// Starts the agent in the background with one mode flag, as a transient
 /// unit named `coco-<name>-<time>`.
-fn start_background(policy: &AgentPolicy, name: &str, flag: &str) -> Result<()> {
+pub(crate) fn start_background(policy: &AgentPolicy, name: &str, flag: &str) -> Result<()> {
     if !policy.manage_services {
         return Ok(());
     }
@@ -692,11 +664,10 @@ fn apply_configs_tx(
         for pool in &cfg.php_pools {
             tx.write_atomic(&pool.paths.conf_path, pool.pool_conf.as_bytes(), 0o644)?;
             if policy.manage_services {
-                let bin = format!("/usr/sbin/php-fpm{}", pool.paths.version);
                 test_tenant_config(
                     deadline,
                     rec.uid,
-                    &bin,
+                    &pool.paths.fpm_binary,
                     &["-t", "-y", &pool.paths.conf_path],
                 )?;
             }
@@ -818,7 +789,7 @@ fn apply_configs_tx(
                 let _ = run_timeout(
                     deadline,
                     "/usr/bin/systemctl",
-                    &["reload-or-restart", "ssh.service"],
+                    &["reload-or-restart", &policy.ssh_unit],
                     None,
                 );
             }
@@ -1183,7 +1154,7 @@ fn cleanup_terminated_account(
                 let _ = run_timeout(
                     deadline,
                     "/usr/bin/systemctl",
-                    &["reload-or-restart", "ssh.service"],
+                    &["reload-or-restart", &policy.ssh_unit],
                     None,
                 );
             }
@@ -2035,6 +2006,16 @@ fn apply_dns_zone_tx(
     Ok(())
 }
 
+/// Whether the domain's zone file holds a zone. A file that cannot be read
+/// counts as present, so the next safety snapshot reports it.
+fn zone_file_present(policy: &AgentPolicy, domain: &str) -> bool {
+    let path = Path::new(&policy.dns_zone_dir).join(format!("{domain}.zone"));
+    !matches!(
+        read_optional_regular_bounded(&path, 4 << 20),
+        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace)
+    )
+}
+
 struct SnapshotSpec<'a> {
     snapshot_id: &'a str,
     scope: &'a SnapshotScope,
@@ -2118,12 +2099,22 @@ fn execute_pre_migration_snapshot(
         for rec in &targets {
             for zdom in &rec.dns_zones {
                 let src = Path::new(&policy.dns_zone_dir).join(format!("{zdom}.zone"));
-                let bytes = read_optional_regular_bounded(&src, 4 << 20)?;
-                if !bytes.is_empty() {
-                    let dst = snap_dir.join("dns-zones").join(format!("{zdom}.zone"));
-                    fs::write(&dst, &bytes)?;
-                    backed_up_zones.push(zdom.clone());
+                let bytes = read_optional_regular_bounded(&src, (4 << 20) + 1)?;
+                if bytes.len() > 4 << 20 {
+                    return Err(format!("managed DNS zone {zdom} exceeds 4 MiB").into());
                 }
+                if bytes.iter().all(u8::is_ascii_whitespace) {
+                    return Err(format!("managed DNS zone {zdom} is missing or empty").into());
+                }
+                let dst = snap_dir.join("dns-zones").join(format!("{zdom}.zone"));
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(dst)?;
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                backed_up_zones.push(zdom.clone());
             }
         }
     }
@@ -2154,6 +2145,13 @@ fn execute_pre_migration_snapshot(
     mf.write_all(&manifest_bytes)?;
     mf.sync_all()?;
     Ok(manifest)
+}
+
+fn restore_job(mode: RestoreMode) -> crate::backupjob::JobKind {
+    match mode {
+        RestoreMode::Inspect => crate::backupjob::JobKind::Inspect,
+        RestoreMode::Unpack => crate::backupjob::JobKind::Restore,
+    }
 }
 
 fn execute_mutation(
@@ -2418,10 +2416,6 @@ fn execute_mutation(
             )?;
         }
 
-        MutationKind::ApplyFirewall { ruleset } => {
-            apply_firewall_tx(deadline, policy, ruleset)?;
-        }
-
         MutationKind::ConfigureFtp { passwd_lines } => {
             if policy.manage_ftp {
                 // The account's own login is not in the list, but stays.
@@ -2683,6 +2677,15 @@ fn execute_mutation(
             apply_waf_tx(deadline, policy, rules, nginx_snippet)?;
         }
 
+        MutationKind::SetUnderAttackAll { on } => {
+            // The switch itself is saved with the operation (record_applied).
+            let mut next = policy.clone();
+            next.under_attack_all = *on;
+            return Ok(Some(crate::underattack::apply_all(
+                deadline, &next, snapshot,
+            )?));
+        }
+
         MutationKind::ConfigureSpamFilter { rendered } => {
             if policy.manage_mail {
                 apply_spam_filter_tx(deadline, policy, rendered)?;
@@ -2753,12 +2756,13 @@ fn execute_mutation(
             return Ok(Some(d));
         }
 
-        MutationKind::StartRestore { backup_id, mode } => {
-            let kind = match mode {
-                RestoreMode::Inspect => crate::backupjob::JobKind::Inspect,
-                RestoreMode::Unpack => crate::backupjob::JobKind::Restore,
-            };
-            let d = crate::backupjob::start(policy, rec, kind, Some(backup_id)).map_err(shown)?;
+        // precheck has refused restores without a current check, before the
+        // request was recorded.
+        MutationKind::StartRestore {
+            backup_id, mode, ..
+        } => {
+            let d = crate::backupjob::start(policy, rec, restore_job(*mode), Some(backup_id))
+                .map_err(shown)?;
             return Ok(Some(d));
         }
 
@@ -2877,6 +2881,16 @@ fn execute_mutation(
                 return Ok(Some(serde_json::json!({ "domain": domain, "ds": ds })));
             }
             crate::pdns::unsecure(policy, domain)?;
+        }
+
+        MutationKind::ImportDnssecKeys { domain } => {
+            if !policy.manage_dns {
+                return Err("this server does not host DNS".into());
+            }
+            let AgentRequest::ImportDnssecKeys { keys, .. } = raw_req else {
+                return Err("mismatched DNSSEC key request".into());
+            };
+            return Ok(Some(crate::pdns::import_keys(policy, domain, keys)?));
         }
 
         MutationKind::ConfigureDnsTransfers { spec } => {
@@ -3479,7 +3493,10 @@ pub fn run() -> Result<RunOutput> {
         | CliMode::ApplyPlan { .. }
         | CliMode::ApplyDnsTransfers
         | CliMode::RotateLogs
-        | CliMode::OffsiteRun => None,
+        | CliMode::OffsiteRun
+        | CliMode::FirewallUndo { .. }
+        | CliMode::RestoreFirewall
+        | CliMode::UpdateCountries { .. } => None,
         CliMode::Scan { .. } => unreachable!(),
     };
 
@@ -3491,6 +3508,66 @@ pub fn run() -> Result<RunOutput> {
         // servers. Without its user, turning it on would stop all of it.
         policy.postfix_uid = nix::unistd::User::from_name("postfix")?.map(|u| u.uid.as_raw());
     }
+
+    // A firewall trial's timer, the rules at boot and the country data
+    // need no plans: a broken plans file does not stand in an undo's way.
+    if let CliMode::FirewallUndo { ref id } = cfg.mode {
+        let out = crate::firewall::timer_undo(&cfg.state_dir, &db, &policy, id)?;
+        return Ok(RunOutput {
+            exit_code: 0,
+            json: out.to_string(),
+        });
+    }
+    if matches!(cfg.mode, CliMode::RestoreFirewall) {
+        let out = crate::firewall::restore(&cfg.state_dir, &db, &policy)?;
+        return Ok(RunOutput {
+            exit_code: 0,
+            json: out.to_string(),
+        });
+    }
+    if let CliMode::UpdateCountries { forced } = cfg.mode {
+        let in_use = crate::firewall::countries_in_use(&db)?;
+        if !forced && in_use.is_empty() {
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: "{\"skipped\":\"no country is blocked\"}".to_string(),
+            });
+        }
+        // The download takes a while; requests must not wait on the lock.
+        drop(db);
+        drop(_lock);
+        let now = crate::firewall::now();
+        let outcome = crate::countries::refresh(&policy, now);
+        let (lock, db) = open_state(&cfg.state_dir)?;
+        let json = match &outcome {
+            Ok(crate::countries::Refreshed::Current(release)) => {
+                crate::firewall::record_update(&db, now, Some(release), None)?;
+                serde_json::json!({ "current": release })
+            }
+            Ok(crate::countries::Refreshed::New(h)) => {
+                crate::firewall::record_update(&db, now, Some(&h.release), None)?;
+                crate::firewall::after_update(&cfg.state_dir, &db, &policy)?;
+                serde_json::json!({ "updated": h })
+            }
+            Err(e) => {
+                // The kept data stays; the panel raises an alert.
+                crate::firewall::record_update(&db, now, None, Some(e))?;
+                eprintln!("country data: {e}");
+                serde_json::json!({ "error": e })
+            }
+        };
+        drop(db);
+        drop(lock);
+        return Ok(RunOutput {
+            exit_code: i32::from(outcome.is_err()),
+            json: json.to_string(),
+        });
+    }
+
+    // Every front configuration is rendered with the host's switch for
+    // under-attack mode (after the firewall's modes, which render none).
+    policy.under_attack_all = crate::underattack::load(&db)?;
+
     // Plans managed from the panel replace the policy's own.
     match load_root_file(Path::new(&policy.plans_file), 1 << 20) {
         Ok(bytes) => policy.apply_plans_file(&bytes)?,
@@ -3549,6 +3626,8 @@ pub fn run() -> Result<RunOutput> {
         let mut failed = Vec::new();
         for name in &names {
             let (lock, db) = open_state(&cfg.state_dir)?;
+            // The switch may have changed while the lock was free.
+            policy.under_attack_all = crate::underattack::load(&db)?;
             let snapshot = load_snapshot(&db)?;
             if let Some(rec) = snapshot
                 .accounts
@@ -3719,6 +3798,65 @@ pub fn run() -> Result<RunOutput> {
         // Host health only reads, and an alert mail changes nothing.
         if let AgentRequest::HostHealth { .. } = &req {
             let resp = AgentResponse::ok_with_details(None, crate::health::host_health(&policy)?);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
+        // Firewall changes run as trials with their own record
+        // (crate::firewall), not as planned mutations.
+        let state_dir = &cfg.state_dir;
+        let firewall = match &req {
+            AgentRequest::ApplyFirewall {
+                spec,
+                label,
+                client_ip,
+                client_port,
+                dry_run,
+                accept_lockout,
+                ..
+            } => Some(crate::firewall::apply(
+                state_dir,
+                &db,
+                &policy,
+                uid,
+                &crate::firewall::ApplyArgs {
+                    spec,
+                    label: label.as_deref(),
+                    client_ip: client_ip.as_deref(),
+                    client_port: *client_port,
+                    dry_run: *dry_run,
+                    accept_lockout: *accept_lockout,
+                },
+            )),
+            AgentRequest::ConfirmFirewall {
+                trial,
+                client_ip,
+                client_port,
+                ..
+            } => Some(crate::firewall::confirm(
+                state_dir,
+                &db,
+                &policy,
+                uid,
+                trial,
+                client_ip,
+                *client_port,
+            )),
+            AgentRequest::UndoFirewall { trial, .. } => {
+                Some(crate::firewall::undo(state_dir, &db, &policy, uid, trial))
+            }
+            AgentRequest::FirewallStatus { .. } => {
+                Some(crate::firewall::status(state_dir, &db, &policy))
+            }
+            AgentRequest::UpdateCountries { .. } => Some(
+                start_background(&policy, "countries", "-update-countries")
+                    .map(|()| serde_json::json!({ "started": policy.manage_services })),
+            ),
+            _ => None,
+        };
+        if let Some(details) = firewall {
+            let resp = AgentResponse::ok_with_details(None, details?);
             return Ok(RunOutput {
                 exit_code: 0,
                 json: serde_json::to_string(&resp)?,
@@ -3981,6 +4119,52 @@ pub fn run() -> Result<RunOutput> {
                 json: serde_json::to_string(&resp)?,
             });
         }
+        // A signed zone's keys, and single key rollover steps: the keys live
+        // only in PowerDNS and the record stays as it is, so these bypass
+        // generations too. Only the account's own signed zones.
+        if let AgentRequest::DnssecKeys {
+            account,
+            owner,
+            domain,
+            ..
+        }
+        | AgentRequest::DnssecKey {
+            account,
+            owner,
+            domain,
+            ..
+        } = &req
+        {
+            if !policy.manage_dns {
+                return Err("this server does not host DNS".into());
+            }
+            let rec = snapshot
+                .accounts
+                .get(account)
+                .filter(|r| &r.owner == owner && r.status != AccountStatus::Terminated)
+                .ok_or("unknown account")?;
+            let domain = coco_agent_core::validate::normalize_domain(domain)?;
+            if !rec.dns_zones.contains(&domain) {
+                return Err("the domain's DNS zone is not hosted here".into());
+            }
+            if !rec.dnssec_zones.contains(&domain) {
+                return Err("DNSSEC is off for this domain".into());
+            }
+            let details = match &req {
+                AgentRequest::DnssecKey {
+                    key_op,
+                    key_id,
+                    retire,
+                    ..
+                } => crate::pdns::key_step(&policy, &domain, *key_op, *key_id, *retire)?,
+                _ => crate::pdns::key_info(&policy, &domain)?,
+            };
+            let resp = AgentResponse::ok_with_details(Some(rec.summary()), details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
         // Usage reads counters (and brings the traffic ledger up to date).
         if let AgentRequest::AccountUsage { .. } = &req {
             let reports = collect_usage(&policy, &snapshot, &db)?;
@@ -4051,7 +4235,7 @@ pub fn run() -> Result<RunOutput> {
         }
         // The planner checks what was asked for, so its answers are for the
         // person who asked.
-        let planned = plan_mutation(&policy, &snapshot, &req).map_err(shown)?;
+        let mut planned = plan_mutation(&policy, &snapshot, &req).map_err(shown)?;
         if planned.is_idempotent_noop {
             let account = Some(planned.next_record.summary());
             let response = if matches!(
@@ -4076,9 +4260,32 @@ pub fn run() -> Result<RunOutput> {
             let json = serde_json::to_string(&response)?;
             return Ok(RunOutput { exit_code: 0, json });
         }
+        // Refused here, a request leaves the account's generation unused, so
+        // the panel's next request is not taken for a conflicting replay.
+        if let MutationKind::StartRestore {
+            backup_id,
+            mode,
+            skip_check,
+        } = &planned.kind
+        {
+            crate::backupjob::precheck(
+                &policy,
+                &planned.next_record,
+                &restore_job(*mode),
+                backup_id,
+                *skip_check,
+            )
+            .map_err(shown)?;
+        }
         record_planned(&mut db, policy.panel_uid, &planned)?;
         match execute_mutation(&cfg.state_dir, &db, &snapshot, &policy, &planned, &req) {
             Ok(details) => {
+                // Automatic DNS repair that found nothing to repair wrote no zone.
+                if let Some(zone) = planned.zone_added_by_auto_fix(&snapshot) {
+                    if !zone_file_present(&policy, &zone) {
+                        planned.forget_zone(&zone);
+                    }
+                }
                 record_applied(&mut db, policy.panel_uid, &planned)?;
                 if let Err(e) = refresh_sender_maps(&policy, &snapshot, Some(&planned.next_record))
                 {
@@ -4142,13 +4349,9 @@ pub fn run() -> Result<RunOutput> {
         eprintln!("domain lists: {e}");
         failed = true;
     }
-    if let Some(ruleset) = load_firewall_ruleset(&db)? {
-        if let Err(e) =
-            apply_firewall_tx(Instant::now() + Duration::from_secs(15), &policy, &ruleset)
-        {
-            eprintln!("firewall: {e}");
-            failed = true;
-        }
+    if let Err(e) = crate::firewall::reconcile(&cfg.state_dir, &db, &policy) {
+        eprintln!("firewall: {e}");
+        failed = true;
     }
     if failed {
         return Err("reconciliation incomplete".into());

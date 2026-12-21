@@ -42,6 +42,70 @@ func TestSHA512CryptFormatAndDeterministicRounds(t *testing.T) {
 	}
 }
 
+// The agent parses exactly these (parses_go_client_dnssec_key_requests in
+// crates/coco-agent-core/src/protocol.rs).
+func TestDnssecKeyRequestsWire(t *testing.T) {
+	const private = "Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+	for _, c := range []struct {
+		req  any
+		want string
+	}{
+		{DnssecKeysRequest{Action: "dnssec-keys", Account: "alice", Owner: "seller1", Domain: "alice.example.test", Generation: 4},
+			`{"Action":"dnssec-keys","Account":"alice","Owner":"seller1","Domain":"alice.example.test","Generation":4}`},
+		{DnssecKeyRequest{Action: "dnssec-key", Account: "alice", Owner: "seller1", Domain: "alice.example.test", KeyOp: "activate", KeyID: 3, Retire: 2, Generation: 4},
+			`{"Action":"dnssec-key","Account":"alice","Owner":"seller1","Domain":"alice.example.test","KeyOp":"activate","KeyId":3,"Retire":2,"Generation":4}`},
+		{DnssecKeyRequest{Action: "dnssec-key", Account: "alice", Owner: "seller1", Domain: "alice.example.test", KeyOp: "add-zsk", Generation: 4},
+			`{"Action":"dnssec-key","Account":"alice","Owner":"seller1","Domain":"alice.example.test","KeyOp":"add-zsk","Generation":4}`},
+		{ImportDnssecKeysRequest{Action: "import-dnssec-keys", Account: "alice", Owner: "seller1", Domain: "alice.example.test",
+			Keys: []DnssecKeyMaterial{{Flags: 257, Algorithm: 13, Active: true, Published: true, Private: private}}, Generation: 7},
+			`{"Action":"import-dnssec-keys","Account":"alice","Owner":"seller1","Domain":"alice.example.test","Keys":[{"Flags":257,"Algorithm":13,"Active":true,"Published":true,"Private":"Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"}],"Generation":7}`},
+	} {
+		got, err := json.Marshal(c.req)
+		if err != nil || string(got) != c.want {
+			t.Fatalf("got %s (%v)\nwant %s", got, err, c.want)
+		}
+	}
+}
+
+// The agent parses exactly these (parses_go_client_firewall_requests in
+// crates/coco-agent-core/src/protocol.rs).
+func TestFirewallRequestsWire(t *testing.T) {
+	off := false
+	spec := FirewallSpec{SSHPort: 22, UserPanelPort: 2083, AdminPanelPort: 2087, WebmailPort: 2096,
+		AdminAllowCIDRs: []string{"203.0.113.0/24"}, TCPPorts: []uint16{25, 80, 443}, UDPPorts: []uint16{443},
+		EnableFTPPassive: true, RestrictOutboundSMTP: &off, BlockedCountries: []string{"CN", "RU"},
+		CountryScope: "logins", CountryAllowCIDRs: []string{"198.51.100.0/24"}}
+	for _, c := range []struct {
+		req  any
+		want string
+	}{
+		{ApplyFirewallRequest{Action: "apply-firewall", Owner: "root", Spec: spec, Label: "lockdown",
+			ClientIP: "192.0.2.1", ClientPort: 2087, AcceptLockout: true},
+			`{"Action":"apply-firewall","Owner":"root","Spec":{"SshPort":22,"UserPanelPort":2083,"AdminPanelPort":2087,"WebmailPort":2096,"AdminAllowCidrs":["203.0.113.0/24"],"TcpPorts":[25,80,443],"UdpPorts":[443],"EnableFtpPassive":true,"RestrictOutboundSmtp":false,"BlockedCountries":["CN","RU"],"CountryScope":"logins","CountryAllowCidrs":["198.51.100.0/24"]},"Label":"lockdown","ClientIp":"192.0.2.1","ClientPort":2087,"AcceptLockout":true,"Generation":0}`},
+		{ApplyFirewallRequest{Action: "apply-firewall", Owner: "root", DryRun: true},
+			`{"Action":"apply-firewall","Owner":"root","Spec":{},"DryRun":true,"Generation":0}`},
+		{ConfirmFirewallRequest{Action: "confirm-firewall", Owner: "root", Trial: "00112233445566aa", ClientIP: "2001:db8::1", ClientPort: 2087},
+			`{"Action":"confirm-firewall","Owner":"root","Trial":"00112233445566aa","ClientIp":"2001:db8::1","ClientPort":2087,"Generation":0}`},
+		{UndoFirewallRequest{Action: "undo-firewall", Owner: "root", Trial: "00112233445566aa"},
+			`{"Action":"undo-firewall","Owner":"root","Trial":"00112233445566aa","Generation":0}`},
+		{HostRequest{Action: "firewall-status", Owner: "root", Generation: 1},
+			`{"Action":"firewall-status","Owner":"root","Generation":1}`},
+		{HostRequest{Action: "update-countries", Owner: "root", Generation: 1},
+			`{"Action":"update-countries","Owner":"root","Generation":1}`},
+	} {
+		got, err := json.Marshal(c.req)
+		if err != nil || string(got) != c.want {
+			t.Fatalf("got %s (%v)\nwant %s", got, err, c.want)
+		}
+	}
+	// What the agent reports back reads into the same spec.
+	var back FirewallSpec
+	if err := json.Unmarshal([]byte(`{"SshPort":2222,"RestrictOutboundSmtp":true,"CountryScope":"all"}`), &back); err != nil ||
+		back.SSHPort != 2222 || back.RestrictOutboundSMTP == nil || !*back.RestrictOutboundSMTP {
+		t.Fatalf("spec from the agent: %+v %v", back, err)
+	}
+}
+
 func TestApplyDialRoundTripAndRejection(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	done := make(chan struct{})

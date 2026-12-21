@@ -14,6 +14,10 @@ import (
 
 const maxReply = 4 << 20
 
+// ErrReplyTooLarge: the reply passed the 4 MiB limit. Asking for fewer
+// incidents helps.
+var ErrReplyTooLarge = errors.New("guard reply exceeds safety limit")
+
 // Call sends req and returns the reply. A reply with "ok": false becomes an
 // error carrying the guard's message.
 func Call(ctx context.Context, socket string, req any) (json.RawMessage, error) {
@@ -38,7 +42,7 @@ func Call(ctx context.Context, socket string, req any) (json.RawMessage, error) 
 		return nil, err
 	}
 	if len(reply) > maxReply {
-		return nil, errors.New("guard reply exceeds safety limit")
+		return nil, ErrReplyTooLarge
 	}
 	var head struct {
 		OK    bool   `json:"ok"`

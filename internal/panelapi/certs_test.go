@@ -87,6 +87,9 @@ func newCertEnv(t *testing.T, cfg Config) *certEnv {
 	if cfg.DoctorDNS == nil {
 		cfg.DoctorDNS = fakeDNS{}
 	}
+	if cfg.BlocklistDNS == nil {
+		cfg.BlocklistDNS = fakeDNS{}
+	}
 	e.srv, _ = NewServer(cfg)
 	e.alice = login(t, e.srv.Handler(), "alice", "Password-1234!", "")
 	return e

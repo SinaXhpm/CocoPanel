@@ -45,6 +45,145 @@ func TestBackupRequestsMatchAgentWireFormat(t *testing.T) {
 	}
 }
 
+// The migration tool's restore, as crates/coco-agent-core/src/protocol.rs
+// parses it.
+const goSkipCheckRestoreJSON = `{"Action":"start-restore","Account":"alice","Owner":"seller1","BackupId":"imp-1","Mode":"unpack","SkipCheck":true,"Generation":18}`
+
+func TestSkipCheckWireFormat(t *testing.T) {
+	got, _ := json.Marshal(agentclient.StartRestoreRequest{Action: "start-restore", Account: "alice", Owner: "seller1", BackupID: "imp-1", Mode: "unpack", SkipCheck: true, Generation: 18})
+	if string(got) != goSkipCheckRestoreJSON {
+		t.Fatalf("wire format changed:\n got %s\nwant %s", got, goSkipCheckRestoreJSON)
+	}
+}
+
+// A restore starts only when the agent says it would restore the backup:
+// after a current check without holds. Refusals list the holds, cleaned, and
+// send nothing to the agent.
+func TestRestoreRefusedWhileHeld(t *testing.T) {
+	auth, err := panelauth.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auth.Close()
+	ctx := context.Background()
+	if _, err := auth.CreateUser(ctx, "alice", panelauth.RoleUser, "seller1", "AlicePassword1!", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []panelauth.ManagedAccount{{Account: "alice", Owner: "seller1"}, {Account: "bob", Owner: "seller2"}} {
+		a.Domain, a.Plan, a.Shell, a.Gen = a.Account+".example.test", "starter", "sftp", 1
+		_ = auth.UpsertManagedAccount(ctx, a)
+	}
+	// restorable and restore_refused as the agent writes them
+	// (crates/coco-agent-core/src/account_backup.rs, backup_list_restore_fields).
+	backups := `{"backups":[
+		{"id":"clean","file":"a.tar.gz","restorable":true,"inspect":{"state":"done","check":{"version":1,"account":"alice","hold_count":0,"holds":[]}}},
+		{"id":"held","file":"b.tar.gz","restorable":false,"restore_refused":{"code":"held","message":"the backup's check found 3 hold(s); restore refused"},
+		 "inspect":{"state":"done","check":{"version":1,"account":"alice","hold_count":3,"holds":["the folder \"private\" is password-protected\u001b[2J; it would become public","database \"wp\u202egpj.exe\" does not start with alice_"]}}},
+		{"id":"unchecked","file":"c.tar.gz","restorable":false,"restore_refused":{"code":"check-needed","message":"the backup needs a current check before it is restored"}},
+		{"id":"odd","file":"d.tar.gz","restorable":false,"restore_refused":{"code":"<b>new</b>","message":"x"}},
+		{"id":"old-agent","file":"e.tar.gz"}
+	]}`
+	var sent []any
+	srv, _ := NewServer(Config{
+		Auth: auth, AgentSocket: "/run/coco-agent.sock",
+		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
+			sent = append(sent, req)
+			switch req.(type) {
+			case agentclient.ListBackupsRequest:
+				return agentclient.Response{OK: true, Details: json.RawMessage(backups)}, nil
+			case agentclient.StartRestoreRequest:
+				return agentclient.Response{OK: true, Details: json.RawMessage(`{"job":"clean","state":"queued"}`)}, nil
+			}
+			return agentclient.Response{OK: true}, nil
+		},
+	})
+	h := srv.Handler()
+	var buf bytes.Buffer
+	_ = json.NewEncoder(&buf).Encode(map[string]string{"username": "alice", "password": "AlicePassword1!"})
+	req := httptest.NewRequest("POST", "/api/v1/auth/login", &buf)
+	req.RemoteAddr = "203.0.113.5:1"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var login struct {
+		CSRF string `json:"csrf_token"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &login)
+	cookie := rec.Result().Cookies()[0]
+	restore := func(account, id, mode string) (int, map[string]any) {
+		var b bytes.Buffer
+		_ = json.NewEncoder(&b).Encode(map[string]string{"account": account, "backup_id": id, "mode": mode})
+		r := httptest.NewRequest("POST", "/api/v1/backups/restore", &b)
+		r.RemoteAddr = "203.0.113.5:1"
+		r.AddCookie(cookie)
+		r.Header.Set("X-CSRF-Token", login.CSRF)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		var out map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out
+	}
+	starts := func() (n int) {
+		for _, r := range sent {
+			if _, ok := r.(agentclient.StartRestoreRequest); ok {
+				n++
+			}
+		}
+		return n
+	}
+
+	code, out := restore("alice", "held", "unpack")
+	holds, _ := out["holds"].([]any)
+	if code != http.StatusConflict || out["code"] != "held" || out["hold_count"] != float64(3) || len(holds) != 2 {
+		t.Fatalf("held: %d %v", code, out)
+	}
+	for _, h := range holds {
+		if s := h.(string); strings.ContainsAny(s, "\x1b\u202e") || !strings.Contains(s, "alice_") && !strings.Contains(s, "private") {
+			t.Fatalf("hold not cleaned: %q", s)
+		}
+	}
+	code, out = restore("alice", "unchecked", "unpack")
+	if _, listed := out["holds"]; code != http.StatusConflict || out["code"] != "check-needed" || listed || !strings.Contains(out["error"].(string), "current check") {
+		t.Fatalf("unchecked: %d %v", code, out)
+	}
+	// Codes the panel does not know are not passed on.
+	if code, out = restore("alice", "odd", "unpack"); code != http.StatusConflict || out["code"] != "refused" {
+		t.Fatalf("unknown code: %d %v", code, out)
+	}
+	if code, out = restore("alice", "old-agent", "unpack"); code != http.StatusConflict || !strings.Contains(out["error"].(string), "update CocoPanel") {
+		t.Fatalf("agent without checks: %d %v", code, out)
+	}
+	if code, _ = restore("alice", "gone", "unpack"); code != http.StatusNotFound {
+		t.Fatalf("unknown backup: %d", code)
+	}
+	if code, _ = restore("bob", "clean", "unpack"); code != http.StatusForbidden {
+		t.Fatalf("another account's backup: %d", code)
+	}
+	if n := starts(); n != 0 {
+		t.Fatalf("%d restores reached the agent", n)
+	}
+	// A held backup may still be checked again.
+	if code, _ = restore("alice", "held", "inspect"); code != http.StatusAccepted {
+		t.Fatalf("check: %d", code)
+	}
+	if code, _ = restore("alice", "clean", "unpack"); code != http.StatusAccepted {
+		t.Fatalf("clean: %d", code)
+	}
+	last, _ := json.Marshal(sent[len(sent)-1])
+	if want := `{"Action":"start-restore","Account":"alice","Owner":"seller1","BackupId":"clean","Mode":"unpack","Generation":3}`; string(last) != want {
+		t.Fatalf("restore request:\n got %s\nwant %s", last, want)
+	}
+	entries, _ := auth.ListAudit(ctx, 50)
+	refused := 0
+	for _, e := range entries {
+		if e.Action == "restore-backup" && e.Status == "refused" {
+			refused++
+		}
+	}
+	if refused != 5 {
+		t.Fatalf("%d refused restores audited, want 5", refused)
+	}
+}
+
 // inspectResult builds what an inspect job stores, from a real backup.
 func inspectResult(t *testing.T) json.RawMessage {
 	t.Helper()

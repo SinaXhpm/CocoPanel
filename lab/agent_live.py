@@ -386,16 +386,32 @@ def check(executable):
                     },
                     expect_ok=True,
                 )
-                submit(
-                    {
-                        "Action": "apply-firewall",
-                        "Owner": "admin",
-                        "Spec": {"TcpPorts": [80, 443], "AdminAllowCidrs": ["192.0.2.0/24"]},
-                        "Generation": 1,
-                    },
-                    expect_ok=True,
-                )
+                # Firewall changes run on trial: refused when they would shut
+                # the admin out, kept only when confirmed from an address the
+                # new rules let in, and undone otherwise.
+                fw_spec = {"TcpPorts": [80, 443], "AdminAllowCidrs": ["192.0.2.0/24"]}
+
+                def fw(action, **fields):
+                    return submit({"Action": action, "Owner": "admin", "Generation": 1, **fields})["details"]
+
+                out = fw("apply-firewall", Spec=fw_spec, ClientIp="198.51.100.7", ClientPort=2087)
+                assert out.get("lockout") is True and "refused" in out, out
+                trial = fw("apply-firewall", Spec=fw_spec, Label="office only", ClientIp="192.0.2.10", ClientPort=2087)["trial"]
+                assert fw("apply-firewall", Spec=fw_spec)["pending"] == trial["id"]
+                out = fw("confirm-firewall", Trial=trial["id"], ClientIp="198.51.100.7", ClientPort=2087)
+                assert "refused" in out, out
+                assert not firewall_path.exists()
+                out = fw("confirm-firewall", Trial=trial["id"], ClientIp="192.0.2.10", ClientPort=2087)
+                assert out["committed"]["label"] == "office only", out
                 assert "policy drop;" in firewall_path.read_text()
+                kept = firewall_path.read_text()
+                second = fw("apply-firewall", Spec={"TcpPorts": [80, 443, 8080]}, ClientIp="192.0.2.10", ClientPort=2087)["trial"]
+                assert fw("undo-firewall", Trial=second["id"])["undone"] == second["id"]
+                assert firewall_path.read_text() == kept
+                status = fw("firewall-status")
+                assert status["trial"] is None and status["last_undone"]["id"] == second["id"], status
+                assert status["committed"]["spec"]["AdminAllowCidrs"] == ["192.0.2.0/24"], status
+                assert status["countries"] is None, status
 
                 submit(
                     {"Action": "remove-domain", "Account": "alice", "Owner": "seller", "Domain": "alice.example.test", "Generation": 11},

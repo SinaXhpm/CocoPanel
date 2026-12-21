@@ -69,8 +69,11 @@ func scopeFilterClause(role, ownerOrAccount string) (string, []any) {
 		return "1=1", nil
 	case RoleReseller:
 		return "owner=?", []any{ownerOrAccount}
-	default:
+	case RoleUser:
 		return "account=?", []any{ownerOrAccount}
+	default:
+		// Mailbox and FTP logins, and any role added later, see nothing.
+		return "0=1", nil
 	}
 }
 

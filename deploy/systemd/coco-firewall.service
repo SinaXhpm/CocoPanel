@@ -1,0 +1,25 @@
+[Unit]
+Description=CocoPanel host firewall: the confirmed rules, at boot
+# Before the network comes up, and after the distribution's own firewall,
+# which empties every table when it starts. Restarting nftables.service
+# restarts this too, so its rules come back. A firewall change still on
+# trial is undone (cmd/coco-agent/src/firewall.rs).
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+After=local-fs.target nftables.service firewalld.service
+PartOf=nftables.service
+Conflicts=shutdown.target
+ConditionPathExists=/etc/coco/agent.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/coco-agent -policy /etc/coco/agent.json -state /var/lib/coco-agent -restore-firewall
+StandardOutput=null
+Slice=coco-system.slice
+UMask=0077
+TimeoutStartSec=2min
+
+[Install]
+WantedBy=multi-user.target

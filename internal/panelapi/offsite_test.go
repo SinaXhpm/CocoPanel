@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -41,12 +42,15 @@ func TestOffsiteWireFormat(t *testing.T) {
 
 type offsiteEnv struct {
 	auth       *panelauth.Store
+	srv        *Server
 	h          http.Handler
 	alice      *testClient
 	rootSecret string
 	mu         sync.Mutex
 	sent       []map[string]any
 	refuse     func(req map[string]any) error
+	// Why restic cannot run, as offsite-status and the snapshot list say.
+	unavailable string
 }
 
 func (e *offsiteEnv) last(t *testing.T) map[string]any {
@@ -86,7 +90,7 @@ func newOffsiteEnv(t *testing.T) *offsiteEnv {
 			_ = json.Unmarshal(b, &m)
 			e.mu.Lock()
 			e.sent = append(e.sent, m)
-			refuse := e.refuse
+			refuse, why := e.refuse, e.unavailable
 			e.mu.Unlock()
 			if refuse != nil {
 				if err := refuse(m); err != nil {
@@ -95,8 +99,16 @@ func newOffsiteEnv(t *testing.T) *offsiteEnv {
 			}
 			switch m["Action"] {
 			case "offsite-status":
-				return agentclient.Response{OK: true, Details: json.RawMessage(`{"ssh_public_key":"ssh-ed25519 AAAA test","last_run":null}`)}, nil
+				if why != "" {
+					raw, _ := json.Marshal(map[string]any{"unavailable": why, "settings": map[string]any{"enabled": true}, "last_run": nil})
+					return agentclient.Response{OK: true, Details: raw}, nil
+				}
+				return agentclient.Response{OK: true, Details: json.RawMessage(`{"unavailable":null,"ssh_public_key":"ssh-ed25519 AAAA test","last_run":null}`)}, nil
 			case "list-offsite-snapshots":
+				if why != "" {
+					raw, _ := json.Marshal(map[string]any{"configured": true, "unavailable": why, "snapshots": []any{}, "last": nil})
+					return agentclient.Response{OK: true, Details: raw}, nil
+				}
 				return agentclient.Response{OK: true, Details: json.RawMessage(`{"configured":true,"snapshots":[{"id":"0123abcd","time":"2026-12-17T02:30:00Z"}],"last":null}`)}, nil
 			case "fetch-offsite-snapshot":
 				return agentclient.Response{OK: true, Details: json.RawMessage(`{"job":"20261217-100000","kind":"fetch","state":"queued"}`)}, nil
@@ -104,7 +116,7 @@ func newOffsiteEnv(t *testing.T) *offsiteEnv {
 			return agentclient.Response{OK: true, Details: json.RawMessage(`{"initialized":true}`)}, nil
 		},
 	})
-	e.h = srv.Handler()
+	e.srv, e.h = srv, srv.Handler()
 	e.alice = login(t, e.h, "alice", "Password-1234!", "")
 	return e
 }
@@ -203,6 +215,85 @@ func TestOffsiteSettings(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("reading the recovery details must be audited")
+	}
+}
+
+// Without a usable restic the panel says why: in the settings, when turning
+// nightly backups on or running them, in an owner's list, and as an alert.
+// Turning them off still reaches the agent.
+func TestOffsiteWithoutRestic(t *testing.T) {
+	e := newOffsiteEnv(t)
+	why := "/usr/bin/restic is restic 0.16.4; off-server backups need restic 0.17 or later."
+	e.unavailable = why
+	root := e.root(t)
+	code, out := root.do("GET", "/api/v1/backups/offsite", nil)
+	if code != 200 || out["status"].(map[string]any)["unavailable"] != why {
+		t.Fatalf("settings: %d %v", code, out)
+	}
+	sent := func() int {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return len(e.sent)
+	}
+	actions := func(from int) []any {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		var got []any
+		for _, m := range e.sent[from:] {
+			got = append(got, m["Action"])
+		}
+		return got
+	}
+	local := map[string]any{"enabled": true, "kind": "local", "path": "/srv/backup", "time": "02:30", "keep_daily": 7}
+	before := sent()
+	if code, out := root.do("POST", "/api/v1/backups/offsite", local); code != 409 || out["error"] != why {
+		t.Fatalf("turned on: %d %v", code, out)
+	}
+	if got := actions(before); len(got) != 1 || got[0] != "offsite-status" {
+		t.Fatalf("a refused change reached the agent: %v", got)
+	}
+	if code, out := root.do("POST", "/api/v1/backups/offsite/run", nil); code != 409 || out["error"] != why {
+		t.Fatalf("run now: %d %v", code, out)
+	}
+	_, out = root.do("GET", "/api/v1/backups/offsite", nil)
+	if st := out["settings"].(map[string]any); st["enabled"] != false || st["kind"] != "" || st["generation"] != float64(0) {
+		t.Fatalf("a refused change was saved, or took a generation: %v", st)
+	}
+	before = sent()
+	local["enabled"] = false
+	if code, out := root.do("POST", "/api/v1/backups/offsite", local); code != 200 {
+		t.Fatalf("turned off: %d %v", code, out)
+	}
+	if got := actions(before); len(got) != 1 || got[0] != "configure-offsite-backup" || e.last(t)["Generation"] != float64(1) {
+		t.Fatalf("turning off: %v %v", got, e.last(t))
+	}
+
+	code, out = e.alice.do("GET", "/api/v1/backups/offsite/snapshots?account=alice", nil)
+	if code != 200 || out["unavailable"] != why || len(out["snapshots"].([]any)) != 0 {
+		t.Fatalf("list: %d %v", code, out)
+	}
+
+	type alert struct{ key, sev, title, detail string }
+	var alerts []alert
+	add := func(key, sev, title, detail string) { alerts = append(alerts, alert{key, sev, title, detail}) }
+	raw := func(enabled bool) json.RawMessage {
+		b, _ := json.Marshal(map[string]any{"unavailable": why, "settings": map[string]any{"enabled": enabled},
+			"last_run": map[string]any{"finished": time.Now().Unix() - 3600, "retention": "done"}})
+		return b
+	}
+	e.srv.backupAlerts(context.Background(), raw(false), time.Now(), add)
+	if len(alerts) != 0 {
+		t.Fatalf("an alert while nightly backups are off: %v", alerts)
+	}
+	e.srv.backupAlerts(context.Background(), raw(true), time.Now(), add)
+	if len(alerts) != 1 || alerts[0].key != "backup:restic" || alerts[0].sev != "critical" || !strings.HasPrefix(alerts[0].detail, why+" ") {
+		t.Fatalf("alerts: %v", alerts)
+	}
+	alerts = nil
+	e.srv.backupAlerts(context.Background(), json.RawMessage(`{"unavailable":null,"settings":{"enabled":true},"last_run":{"finished":`+
+		strconv.FormatInt(time.Now().Unix()-3600, 10)+`,"retention":"done"}}`), time.Now(), add)
+	if len(alerts) != 0 {
+		t.Fatalf("an alert with a working restic: %v", alerts)
 	}
 }
 

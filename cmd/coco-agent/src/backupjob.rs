@@ -13,14 +13,19 @@
 //! Website files and mail are packed and unpacked by `coco-backup` running
 //! as the account's own user. Root only dumps and imports databases.
 
-use crate::exec::run_timeout;
+use crate::exec::{run_timeout, run_unchecked};
 use crate::fs_ops::{load_etc_file, read_optional_regular_bounded};
 use coco_agent_core::account_backup::{
-    archive_suffix, backup_id_at, render_bundle, shadow_hash, strip_definer, validate_backup_id,
-    validate_incoming_name, BackupFormat, BackupInputs, ARCHIVE_SUFFIXES,
+    archive_suffix, backup_id_at, render_bundle, restore_block, restore_fields, shadow_hash,
+    strip_definer, validate_backup_id, validate_incoming_name, BackupFormat, BackupInputs,
+    CheckSummary, JobTimes, RestoreBlock, ARCHIVE_SUFFIXES,
 };
 use coco_agent_core::apps::run_command;
 use coco_agent_core::db::DbEngine;
+use coco_agent_core::pg_import::{
+    bounded_lines, dump_kind, import_login, owner_query, pump_script, DumpKind, ImportTarget,
+    PsqlLog,
+};
 use coco_agent_core::policy::AgentPolicy;
 use coco_agent_core::render::AccountPaths;
 use coco_agent_core::state::{AccountRecord, AccountStatus};
@@ -33,8 +38,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Policy and state paths, so a job can start this binary again.
@@ -211,6 +217,69 @@ fn job_status(policy: &AgentPolicy, account: &str, dir: &Path, file: &str) -> Op
         st.error = Some(CUT_OFF.into());
     }
     Some(st)
+}
+
+fn busy(st: &Option<JobStatus>) -> bool {
+    st.as_ref()
+        .is_some_and(|s| s.state == "queued" || s.state == "running")
+}
+
+fn times(st: &JobStatus) -> JobTimes<'_> {
+    JobTimes {
+        state: &st.state,
+        started: st.started,
+        finished: st.finished,
+    }
+}
+
+/// The restore rule (`restore_block`) for a backup, from its status files:
+/// `backup` is status.json, `check` inspect.json with its result.
+fn refusal(
+    backup: Option<&JobStatus>,
+    check: Option<&JobStatus>,
+    account: &str,
+) -> Option<RestoreBlock> {
+    let summary = check
+        .and_then(|c| c.result.as_ref())
+        .and_then(CheckSummary::from_report);
+    restore_block(
+        backup.map(times),
+        check.map(|c| (times(c), summary.as_ref())),
+        account,
+    )
+}
+
+/// Refuses an inspect or restore before the request is recorded, so a
+/// refusal leaves the account's generation free for the next request. The
+/// backup must be complete and no job of the same kind may run on it. A
+/// restore also needs a current check without holds (`restore_block`),
+/// unless `skip_check`: the migration tool plans and holds accounts itself.
+pub fn precheck(
+    policy: &AgentPolicy,
+    rec: &AccountRecord,
+    kind: &JobKind,
+    id: &str,
+    skip_check: bool,
+) -> Result<()> {
+    validate_backup_id(id)?;
+    let dir = account_dir(policy, &rec.account).join(id);
+    find_archive(&dir)?;
+    // A job that a restart cut off counts as failed, not as running.
+    let backup = job_status(policy, &rec.account, &dir, "status.json");
+    if backup.as_ref().is_some_and(|s| s.state != "done") {
+        return Err("the backup is not complete".into());
+    }
+    if busy(&job_status(policy, &rec.account, &dir, kind.status_file())) {
+        return Err("a job for this backup is already running".into());
+    }
+    if *kind != JobKind::Restore || skip_check {
+        return Ok(());
+    }
+    let check = job_status(policy, &rec.account, &dir, "inspect.json");
+    match refusal(backup.as_ref(), check.as_ref(), &rec.account) {
+        None => Ok(()),
+        Some(block) => Err(block.message().into()),
+    }
 }
 
 /// The archive inside a backup folder.
@@ -392,7 +461,10 @@ pub fn start(
     Ok(json!({"job": id, "kind": kind.name(), "state": "queued"}))
 }
 
-/// Lists backups and job states. Results (with password hashes) only for `with_result`.
+/// Lists backups and job states. Results (with password hashes) only for
+/// `with_result`; a finished check always shows its summary (`check`).
+/// `restorable` says whether the restore rule (`restore_block`, which
+/// `precheck` applies) allows a restore, and `restore_refused` why not.
 pub fn list(policy: &AgentPolicy, rec: &AccountRecord, with_result: Option<&str>) -> Result<Value> {
     let acct_dir = account_dir(policy, &rec.account);
     let mut out = Vec::new();
@@ -415,12 +487,31 @@ pub fn list(policy: &AgentPolicy, rec: &AccountRecord, with_result: Option<&str>
             "file": archive.as_ref().and_then(|a| a.file_name()).map(|n| n.to_string_lossy().into_owned()),
             "bytes": size,
         });
-        for file in ["status.json", "inspect.json", "restore.json"] {
-            if let Some(mut st) = job_status(policy, &rec.account, &dir, file) {
-                if with_result != Some(id.as_str()) || file != "inspect.json" {
+        let statuses = ["status.json", "inspect.json", "restore.json"]
+            .map(|f| job_status(policy, &rec.account, &dir, f));
+        let block = match &archive {
+            Some(_) => refusal(statuses[0].as_ref(), statuses[1].as_ref(), &rec.account),
+            None => Some(RestoreBlock::Incomplete),
+        };
+        if let Value::Object(fields) = restore_fields(block.as_ref()) {
+            for (k, v) in fields {
+                item[k] = v;
+            }
+        }
+        for (file, st) in ["status", "inspect", "restore"].into_iter().zip(statuses) {
+            if let Some(mut st) = st {
+                let check = match (file, st.result.as_ref()) {
+                    ("inspect", Some(r)) => CheckSummary::from_report(r),
+                    _ => None,
+                };
+                if with_result != Some(id.as_str()) || file != "inspect" {
                     st.result = None;
                 }
-                item[file.trim_end_matches(".json")] = serde_json::to_value(st)?;
+                let mut v = serde_json::to_value(st)?;
+                if let Some(c) = check {
+                    v["check"] = serde_json::to_value(c)?;
+                }
+                item[file] = v;
             }
         }
         out.push(item);
@@ -458,7 +549,7 @@ pub fn run_job(policy: &AgentPolicy, rec: &AccountRecord, kind: JobKind, id: &st
         Path::new(&policy.backup_staging_dir).join(format!("{}-{id}-{}", rec.account, kind.name()));
     let outcome = match &kind {
         JobKind::Backup(f) => backup(policy, rec, &dir, &staging, *f),
-        JobKind::Inspect => inspect(policy, &dir),
+        JobKind::Inspect => inspect(policy, rec, &dir),
         JobKind::Restore | JobKind::Restored => restore(policy, rec, &dir, &staging),
         JobKind::Fetch(snapshot) => fetch(policy, rec, &dir, snapshot),
     };
@@ -609,6 +700,9 @@ fn dump_database(engine: DbEngine, db: &str, out: File) -> Result<()> {
             c
         }
         DbEngine::PostgreSql => {
+            // Without owners: a restore makes the database's owner own
+            // everything. With privileges: they are how the database's other
+            // users reach its tables.
             let mut c = Command::new("/usr/sbin/runuser");
             c.args([
                 "-u",
@@ -616,7 +710,6 @@ fn dump_database(engine: DbEngine, db: &str, out: File) -> Result<()> {
                 "--",
                 "/usr/bin/pg_dump",
                 "--no-owner",
-                "--no-privileges",
                 "--format=plain",
                 "--",
                 db,
@@ -775,6 +868,19 @@ pub(crate) fn prepare_staging(
             .open(staging.join(sub).join(format!("{}.sql", b.db_name)))?;
         dump_database(b.engine, &b.db_name, f)?;
         inputs.dumped.push(b.db_name.clone());
+        if b.engine == DbEngine::PostgreSql && safe_ident(&b.db_user) {
+            let sql = format!(
+                "SELECT rolpassword FROM pg_catalog.pg_authid WHERE rolname = '{}';\n",
+                b.db_user
+            );
+            if let Ok(h) = pg_admin(Instant::now() + Duration::from_secs(20), None, &sql, true) {
+                if let Some(h) = h.lines().next().filter(|h| !h.is_empty()) {
+                    inputs
+                        .db_hashes
+                        .insert((b.engine, b.db_user.clone(), b.host.clone()), h.to_string());
+                }
+            }
+        }
         if b.engine == DbEngine::MariaDb
             && safe_ident(&b.db_user)
             && b.host
@@ -793,7 +899,7 @@ pub(crate) fn prepare_staging(
             ) {
                 if !h.is_empty() {
                     inputs.db_hashes.insert(
-                        (b.db_user.clone(), b.host.clone()),
+                        (b.engine, b.db_user.clone(), b.host.clone()),
                         h.lines().next().unwrap_or("").to_string(),
                     );
                 }
@@ -829,6 +935,14 @@ pub(crate) fn prepare_staging(
             inputs
                 .zones
                 .push((zone.clone(), String::from_utf8_lossy(&z).into_owned()));
+            // A signed zone's keys, so a move to another server keeps the
+            // registrar's DS record valid.
+            if policy.manage_dns && rec.dnssec_zones.contains(zone) {
+                inputs.dnssec.push((
+                    zone.clone(),
+                    crate::pdns::export_keys(zone).map_err(|e| e.to_string()),
+                ));
+            }
         }
     }
     for d in rec.all_domains() {
@@ -928,9 +1042,12 @@ pub(crate) fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn inspect(policy: &AgentPolicy, dir: &Path) -> Result<Done> {
+/// Reads the backup and checks it for a restore into this account: the
+/// report's `check` lists the holds, as the restore will meet them (it
+/// unpacks with the same `--account`).
+fn inspect(policy: &AgentPolicy, rec: &AccountRecord, dir: &Path) -> Result<Done> {
     let archive = File::open(find_archive(dir)?)?;
-    // No account is needed to read a backup: a throwaway user does it.
+    // The account's user is not needed to read a backup: a throwaway user does it.
     let args: Vec<String> = vec![
         "--quiet".into(),
         "--wait".into(),
@@ -945,6 +1062,8 @@ fn inspect(policy: &AgentPolicy, dir: &Path) -> Result<Done> {
         "--".into(),
         policy.backup_bin.clone(),
         "inspect".into(),
+        "--account".into(),
+        rec.account.clone(),
     ];
     let report = run_capture(&args, Some(archive), None)?;
     let v: Value =
@@ -996,18 +1115,19 @@ fn open_nofollow(base: &Path, rel: &str) -> Result<File> {
 }
 
 /// Imports a dump with a temporary user limited to `db`, so the dump cannot
-/// touch any other database. DEFINER clauses are removed on the way.
+/// touch any other database. DEFINER clauses are removed on the way. The
+/// user's name (`import_login`) is one no account can create.
 fn import_mysql(db: &str, dump: File) -> Result<()> {
     if !safe_ident(db) {
         return Err("unsafe database name".into());
     }
-    let user = format!("coco_imp_{}", random_hex(5)?);
+    let user = import_login(&random_hex(5)?)?;
     let pass = random_hex(16)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     run_timeout(deadline, "/usr/bin/mariadb", &[], Some(format!(
         "CREATE USER '{user}'@'localhost' IDENTIFIED BY '{pass}';\nGRANT ALL PRIVILEGES ON `{db}`.* TO '{user}'@'localhost';\n"
     ).as_bytes()))?;
-    let cnf = PathBuf::from(format!("/run/coco-import-{user}.cnf"));
+    let cnf = PathBuf::from(format!("/run/{user}.cnf"));
     let result = (|| -> Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
@@ -1108,6 +1228,381 @@ fn after_restore(policy: &AgentPolicy, rec: &AccountRecord, dir: &Path) -> Resul
     start_containers(policy, &rec.account, None)
 }
 
+/// Runs SQL as PostgreSQL's administrator, in `db` or else the `postgres`
+/// database, and stops at the first error, which it returns. With `rows`,
+/// returns the rows unaligned and without headers.
+fn pg_admin(deadline: Instant, db: Option<&str>, sql: &str, rows: bool) -> Result<String> {
+    let mut args = vec![
+        "-u",
+        "postgres",
+        "--",
+        "/usr/bin/psql",
+        "-X",
+        "-q",
+        "-v",
+        "ON_ERROR_STOP=1",
+    ];
+    if rows {
+        args.extend(["-A", "-t"]);
+    }
+    if let Some(db) = db {
+        args.extend(["-d", db]);
+    }
+    let out = run_unchecked(deadline, "/usr/sbin/runuser", &args, Some(sql.as_bytes()))?;
+    if !out.status.success() {
+        // Only the message: psql's context lines quote the SQL, and the
+        // SQL may hold a password.
+        let mut log = PsqlLog::default();
+        bounded_lines(&out.stderr[..], 4096, |l| log.line(l))?;
+        return Err(match log.first_error.or(log.last_line) {
+            Some(why) => why,
+            None => format!("psql failed ({})", out.status),
+        }
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// `systemd-run` arguments that run a PostgreSQL client program as the
+/// account's user: the confinement of `tenant_cmd`, but without any home.
+/// With `staging` (psql, which reads its password file there), the only
+/// addresses it can reach are this server's own loopback addresses, where
+/// PostgreSQL listens; without (pg_restore), none at all.
+fn pg_client_cmd(
+    rec: &AccountRecord,
+    paths: &AccountPaths,
+    staging: Option<&Path>,
+    env: &[String],
+) -> Vec<String> {
+    let mut a: Vec<String> = vec![
+        "--quiet".into(),
+        "--wait".into(),
+        "--pipe".into(),
+        "--collect".into(),
+        format!("--uid={}", rec.uid),
+        format!("--gid={}", rec.uid),
+        format!("--slice={}", paths.slice_name),
+        "--property=NoNewPrivileges=yes".into(),
+        "--property=PrivateTmp=yes".into(),
+        "--property=PrivateDevices=yes".into(),
+        "--property=ProtectSystem=strict".into(),
+        "--property=ProtectHome=tmpfs".into(),
+        "--property=Nice=10".into(),
+        "--property=IOSchedulingClass=idle".into(),
+        // English messages: the agent reads psql's.
+        "--setenv=LC_ALL=C".into(),
+    ];
+    match staging {
+        Some(dir) => a.extend([
+            format!("--property=BindReadOnlyPaths={}", dir.display()),
+            "--property=IPAddressDeny=any".into(),
+            "--property=IPAddressAllow=localhost".into(),
+            "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6".into(),
+        ]),
+        None => a.push("--property=PrivateNetwork=yes".into()),
+    }
+    a.extend(env.iter().map(|e| format!("--setenv={e}")));
+    a.push("--".into());
+    a
+}
+
+fn spawn_sandboxed(args: &[String], stdin: Stdio, stdout: Stdio) -> Result<Child> {
+    Ok(Command::new("/usr/bin/systemd-run")
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin")
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()?)
+}
+
+/// Reads a child's error output on a thread of its own, so the child never
+/// waits on a full pipe while the agent writes to it.
+fn log_reader(err: Option<ChildStderr>) -> JoinHandle<PsqlLog> {
+    std::thread::spawn(move || {
+        let mut log = PsqlLog::default();
+        if let Some(e) = err {
+            let _ = bounded_lines(BufReader::new(e), 4096, |l| log.line(l));
+        }
+        log
+    })
+}
+
+/// Runs psql as the account's user, logged in to `t`'s database as its
+/// temporary login with the password file `passfile` in `staging`, and
+/// gives it what `feed` writes. Returns psql's exit status, what it
+/// reported and whether `feed` wrote everything.
+fn run_psql(
+    rec: &AccountRecord,
+    paths: &AccountPaths,
+    t: &ImportTarget,
+    port: u16,
+    staging: &Path,
+    passfile: &Path,
+    feed: impl FnOnce(&mut ChildStdin) -> std::io::Result<()>,
+) -> Result<(ExitStatus, PsqlLog, std::io::Result<()>)> {
+    let env = [
+        format!("PGPASSFILE={}", passfile.display()),
+        "PGAPPNAME=coco-restore".to_string(),
+        "PGCONNECT_TIMEOUT=30".to_string(),
+    ];
+    let mut args = pg_client_cmd(rec, paths, Some(staging), &env);
+    let port = port.to_string();
+    args.extend(
+        [
+            "/usr/bin/psql",
+            "-X",
+            "-q",
+            "-w",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            port.as_str(),
+            "-U",
+            t.login.as_str(),
+            "-d",
+            t.db.as_str(),
+            "-f",
+            "-",
+        ]
+        .map(String::from),
+    );
+    let mut child = spawn_sandboxed(&args, Stdio::piped(), Stdio::null())?;
+    let log = log_reader(child.stderr.take());
+    let fed = match child.stdin.take() {
+        Some(mut stdin) => feed(&mut stdin),
+        None => Err(std::io::Error::other("psql has no input")),
+    };
+    let status = child.wait()?;
+    let log = log.join().map_err(|_| "reading psql's output failed")?;
+    Ok((status, log, fed))
+}
+
+/// What became of one PostgreSQL import. A dump that did not go in left
+/// its database as it was; the warnings say why.
+struct PgImport {
+    imported: bool,
+    warnings: Vec<String>,
+}
+
+/// Imports a PostgreSQL dump into `db`, a database of this account, as
+/// `coco_agent_core::pg_import` describes: the database is created again
+/// empty and the dump runs in psql as the account's user, logged in as a
+/// temporary login that can only act as the database's owner. An archive
+/// (cPanel keeps tar archives) goes through pg_restore, also as the
+/// account's user. Statements that fail are skipped and reported. Every
+/// check that can fail runs before the database is dropped; when one
+/// fails, the database is left alone and the restore goes on.
+fn import_postgres(
+    policy: &AgentPolicy,
+    rec: &AccountRecord,
+    staging: &Path,
+    db: &str,
+    rel: &str,
+) -> Result<PgImport> {
+    let paths = AccountPaths::for_account(policy, rec);
+    let soon = || Instant::now() + Duration::from_secs(60);
+    let skipped = |why: String| PgImport {
+        imported: false,
+        warnings: vec![format!(
+            "database {db} was not imported and was left unchanged: {why}"
+        )],
+    };
+
+    let ready = (|| -> Result<(ImportTarget, u16, DumpKind)> {
+        let owner = pg_admin(soon(), None, &owner_query(&rec.account, db)?, true)?;
+        if owner.is_empty() {
+            return Err("it does not exist on this server".into());
+        }
+        let users: Vec<String> = rec
+            .databases
+            .iter()
+            .filter(|b| b.engine == DbEngine::PostgreSql && b.db_name == db)
+            .map(|b| b.db_user.clone())
+            .collect();
+        let t = ImportTarget::new(
+            &rec.account,
+            db,
+            &owner,
+            &users,
+            &import_login(&random_hex(5)?)?,
+        )?;
+        let port: u16 = pg_admin(soon(), None, "SHOW port;\n", true)?
+            .parse()
+            .map_err(|_| "PostgreSQL reported no port")?;
+        let mut head = Vec::with_capacity(512);
+        open_nofollow(staging, rel)?
+            .take(512)
+            .read_to_end(&mut head)?;
+        let kind = dump_kind(&head);
+        if kind == DumpKind::Archive {
+            // Read the archive's contents list once.
+            let mut args = pg_client_cmd(rec, &paths, None, &[]);
+            args.extend(["/usr/bin/pg_restore", "--list"].map(String::from));
+            let null = OpenOptions::new().write(true).open("/dev/null")?;
+            let mut child = spawn_sandboxed(
+                &args,
+                Stdio::from(open_nofollow(staging, rel)?),
+                Stdio::from(null),
+            )?;
+            let log = log_reader(child.stderr.take());
+            let status = child.wait()?;
+            let log = log
+                .join()
+                .map_err(|_| "reading pg_restore's output failed")?;
+            if !status.success() {
+                return Err(format!("pg_restore cannot read its dump: {}", log.reason()).into());
+            }
+        }
+        Ok((t, port, kind))
+    })();
+    let (t, port, kind) = match ready {
+        Ok(r) => r,
+        Err(e) => return Ok(skipped(e.to_string())),
+    };
+
+    let password = random_hex(16)?;
+    if let Err(e) = pg_admin(
+        soon(),
+        None,
+        &t.setup_sql(&password, now() + 2 * 86_400)?,
+        false,
+    ) {
+        return Ok(skipped(format!("preparing the import failed: {e}")));
+    }
+    // The login exists from here on, so it is removed whatever happens.
+    let passfile = staging.join(format!(".pgpass-{}", random_hex(8)?));
+    let result = (|| -> Result<PgImport> {
+        // psql must log in, switch to the owner and lock out its commands
+        // before the database is dropped.
+        let checked = (|| -> Result<String> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(nix::libc::O_NOFOLLOW)
+                .open(&passfile)?;
+            f.write_all(t.passfile(port, &password)?.as_bytes())?;
+            std::os::unix::fs::fchown(&f, Some(rec.uid), Some(rec.uid))?;
+            drop(f);
+            let prefix = t.prefix(&random_hex(16)?)?;
+            let (status, log, _) = run_psql(rec, &paths, &t, port, staging, &passfile, |w| {
+                w.write_all(prefix.as_bytes())
+            })?;
+            if log.too_old {
+                return Err("psql on this server does not know \\restrict, which locks out its commands while it reads a dump; update the PostgreSQL client to 17.6, 16.10, 15.14, 14.19, 13.22 or later".into());
+            }
+            if !status.success() || !log.restricted {
+                return Err(format!("psql could not log in to it: {}", log.reason()).into());
+            }
+            Ok(prefix)
+        })();
+        let prefix = match checked {
+            Ok(p) => p,
+            Err(e) => return Ok(skipped(e.to_string())),
+        };
+
+        pg_admin(
+            Instant::now() + Duration::from_secs(900),
+            None,
+            &t.reset_sql(),
+            false,
+        )
+        .map_err(|e| format!("creating database {db} again for the import failed: {e}"))?;
+
+        // From here on, a failure leaves the database empty or incomplete.
+        let (status, log, fed, restore) = match kind {
+            DumpKind::Script => {
+                let dump = open_nofollow(staging, rel)?;
+                let (s, l, f) = run_psql(rec, &paths, &t, port, staging, &passfile, |w| {
+                    w.write_all(prefix.as_bytes())?;
+                    pump_script(dump, w)
+                })?;
+                (s, l, f, None)
+            }
+            DumpKind::Archive => {
+                let mut args = pg_client_cmd(rec, &paths, None, &[]);
+                args.extend(["/usr/bin/pg_restore", "--no-owner", "--file=-"].map(String::from));
+                let mut pr = spawn_sandboxed(
+                    &args,
+                    Stdio::from(open_nofollow(staging, rel)?),
+                    Stdio::piped(),
+                )?;
+                let pr_log = log_reader(pr.stderr.take());
+                let out = pr.stdout.take();
+                // The closure owns pg_restore's output, so it is closed
+                // when psql is done, and pg_restore cannot wait on it.
+                let ran = run_psql(rec, &paths, &t, port, staging, &passfile, move |w| {
+                    w.write_all(prefix.as_bytes())?;
+                    match out {
+                        Some(out) => pump_script(out, w),
+                        None => Err(std::io::Error::other("pg_restore has no output")),
+                    }
+                });
+                let pr_status = pr.wait()?;
+                let pr_log = pr_log
+                    .join()
+                    .map_err(|_| "reading pg_restore's output failed")?;
+                let (s, l, f) = ran?;
+                (s, l, f, Some((pr_status, pr_log)))
+            }
+        };
+        let broken = |why: String| -> Result<PgImport> {
+            Err(
+                format!("importing database {db} failed, so it is empty or incomplete: {why}")
+                    .into(),
+            )
+        };
+        if !status.success() {
+            return broken(log.reason());
+        }
+        if !log.restricted {
+            return broken("psql did not lock out its commands, so it read nothing".into());
+        }
+        if let Err(e) = fed {
+            return broken(format!("psql stopped reading the dump ({e})"));
+        }
+        if let Some((s, l)) = restore {
+            if !s.success() {
+                return broken(format!(
+                    "pg_restore could not read the dump: {}",
+                    l.reason()
+                ));
+            }
+        }
+        let mut warnings = Vec::new();
+        if log.errors > 0 {
+            warnings.push(format!(
+                "database {db}: {} statement(s) of its dump failed and were skipped; the first: {}",
+                log.errors,
+                log.first_error.as_deref().unwrap_or("")
+            ));
+        }
+        Ok(PgImport {
+            imported: true,
+            warnings,
+        })
+    })();
+    let _ = fs::remove_file(&passfile);
+    let cleaned = pg_admin(soon(), Some(db), &t.cleanup_sql(true), false)
+        .or_else(|_| pg_admin(soon(), None, &t.cleanup_sql(false), false));
+    match (result, cleaned) {
+        (Ok(mut r), Err(e)) => {
+            r.warnings.push(format!(
+                "the temporary database login {} could not be removed: {e}",
+                t.login
+            ));
+            Ok(r)
+        }
+        (Err(e), Err(c)) => {
+            eprintln!("removing {}: {c}", t.login);
+            Err(e)
+        }
+        (r, Ok(_)) => r,
+    }
+}
+
 fn restore(policy: &AgentPolicy, rec: &AccountRecord, dir: &Path, staging: &Path) -> Result<Done> {
     let paths = AccountPaths::for_account(policy, rec);
     let archive = File::open(find_archive(dir)?)?;
@@ -1148,16 +1643,29 @@ fn restore(policy: &AgentPolicy, rec: &AccountRecord, dir: &Path, staging: &Path
         else {
             continue;
         };
+        let engine = match engine {
+            "mysql" => DbEngine::MariaDb,
+            "postgresql" => DbEngine::PostgreSql,
+            _ => continue,
+        };
         let owned = rec
             .databases
             .iter()
-            .any(|b| b.db_name == name && b.engine == DbEngine::MariaDb);
-        if engine != "mysql" || !owned {
+            .any(|b| b.db_name == name && b.engine == engine);
+        if !owned {
             warnings.push(format!("database {name} was not imported: create it in the account first, then restore again"));
             continue;
         }
-        let dump = open_nofollow(staging, path)?;
-        import_mysql(name, dump)?;
+        match engine {
+            DbEngine::MariaDb => import_mysql(name, open_nofollow(staging, path)?)?,
+            DbEngine::PostgreSql => {
+                let r = import_postgres(policy, rec, staging, name, path)?;
+                warnings.extend(r.warnings);
+                if !r.imported {
+                    continue;
+                }
+            }
+        }
         imported.push(name.to_string());
     }
     crate::apps::restart_running(&paths);
@@ -1220,6 +1728,53 @@ mod tests {
             job_unit(JobKind::Restore.name(), "alice", "20261214-100000"),
             "coco-restore-alice-20261214-100000.service"
         );
+    }
+
+    #[test]
+    fn pg_clients_are_confined() {
+        let policy: AgentPolicy = serde_json::from_value(json!({
+            "PanelUID": 65534, "VolumeUUID": "00000000-0000-4000-8000-000000000001",
+            "UIDRange": {"First": 40000, "Last": 49999}, "ProjectRange": {"First": 100000, "Last": 109999},
+            "PhpVersions": ["8.4"], "Plans": {}
+        }))
+        .unwrap();
+        let rec: AccountRecord = serde_json::from_value(json!({
+            "account": "alice", "owner": "root", "uid": 40001, "project": 100001, "domain": "example.com",
+            "docroot_rel": "public_html", "plan": "starter", "shell": "sftp", "php_version": null,
+            "htaccess": null, "status": "active", "suspend_reason": "", "keep_dns": false, "generation": 1
+        }))
+        .unwrap();
+        let paths = AccountPaths::for_account(&policy, &rec);
+        let staging = Path::new("/var/lib/coco/backup-staging/alice-1-restore");
+        let psql = pg_client_cmd(&rec, &paths, Some(staging), &["PGPASSFILE=/x".into()]);
+        let restore = pg_client_cmd(&rec, &paths, None, &[]);
+        let has = |a: &[String], s: &str| a.iter().any(|x| x == s);
+        for a in [&psql, &restore] {
+            assert!(has(a, "--uid=40001") && has(a, "--gid=40001"));
+            assert!(
+                has(a, "--property=NoNewPrivileges=yes") && has(a, "--property=ProtectHome=tmpfs")
+            );
+            assert!(has(a, &format!("--slice={}", paths.slice_name)));
+            assert!(!a.iter().any(|x| x.contains(&paths.home_dir)));
+            assert_eq!(a.last().map(String::as_str), Some("--"));
+        }
+        // psql reaches only loopback and reads its password file in the
+        // staging folder; pg_restore has no network at all.
+        assert!(
+            has(&psql, "--property=IPAddressDeny=any")
+                && has(&psql, "--property=IPAddressAllow=localhost")
+        );
+        assert!(has(
+            &psql,
+            &format!("--property=BindReadOnlyPaths={}", staging.display())
+        ));
+        assert!(
+            has(&psql, "--setenv=PGPASSFILE=/x") && !has(&psql, "--property=PrivateNetwork=yes")
+        );
+        assert!(has(&restore, "--property=PrivateNetwork=yes"));
+        assert!(!restore
+            .iter()
+            .any(|x| x.contains("IPAddress") || x.contains("BindReadOnlyPaths")));
     }
 
     /// Needs root (it changes file owners): `cargo test -- --ignored`.

@@ -213,6 +213,10 @@ type ConfigureSSHRequest struct {
 	Generation int64 `json:"Generation"`
 }
 
+// FirewallSpec is the host firewall (crates/coco-agent-core/src/firewall.rs).
+// Ports left at 0 take the agent's defaults. RestrictOutboundSMTP nil sends
+// nothing, which the agent takes as true. CountryScope is "all" (the
+// default) or "logins".
 type FirewallSpec struct {
 	SSHPort              uint16   `json:"SshPort,omitempty"`
 	UserPanelPort        uint16   `json:"UserPanelPort,omitempty"`
@@ -226,14 +230,48 @@ type FirewallSpec struct {
 	TCPPorts             []uint16 `json:"TcpPorts,omitempty"`
 	UDPPorts             []uint16 `json:"UdpPorts,omitempty"`
 	EnableFTPPassive     bool     `json:"EnableFtpPassive,omitempty"`
-	RestrictOutboundSMTP bool     `json:"RestrictOutboundSmtp,omitempty"`
+	RestrictOutboundSMTP *bool    `json:"RestrictOutboundSmtp,omitempty"`
+	BlockedCountries     []string `json:"BlockedCountries,omitempty"`
+	CountryScope         string   `json:"CountryScope,omitempty"`
+	CountryAllowCIDRs    []string `json:"CountryAllowCidrs,omitempty"`
 }
 
+// ApplyFirewallRequest puts firewall rules in force on trial: the agent
+// undoes them unless ConfirmFirewallRequest follows in time. DryRun only
+// checks them. ClientIP and ClientPort are the admin's address and panel
+// port; a change that shuts them out needs AcceptLockout. Label names the
+// profile the rules come from.
 type ApplyFirewallRequest struct {
-	Action     string       `json:"Action"`
-	Owner      string       `json:"Owner"`
-	Spec       FirewallSpec `json:"Spec"`
-	Generation int64        `json:"Generation"`
+	Action        string       `json:"Action"` // apply-firewall
+	Owner         string       `json:"Owner"`
+	Spec          FirewallSpec `json:"Spec"`
+	Label         string       `json:"Label,omitempty"`
+	ClientIP      string       `json:"ClientIp,omitempty"`
+	ClientPort    uint16       `json:"ClientPort,omitempty"`
+	DryRun        bool         `json:"DryRun,omitempty"`
+	AcceptLockout bool         `json:"AcceptLockout,omitempty"`
+	Generation    int64        `json:"Generation"`
+}
+
+// ConfirmFirewallRequest keeps the change on trial, when its rules let
+// ClientIP open a new connection to ClientPort.
+type ConfirmFirewallRequest struct {
+	Action     string `json:"Action"` // confirm-firewall
+	Owner      string `json:"Owner"`
+	Trial      string `json:"Trial"`
+	ClientIP   string `json:"ClientIp"`
+	ClientPort uint16 `json:"ClientPort"`
+	Generation int64  `json:"Generation"`
+}
+
+// UndoFirewallRequest takes the change on trial back now. The firewall's
+// status and a country data update are HostRequests (firewall-status,
+// update-countries).
+type UndoFirewallRequest struct {
+	Action     string `json:"Action"` // undo-firewall
+	Owner      string `json:"Owner"`
+	Trial      string `json:"Trial"`
+	Generation int64  `json:"Generation"`
 }
 
 type FTPAccountSpec struct {
@@ -627,6 +665,52 @@ type DnssecDsRequest struct {
 	Generation int64  `json:"Generation"`
 }
 
+// DnssecKeysRequest reads a signed zone's keys and the TTLs a key
+// rollover waits for.
+type DnssecKeysRequest struct {
+	Action     string `json:"Action"` // dnssec-keys
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Domain     string `json:"Domain"`
+	Generation int64  `json:"Generation"`
+}
+
+// DnssecKeyRequest is one step of a key rollover. KeyOp is add-zsk,
+// add-ksk (a new key, published, not signing), activate (KeyID, retiring
+// Retire if set), deactivate, unpublish or remove (KeyID).
+type DnssecKeyRequest struct {
+	Action     string `json:"Action"` // dnssec-key
+	Account    string `json:"Account"`
+	Owner      string `json:"Owner"`
+	Domain     string `json:"Domain"`
+	KeyOp      string `json:"KeyOp"`
+	KeyID      uint32 `json:"KeyId,omitempty"`
+	Retire     uint32 `json:"Retire,omitempty"`
+	Generation int64  `json:"Generation"`
+}
+
+// DnssecKeyMaterial is one DNSSEC key a backup brings: its flags (257
+// with the SEP bit, 256 without), algorithm, state, and the private key in
+// BIND's format as `pdnsutil export-zone-key` writes it.
+type DnssecKeyMaterial struct {
+	Flags     int    `json:"Flags"`
+	Algorithm int    `json:"Algorithm"`
+	Active    bool   `json:"Active"`
+	Published bool   `json:"Published"`
+	Private   string `json:"Private"`
+}
+
+// ImportDnssecKeysRequest signs a hosted zone with a backup's keys when
+// it has none here yet; a zone signed here keeps its own keys.
+type ImportDnssecKeysRequest struct {
+	Action     string              `json:"Action"` // import-dnssec-keys
+	Account    string              `json:"Account"`
+	Owner      string              `json:"Owner"`
+	Domain     string              `json:"Domain"`
+	Keys       []DnssecKeyMaterial `json:"Keys"`
+	Generation int64               `json:"Generation"`
+}
+
 // ServiceActionRequest starts, stops, restarts or reloads a managed service.
 type ServiceActionRequest struct {
 	Action     string `json:"Action"` // service-action
@@ -681,12 +765,29 @@ type DeletePlanRequest struct {
 }
 
 // WebSettings are a domain's protected folders, hotlink protection,
-// blocked addresses and error pages.
+// blocked addresses, error pages and under-attack mode.
 type WebSettings struct {
 	ProtectedDirs []ProtectedDir `json:"ProtectedDirs"`
 	Hotlink       *Hotlink       `json:"Hotlink,omitempty"`
 	DenyIps       []string       `json:"DenyIps"`
 	ErrorPages    []ErrorPage    `json:"ErrorPages"`
+	UnderAttack   *UnderAttack   `json:"UnderAttack,omitempty"`
+}
+
+// UnderAttack is a site's under-attack mode: every visitor passes the
+// guard's browser check first, except on /.well-known/ and ExemptPaths.
+type UnderAttack struct {
+	On          bool     `json:"On"`
+	ExemptPaths []string `json:"ExemptPaths"`
+}
+
+// SetUnderAttackAllRequest turns under-attack mode on or off for every
+// site of the server at once.
+type SetUnderAttackAllRequest struct {
+	Action     string `json:"Action"` // set-under-attack-all
+	Owner      string `json:"Owner"`
+	On         bool   `json:"On"`
+	Generation int64  `json:"Generation"`
 }
 
 type ProtectedDir struct {

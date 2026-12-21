@@ -10,7 +10,6 @@ use crate::db::{
 };
 use crate::dns::{parse_bind_zone, render_bind_zone, rewrite_zone_for_migration};
 use crate::filesvc::{render_files_service, render_files_socket};
-use crate::firewall::validate_and_render;
 use crate::ftp::{render_pureftpd_passwd, validate_ftp_login, FtpChange};
 use crate::htaccess::plan_htaccess;
 use crate::mail::{
@@ -316,9 +315,6 @@ pub enum MutationKind {
         /// `None` leaves the keys as they are.
         authorized_keys_body: Option<String>,
     },
-    ApplyFirewall {
-        ruleset: String,
-    },
     ConfigureFtp {
         passwd_lines: String,
     },
@@ -408,6 +404,11 @@ pub enum MutationKind {
         rules: String,
         nginx_snippet: String,
     },
+    /// Every account's front configuration is written again with the
+    /// switch; the agent keeps it in `host_config` (`under-attack-all`).
+    SetUnderAttackAll {
+        on: bool,
+    },
     ConfigurePhpGuard,
     ScanMalware,
     MalwareFileAction {
@@ -421,6 +422,7 @@ pub enum MutationKind {
     StartRestore {
         backup_id: String,
         mode: RestoreMode,
+        skip_check: bool,
     },
     ListBackups {
         with_result: Option<String>,
@@ -474,6 +476,10 @@ pub enum MutationKind {
         domain: String,
         enabled: bool,
     },
+    /// The keys come from the request; the journal keeps only their digest.
+    ImportDnssecKeys {
+        domain: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -487,6 +493,32 @@ pub struct PlannedMutation {
     pub inodes: u32,
     pub configs: Option<RenderedConfigs>,
     pub web_enabled: bool,
+}
+
+impl PlannedMutation {
+    /// The zone that automatic DNS repair lists for the first time, if any.
+    /// The executor writes its file only when something needed repair.
+    pub fn zone_added_by_auto_fix(&self, before: &StoreSnapshot) -> Option<String> {
+        let MutationKind::DiagnoseMail {
+            domain,
+            auto_fix_dns: true,
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        let listed = before
+            .accounts
+            .get(&self.next_record.account)
+            .is_some_and(|r| r.dns_zones.contains(domain));
+        (!listed && self.next_record.dns_zones.contains(domain)).then(|| domain.clone())
+    }
+
+    /// Takes back a planned zone whose file was never written, so the record
+    /// lists only zones this server holds.
+    pub fn forget_zone(&mut self, domain: &str) {
+        self.next_record.dns_zones.retain(|z| z != domain);
+    }
 }
 
 pub fn render_configs(
@@ -535,6 +567,18 @@ pub fn render_configs(
             .then(|| crate::containers::render_holder_service(policy, &paths, rec)),
         paths,
     })
+}
+
+/// An account's front-server configuration and its file, as
+/// `render_configs` has them: what a host-wide switch writes again.
+pub fn render_front_config(policy: &AgentPolicy, rec: &AccountRecord) -> Result<(String, String)> {
+    let plan = policy
+        .plans
+        .get(&rec.plan)
+        .ok_or("account plan missing from policy")?;
+    let paths = AccountPaths::for_account(policy, rec);
+    let vhost = render_customer_vhost(&paths, rec, plan.entry_processes());
+    Ok((paths.customer_vhost_path, vhost))
 }
 
 /// The account's distinct database principals for one engine, as
@@ -701,7 +745,24 @@ fn active_account<'a>(
     Ok(existing)
 }
 
+/// Under-attack mode only works through the guard's gate; without it a
+/// site would be served as usual, so turning the mode on is refused.
+const UNDER_ATTACK_NEEDS_GATE: &str =
+    "under-attack mode needs the guard's gate (GuardGateSocket in the agent policy)";
+
+/// What the key of every server-wide change (`__host_waf__`, …) starts with.
+pub const HOST_KEY_PREFIX: &str = "__host_";
+
+/// A server-wide change is kept in the operations log only, for its
+/// generations: it is no account, and the uid and project of its record (0)
+/// would clash with the next kind's. Account names start with a letter or a
+/// digit, so none has such a key.
+pub fn is_host_key(account: &str) -> bool {
+    account.starts_with(HOST_KEY_PREFIX)
+}
+
 fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
+    debug_assert!(is_host_key(key) || key == "__system_snapshot__", "{key}");
     AccountRecord {
         account: key.to_string(),
         owner: owner.to_string(),
@@ -751,25 +812,15 @@ pub fn plan_mutation(
     let op_name = req.op_name();
     let generation = req.generation();
 
-    if let AgentRequest::ApplyFirewall { owner, spec, .. } = req {
-        let ruleset = validate_and_render(
-            spec,
-            policy.postfix_uid,
-            Some((policy.uid_range.first, policy.uid_range.last)),
-        )?;
-        let fp = build_fingerprint(&[owner, &ruleset]);
-        let completed = check_generation(store, "__host_firewall__", generation, op_name, &fp)?;
-        return Ok(PlannedMutation {
-            kind: MutationKind::ApplyFirewall { ruleset },
-            op_name,
-            fingerprint: fp,
-            is_idempotent_noop: completed,
-            next_record: dummy_host_record("__host_firewall__", owner, generation),
-            disk_mib: 0,
-            inodes: 0,
-            configs: None,
-            web_enabled: false,
-        });
+    if matches!(
+        req,
+        AgentRequest::ApplyFirewall { .. }
+            | AgentRequest::ConfirmFirewall { .. }
+            | AgentRequest::UndoFirewall { .. }
+            | AgentRequest::FirewallStatus { .. }
+            | AgentRequest::UpdateCountries { .. }
+    ) {
+        return Err("firewall changes run as trials, not as planned mutations".into());
     }
 
     if let AgentRequest::ApplyHostTuning {
@@ -911,6 +962,25 @@ pub fn plan_mutation(
             fingerprint: fp,
             is_idempotent_noop: completed,
             next_record: dummy_host_record("__host_waf__", owner, generation),
+            disk_mib: 0,
+            inodes: 0,
+            configs: None,
+            web_enabled: false,
+        });
+    }
+
+    if let AgentRequest::SetUnderAttackAll { owner, on, .. } = req {
+        if *on && policy.guard_gate_socket.is_none() {
+            return Err(UNDER_ATTACK_NEEDS_GATE.into());
+        }
+        let fp = build_fingerprint(&[owner, if *on { "on" } else { "off" }]);
+        let completed = check_generation(store, "__host_under_attack__", generation, op_name, &fp)?;
+        return Ok(PlannedMutation {
+            kind: MutationKind::SetUnderAttackAll { on: *on },
+            op_name,
+            fingerprint: fp,
+            is_idempotent_noop: completed,
+            next_record: dummy_host_record("__host_under_attack__", owner, generation),
             disk_mib: 0,
             inodes: 0,
             configs: None,
@@ -1096,6 +1166,8 @@ pub fn plan_mutation(
     if let AgentRequest::ListPlans { .. }
     | AgentRequest::AccountUsage { .. }
     | AgentRequest::DnssecDs { .. }
+    | AgentRequest::DnssecKeys { .. }
+    | AgentRequest::DnssecKey { .. }
     | AgentRequest::ServiceStatus { .. }
     | AgentRequest::ServiceAction { .. }
     | AgentRequest::ServiceLogs { .. }
@@ -1927,6 +1999,9 @@ pub fn plan_mutation(
                 Some(_) => {}
             }
             settings.validate()?;
+            if settings.under_attack_on() && policy.guard_gate_socket.is_none() {
+                return Err(UNDER_ATTACK_NEEDS_GATE.into());
+            }
             let kept = settings.without_secrets();
             let fp = build_fingerprint(&[owner, &normalized, &serde_json::to_string(&kept)?]);
             let completed = check_generation(store, account, generation, op_name, &fp)?;
@@ -2034,6 +2109,46 @@ pub fn plan_mutation(
                     domain: normalized,
                     enabled: *enabled,
                 },
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: None,
+            })
+        }
+
+        AgentRequest::ImportDnssecKeys {
+            account,
+            owner,
+            domain,
+            keys,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let normalized = normalize_domain(domain)?;
+            if !existing.dns_zones.contains(&normalized) {
+                return Err("the domain's DNS zone is not hosted here".into());
+            }
+            crate::dnssec::validate_import(keys)?;
+            let fp = build_fingerprint(&[owner, &normalized, &crate::dnssec::keys_digest(keys)]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            // Signed afterwards either way: with these keys, or with the
+            // keys the zone already has here.
+            let mut next_record = existing.clone();
+            if !next_record.dnssec_zones.contains(&normalized) {
+                next_record.dnssec_zones.push(normalized.clone());
+                next_record.dnssec_zones.sort();
+            }
+            next_record.generation = generation;
+            Ok(PlannedMutation {
+                kind: MutationKind::ImportDnssecKeys { domain: normalized },
                 op_name,
                 fingerprint: fp,
                 is_idempotent_noop: completed,
@@ -2529,12 +2644,19 @@ pub fn plan_mutation(
                     MutationKind::StartBackup { format: *format }
                 }
                 AgentRequest::StartRestore {
-                    backup_id, mode, ..
+                    backup_id,
+                    mode,
+                    skip_check,
+                    ..
                 } => {
                     validate_backup_id(backup_id)?;
+                    if *skip_check && *mode != RestoreMode::Unpack {
+                        return Err("only a restore can skip the check".into());
+                    }
                     MutationKind::StartRestore {
                         backup_id: backup_id.clone(),
                         mode: *mode,
+                        skip_check: *skip_check,
                     }
                 }
                 AgentRequest::ListBackups { with_result, .. } => {
@@ -2583,8 +2705,13 @@ pub fn plan_mutation(
         }
 
         AgentRequest::ApplyFirewall { .. }
+        | AgentRequest::ConfirmFirewall { .. }
+        | AgentRequest::UndoFirewall { .. }
+        | AgentRequest::FirewallStatus { .. }
+        | AgentRequest::UpdateCountries { .. }
         | AgentRequest::ApplyHostTuning { .. }
         | AgentRequest::ConfigureWaf { .. }
+        | AgentRequest::SetUnderAttackAll { .. }
         | AgentRequest::ConfigureSpamFilter { .. }
         | AgentRequest::ConfigureOffsiteBackup { .. }
         | AgentRequest::RunOffsiteBackup { .. }
@@ -2600,6 +2727,8 @@ pub fn plan_mutation(
         | AgentRequest::ConfigureDnsTransfers { .. }
         | AgentRequest::AccountUsage { .. }
         | AgentRequest::DnssecDs { .. }
+        | AgentRequest::DnssecKeys { .. }
+        | AgentRequest::DnssecKey { .. }
         | AgentRequest::ServiceStatus { .. }
         | AgentRequest::ServiceAction { .. }
         | AgentRequest::ServiceLogs { .. }
@@ -3271,18 +3400,6 @@ mod tests {
     use crate::policy::tests::sample_policy_json;
 
     fn apply_to_snapshot(store: &mut StoreSnapshot, planned: &PlannedMutation) {
-        if matches!(planned.kind, MutationKind::ApplyFirewall { .. }) {
-            store.last_ops.insert(
-                "__host_firewall__".to_string(),
-                RecordedOp {
-                    generation: planned.next_record.generation,
-                    op: planned.op_name.to_string(),
-                    fingerprint: planned.fingerprint.clone(),
-                    completed: true,
-                },
-            );
-            return;
-        }
         let rec = planned.next_record.clone();
         store.last_ops.insert(
             rec.account.clone(),
@@ -3293,6 +3410,10 @@ mod tests {
                 completed: true,
             },
         );
+        // As in the agent's store: a server-wide change keeps no account.
+        if is_host_key(&rec.account) {
+            return;
+        }
         store.domains.retain(|_, acct| acct != &rec.account);
         if rec.status != AccountStatus::Terminated {
             for dom in rec.all_domains() {
@@ -3369,6 +3490,200 @@ mod tests {
         .unwrap();
         let planned = plan_mutation(&policy, &store, &remove).unwrap();
         assert!(planned.next_record.apps.is_empty());
+    }
+
+    #[test]
+    fn imports_dnssec_keys_only_into_the_accounts_own_zones() {
+        let policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+        for (name, uid, project) in [("alice", 40000, 100000), ("bob", 40001, 100001)] {
+            let create = format!(
+                r#"{{"Action":"create-account","Account":"{name}","Owner":"seller","UID":{uid},"Project":{project},"Domain":"{name}.example.test","Plan":"starter","Generation":1}}"#
+            );
+            let planned = plan_mutation(
+                &policy,
+                &store,
+                &AgentRequest::parse(create.as_bytes()).unwrap(),
+            )
+            .unwrap();
+            apply_to_snapshot(&mut store, &planned);
+            let rec = store.accounts.get_mut(name).unwrap();
+            rec.dns_zones.push(format!("{name}.example.test"));
+        }
+        let key = |fill: char| {
+            format!(
+                r#"{{"Flags":257,"Algorithm":13,"Active":true,"Published":true,"Private":"Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: {}=\n"}}"#,
+                fill.to_string().repeat(43)
+            )
+        };
+        let import = |account: &str, owner: &str, domain: &str, keys: &str, gen: i64| {
+            AgentRequest::parse(format!(
+                r#"{{"Action":"import-dnssec-keys","Account":"{account}","Owner":"{owner}","Domain":"{domain}","Keys":[{keys}],"Generation":{gen}}}"#
+            ).as_bytes())
+            .unwrap()
+        };
+
+        let planned = plan_mutation(
+            &policy,
+            &store,
+            &import("alice", "seller", "Alice.Example.Test", &key('A'), 2),
+        )
+        .unwrap();
+        assert_eq!(
+            planned.kind,
+            MutationKind::ImportDnssecKeys {
+                domain: "alice.example.test".into()
+            }
+        );
+        assert_eq!(planned.next_record.dnssec_zones, ["alice.example.test"]);
+        // The journal never holds the keys.
+        assert!(!planned.fingerprint.contains("AAAA") && !planned.fingerprint.contains("Private"));
+        apply_to_snapshot(&mut store, &planned);
+
+        // The same request again is done; other keys at its generation are not.
+        let again = plan_mutation(
+            &policy,
+            &store,
+            &import("alice", "seller", "alice.example.test", &key('A'), 2),
+        )
+        .unwrap();
+        assert!(again.is_idempotent_noop);
+        let other = plan_mutation(
+            &policy,
+            &store,
+            &import("alice", "seller", "alice.example.test", &key('B'), 2),
+        )
+        .unwrap_err();
+        assert!(other.to_string().contains("conflicting"), "{other}");
+
+        for (account, owner, domain, keys, why) in [
+            (
+                "alice",
+                "seller",
+                "bob.example.test",
+                key('A'),
+                "not hosted here",
+            ),
+            (
+                "alice",
+                "other",
+                "alice.example.test",
+                key('A'),
+                "owner mismatch",
+            ),
+            (
+                "bob",
+                "seller",
+                "alice.example.test",
+                key('A'),
+                "not hosted here",
+            ),
+            (
+                "alice",
+                "seller",
+                "alice.example.test",
+                key('A').replace("257", "256"),
+                "SEP",
+            ),
+            (
+                "alice",
+                "seller",
+                "alice.example.test",
+                key('A').replace("PrivateKey", "Engine"),
+                "Engine",
+            ),
+        ] {
+            let err = plan_mutation(&policy, &store, &import(account, owner, domain, &keys, 3))
+                .unwrap_err();
+            assert!(err.to_string().contains(why), "{account} {domain}: {err}");
+        }
+
+        // Key reads and steps are answered without planning.
+        for json in [
+            r#"{"Action":"dnssec-keys","Account":"alice","Owner":"seller","Domain":"alice.example.test","Generation":3}"#,
+            r#"{"Action":"dnssec-key","Account":"alice","Owner":"seller","Domain":"alice.example.test","KeyOp":"add-zsk","Generation":3}"#,
+        ] {
+            assert!(plan_mutation(
+                &policy,
+                &store,
+                &AgentRequest::parse(json.as_bytes()).unwrap()
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_restore_may_skip_the_check() {
+        let policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+        let create = AgentRequest::parse(
+            br#"{"Action":"create-account","Account":"alice","Owner":"seller","UID":40000,
+                "Project":100000,"Domain":"alice.example.test","Plan":"starter","Generation":1}"#,
+        )
+        .unwrap();
+        let planned = plan_mutation(&policy, &store, &create).unwrap();
+        apply_to_snapshot(&mut store, &planned);
+        let restore = |mode: &str, skip: bool| {
+            AgentRequest::parse(format!(
+                r#"{{"Action":"start-restore","Account":"alice","Owner":"seller","BackupId":"20261214-100000","Mode":"{mode}","SkipCheck":{skip},"Generation":2}}"#
+            ).as_bytes())
+            .unwrap()
+        };
+        let checked = plan_mutation(&policy, &store, &restore("unpack", false)).unwrap();
+        let skipped = plan_mutation(&policy, &store, &restore("unpack", true)).unwrap();
+        assert!(matches!(
+            skipped.kind,
+            MutationKind::StartRestore {
+                skip_check: true,
+                ..
+            }
+        ));
+        // A replay at the same generation cannot turn one into the other.
+        assert_ne!(checked.fingerprint, skipped.fingerprint);
+        assert!(plan_mutation(&policy, &store, &restore("inspect", true)).is_err());
+    }
+
+    #[test]
+    fn auto_fix_lists_a_zone_only_once_it_is_written() {
+        let policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+        let create = AgentRequest::parse(
+            br#"{"Action":"create-account","Account":"alice","Owner":"seller","UID":40000,
+                "Project":100000,"Domain":"alice.example.test","Plan":"starter","PhpVersion":"8.4",
+                "Generation":1}"#,
+        )
+        .unwrap();
+        let planned = plan_mutation(&policy, &store, &create).unwrap();
+        apply_to_snapshot(&mut store, &planned);
+
+        let diagnose = |fix: bool, gen: i64| {
+            AgentRequest::parse(format!(
+                r#"{{"Action":"diagnose-mail","Account":"alice","Owner":"seller","Domain":"alice.example.test","ServerHostname":"srv1.example.net","AutoFixDns":{fix},"Generation":{gen}}}"#
+            ).as_bytes())
+            .unwrap()
+        };
+        // A check alone never lists a zone.
+        let check = plan_mutation(&policy, &store, &diagnose(false, 2)).unwrap();
+        assert_eq!(check.zone_added_by_auto_fix(&store), None);
+
+        // A repair that found nothing to repair wrote no zone file.
+        let mut fix = plan_mutation(&policy, &store, &diagnose(true, 2)).unwrap();
+        let zone = fix.zone_added_by_auto_fix(&store).unwrap();
+        assert_eq!(zone, "alice.example.test");
+        fix.forget_zone(&zone);
+        assert!(fix.next_record.dns_zones.is_empty());
+        apply_to_snapshot(&mut store, &fix);
+
+        // A repair that wrote the zone keeps it; a later one adds nothing new.
+        let fix = plan_mutation(&policy, &store, &diagnose(true, 3)).unwrap();
+        assert!(fix.zone_added_by_auto_fix(&store).is_some());
+        apply_to_snapshot(&mut store, &fix);
+        assert_eq!(
+            store.accounts["alice"].dns_zones,
+            vec!["alice.example.test"]
+        );
+        let again = plan_mutation(&policy, &store, &diagnose(true, 4)).unwrap();
+        assert_eq!(again.zone_added_by_auto_fix(&store), None);
     }
 
     #[test]
@@ -3644,7 +3959,8 @@ mod tests {
         assert_eq!(cron_plan.configs.as_ref().unwrap().cron_units.len(), 1);
         apply_to_snapshot(&mut store, &cron_plan);
 
-        // Host firewall update succeeds and tracks its own generation.
+        // Firewall changes run as trials (crate::firewall), never through
+        // the generation planner.
         let fw = AgentRequest::parse(
             br#"{
                 "Action": "apply-firewall",
@@ -3654,8 +3970,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let fw_plan = plan_mutation(&policy, &store, &fw).unwrap();
-        apply_to_snapshot(&mut store, &fw_plan);
+        assert!(plan_mutation(&policy, &store, &fw).is_err());
 
         // ConfigureSsh enforces MaxShell and renders sshd drop-in.
         let bad_ssh = AgentRequest::parse(
@@ -4197,5 +4512,139 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn under_attack_requests() {
+        let mut policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+        let parse = |json: &str| AgentRequest::parse(json.as_bytes()).unwrap();
+        let create = parse(
+            r#"{"Action":"create-account","Account":"alice","Owner":"seller","UID":40000,"Project":100000,"Domain":"alice.example.test","Plan":"starter","PhpVersion":"8.4","Generation":1}"#,
+        );
+        let planned = plan_mutation(&policy, &store, &create).unwrap();
+        apply_to_snapshot(&mut store, &planned);
+        let site = |on: bool| {
+            parse(&format!(
+                r#"{{"Action":"configure-web-protection","Account":"alice","Owner":"seller","Domain":"alice.example.test","Settings":{{"ProtectedDirs":[],"DenyIps":[],"ErrorPages":[],"UnderAttack":{{"On":{on},"ExemptPaths":["/api"]}}}},"Generation":2}}"#
+            ))
+        };
+        let all = |on: bool, generation: i64| {
+            parse(&format!(
+                r#"{{"Action":"set-under-attack-all","Owner":"root","On":{on},"Generation":{generation}}}"#
+            ))
+        };
+        let gate = "auth_request /__coco_site_gate;";
+
+        // Without the guard's gate the mode would do nothing: turning it
+        // on is refused, turning it off is not.
+        for req in [site(true), all(true, 5)] {
+            let err = plan_mutation(&policy, &store, &req).unwrap_err();
+            assert!(err.to_string().contains("GuardGateSocket"), "{err}");
+        }
+        let off = plan_mutation(&policy, &store, &site(false)).unwrap();
+        assert_eq!(
+            off.next_record.web_settings["alice.example.test"].exempt_paths(),
+            ["/api"]
+        );
+        assert!(plan_mutation(&policy, &store, &all(false, 5)).is_ok());
+
+        policy.guard_gate_socket = Some("/run/coco-guard/gate.sock".into());
+        let on = plan_mutation(&policy, &store, &site(true)).unwrap();
+        let configs = on.configs.as_ref().unwrap();
+        assert!(configs.customer_vhost.contains(gate));
+        // A host-wide switch writes the same file with the same text.
+        assert_eq!(
+            render_front_config(&policy, &on.next_record).unwrap(),
+            (
+                configs.paths.customer_vhost_path.clone(),
+                configs.customer_vhost.clone()
+            )
+        );
+
+        let rec = store.accounts["alice"].clone();
+        assert!(!render_front_config(&policy, &rec).unwrap().1.contains(gate));
+        policy.under_attack_all = true;
+        let (path, every) = render_front_config(&policy, &rec).unwrap();
+        assert!(every.contains(gate));
+        let configs = render_configs(&policy, &rec, &policy.plans["starter"]).unwrap();
+        assert_eq!(
+            (path, every),
+            (configs.paths.customer_vhost_path, configs.customer_vhost)
+        );
+        let mut lost = rec.clone();
+        lost.plan = "gone".into();
+        assert!(render_front_config(&policy, &lost).is_err());
+
+        // The switch for every site is a host change with its own
+        // generations, kept out of the accounts.
+        let p = plan_mutation(&policy, &store, &all(true, 5)).unwrap();
+        assert_eq!(p.kind, MutationKind::SetUnderAttackAll { on: true });
+        assert_eq!(
+            (p.op_name, p.next_record.account.as_str()),
+            ("set-under-attack-all", "__host_under_attack__")
+        );
+        assert!(p.configs.is_none() && !p.is_idempotent_noop);
+        store.last_ops.insert(
+            "__host_under_attack__".into(),
+            RecordedOp {
+                generation: 5,
+                op: p.op_name.into(),
+                fingerprint: p.fingerprint.clone(),
+                completed: true,
+            },
+        );
+        assert!(
+            plan_mutation(&policy, &store, &all(true, 5))
+                .unwrap()
+                .is_idempotent_noop
+        );
+        for (req, why) in [(all(false, 5), "conflicting"), (all(false, 4), "stale")] {
+            let err = plan_mutation(&policy, &store, &req).unwrap_err();
+            assert!(err.to_string().contains(why), "{err}");
+        }
+        let p = plan_mutation(&policy, &store, &all(false, 6)).unwrap();
+        assert_eq!(p.kind, MutationKind::SetUnderAttackAll { on: false });
+    }
+
+    #[test]
+    fn server_wide_changes_are_no_accounts() {
+        for key in ["__host_waf__", "__host_plans__", "__host_tls__"] {
+            assert!(is_host_key(key), "{key}");
+        }
+        for name in ["alice", "host_waf", "_host_waf", "__system_snapshot__"] {
+            assert!(!is_host_key(name), "{name}");
+        }
+
+        // Two kinds of server-wide change, one after the other: each keeps
+        // its own generations, and neither needs an account for them.
+        let policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+        let req =
+            |json: serde_json::Value| AgentRequest::parse(json.to_string().as_bytes()).unwrap();
+        let tls = req(serde_json::json!({
+            "Action": "install-host-certificate",
+            "Owner": "root",
+            "CertPem": "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n",
+            "KeyPem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49\n-----END PRIVATE KEY-----\n",
+            "Generation": 1
+        }));
+        let plan = serde_json::to_value(&policy.plans["starter"]).unwrap();
+        let save = req(serde_json::json!(
+            {"Action": "save-plan", "Owner": "root", "Name": "gold", "Plan": plan, "Generation": 1}
+        ));
+        for r in [&tls, &save] {
+            let p = plan_mutation(&policy, &store, r).unwrap();
+            assert!(is_host_key(&p.next_record.account) && !p.is_idempotent_noop);
+            apply_to_snapshot(&mut store, &p);
+        }
+        assert!(store.accounts.is_empty() && store.by_uid.is_empty());
+        for r in [&tls, &save] {
+            assert!(
+                plan_mutation(&policy, &store, r)
+                    .unwrap()
+                    .is_idempotent_noop
+            );
+        }
     }
 }

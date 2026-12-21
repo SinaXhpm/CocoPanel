@@ -1,0 +1,1746 @@
+=== /etc/systemd/system/coco-acct-alice.slice
+[Unit]
+Description=CocoPanel tenant slice for alice
+Before=slices.target
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=384M
+MemoryMax=512M
+MemorySwapMax=0M
+CPUAccounting=yes
+CPUQuota=100%
+CPUWeight=100
+IOAccounting=yes
+IOWeight=100
+IOReadBandwidthMax=/home 100M
+IOWriteBandwidthMax=/home 50M
+IOReadIOPSMax=/home 2000
+IOWriteIOPSMax=/home 1000
+TasksAccounting=yes
+TasksMax=128
+=== /etc/systemd/system/user-40001.slice.d/50-coco.conf
+[Unit]
+Description=CocoPanel session slice limits for alice (uid=40001)
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=384M
+MemoryMax=512M
+MemorySwapMax=0M
+CPUAccounting=yes
+CPUQuota=100%
+CPUWeight=100
+IOAccounting=yes
+IOWeight=100
+IOReadBandwidthMax=/home 100M
+IOWriteBandwidthMax=/home 50M
+IOReadIOPSMax=/home 2000
+IOWriteIOPSMax=/home 1000
+TasksAccounting=yes
+TasksMax=128
+=== /etc/systemd/system/coco-fpm-alice-83.service
+[Unit]
+Description=CocoPanel PHP 8.3 FPM for alice
+After=coco-acct-alice.slice
+Requires=coco-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=simple
+Slice=coco-acct-alice.slice
+User=alice
+Group=alice
+RuntimeDirectory=coco-accounts/alice
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0710
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice /run/coco-accounts/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+ExecStartPre=/usr/sbin/php-fpm8.3 -d sp.configuration_file=/etc/coco/php-guard/alice.rules -t -y /etc/coco/php-fpm/alice-php83.conf
+ExecStart=/usr/sbin/php-fpm8.3 -d sp.configuration_file=/etc/coco/php-guard/alice.rules --nodaemonize --fpm-config /etc/coco/php-fpm/alice-php83.conf
+ExecReload=/bin/kill -USR2 $MAINPID
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
+=== /etc/coco/php-fpm/alice-php83.conf
+[global]
+pid = /run/coco-accounts/alice/php83.pid
+error_log = /home/alice/logs/php83-fpm-error.log
+; A reload lets running requests finish, for this long at most.
+process_control_timeout = 5s
+
+[alice]
+user = alice
+group = alice
+listen = /run/coco-accounts/alice/php83.sock
+listen.owner = alice
+listen.group = alice
+listen.mode = 0600
+pm = ondemand
+pm.max_children = 1
+pm.process_idle_timeout = 10s
+; Uploads, temp files and sessions stay in the home, inside the disk quota.
+; The system session folder is read-only in the sandbox.
+php_admin_value[upload_tmp_dir] = /home/alice/tmp
+php_admin_value[sys_temp_dir] = /home/alice/tmp
+php_value[session.save_path] = /home/alice/tmp/sessions
+php_value[session.gc_probability] = 1
+=== /etc/systemd/system/coco-fpm-alice-84.service
+[Unit]
+Description=CocoPanel PHP 8.4 FPM for alice
+After=coco-acct-alice.slice
+Requires=coco-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=simple
+Slice=coco-acct-alice.slice
+User=alice
+Group=alice
+RuntimeDirectory=coco-accounts/alice
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0710
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice /run/coco-accounts/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+ExecStartPre=/usr/sbin/php-fpm8.4 -d sp.configuration_file=/etc/coco/php-guard/alice.rules -t -y /etc/coco/php-fpm/alice-php84.conf
+ExecStart=/usr/sbin/php-fpm8.4 -d sp.configuration_file=/etc/coco/php-guard/alice.rules --nodaemonize --fpm-config /etc/coco/php-fpm/alice-php84.conf
+ExecReload=/bin/kill -USR2 $MAINPID
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
+=== /etc/coco/php-fpm/alice-php84.conf
+[global]
+pid = /run/coco-accounts/alice/php84.pid
+error_log = /home/alice/logs/php84-fpm-error.log
+; A reload lets running requests finish, for this long at most.
+process_control_timeout = 5s
+
+[alice]
+user = alice
+group = alice
+listen = /run/coco-accounts/alice/php84.sock
+listen.owner = alice
+listen.group = alice
+listen.mode = 0600
+pm = ondemand
+pm.max_children = 1
+pm.process_idle_timeout = 10s
+; Uploads, temp files and sessions stay in the home, inside the disk quota.
+; The system session folder is read-only in the sandbox.
+php_admin_value[upload_tmp_dir] = /home/alice/tmp
+php_admin_value[sys_temp_dir] = /home/alice/tmp
+php_value[session.save_path] = /home/alice/tmp/sessions
+php_value[session.gc_probability] = 1
+=== /etc/coco/nginx-accounts/alice.conf
+pid /run/coco-accounts/alice/nginx.pid;
+error_log /home/alice/logs/nginx-error.log warn;
+events {
+worker_connections 256;
+}
+http {
+include /etc/nginx/mime.types;
+default_type application/octet-stream;
+absolute_redirect off;
+set_real_ip_from unix:;
+real_ip_header X-Real-IP;
+map $http_x_forwarded_proto $coco_scheme { https https; default http; }
+map $http_x_forwarded_proto $coco_https { https on; default ""; }
+map $http_x_forwarded_proto $coco_port { https 443; default 80; }
+map $http_upgrade $coco_connection { default upgrade; '' close; }
+server_names_hash_bucket_size 256;
+gzip_min_length 1024;
+gzip_comp_level 5;
+gzip_proxied any;
+gzip_vary on;
+gzip_types text/plain text/css text/xml text/javascript application/javascript application/json application/xml application/rss+xml application/manifest+json image/svg+xml;
+log_format coco_site '$host $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"';
+access_log /home/alice/logs/nginx-access.log coco_site;
+client_body_temp_path /home/alice/tmp/nginx-body;
+proxy_temp_path /home/alice/tmp/nginx-proxy;
+fastcgi_temp_path /home/alice/tmp/nginx-fastcgi;
+uwsgi_temp_path /home/alice/tmp/nginx-uwsgi;
+scgi_temp_path /home/alice/tmp/nginx-scgi;
+map $host $coco_account { default "alice"; }
+limit_conn_zone $coco_account zone=acct_entry:1m;
+limit_conn_status 508;
+    server {
+listen unix:/run/coco-accounts/alice/web.sock;
+server_name alice.example.test www.alice.example.test;
+root /home/alice/public_html;
+disable_symlinks if_not_owner;
+client_max_body_size 66m;
+        index index.php index.html index.htm;
+        autoindex off;
+        gzip on;
+limit_conn acct_entry 20;
+error_page 508 @coco_limit;
+location @coco_limit {
+default_type text/html;
+return 508 '<!doctype html><html><head><meta charset=utf-8><title>Resource limit reached</title></head><body><h1>Resource limit reached</h1><p>This website is handling too many requests at once. Please try again in a moment.</p></body></html>';
+}
+        error_page 404 /missing.html;
+        location = /app {
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $coco_scheme;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $coco_connection;
+            proxy_read_timeout 300s;
+            proxy_pass http://unix:/run/coco-accounts/alice/app-web.sock;
+        }
+        location ^~ /app/ {
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $coco_scheme;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $coco_connection;
+            proxy_read_timeout 300s;
+            proxy_pass http://unix:/run/coco-accounts/alice/app-web.sock;
+        }
+        location ~ /\.(?!well-known(?:/|$)) { return 404; }
+        location / { try_files $uri $uri/ @coco_front; }
+        location @coco_front {
+if (!-f $document_root/index.php) { return 404; }
+rewrite ^ /index.php last;
+}
+        location ~ \.php(?:/|$) {
+fastcgi_split_path_info ^(.+?\.php)(/.*)$;
+set $coco_path_info $fastcgi_path_info;
+try_files $fastcgi_script_name @coco_front;
+include /etc/nginx/fastcgi_params;
+fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+fastcgi_param PATH_INFO $coco_path_info;
+fastcgi_param HTTPS $coco_https if_not_empty;
+fastcgi_param REQUEST_SCHEME $coco_scheme;
+fastcgi_param SERVER_PORT $coco_port;
+fastcgi_param PHP_VALUE "upload_max_filesize=64M
+post_max_size=65M
+max_execution_time=60
+max_input_time=60";
+fastcgi_read_timeout 70s;
+fastcgi_send_timeout 70s;
+fastcgi_pass unix:/run/coco-accounts/alice/php84.sock;
+}
+        location ~* \.(?:php\d?|phtml|phps|phar)(?:/|$) { return 403; }
+    }
+    server {
+listen unix:/run/coco-accounts/alice/web.sock;
+server_name shop.example.test www.shop.example.test;
+root /home/alice/shop;
+disable_symlinks if_not_owner;
+client_max_body_size 66m;
+        index index.php index.html index.htm;
+        autoindex off;
+        gzip on;
+limit_conn acct_entry 20;
+error_page 508 @coco_limit;
+location @coco_limit {
+default_type text/html;
+return 508 '<!doctype html><html><head><meta charset=utf-8><title>Resource limit reached</title></head><body><h1>Resource limit reached</h1><p>This website is handling too many requests at once. Please try again in a moment.</p></body></html>';
+}
+        location ~ /\.(?!well-known(?:/|$)) { return 404; }
+        location / { try_files $uri $uri/ @coco_front; }
+        location @coco_front {
+if (!-f $document_root/index.php) { return 404; }
+rewrite ^ /index.php last;
+}
+        location ~ \.php(?:/|$) {
+fastcgi_split_path_info ^(.+?\.php)(/.*)$;
+set $coco_path_info $fastcgi_path_info;
+try_files $fastcgi_script_name @coco_front;
+include /etc/nginx/fastcgi_params;
+fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+fastcgi_param PATH_INFO $coco_path_info;
+fastcgi_param HTTPS $coco_https if_not_empty;
+fastcgi_param REQUEST_SCHEME $coco_scheme;
+fastcgi_param SERVER_PORT $coco_port;
+fastcgi_param PHP_VALUE "upload_max_filesize=64M
+post_max_size=65M
+max_execution_time=60
+max_input_time=60";
+fastcgi_read_timeout 70s;
+fastcgi_send_timeout 70s;
+fastcgi_pass unix:/run/coco-accounts/alice/php83.sock;
+}
+        location ~* \.(?:php\d?|phtml|phps|phar)(?:/|$) { return 403; }
+    }
+    server {
+listen unix:/run/coco-accounts/alice/web.sock;
+server_name blog.alice.example.test;
+root /home/alice/public_html/blog;
+disable_symlinks if_not_owner;
+client_max_body_size 66m;
+        index index.php index.html index.htm;
+        autoindex off;
+        gzip on;
+limit_conn acct_entry 20;
+error_page 508 @coco_limit;
+location @coco_limit {
+default_type text/html;
+return 508 '<!doctype html><html><head><meta charset=utf-8><title>Resource limit reached</title></head><body><h1>Resource limit reached</h1><p>This website is handling too many requests at once. Please try again in a moment.</p></body></html>';
+}
+        location ~ /\.(?!well-known(?:/|$)) { return 404; }
+        location / { try_files $uri $uri/ @coco_front; }
+        location @coco_front {
+if (!-f $document_root/index.php) { return 404; }
+rewrite ^ /index.php last;
+}
+        location ~ \.php(?:/|$) {
+fastcgi_split_path_info ^(.+?\.php)(/.*)$;
+set $coco_path_info $fastcgi_path_info;
+try_files $fastcgi_script_name @coco_front;
+include /etc/nginx/fastcgi_params;
+fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+fastcgi_param PATH_INFO $coco_path_info;
+fastcgi_param HTTPS $coco_https if_not_empty;
+fastcgi_param REQUEST_SCHEME $coco_scheme;
+fastcgi_param SERVER_PORT $coco_port;
+fastcgi_param PHP_VALUE "upload_max_filesize=64M
+post_max_size=65M
+max_execution_time=60
+max_input_time=60";
+fastcgi_read_timeout 70s;
+fastcgi_send_timeout 70s;
+fastcgi_pass unix:/run/coco-accounts/alice/php84.sock;
+}
+        location ~* \.(?:php\d?|phtml|phps|phar)(?:/|$) { return 403; }
+    }
+    server {
+listen unix:/run/coco-accounts/alice/web.sock;
+server_name alias.example.test www.alias.example.test;
+root /home/alice/public_html;
+disable_symlinks if_not_owner;
+client_max_body_size 66m;
+        index index.php index.html index.htm;
+        autoindex off;
+        gzip on;
+limit_conn acct_entry 20;
+error_page 508 @coco_limit;
+location @coco_limit {
+default_type text/html;
+return 508 '<!doctype html><html><head><meta charset=utf-8><title>Resource limit reached</title></head><body><h1>Resource limit reached</h1><p>This website is handling too many requests at once. Please try again in a moment.</p></body></html>';
+}
+        location ~ /\.(?!well-known(?:/|$)) { return 404; }
+        location / { try_files $uri $uri/ @coco_front; }
+        location @coco_front {
+if (!-f $document_root/index.php) { return 404; }
+rewrite ^ /index.php last;
+}
+        location ~ \.php(?:/|$) {
+fastcgi_split_path_info ^(.+?\.php)(/.*)$;
+set $coco_path_info $fastcgi_path_info;
+try_files $fastcgi_script_name @coco_front;
+include /etc/nginx/fastcgi_params;
+fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+fastcgi_param PATH_INFO $coco_path_info;
+fastcgi_param HTTPS $coco_https if_not_empty;
+fastcgi_param REQUEST_SCHEME $coco_scheme;
+fastcgi_param SERVER_PORT $coco_port;
+fastcgi_param PHP_VALUE "upload_max_filesize=64M
+post_max_size=65M
+max_execution_time=60
+max_input_time=60";
+fastcgi_read_timeout 70s;
+fastcgi_send_timeout 70s;
+fastcgi_pass unix:/run/coco-accounts/alice/php84.sock;
+}
+        location ~* \.(?:php\d?|phtml|phps|phar)(?:/|$) { return 403; }
+    }
+}
+=== /etc/systemd/system/coco-web-alice.service
+[Unit]
+Description=CocoPanel per-account nginx for alice
+After=coco-acct-alice.slice
+Requires=coco-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=simple
+Slice=coco-acct-alice.slice
+User=alice
+Group=alice
+RuntimeDirectory=coco-accounts/alice
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0710
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice /run/coco-accounts/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+UMask=0000
+ExecStartPre=/usr/bin/setfacl -m g:www-data:--x /run/coco-accounts/alice
+ExecStartPre=/usr/sbin/nginx -e stderr -t -c /etc/coco/nginx-accounts/alice.conf
+ExecStart=/usr/sbin/nginx -e stderr -g "daemon off;" -c /etc/coco/nginx-accounts/alice.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
+=== /etc/nginx/coco-sites.d/alice.conf
+map $host $coco_fe_alice { default "alice"; }
+map $http_upgrade $coco_up_alice { default upgrade; '' ""; }
+limit_conn_zone $coco_fe_alice zone=coco_fe_alice:32k;
+server {
+listen 80;
+listen [::]:80;
+server_name alice.example.test www.alice.example.test;
+client_max_body_size 66m;
+open_file_cache off;
+    limit_conn coco_fe_alice 80;
+    limit_conn_status 508;
+    deny 198.51.100.7;
+if (!-x /var/lib/coco-web-access/100001) { return 403; }
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/coco-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @coco_site;
+}
+location @coco_site {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 310s;
+proxy_send_timeout 310s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    location / { return 301 https://$host$request_uri; }
+}
+server {
+listen 443 ssl;
+listen [::]:443 ssl;
+http2 on;
+server_name alice.example.test www.alice.example.test;
+client_max_body_size 66m;
+ssl_certificate /etc/coco/tls/alice.example.test/fullchain.pem;
+ssl_certificate_key /etc/coco/tls/alice.example.test/privkey.pem;
+ssl_protocols TLSv1.2 TLSv1.3;
+open_file_cache off;
+    limit_conn coco_fe_alice 80;
+    limit_conn_status 508;
+    deny 198.51.100.7;
+if (!-x /var/lib/coco-web-access/100001) { return 403; }
+    location ^~ /admin/ {
+        auth_basic "Staff";
+        auth_basic_user_file /etc/coco/htpasswd/alice/alice.example.test_admin.htpasswd;
+        include /etc/coco/traffic/alice.conf*;
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 310s;
+proxy_send_timeout 310s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    location = /admin {
+        auth_basic "Staff";
+        auth_basic_user_file /etc/coco/htpasswd/alice/alice.example.test_admin.htpasswd;
+        include /etc/coco/traffic/alice.conf*;
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 310s;
+proxy_send_timeout 310s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    include /etc/nginx/coco-panel-path[s].conf;
+    location = /__coco/challenge.js {
+proxy_pass http://unix:/run/coco-guard/gate.sock:/challenge.js;
+}
+location = /__coco/verify {
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+proxy_pass http://unix:/run/coco-guard/gate.sock:/verify;
+}
+location = /__coco_gate {
+internal;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header Cookie $http_cookie;
+proxy_set_header X-Coco-Login 1;
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+proxy_pass http://unix:/run/coco-guard/gate.sock:/check;
+}
+location @coco_challenge {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+rewrite ^ /challenge? break;
+proxy_pass http://unix:/run/coco-guard/gate.sock;
+}
+location @coco_denied {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Coco-Verdict $coco_verdict;
+proxy_set_header X-Coco-Retry $coco_retry;
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+rewrite ^ /denied? break;
+proxy_pass http://unix:/run/coco-guard/gate.sock;
+}
+location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+auth_request /__coco_gate;
+auth_request_set $coco_verdict $upstream_http_x_coco_verdict;
+auth_request_set $coco_retry $upstream_http_retry_after;
+error_page 401 = @coco_challenge;
+error_page 403 = @coco_denied;
+# If the guard is unreachable, serve the login normally.
+error_page 500 502 503 504 = @coco_open;
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 310s;
+proxy_send_timeout 310s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+location @coco_open {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 310s;
+proxy_send_timeout 310s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    location / {
+        include /etc/coco/traffic/alice.conf*;
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 310s;
+proxy_send_timeout 310s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+}
+server {
+listen 80;
+listen [::]:80;
+server_name shop.example.test www.shop.example.test;
+client_max_body_size 66m;
+open_file_cache off;
+    limit_conn coco_fe_alice 80;
+    limit_conn_status 508;
+if (!-x /var/lib/coco-web-access/100001) { return 403; }
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/coco-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @coco_site;
+}
+location @coco_site {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    include /etc/nginx/coco-panel-path[s].conf;
+    location = /__coco/challenge.js {
+proxy_pass http://unix:/run/coco-guard/gate.sock:/challenge.js;
+}
+location = /__coco/verify {
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+proxy_pass http://unix:/run/coco-guard/gate.sock:/verify;
+}
+location = /__coco_gate {
+internal;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header Cookie $http_cookie;
+proxy_set_header X-Coco-Login 1;
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+proxy_pass http://unix:/run/coco-guard/gate.sock:/check;
+}
+location @coco_challenge {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+rewrite ^ /challenge? break;
+proxy_pass http://unix:/run/coco-guard/gate.sock;
+}
+location @coco_denied {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Coco-Verdict $coco_verdict;
+proxy_set_header X-Coco-Retry $coco_retry;
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+rewrite ^ /denied? break;
+proxy_pass http://unix:/run/coco-guard/gate.sock;
+}
+location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+auth_request /__coco_gate;
+auth_request_set $coco_verdict $upstream_http_x_coco_verdict;
+auth_request_set $coco_retry $upstream_http_retry_after;
+error_page 401 = @coco_challenge;
+error_page 403 = @coco_denied;
+# If the guard is unreachable, serve the login normally.
+error_page 500 502 503 504 = @coco_open;
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+location @coco_open {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    location / {
+        include /etc/coco/traffic/alice.conf*;
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+}
+server {
+listen 443 ssl;
+listen [::]:443 ssl;
+http2 on;
+server_name shop.example.test www.shop.example.test;
+client_max_body_size 66m;
+ssl_certificate /etc/coco/tls/shop.example.test/fullchain.pem;
+ssl_certificate_key /etc/coco/tls/shop.example.test/privkey.pem;
+ssl_protocols TLSv1.2 TLSv1.3;
+open_file_cache off;
+    limit_conn coco_fe_alice 80;
+    limit_conn_status 508;
+if (!-x /var/lib/coco-web-access/100001) { return 403; }
+    include /etc/nginx/coco-panel-path[s].conf;
+    location = /__coco/challenge.js {
+proxy_pass http://unix:/run/coco-guard/gate.sock:/challenge.js;
+}
+location = /__coco/verify {
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+proxy_pass http://unix:/run/coco-guard/gate.sock:/verify;
+}
+location = /__coco_gate {
+internal;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header Cookie $http_cookie;
+proxy_set_header X-Coco-Login 1;
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+proxy_pass http://unix:/run/coco-guard/gate.sock:/check;
+}
+location @coco_challenge {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+rewrite ^ /challenge? break;
+proxy_pass http://unix:/run/coco-guard/gate.sock;
+}
+location @coco_denied {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Coco-Verdict $coco_verdict;
+proxy_set_header X-Coco-Retry $coco_retry;
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+rewrite ^ /denied? break;
+proxy_pass http://unix:/run/coco-guard/gate.sock;
+}
+location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+auth_request /__coco_gate;
+auth_request_set $coco_verdict $upstream_http_x_coco_verdict;
+auth_request_set $coco_retry $upstream_http_retry_after;
+error_page 401 = @coco_challenge;
+error_page 403 = @coco_denied;
+# If the guard is unreachable, serve the login normally.
+error_page 500 502 503 504 = @coco_open;
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+location @coco_open {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    location / {
+        include /etc/coco/traffic/alice.conf*;
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+}
+server {
+listen 80;
+listen [::]:80;
+server_name blog.alice.example.test;
+client_max_body_size 66m;
+open_file_cache off;
+    limit_conn coco_fe_alice 80;
+    limit_conn_status 508;
+if (!-x /var/lib/coco-web-access/100001) { return 403; }
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/coco-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @coco_site;
+}
+location @coco_site {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    include /etc/nginx/coco-panel-path[s].conf;
+    location = /__coco/challenge.js {
+proxy_pass http://unix:/run/coco-guard/gate.sock:/challenge.js;
+}
+location = /__coco/verify {
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+proxy_pass http://unix:/run/coco-guard/gate.sock:/verify;
+}
+location = /__coco_gate {
+internal;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header Cookie $http_cookie;
+proxy_set_header X-Coco-Login 1;
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+proxy_pass http://unix:/run/coco-guard/gate.sock:/check;
+}
+location @coco_challenge {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+rewrite ^ /challenge? break;
+proxy_pass http://unix:/run/coco-guard/gate.sock;
+}
+location @coco_denied {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Coco-Verdict $coco_verdict;
+proxy_set_header X-Coco-Retry $coco_retry;
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+rewrite ^ /denied? break;
+proxy_pass http://unix:/run/coco-guard/gate.sock;
+}
+location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+auth_request /__coco_gate;
+auth_request_set $coco_verdict $upstream_http_x_coco_verdict;
+auth_request_set $coco_retry $upstream_http_retry_after;
+error_page 401 = @coco_challenge;
+error_page 403 = @coco_denied;
+# If the guard is unreachable, serve the login normally.
+error_page 500 502 503 504 = @coco_open;
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+location @coco_open {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    location / {
+        include /etc/coco/traffic/alice.conf*;
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+}
+server {
+listen 80;
+listen [::]:80;
+server_name alias.example.test www.alias.example.test;
+client_max_body_size 66m;
+open_file_cache off;
+    limit_conn coco_fe_alice 80;
+    limit_conn_status 508;
+if (!-x /var/lib/coco-web-access/100001) { return 403; }
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/coco-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @coco_site;
+}
+location @coco_site {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    include /etc/nginx/coco-panel-path[s].conf;
+    location = /__coco/challenge.js {
+proxy_pass http://unix:/run/coco-guard/gate.sock:/challenge.js;
+}
+location = /__coco/verify {
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+proxy_pass http://unix:/run/coco-guard/gate.sock:/verify;
+}
+location = /__coco_gate {
+internal;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header Cookie $http_cookie;
+proxy_set_header X-Coco-Login 1;
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+proxy_pass http://unix:/run/coco-guard/gate.sock:/check;
+}
+location @coco_challenge {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+rewrite ^ /challenge? break;
+proxy_pass http://unix:/run/coco-guard/gate.sock;
+}
+location @coco_denied {
+proxy_method GET;
+proxy_pass_request_body off;
+proxy_set_header Content-Length "";
+proxy_set_header X-Coco-Verdict $coco_verdict;
+proxy_set_header X-Coco-Retry $coco_retry;
+proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Host $host;
+        proxy_set_header X-Coco-Proto $scheme;
+rewrite ^ /denied? break;
+proxy_pass http://unix:/run/coco-guard/gate.sock;
+}
+location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+auth_request /__coco_gate;
+auth_request_set $coco_verdict $upstream_http_x_coco_verdict;
+auth_request_set $coco_retry $upstream_http_retry_after;
+error_page 401 = @coco_challenge;
+error_page 403 = @coco_denied;
+# If the guard is unreachable, serve the login normally.
+error_page 500 502 503 504 = @coco_open;
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+location @coco_open {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    location / {
+        include /etc/coco/traffic/alice.conf*;
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+}
+server {
+listen 80;
+listen [::]:80;
+server_name old.example.test www.old.example.test;
+client_max_body_size 66m;
+open_file_cache off;
+    limit_conn coco_fe_alice 80;
+    limit_conn_status 508;
+if (!-x /var/lib/coco-web-access/100001) { return 403; }
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/coco-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @coco_site;
+}
+location @coco_site {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 80s;
+proxy_send_timeout 80s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    location / { return 301 https://alice.example.test/; }
+}
+server {
+listen 80;
+listen [::]:80;
+server_name webmail.alice.example.test;
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/coco-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @coco_site;
+}
+location @coco_site {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 60s;
+proxy_send_timeout 60s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    location / { return 301 https://$host$request_uri; }
+}
+server {
+listen 443 ssl;
+listen [::]:443 ssl;
+http2 on;
+server_name webmail.alice.example.test;
+ssl_certificate /etc/coco/tls/alice.example.test/fullchain.pem;
+ssl_certificate_key /etc/coco/tls/alice.example.test/privkey.pem;
+ssl_protocols TLSv1.2 TLSv1.3;
+client_max_body_size 26m;
+location / {
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Forwarded-Proto https;
+proxy_set_header Connection "";
+proxy_read_timeout 120s;
+proxy_pass http://127.0.0.1:2095;
+}
+}
+server {
+listen 443 ssl;
+listen [::]:443 ssl;
+http2 on;
+server_name cpanel.alice.example.test whm.alice.example.test;
+ssl_certificate /etc/coco/tls/alice.example.test/fullchain.pem;
+ssl_certificate_key /etc/coco/tls/alice.example.test/privkey.pem;
+ssl_protocols TLSv1.2 TLSv1.3;
+include /etc/nginx/coco-panel-name[s].conf;
+}
+server {
+listen 80;
+listen [::]:80;
+server_name webmail.shop.example.test;
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/coco-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @coco_site;
+}
+location @coco_site {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 60s;
+proxy_send_timeout 60s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    location / { return 301 https://$host$request_uri; }
+}
+server {
+listen 443 ssl;
+listen [::]:443 ssl;
+http2 on;
+server_name webmail.shop.example.test;
+ssl_certificate /etc/coco/tls/shop.example.test/fullchain.pem;
+ssl_certificate_key /etc/coco/tls/shop.example.test/privkey.pem;
+ssl_protocols TLSv1.2 TLSv1.3;
+client_max_body_size 26m;
+location / {
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Forwarded-Proto https;
+proxy_set_header Connection "";
+proxy_read_timeout 120s;
+proxy_pass http://127.0.0.1:2095;
+}
+}
+server {
+listen 443 ssl;
+listen [::]:443 ssl;
+http2 on;
+server_name cpanel.shop.example.test whm.shop.example.test;
+ssl_certificate /etc/coco/tls/shop.example.test/fullchain.pem;
+ssl_certificate_key /etc/coco/tls/shop.example.test/privkey.pem;
+ssl_protocols TLSv1.2 TLSv1.3;
+include /etc/nginx/coco-panel-name[s].conf;
+}
+server {
+listen 80;
+listen [::]:80;
+server_name webmail.blog.alice.example.test;
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/coco-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @coco_site;
+}
+location @coco_site {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 60s;
+proxy_send_timeout 60s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    location / { include /etc/nginx/coco-panel-name[s].conf; return 301 https://$host$request_uri; }
+}
+server {
+listen 80;
+listen [::]:80;
+server_name webmail.alias.example.test;
+    location ^~ /.well-known/acme-challenge/ {
+auth_basic off;
+root /var/lib/coco-acme;
+default_type text/plain;
+disable_symlinks on;
+try_files $uri @coco_site;
+}
+location @coco_site {
+        proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $coco_up_alice;
+proxy_request_buffering off;
+proxy_max_temp_file_size 0;
+proxy_read_timeout 60s;
+proxy_send_timeout 60s;
+proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
+    }
+    location / { include /etc/nginx/coco-panel-name[s].conf; return 301 https://$host$request_uri; }
+}
+=== /etc/systemd/system/coco-cron-alice-wp.service
+[Unit]
+Description=CocoPanel cron job wp for alice
+After=coco-acct-alice.slice
+Requires=coco-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=oneshot
+Slice=coco-acct-alice.slice
+User=alice
+Group=alice
+WorkingDirectory=/home/alice
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+ExecStart=:/usr/bin/php8.4 /home/alice/public_html/wp-cron.php
+=== /etc/systemd/system/coco-cron-alice-wp.timer
+[Unit]
+Description=CocoPanel cron timer wp for alice
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=false
+Unit=coco-cron-alice-wp.service
+
+[Install]
+WantedBy=timers.target
+=== /etc/systemd/system/coco-cron-alice-shop.service
+[Unit]
+Description=CocoPanel cron job shop for alice
+After=coco-acct-alice.slice
+Requires=coco-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=oneshot
+Slice=coco-acct-alice.slice
+User=alice
+Group=alice
+WorkingDirectory=/home/alice
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+ExecStart=:/usr/bin/php8.3 /home/alice/shop/cron.php --quiet
+=== /etc/systemd/system/coco-cron-alice-shop.timer
+[Unit]
+Description=CocoPanel cron timer shop for alice
+
+[Timer]
+OnCalendar=hourly
+Persistent=false
+Unit=coco-cron-alice-shop.service
+
+[Install]
+WantedBy=timers.target
+=== /etc/systemd/system/coco-cron-alice-report.service
+[Unit]
+Description=CocoPanel cron job report for alice
+After=coco-acct-alice.slice
+Requires=coco-acct-alice.slice
+RequiresMountsFor=/home/alice
+
+[Service]
+Type=oneshot
+Slice=coco-acct-alice.slice
+User=alice
+Group=alice
+WorkingDirectory=/home/alice
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+ExecStart=:/home/alice/bin/report.sh
+=== /etc/systemd/system/coco-cron-alice-report.timer
+[Unit]
+Description=CocoPanel cron timer report for alice
+
+[Timer]
+OnCalendar=daily
+Persistent=false
+Unit=coco-cron-alice-report.service
+
+[Install]
+WantedBy=timers.target
+=== /etc/systemd/system/coco-files-alice.socket
+[Unit]
+Description=CocoPanel file manager socket for alice
+
+[Socket]
+ListenStream=/run/coco-files/alice.sock
+SocketUser=997
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=yes
+TriggerLimitIntervalSec=10s
+TriggerLimitBurst=50
+
+[Install]
+WantedBy=sockets.target
+=== /etc/systemd/system/coco-files-alice.service
+[Unit]
+Description=CocoPanel file manager for alice
+After=coco-acct-alice.slice
+Requires=coco-acct-alice.slice
+RequiresMountsFor=/home/alice
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Slice=coco-acct-alice.slice
+User=alice
+Group=alice
+WorkingDirectory=/home/alice
+UMask=0022
+Environment=GOMAXPROCS=2
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+StandardOutput=null
+TimeoutStopSec=20s
+ExecStart=/usr/local/bin/coco-files serve --home /home/alice
+=== /etc/systemd/system/coco-acct-alice-web.slice
+[Unit]
+Description=CocoPanel limits of app web of alice
+
+[Slice]
+MemoryMax=384M
+CPUQuota=100%
+TasksMax=96
+=== /etc/coco/apps/alice-web.env
+MODE="live"
+=== /etc/systemd/system/coco-app-alice-web.service
+[Unit]
+Description=CocoPanel Node.js app web of alice
+After=coco-acct-alice.slice
+Requires=coco-acct-alice.slice
+RequiresMountsFor=/home/alice
+CollectMode=inactive-or-failed
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Slice=coco-acct-alice-web.slice
+MemoryMax=384M
+User=alice
+Group=alice
+RuntimeDirectory=coco-accounts/alice
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0710
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice /run/coco-accounts/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+UMask=0077
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
+OOMScoreAdjust=200
+WorkingDirectory=/home/alice/apps/web
+Environment=HOME=/home/alice
+Environment=PORT=/run/coco-accounts/alice/app-web.sock
+Environment=NODE_ENV=production
+Environment=NG_ALLOWED_HOSTS=alice.example.test,www.alice.example.test
+EnvironmentFile=-/etc/coco/apps/alice-web.env
+ExecStartPre=/bin/rm -f /run/coco-accounts/alice/app-web.sock
+ExecStart=/usr/bin/node /home/alice/apps/web/server.js
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+SuccessExitStatus=143
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target
+=== /etc/systemd/system/coco-acct-alice-api.slice
+[Unit]
+Description=CocoPanel limits of app api of alice
+
+[Slice]
+MemoryMax=384M
+CPUQuota=100%
+TasksMax=96
+=== /etc/coco/apps/alice-api.env
+MODE="live"
+=== /etc/systemd/system/coco-app-alice-api.service
+[Unit]
+Description=CocoPanel Python app api of alice
+After=coco-acct-alice.slice
+Requires=coco-acct-alice.slice
+RequiresMountsFor=/home/alice
+CollectMode=inactive-or-failed
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Slice=coco-acct-alice-api.slice
+MemoryMax=384M
+User=alice
+Group=alice
+RuntimeDirectory=coco-accounts/alice
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0710
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+ReadWritePaths=/home/alice /run/coco-accounts/alice
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+UMask=0077
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
+OOMScoreAdjust=200
+WorkingDirectory=/home/alice/apps/api
+Environment=HOME=/home/alice
+Environment=PORT=/run/coco-accounts/alice/app-api.sock
+EnvironmentFile=-/etc/coco/apps/alice-api.env
+ExecStartPre=/bin/rm -f /run/coco-accounts/alice/app-api.sock
+ExecStart=/bin/sh -c "if [ -x .venv/bin/python ]; then exec .venv/bin/python -m gunicorn \"$$@\"; fi\nif command -v gunicorn > /dev/null; then exec gunicorn \"$$@\"; fi\necho \"Nothing to start yet: run install.\"\nexit 78" gunicorn --bind unix:/run/coco-accounts/alice/app-api.sock --umask 0077 --workers 2 --threads 4 --access-logfile - app:app
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+SuccessExitStatus=143
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target
+=== /etc/systemd/system/coco-acct-alice-cache.slice
+[Unit]
+Description=CocoPanel limits of app cache of alice
+
+[Slice]
+MemoryMax=384M
+CPUQuota=100%
+TasksMax=96
+=== /etc/coco/apps/alice-cache.env
+
+=== /etc/systemd/system/coco-app-alice-cache.service
+[Unit]
+Description=CocoPanel container app cache of alice
+After=coco-acct-alice.slice
+Requires=coco-acct-alice.slice
+Wants=coco-containers-alice.service
+After=coco-containers-alice.service
+RequiresMountsFor=/home/alice
+CollectMode=inactive-or-failed
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=all
+Delegate=yes
+KillMode=mixed
+Slice=coco-acct-alice-cache.slice
+User=alice
+Group=alice
+RuntimeDirectory=coco-accounts/alice coco-accounts/alice/podman
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0710
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectClock=yes
+RestrictRealtime=yes
+UMask=0077
+TemporaryFileSystem=/run/user:mode=0755
+BindPaths=/run/coco-accounts/alice/podman:/run/user/40001
+Environment=HOME=/home/alice
+Environment=XDG_RUNTIME_DIR=/run/user/40001
+Environment=TMPDIR=/home/alice/tmp
+Environment=CONTAINERS_CONF=/etc/coco/containers/containers.conf
+Environment=CONTAINERS_STORAGE_CONF=/etc/coco/containers/storage.conf
+Environment=CONTAINERS_REGISTRIES_CONF=/etc/coco/containers/registries.conf
+Environment=REGISTRY_AUTH_FILE=/home/alice/.config/coco/registries.json
+SyslogIdentifier=cache
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
+OOMScoreAdjust=200
+ExecStart=/bin/sh -c "image=$$1 user=$$2 first=$$3 n=$$4; shift 4\nif [ \"$$image\" = localhost/coco-network:latest ] && ! /usr/bin/podman image exists \"$$image\"; then\n  # It is made here, of an archive without files.\n  head -c 10240 /dev/zero | /usr/bin/podman import --quiet - \"$$image\" > /dev/null\nfi\nif ! says=$$(/usr/bin/podman image inspect --format '{{.Config.User}}|{{range .Config.Entrypoint}}{{.}} {{end}}{{range .Config.Cmd}}{{.}} {{end}}' \"$$image\" 2> /dev/null); then\n  echo \"The image $$image is not on this server yet: run install.\"\n  exit 78\nfi\n[ -n \"$$user\" ] || user=$${says%%%%|*}\n[ -n \"$$first\" ] || { first=$${says#*|}; first=$${first%%%% *}; }\ninit=--init own= volumes=\ncase \"$${first##*/}\" in init | my_init | *tini* | dumb-init | docker-init | catatonit | coco-network | s6-* | systemd) init= ;; esac\ncase \"$$user\" in \"\" | 0 | 0:* | root | root:*) ;; *) own=,U ;; esac\nfill='root=$$(podman image mount \"$$1\") || exit 0\nat=$$(realpath -m \"$$root$$3\")\ncase \"$$at\" in \"$$root\"/*) if [ -d \"$$at\" ] || [ -f \"$$at\" ]; then\n  rm -rf \"$$2.new\"; cp -a \"$$at\" \"$$2.new\" && mv -T \"$$2.new\" \"$$2\" || rm -rf \"$$2.new\"\nfi ;; esac\npodman image unmount \"$$1\" > /dev/null'\nwhile [ \"$$n\" -gt 0 ]; do\n  if [ ! -e \"$$1\" ]; then\n    mkdir -p \"$$(dirname \"$$1\")\"\n    /usr/bin/podman unshare /bin/sh -c \"$$fill\" coco-fill \"$$image\" \"$$1\" \"$$2\"\n    [ -e \"$$1\" ] || mkdir \"$$1\"\n  fi\n  if [ \"$$3\" = ro ]; then volumes=\"$$volumes --volume=$$1:$$2:ro\"; else volumes=\"$$volumes --volume=$$1:$$2:rw$$own\"; fi\n  n=$$((n - 1)); shift 3\ndone\nexec /usr/bin/podman run $$init $$volumes \"$$@\"" coco-container docker.io/library/redis:7 "" "" 0 --name=cache --replace --rm --cgroups=split --no-healthcheck --pull=never --stop-timeout=10 --memory=384m --memory-swap=384m --cpus=1.00 --pids-limit=96 --shm-size=192m --detach --sdnotify=conmon --log-opt=tag=cache --hostname=cache --sysctl=net.ipv4.ip_unprivileged_port_start=0 --env-file=/etc/coco/apps/alice-cache.env docker.io/library/redis:7
+ExecStop=/usr/bin/podman rm --force --ignore --time=10 cache
+ExecStopPost=-/usr/bin/podman rm --force --ignore --time=5 cache
+Restart=always
+RestartSec=5s
+RestartPreventExitStatus=78
+SuccessExitStatus=143
+TimeoutStartSec=10min
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target
+=== containers service
+[Unit]
+Description=CocoPanel container namespace of alice
+After=coco-acct-alice.slice coco-containers-clean-alice.service
+Requires=coco-acct-alice.slice
+RequiresMountsFor=/home/alice
+CollectMode=inactive-or-failed
+StartLimitIntervalSec=0
+
+[Service]
+Type=forking
+PIDFile=/run/coco-accounts/alice/podman/libpod/tmp/pause.pid
+Slice=coco-acct-alice.slice
+User=alice
+Group=alice
+RuntimeDirectory=coco-accounts/alice coco-accounts/alice/podman
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0710
+PrivateTmp=disconnected
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/alice
+PrivateDevices=yes
+DeviceAllow=/dev/net/tun rw
+BindPaths=/dev/net/tun
+ProtectKernelModules=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE CAP_SYS_ADMIN
+UMask=0077
+TemporaryFileSystem=/run/user:mode=0755
+BindPaths=/run/coco-accounts/alice/podman:/run/user/40001
+Environment=HOME=/home/alice
+Environment=XDG_RUNTIME_DIR=/run/user/40001
+Environment=TMPDIR=/home/alice/tmp
+Environment=CONTAINERS_CONF=/etc/coco/containers/containers.conf
+Environment=CONTAINERS_STORAGE_CONF=/etc/coco/containers/storage.conf
+Environment=CONTAINERS_REGISTRIES_CONF=/etc/coco/containers/registries.conf
+Environment=REGISTRY_AUTH_FILE=/home/alice/.config/coco/registries.json
+ExecStartPre=/bin/rm -f /run/user/40001/libpod/tmp/pause.pid
+ExecStart=/usr/bin/podman unshare /bin/true
+OOMScoreAdjust=-200
+Restart=always
+RestartSec=5s
+=== /etc/coco/nginx-accounts/alice.sandbox.json
+{
+  "account": "alice",
+  "domains": [
+    "alice.example.test",
+    "shop.example.test",
+    "blog.alice.example.test",
+    "alias.example.test",
+    "old.example.test"
+  ],
+  "gid": 40001,
+  "home": "/home/alice",
+  "php_shims": {
+    "/opt/cpanel/ea-php84/root/usr/bin/php": "/usr/bin/php8.4",
+    "/usr/local/bin/php": "/usr/bin/php8.4",
+    "/usr/local/php84/bin/php": "/usr/bin/php8.4"
+  },
+  "private_dev_shm": true,
+  "private_ipc": true,
+  "private_tmp": "disconnected",
+  "project": 100001,
+  "protect_home": "tmpfs",
+  "protect_proc": "invisible",
+  "shell": "jailed",
+  "slice": "coco-acct-alice.slice",
+  "uid": 40001
+}
+=== /etc/ssh/sshd_config.d/50-coco-alice.conf
+Match User alice
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    AuthorizedKeysFile .ssh/authorized_keys /etc/coco/terminal-keys/%u
+    ForceCommand /usr/local/bin/coco-jail-shell
+=== managed units
+["nginx.service", "postfix.service", "dovecot.service", "rspamd.service", "postsrsd.service", "redis-server.service", "unbound.service", "pdns.service", "mariadb.service", "postgresql.service", "pure-ftpd.service", "radicale.service", "ssh.service", "cron.service", "nftables.service", "coco-guard.service", "coco-management-nginx.service", "php8.4-fpm.service"]
+["stop", "stop", "stop", "stop", "stop", "stop", "stop", "stop", "stop", "stop", "stop", "stop", "keep", "stop", "stop", "stop", "keep", "stop"]

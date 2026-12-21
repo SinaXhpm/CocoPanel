@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/coco-panel/cocopanel/internal/acmeissue"
 	"github.com/coco-panel/cocopanel/internal/agentclient"
@@ -244,7 +243,14 @@ func (s *Server) handleSetDNSSEC(w http.ResponseWriter, r *http.Request, sess pa
 		state = "on"
 	}
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "dnssec", domain, ip, "ok "+state)
-	s.watchDNSSEC(r.Context(), acct.Account, domain, body.Enabled, time.Now())
+	// The rollover goes before the watch says off (syncRollovers).
+	now := s.rollClock()
+	if body.Enabled {
+		_ = s.cfg.Auth.EnsureDNSSECRollover(r.Context(), domain, acct.Account, now)
+	} else {
+		_ = s.cfg.Auth.DeleteDNSSECRollover(r.Context(), domain, 0)
+	}
+	s.watchDNSSEC(r.Context(), acct.Account, domain, body.Enabled, now)
 	var d struct {
 		DS []string `json:"ds"`
 	}
@@ -296,5 +302,14 @@ func (s *Server) handleGetDNSSEC(w http.ResponseWriter, r *http.Request, sess pa
 	} else {
 		registrar["status"] = dsStatus(ours, parent)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": true, "ds": nonNil(d.DS), "registrar": registrar})
+	out := map[string]any{"ok": true, "enabled": true, "ds": nonNil(d.DS), "registrar": registrar}
+	if roll, found, _ := s.cfg.Auth.GetDNSSECRollover(r.Context(), domain); found && roll.Account == acct.Account {
+		set, _ := s.cfg.Auth.GetDNSSECRolloverSettings(r.Context())
+		v := rolloverView(roll, set, sess)
+		if ds, _ := v["new_ds"].([]string); len(ds) > 0 && lookErr == nil {
+			v["new_ds_published"] = hasDS(parent, ds)
+		}
+		out["rollover"] = v
+	}
+	writeJSON(w, http.StatusOK, out)
 }

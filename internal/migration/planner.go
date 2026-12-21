@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +24,8 @@ var (
 	accountRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 	domainRe  = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
 	phpRe     = regexp.MustCompile(`^(5\.6|7\.[0-4]|8\.[0-5])$`)
+	// A cron program name that may be shown in a report.
+	cronProgram = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
 )
 
 // PlanRequest defines inputs for dry-run migration analysis without touching target services.
@@ -102,6 +106,7 @@ type DryRunReport struct {
 	Settings             PreservedSettings              `json:"settings"`
 	Domains              []MigratedDomainSummary        `json:"domains"`
 	DNSZones             []string                       `json:"dns_zones"`
+	DNSSECZones          []string                       `json:"dnssec_zones"` // signed with the backup's keys
 	FTPAccountsPreserved int                            `json:"ftp_accounts_preserved"`
 	MailboxesPreserved   int                            `json:"mailboxes_preserved"`
 	ForwardersCount      int                            `json:"forwarders_count"`
@@ -668,27 +673,46 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 				}
 			}
 		}
-		// Apply userdata/<domain> document root & PHP overrides
+		// Apply userdata/<domain> document root & PHP overrides. An addon
+		// domain's are in the userdata of the internal subdomain that
+		// userdata/main names for it; that file wins, as in cPanel.
+		userdata := map[string]string{}
+		var addonSubs map[string]string
 		for k, content := range inputs.Files {
-			rel := stripWrapperPrefix(k)
-			if domRaw, ok := strings.CutPrefix(rel, "userdata/"); ok {
-				if dom, err := normalizeDomain(domRaw); err == nil {
-					kv := parseKV(content)
-					for i := range domains {
-						if domains[i].Domain == dom {
-							if kv["documentroot"] != "" {
-								domains[i].DocrootRel = safeDocroot(kv["documentroot"], account, domains[i].DocrootRel)
-							}
-							if kv["phpversion"] != "" {
-								phpVer, w := normalizePHP(kv["phpversion"], defPHP)
-								domains[i].PhpVersion = phpVer
-								if w != "" {
-									warnings = append(warnings, dom+": "+w)
-								}
-							}
-						}
-					}
+			name, ok := strings.CutPrefix(stripWrapperPrefix(k), "userdata/")
+			if !ok {
+				continue
+			}
+			if name == "main" {
+				addonSubs = addonSubdomains(content)
+			} else if dom, err := normalizeDomain(name); err == nil {
+				userdata[dom] = content
+			}
+		}
+		for i := range domains {
+			content, ok := userdata[addonSubs[domains[i].Domain]]
+			if !ok || domains[i].Kind != "addon" {
+				content, ok = userdata[domains[i].Domain]
+			}
+			if !ok {
+				continue
+			}
+			kv := parseKV(content)
+			if kv["documentroot"] != "" {
+				domains[i].DocrootRel = safeDocroot(kv["documentroot"], account, domains[i].DocrootRel)
+			}
+			if kv["phpversion"] != "" {
+				phpVer, w := normalizePHP(kv["phpversion"], defPHP)
+				domains[i].PhpVersion = phpVer
+				if w != "" {
+					warnings = append(warnings, domains[i].Domain+": "+w)
 				}
+			}
+		}
+		// A parked domain shows the main domain's site.
+		for i := range domains {
+			if domains[i].Kind == "alias" {
+				domains[i].DocrootRel = domains[0].DocrootRel
 			}
 		}
 		// DNS zones
@@ -747,6 +771,7 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 			}
 		}
 		// Databases (`mysql_grants.txt`)
+		granted := map[string]bool{}
 		if grants, ok := findMetaFile(inputs.Files, "mysql_grants.txt"); ok {
 			for _, line := range strings.Split(grants, "\n") {
 				if strings.TrimSpace(line) == "" {
@@ -758,12 +783,13 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 					continue
 				}
 				dbName, dbUser, hash := strings.TrimSpace(cols[0]), strings.TrimSpace(cols[1]), strings.TrimSpace(cols[2])
+				granted[dbName] = true
 				host := "localhost"
 				if len(cols) == 4 && strings.TrimSpace(cols[3]) != "" {
 					host = strings.TrimSpace(cols[3])
 				}
 				if !validDBIdentifier(account, dbName) || !validDBIdentifier(account, dbUser) || !validDBHost(host) {
-					holds = append(holds, "Database grant has an unsupported identifier or client host")
+					holds = append(holds, fmt.Sprintf("Database grant has an unsupported identifier or client host: database %s, user %s@%s (names must start with %s_; hosts are localhost, an IP address or a network)", quoteName(dbName), quoteName(dbUser), quoteName(host), account))
 					continue
 				}
 				if strings.HasPrefix(hash, "$A$") {
@@ -786,6 +812,89 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 						Action: "provision-database", Account: account, Owner: owner, Engine: "mariadb",
 						DbName: dbName, DbUser: dbUser, Host: host, PasswordHash: hash,
 					})
+				}
+			}
+		}
+		// `mysql_databases.txt` lists every database in the backup. One
+		// without a user is not created here, so its dump waits too.
+		if list, ok := findMetaFile(inputs.Files, "mysql_databases.txt"); ok {
+			for _, line := range strings.Split(list, "\n") {
+				dbName := strings.TrimSpace(line)
+				if dbName == "" || granted[dbName] {
+					continue
+				}
+				granted[dbName] = true
+				if !validDBIdentifier(account, dbName) {
+					holds = append(holds, fmt.Sprintf("Database %s does not start with %s_ as CocoPanel database names must; rename it, and the site settings that name it, on the old server", quoteName(dbName), account))
+					continue
+				}
+				warnings = append(warnings, fmt.Sprintf("database %s has no database user in the backup, so it is not created: add it and its user to the account, then restore the backup again to import its data", dbName))
+			}
+		}
+		// PostgreSQL (`pgsql_grants.txt` and `pgsql_databases.txt`, which
+		// only acctbackup.PlannerInputs writes): `db|user|hash`, as
+		// PostgreSQL users have no client host. Unlike MariaDB's, a user
+		// without a usable hash does not hold the restore: Plesk backups
+		// never have PostgreSQL hashes. The user is left out and reported.
+		pgCreated := map[string]bool{}
+		pgListed := map[string]bool{}
+		if grants, ok := findMetaFile(inputs.Files, "pgsql_grants.txt"); ok {
+			for _, line := range strings.Split(grants, "\n") {
+				if strings.TrimSpace(line) == "" {
+					continue
+				}
+				cols := strings.SplitN(line, "|", 3)
+				if len(cols) < 3 {
+					holds = append(holds, "Malformed database grant record requires review")
+					continue
+				}
+				dbName, dbUser, hash := strings.TrimSpace(cols[0]), strings.TrimSpace(cols[1]), strings.TrimSpace(cols[2])
+				pgListed[dbName] = true
+				if !validDBIdentifier(account, dbName) || !validDBIdentifier(account, dbUser) {
+					holds = append(holds, fmt.Sprintf("PostgreSQL database grant has an unsupported identifier: database %s, user %s (names must start with %s_)", quoteName(dbName), quoteName(dbUser), account))
+					continue
+				}
+				summary := DatabaseCompatibilitySummary{Engine: agentclient.DbEnginePostgreSQL, DbName: dbName, DbUser: dbUser, Host: "localhost"}
+				switch {
+				case len(hash) <= 256 && pgSCRAMHash.MatchString(hash):
+					summary.Compatible, summary.HashPreserved = true, true
+				case pgMD5Hash.MatchString(hash):
+					// PostgreSQL here keeps SCRAM-SHA-256 passwords, and its
+					// default client authentication accepts no other kind.
+					summary.HashPreserved = true
+					summary.Note = "MD5 password hash: set a new password after the restore"
+					warnings = append(warnings, fmt.Sprintf("PostgreSQL user %s has an MD5 password hash, which PostgreSQL here is likely to refuse at sign-in: set a new password for it after the restore", dbUser))
+				default:
+					summary.Note = "no usable password hash in the backup"
+					warnings = append(warnings, fmt.Sprintf("PostgreSQL user %s of database %s has no usable password hash in the backup, so it is not created: add it to the account after the restore", dbUser, dbName))
+					dbSummaries = append(dbSummaries, summary)
+					continue
+				}
+				dbSummaries = append(dbSummaries, summary)
+				pgCreated[dbName] = true
+				dbReqs = append(dbReqs, agentclient.ProvisionDatabaseRequest{
+					Action: "provision-database", Account: account, Owner: owner, Engine: agentclient.DbEnginePostgreSQL,
+					DbName: dbName, DbUser: dbUser, Host: "localhost", PasswordHash: hash,
+				})
+			}
+		}
+		if list, ok := findMetaFile(inputs.Files, "pgsql_databases.txt"); ok {
+			for _, line := range strings.Split(list, "\n") {
+				dbName := strings.TrimSpace(line)
+				if dbName == "" || pgCreated[dbName] {
+					continue
+				}
+				pgCreated[dbName] = true
+				valid := validDBIdentifier(account, dbName)
+				switch {
+				case pgListed[dbName] && valid:
+					warnings = append(warnings, fmt.Sprintf("database %s has no database user that can be created, so it is not created: add it and its user to the account, then restore the backup again to import its data", dbName))
+				case pgListed[dbName]:
+					// Held with its grant.
+				case !valid:
+					holds = append(holds, fmt.Sprintf("Database %s does not start with %s_ as CocoPanel database names must; rename it, and the site settings that name it, on the old server", quoteName(dbName), account))
+				default:
+					warnings = append(warnings, fmt.Sprintf("database %s has no database user in the backup, so it is not created: add it and its user to the account, then restore the backup again to import its data", dbName))
 				}
 			}
 		}
@@ -959,6 +1068,8 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 	if credentialHold != "" {
 		holds = append(holds, credentialHold)
 	}
+	warnings = append(warnings, readerNotes(inputs.Warnings)...)
+	holds = append(holds, readerNotes(inputs.Holds)...)
 	if acctPwHash != "" {
 		settings.AccountHashPreserved = true
 		id, _, _ := strings.Cut(acctPwHash[1:], "$")
@@ -970,6 +1081,54 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 	whmcs := detectWHMCSCandidates(inputs.TreePaths, primaryDomain)
 	if len(whmcs) > 0 {
 		warnings = append(warnings, fmt.Sprintf("detected WHMCS at %s; use Auto-Fill WHMCS Connect after migration cutover", whmcs[0].RelPath))
+	}
+	// DNSSEC keys (`dnssec/<dom>.json`, which only acctbackup.PlannerInputs
+	// writes, from CocoPanel backups) sign the zones the plan restores, so
+	// the DS records at the registrars stay valid.
+	var dnssecReqs []agentclient.ImportDnssecKeysRequest
+	for k, content := range inputs.Files {
+		rest, ok := strings.CutPrefix(stripWrapperPrefix(k), "dnssec/")
+		if !ok || !strings.HasSuffix(rest, ".json") {
+			continue
+		}
+		dom, err := normalizeDomain(strings.TrimSuffix(rest, ".json"))
+		if err != nil {
+			continue
+		}
+		if !slices.Contains(dnsZones, dom) {
+			warnings = append(warnings, fmt.Sprintf("the backup has DNSSEC keys for %s but not its DNS zone, so they are left out", dom))
+			continue
+		}
+		keys, err := ParseDNSSECKeyFile(content)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("the DNSSEC keys of %s cannot be used (%v): its zone is restored unsigned, so validating resolvers fail while the registrar has a DS record for it; remove that DS record, or turn DNSSEC on again and give the registrar the new one", dom, err))
+			continue
+		}
+		dnssecReqs = append(dnssecReqs, agentclient.ImportDnssecKeysRequest{
+			Action: "import-dnssec-keys", Account: account, Owner: owner, Domain: dom, Keys: AgentKeys(keys),
+		})
+	}
+	sort.Slice(dnssecReqs, func(i, j int) bool { return dnssecReqs[i].Domain < dnssecReqs[j].Domain })
+	dnssecZones := []string{}
+	for _, d := range dnssecReqs {
+		dnssecZones = append(dnssecZones, d.Domain)
+	}
+	// cPanel's backups carry keys too (dnssec_keys/<domain>/), but cPanel
+	// documents neither their format nor their state, so they are not read.
+	var cpanelSigned []string
+	for _, p := range inputs.TreePaths {
+		rest, ok := strings.CutPrefix(stripWrapperPrefix(p), "dnssec_keys/")
+		dir, _, nested := strings.Cut(rest, "/")
+		if dom, err := normalizeDomain(dir); ok && nested && err == nil && slices.Contains(dnsZones, dom) && !slices.Contains(cpanelSigned, dom) {
+			cpanelSigned = append(cpanelSigned, dom)
+		}
+	}
+	if len(cpanelSigned) > 0 {
+		sort.Strings(cpanelSigned)
+		warnings = append(warnings, fmt.Sprintf("the backup has cPanel's DNSSEC keys for %s, which are not read (their format is not documented): the zones are restored unsigned, so remove their DS records at the registrar, or turn DNSSEC on again and give the registrar the new ones", strings.Join(cpanelSigned, ", ")))
+	}
+	if len(dnssecZones) > 0 {
+		warnings = append(warnings, fmt.Sprintf("DNSSEC: %s will be signed with the keys from the backup, so the DS records at the registrar stay valid; a zone already signed on this server keeps the keys it has here instead, and the registrar needs their DS records", strings.Join(dnssecZones, ", ")))
 	}
 
 	// Compile ordered, generation-monotonic agent requests starting with automated pre-migration backup snapshot.
@@ -1052,6 +1211,13 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 		}
 		gen++
 	}
+	for _, d := range dnssecReqs {
+		d.Generation = gen
+		if err := appendOp(d); err != nil {
+			return res, err
+		}
+		gen++
+	}
 	if len(cronJobs) > 0 {
 		if err := appendOp(agentclient.ConfigureCronRequest{
 			Action: "configure-cron", Account: account, Owner: owner, Jobs: cronJobs, Generation: gen,
@@ -1078,7 +1244,7 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 	}
 	res.Report = DryRunReport{
 		RunID: runID, SnapshotID: snapID, Account: account, Owner: owner, PrimaryDomain: primaryDomain,
-		TargetPlan: targetPlan, Settings: settings, Domains: domains, DNSZones: dnsZones,
+		TargetPlan: targetPlan, Settings: settings, Domains: domains, DNSZones: dnsZones, DNSSECZones: dnssecZones,
 		FTPAccountsPreserved: len(ftpAccounts), MailboxesPreserved: len(mailboxes), ForwardersCount: len(forwarders),
 		TLSCertsCount: len(tlsReqs), CronJobsCount: len(cronJobs), SSHKeysCount: len(sshKeys),
 		Databases: dbSummaries, Apps: inputs.Apps, Sites: inputs.Sites, MailFilters: inputs.MailFilters, GitRepos: inputs.GitRepos,
@@ -1087,6 +1253,35 @@ func BuildDryRunPlan(req PlanRequest, uid, project uint32, now time.Time) (PlanR
 	}
 	res.Operations = ops
 	return res, nil
+}
+
+// quoteName quotes a name from a backup for a message, clipped, with any
+// control characters escaped.
+func quoteName(s string) string {
+	if len(s) > 64 {
+		s = strings.ToValidUTF8(s[:64], "") + "..."
+	}
+	return strconv.Quote(s)
+}
+
+// readerNotes bounds the notes a backup reader passed on; they come back
+// from stored inspection results.
+func readerNotes(notes []string) []string {
+	var out []string
+	for _, n := range notes {
+		if n = strings.TrimSpace(n); n == "" {
+			continue
+		}
+		if len(out) == 200 {
+			out = append(out, "further notes from the backup reader were left out")
+			break
+		}
+		if len(n) > 500 {
+			n = strings.ToValidUTF8(n[:500], "") + "..."
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 func buildDNSReq(account, owner, dom, zoneText, newIPv4, newIPv6 string) agentclient.ConfigureDNSZoneRequest {
@@ -1144,18 +1339,20 @@ func parseCrontab(content, defPHP string, warnings []string) ([]agentclient.Cron
 			continue
 		}
 		fields := strings.Fields(line)
-		var sched, cmdStr string
+		var when, sched, cmdStr string
 		if strings.HasPrefix(fields[0], "@") && len(fields) >= 2 {
+			when = fields[0]
 			sched = strings.TrimPrefix(strings.ToLower(fields[0]), "@")
 			cmdStr = strings.Join(fields[1:], " ")
 		} else if len(fields) >= 6 {
 			sched = strings.Join(fields[:5], " ")
+			when = sched
 			cmdStr = strings.Join(fields[5:], " ")
 		} else {
 			continue
 		}
 		if strings.ContainsAny(cmdStr, "|;&><`$") {
-			warnings = append(warnings, fmt.Sprintf("cron command %q skipped (uses shell piping/chaining)", cmdStr))
+			warnings = append(warnings, cronLabel(when, cmdStr)+" was not carried over: it uses shell pipes, redirects, chaining or variables; set it up again by hand")
 			continue
 		}
 		cmdFields := strings.Fields(cmdStr)
@@ -1167,7 +1364,7 @@ func parseCrontab(content, defPHP string, warnings []string) ([]agentclient.Cron
 			bin = "/usr/bin/php" + defPHP
 		}
 		if !strings.HasPrefix(bin, "/") {
-			warnings = append(warnings, fmt.Sprintf("relative cron command %q requires absolute path review", bin))
+			warnings = append(warnings, cronLabel(when, cmdStr)+" was not carried over: its program is not given by its full path; set it up again by hand")
 			continue
 		}
 		idx++
@@ -1179,6 +1376,45 @@ func parseCrontab(content, defPHP string, warnings []string) ([]agentclient.Cron
 		})
 	}
 	return jobs, warnings
+}
+
+// cronLabel names a cron job in the report by its schedule and program
+// only: the rest of the command may hold passwords or tokens.
+func cronLabel(when, cmd string) string {
+	prog := "a command"
+	if f := strings.Fields(cmd); len(f) > 0 {
+		if base := path.Base(f[0]); cronProgram.MatchString(base) {
+			prog = quoteName(base)
+		}
+	}
+	return "cron job " + quoteName(when) + " running " + prog
+}
+
+// addonSubdomains maps each addon domain to its internal subdomain, from the
+// addon_domains block of cPanel's userdata/main.
+func addonSubdomains(userdataMain string) map[string]string {
+	out := map[string]string{}
+	in := false
+	for _, raw := range strings.Split(userdataMain, "\n") {
+		line := strings.TrimRight(raw, " \t\r")
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+			in = line == "addon_domains:"
+			continue
+		}
+		k, v, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !in || !ok {
+			continue
+		}
+		addon, err1 := normalizeDomain(strings.Trim(k, `"' `))
+		sub, err2 := normalizeDomain(strings.Trim(v, `"' `))
+		if err1 == nil && err2 == nil {
+			out[addon] = sub
+		}
+	}
+	return out
 }
 
 func parseSSHKeys(content string) []string {

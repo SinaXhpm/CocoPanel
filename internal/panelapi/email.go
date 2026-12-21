@@ -867,11 +867,13 @@ func (s *Server) handleEmailPolicy(w http.ResponseWriter, r *http.Request, sess 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "policy": pol})
 }
 
-func (s *Server) syncForwardersToAgent(r *http.Request, sess panelauth.Session, acct *panelauth.ManagedAccount) error {
+// syncForwardersToAgent sends the account's forwarders, all of them: the
+// caller has checked it may manage the account (or is one of its mailboxes).
+func (s *Server) syncForwardersToAgent(r *http.Request, acct *panelauth.ManagedAccount) error {
 	if s.agentReady() != nil {
 		return nil
 	}
-	fwds, err := s.cfg.Auth.ListMailForwarders(r.Context(), sess.Role, scopeFilterForSession(sess), acct.Account)
+	fwds, err := s.cfg.Auth.ListMailForwarders(r.Context(), panelauth.RoleAdmin, "", acct.Account)
 	if err != nil {
 		return err
 	}
@@ -944,6 +946,9 @@ func (s *Server) handleEmailMailbox(w http.ResponseWriter, r *http.Request, sess
 			writeErr(w, http.StatusInternalServerError, "failed to record mailbox")
 			return
 		}
+		// The mailbox's own panel login takes the new password; its
+		// sessions end.
+		_ = s.cfg.Auth.SetSubLoginPassword(r.Context(), panelauth.RoleMailbox, body.Email, acct.Account, body.Password, "")
 		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "mail-create-mailbox", body.Email, ip, "ok")
 		writeJSON(w, http.StatusCreated, map[string]any{"ok": true})
 
@@ -974,6 +979,7 @@ func (s *Server) handleEmailMailbox(w http.ResponseWriter, r *http.Request, sess
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
 		}
+		_ = s.cfg.Auth.DeleteSubLogin(r.Context(), panelauth.RoleMailbox, body.Email)
 		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "mail-delete-mailbox", body.Email, ip, "ok")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
@@ -989,7 +995,7 @@ func (s *Server) handleEmailMailbox(w http.ResponseWriter, r *http.Request, sess
 			writeErr(w, http.StatusInternalServerError, "failed to save forwarder")
 			return
 		}
-		if err := s.syncForwardersToAgent(r, sess, &acct); err != nil {
+		if err := s.syncForwardersToAgent(r, &acct); err != nil {
 			writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected forwarder sync"))
 			return
 		}
@@ -1001,7 +1007,7 @@ func (s *Server) handleEmailMailbox(w http.ResponseWriter, r *http.Request, sess
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
 		}
-		if err := s.syncForwardersToAgent(r, sess, &acct); err != nil {
+		if err := s.syncForwardersToAgent(r, &acct); err != nil {
 			writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected forwarder removal"))
 			return
 		}

@@ -23,7 +23,7 @@
 
 use crate::apps::UNIT_LIFE;
 use crate::policy::{AgentPolicy, PlanPolicy};
-use crate::render::{AccountPaths, TENANT_PRIVATE_TMP};
+use crate::render::AccountPaths;
 use crate::state::AccountRecord;
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -620,7 +620,7 @@ RestartSec=5s\n",
         home_dir = paths.home_dir,
         run_dir = paths.run_dir,
         runtime_dirs = runtime_dirs(&rec.account),
-        private_tmp = TENANT_PRIVATE_TMP,
+        private_tmp = paths.tenant_tmp.unit_lines(),
         podman = unit_lines(&podman_properties(policy, paths, rec)),
     )
 }
@@ -657,7 +657,7 @@ UMask=0077\n\
 {podman}",
         home_dir = paths.home_dir,
         runtime_dirs = runtime_dirs(&rec.account),
-        private_tmp = TENANT_PRIVATE_TMP,
+        private_tmp = paths.tenant_tmp.unit_lines(),
         podman = unit_lines(&podman_properties(policy, paths, rec)),
     )
 }

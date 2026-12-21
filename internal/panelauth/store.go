@@ -256,6 +256,41 @@ func Open(dir string) (*Store, error) {
 	  total_count INTEGER NOT NULL, pass_count INTEGER NOT NULL, fail_count INTEGER NOT NULL,
 	  summary_json TEXT NOT NULL,
 	  UNIQUE(domain, report_kind, report_id)
+	);
+	CREATE TABLE IF NOT EXISTS acme_dns_records (
+	  id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, provider TEXT NOT NULL,
+	  zone_id TEXT NOT NULL, record_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL,
+	  content TEXT NOT NULL, created_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS login_networks (
+	  username TEXT NOT NULL, network TEXT NOT NULL, last_seen INTEGER NOT NULL,
+	  noticed_at INTEGER NOT NULL DEFAULT 0,
+	  PRIMARY KEY(username, network)
+	);
+	CREATE TABLE IF NOT EXISTS alert_notices (
+	  alert_id INTEGER NOT NULL, username TEXT NOT NULL, severity TEXT NOT NULL,
+	  told_at INTEGER NOT NULL,
+	  PRIMARY KEY(alert_id, username)
+	);
+	CREATE TABLE IF NOT EXISTS alert_mails (
+	  username TEXT NOT NULL, sent_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS sub_logins (
+	  kind TEXT NOT NULL, name TEXT NOT NULL, account TEXT NOT NULL,
+	  password_hash TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 0,
+	  failed_attempts INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0,
+	  updated_at INTEGER NOT NULL,
+	  PRIMARY KEY(kind, name)
+	);
+	CREATE UNIQUE INDEX IF NOT EXISTS sub_logins_enabled ON sub_logins(name) WHERE enabled = 1;
+	CREATE TABLE IF NOT EXISTS dnssec_rollovers (
+	  domain TEXT PRIMARY KEY, account TEXT NOT NULL, created INTEGER NOT NULL,
+	  ksk_wanted INTEGER NOT NULL DEFAULT 0, state_json TEXT NOT NULL DEFAULT '{}',
+	  updated_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS firewall_profiles (
+	  name TEXT PRIMARY KEY, spec_json TEXT NOT NULL,
+	  updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL
 	);`)
 	if err != nil {
 		db.Close()
@@ -278,6 +313,22 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	if err = addColumnIfMissing(db, "users", "last_totp_step", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = addColumnIfMissing(db, "users", "alert_mail", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = addColumnIfMissing(db, "alerts", "account", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = addColumnIfMissing(db, "alerts", "owner_title", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = addColumnIfMissing(db, "alerts", "owner_detail", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -409,6 +460,10 @@ func (s *Store) CreateUser(ctx context.Context, username, role, owner, password,
 	if username == "" || !validRole(role) || owner == "" {
 		return "", errors.New("username, role and owner required")
 	}
+	// Names with @ belong to mailbox and FTP logins.
+	if strings.ContainsRune(username, '@') {
+		return "", errors.New("a login name cannot contain @")
+	}
 	if allowCIDR != "" {
 		if _, err := netip.ParsePrefix(allowCIDR); err != nil {
 			return "", errors.New("invalid allow CIDR")
@@ -481,6 +536,15 @@ func (s *Store) SetupTOTP(ctx context.Context, username string) (string, error) 
 	return TOTPURI("CocoPanel", username, secret), nil
 }
 
+// lockoutSeconds is how long a login stays locked after this many failed
+// passwords in a row: from the fifth, 30 seconds, doubling up to 8 minutes.
+func lockoutSeconds(fails int) int64 {
+	if fails < 5 {
+		return 0
+	}
+	return 30 << min(fails-5, 4)
+}
+
 func ipAllowed(cidrStr string, peer netip.Addr) bool {
 	if cidrStr == "" {
 		return true
@@ -523,14 +587,7 @@ func (s *Store) Login(ctx context.Context, username, password, totpCode string, 
 
 	if !VerifyPanelPassword(password, pwHash) {
 		nextFails := failedAttempts + 1
-		var lockSecs int64
-		if nextFails >= 5 {
-			shift := nextFails - 5
-			if shift > 4 {
-				shift = 4
-			}
-			lockSecs = 30 * (1 << shift)
-		}
+		lockSecs := lockoutSeconds(nextFails)
 		var nextLock int64
 		if lockSecs > 0 {
 			nextLock = now.Unix() + lockSecs
@@ -709,6 +766,16 @@ func (s *Store) CountRecentDenied(ctx context.Context, actor, action string, sin
 	return n, err
 }
 
+// CountRecentAttempts counts an actor's audit entries for action since a
+// time, whatever their status.
+func (s *Store) CountRecentAttempts(ctx context.Context, actor, action string, since time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM audit_log WHERE actor=? AND action=? AND ts>=?",
+		actor, action, since.Unix()).Scan(&n)
+	return n, err
+}
+
 func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -772,8 +839,11 @@ func (s *Store) ListManagedAccounts(ctx context.Context, role, ownerFilter strin
 		rows, err = s.db.QueryContext(ctx, "SELECT account,owner,domain,plan,shell,suspended,domains_json,databases_json,dns_zones_json,generation FROM managed_accounts ORDER BY account")
 	} else if role == RoleReseller {
 		rows, err = s.db.QueryContext(ctx, "SELECT account,owner,domain,plan,shell,suspended,domains_json,databases_json,dns_zones_json,generation FROM managed_accounts WHERE owner=? ORDER BY account", ownerFilter)
-	} else {
+	} else if role == RoleUser {
 		rows, err = s.db.QueryContext(ctx, "SELECT account,owner,domain,plan,shell,suspended,domains_json,databases_json,dns_zones_json,generation FROM managed_accounts WHERE account=? ORDER BY account", ownerFilter)
+	} else {
+		// Mailbox and FTP logins manage no account.
+		return nil, nil
 	}
 	if err != nil {
 		return nil, err
@@ -790,6 +860,13 @@ func (s *Store) ListManagedAccounts(ctx context.Context, role, ownerFilter strin
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// CountManagedAccounts returns how many accounts there are, and how many
+// of them are suspended.
+func (s *Store) CountManagedAccounts(ctx context.Context) (total, suspended int, err error) {
+	err = s.db.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(suspended), 0) FROM managed_accounts").Scan(&total, &suspended)
+	return total, suspended, err
 }
 
 func (s *Store) DeleteManagedAccount(ctx context.Context, account string) error {

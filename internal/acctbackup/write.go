@@ -16,6 +16,8 @@ import (
 
 	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/coco-panel/cocopanel/internal/migration"
 )
 
 // WriteOptions controls Write.
@@ -43,13 +45,17 @@ type WriteStats struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 
+// warn notes what the format could not carry. Names in it come from the
+// account, so they are cleaned like the readers' notes.
 func (s *WriteStats) warn(format string, args ...any) {
 	if len(s.Warnings) < 200 {
-		s.Warnings = append(s.Warnings, fmt.Sprintf(format, args...))
+		s.Warnings = append(s.Warnings, note(format, args...))
 	}
 }
 
-// ArchiveName is the file name each panel's restore tool expects.
+// ArchiveName is the file name each panel's restore tool expects. The agent
+// names its archives the same way (BackupFormat::file_name in
+// crates/coco-agent-core/src/account_backup.rs).
 func ArchiveName(p Product, b *Bundle, now time.Time) string {
 	owner := b.Owner
 	if owner == "" {
@@ -60,6 +66,12 @@ func ArchiveName(p Product, b *Bundle, now time.Time) string {
 		return "cpmove-" + b.Account + ".tar.gz"
 	case ProductDirectAdmin:
 		return "user." + owner + "." + b.Account + ".tar.gz"
+	case ProductHestia:
+		// v-restore-user takes /backup/<user>.<date>.tar only.
+		return b.Account + "." + now.UTC().Format("2006-01-02_15-04-05") + ".tar"
+	case ProductCyberPanel:
+		// CyberPanel lists /home/backup/*.tar.gz, named like its own backups.
+		return "backup-" + b.PrimaryDomain + "-" + now.UTC().Format("01.02.2006_15-04-05") + ".tar.gz"
 	}
 	return b.Account + "-backup-" + now.UTC().Format("2006-01-02-150405") + ".tar.zst"
 }
@@ -73,13 +85,27 @@ type tarOut struct {
 	stats *WriteStats
 	now   time.Time
 	owner func(fs.FileInfo) (uid, gid int) // see owner.go; nil to leave owners out
+	// Owner of every entry when owner is nil. The zero values store root's
+	// numbers and no names.
+	uid, gid     int
+	uname, gname string
+	// keepModes stores each folder's own permissions instead of 0755, and
+	// drops write access for others from folders and files.
+	keepModes bool
+	// linkRoot, when set, keeps a symlink only if its target stays inside
+	// the tree the entry is unpacked into; it returns the entry's path in
+	// that tree. droppedN counts the symlinks left out, dropped names a few.
+	linkRoot func(name string) string
+	dropped  []string
+	droppedN int
 }
 
 func (o *tarOut) header(name string, typ byte, size int64, mode int64, mtime time.Time) *tar.Header {
 	if mtime.IsZero() {
 		mtime = o.now
 	}
-	return &tar.Header{Name: name, Typeflag: typ, Size: size, Mode: mode, ModTime: mtime, Format: tar.FormatPAX}
+	return &tar.Header{Name: name, Typeflag: typ, Size: size, Mode: mode, ModTime: mtime, Format: tar.FormatPAX,
+		Uid: o.uid, Gid: o.gid, Uname: o.uname, Gname: o.gname}
 }
 
 // owned adds whose file fi is, when it is not the account's own.
@@ -101,10 +127,32 @@ func (o *tarOut) dir(name string) error {
 // next, which is what lets restic deduplicate the stream.
 func (o *tarOut) dirAs(name string, fi fs.FileInfo) error {
 	var mtime time.Time
+	mode := int64(0o755)
 	if fi != nil {
 		mtime = fi.ModTime()
+		if o.keepModes {
+			mode = int64(fi.Mode().Perm() &^ 0o002)
+		}
 	}
-	return o.t.WriteHeader(o.owned(o.header(strings.TrimSuffix(name, "/")+"/", tar.TypeDir, 0, 0o755, mtime), fi))
+	return o.t.WriteHeader(o.owned(o.header(strings.TrimSuffix(name, "/")+"/", tar.TypeDir, 0, mode, mtime), fi))
+}
+
+func (o *tarOut) dirAt(name string, mtime time.Time) error {
+	return o.dirMode(name, mtime, 0o755)
+}
+
+func (o *tarOut) dirMode(name string, mtime time.Time, mode int64) error {
+	return o.t.WriteHeader(o.header(strings.TrimSuffix(name, "/")+"/", tar.TypeDir, 0, mode, mtime))
+}
+
+// fileMode is the permission stored for a file from the home: never
+// setuid, setgid or sticky.
+func (o *tarOut) fileMode(fi fs.FileInfo) int64 {
+	m := fi.Mode().Perm()
+	if o.keepModes {
+		m &^= 0o002
+	}
+	return int64(m)
 }
 
 func (o *tarOut) data(name string, body string, mode int64) error {
@@ -120,8 +168,13 @@ func (o *tarOut) data(name string, body string, mode int64) error {
 // copyFile writes exactly fi.Size() bytes. A file that shrinks while being
 // read is padded and reported, so the archive stays valid.
 func (o *tarOut) copyFile(name string, f fs.File, fi fs.FileInfo) error {
+	return o.copyAs(name, f, fi, o.fileMode(fi))
+}
+
+// copyAs copies a file with the given permissions.
+func (o *tarOut) copyAs(name string, f fs.File, fi fs.FileInfo, mode int64) error {
 	size := fi.Size()
-	if err := o.t.WriteHeader(o.owned(o.header(name, tar.TypeReg, size, int64(fi.Mode().Perm()), fi.ModTime()), fi)); err != nil {
+	if err := o.t.WriteHeader(o.owned(o.header(name, tar.TypeReg, size, mode, fi.ModTime()), fi)); err != nil {
 		return err
 	}
 	n, err := io.Copy(o.t, io.LimitReader(f, size))
@@ -148,7 +201,7 @@ func (zeroReader) Read(p []byte) (int, error) {
 
 // walkHome adds the home tree. mapPath returns the archive name for a
 // home-relative path, or false to leave it out (and, for a directory, its
-// whole tree).
+// whole tree). An empty name with true leaves out only the entry itself.
 func (o *tarOut) walkHome(root *os.Root, start string, mapPath func(rel string, dir bool) (string, bool)) error {
 	fsys := root.FS()
 	return fs.WalkDir(fsys, start, func(rel string, d fs.DirEntry, err error) error {
@@ -176,6 +229,9 @@ func (o *tarOut) walkHome(root *os.Root, start string, mapPath func(rel string, 
 			}
 			return nil
 		}
+		if name == "" {
+			return nil
+		}
 		switch {
 		case d.IsDir():
 			// Lstat, not the listing's copy: NTFS updates that one lazily.
@@ -185,19 +241,7 @@ func (o *tarOut) walkHome(root *os.Root, start string, mapPath func(rel string, 
 			}
 			return o.dirAs(name, fi)
 		case d.Type()&fs.ModeSymlink != 0:
-			target, err := root.Readlink(rel)
-			if err != nil {
-				o.stats.Skipped++
-				return nil
-			}
-			mtime := o.now
-			fi, err := root.Lstat(rel)
-			if err != nil {
-				fi = nil
-			} else {
-				mtime = fi.ModTime()
-			}
-			return o.t.WriteHeader(o.owned(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: target, Mode: 0o777, ModTime: mtime, Format: tar.FormatPAX}, fi))
+			return o.symlink(root, rel, name)
 		case d.Type().IsRegular():
 			f, err := root.Open(rel)
 			if err != nil {
@@ -219,6 +263,34 @@ func (o *tarOut) walkHome(root *os.Root, start string, mapPath func(rel string, 
 	})
 }
 
+// symlink adds the link at the home path rel as name. With linkRoot set, a
+// link leading out of the tree it is unpacked into is left out and noted.
+func (o *tarOut) symlink(root *os.Root, rel, name string) error {
+	target, err := root.Readlink(rel)
+	if err != nil {
+		o.stats.Skipped++
+		return nil
+	}
+	if o.linkRoot != nil && !linkStaysInside(o.linkRoot(name), target) {
+		o.stats.Skipped++
+		o.droppedN++
+		if len(o.dropped) < 5 {
+			o.dropped = append(o.dropped, rel)
+		}
+		return nil
+	}
+	mtime := o.now
+	fi, err := root.Lstat(rel)
+	if err != nil {
+		fi = nil
+	} else {
+		mtime = fi.ModTime()
+	}
+	h := o.header(name, tar.TypeSymlink, 0, 0o777, mtime)
+	h.Linkname = target
+	return o.t.WriteHeader(o.owned(h, fi))
+}
+
 func excluded(rel string, list []string) bool {
 	for _, e := range list {
 		if rel == e || strings.HasPrefix(rel, e+"/") {
@@ -228,12 +300,110 @@ func excluded(rel string, list []string) bool {
 	return false
 }
 
+// spool writes what fill produces to a temporary file, then adds the file
+// as name: a tar header needs the size first.
+func (o *tarOut) spool(name string, mode int64, fill func(w io.Writer) error) error {
+	tmp, err := os.CreateTemp("", "coco-pack-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	if err := fill(tmp); err != nil {
+		return err
+	}
+	fi, err := tmp.Stat()
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	return o.copyAs(name, tmp, timedInfo{fi, o.now}, mode)
+}
+
+// timedInfo gives a spooled file the backup's time instead of the
+// temporary file's.
+type timedInfo struct {
+	fs.FileInfo
+	t time.Time
+}
+
+func (t timedInfo) ModTime() time.Time { return t.t }
+
+// nest adds a gzip-compressed tar as name, filled by fill through inner,
+// which writes as o's owner unless fill sets another.
+func (o *tarOut) nest(name string, mode int64, fill func(inner *tarOut) error) error {
+	inner := &tarOut{stats: &WriteStats{}, now: o.now, uid: o.uid, gid: o.gid, uname: o.uname, gname: o.gname, keepModes: o.keepModes}
+	err := o.spool(name, mode, func(w io.Writer) error {
+		gz, err := gzip.NewWriterLevel(w, gzip.DefaultCompression)
+		if err != nil {
+			return err
+		}
+		inner.t = tar.NewWriter(gz)
+		if err := fill(inner); err != nil {
+			return err
+		}
+		if err := inner.t.Close(); err != nil {
+			return err
+		}
+		return gz.Close()
+	})
+	o.stats.Files += inner.stats.Files
+	o.stats.Skipped += inner.stats.Skipped
+	for _, w := range inner.stats.Warnings {
+		o.stats.warn("%s", w)
+	}
+	o.droppedN += inner.droppedN
+	for _, n := range inner.dropped {
+		if len(o.dropped) < 5 {
+			o.dropped = append(o.dropped, n)
+		}
+	}
+	return err
+}
+
+// gzipDump adds a database dump compressed with gzip.
+func (o *tarOut) gzipDump(dumps *os.Root, src, name string, mode int64) error {
+	f, err := dumps.Open(src)
+	if err != nil {
+		return fmt.Errorf("database dump %s: %w", src, err)
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return fmt.Errorf("database dump %s is not a regular file", src)
+	}
+	return o.spool(name, mode, func(w io.Writer) error {
+		gz, err := gzip.NewWriterLevel(w, gzip.DefaultCompression)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(gz, f); err != nil {
+			return err
+		}
+		return gz.Close()
+	})
+}
+
+// linksDropped says which symlinks were left out because they lead out of
+// the folder they would be unpacked into.
+func (o *tarOut) linksDropped(format string) {
+	if o.droppedN > 0 {
+		names := strings.Join(o.dropped, ", ")
+		if o.droppedN > len(o.dropped) {
+			names += ", ..."
+		}
+		o.stats.warn(format, o.droppedN, names)
+	}
+}
+
 type nopCloser struct{ io.Writer }
 
 func (nopCloser) Close() error { return nil }
 
 func compressor(w io.Writer, p Product, plain bool) (io.WriteCloser, error) {
-	if plain {
+	// v-restore-user reads a plain tar only.
+	if plain || p == ProductHestia {
 		return nopCloser{w}, nil
 	}
 	if p == ProductNative {
@@ -255,6 +425,11 @@ func Write(w io.Writer, opt WriteOptions) (*WriteStats, error) {
 		opt.Now = time.Now()
 	}
 	stats := &WriteStats{}
+	if opt.Product != ProductNative {
+		for _, z := range b.DNSSEC {
+			stats.warn("the DNSSEC keys of %s are kept only in CocoPanel backups: restored from this one, the zone needs new keys and their DS record at the registrar", z.Domain)
+		}
+	}
 	var home *os.Root
 	if opt.HomeDir != "" {
 		r, err := os.OpenRoot(opt.HomeDir)
@@ -291,6 +466,10 @@ func Write(w io.Writer, opt WriteOptions) (*WriteStats, error) {
 		err = writeCPanel(out, opt, home, dumps)
 	case ProductDirectAdmin:
 		err = writeDirectAdmin(out, opt, home, dumps)
+	case ProductHestia:
+		err = writeHestia(out, opt, home, dumps)
+	case ProductCyberPanel:
+		err = writeCyberPanel(out, opt, home, dumps)
 	default:
 		err = fmt.Errorf("writing %q backups is not supported", opt.Product)
 	}
@@ -343,7 +522,8 @@ home/          An exact copy of /home/%[1]s, the account's home folder.
                mailboxes in home/mail/<domain>/<user>/, where they live on
                the server too.
 databases/     One SQL dump per database: databases/<name>.sql
-dns/           DNS zones in BIND format: dns/<domain>.zone
+dns/           DNS zones in BIND format: dns/<domain>.zone, and the DNSSEC
+               keys of signed zones: dns/<domain>.dnssec.json
 ssl/           Certificates and keys: ssl/<domain>.crt and ssl/<domain>.key
 cron.txt       Scheduled jobs in crontab format.
 
@@ -366,7 +546,7 @@ func writeNative(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
 	b.FormatVersion = FormatVersion
 	b.SourceProduct = string(ProductNative)
 	b.CreatedAt = opt.Now.Unix()
-	b.DNSZones, b.TLS, b.Cron, b.Warnings = nil, nil, nil, nil
+	b.DNSZones, b.DNSSEC, b.TLS, b.Cron, b.Warnings = nil, nil, nil, nil, nil
 	b.Databases = append([]Database(nil), src.Databases...)
 	for i := range b.Databases {
 		b.Databases[i].Dump = ""
@@ -388,6 +568,21 @@ func writeNative(out *tarOut, opt WriteOptions, home, dumps *os.Root) error {
 	}
 	for _, z := range src.DNSZones {
 		if err := out.data(top+"dns/"+z.Domain+".zone", z.Zone, 0o644); err != nil {
+			return err
+		}
+	}
+	// Private keys, like ssl/<domain>.key: whoever reads them can sign
+	// answers for the zone.
+	for _, z := range src.DNSSEC {
+		if err := migration.CheckDNSSECKeys(z.Keys); err != nil {
+			out.stats.warn("the DNSSEC keys of %s are left out: %v", z.Domain, err)
+			continue
+		}
+		raw, err := json.MarshalIndent(migration.DNSSECKeyFile{Keys: z.Keys}, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := out.data(top+"dns/"+z.Domain+".dnssec.json", string(raw)+"\n", 0o600); err != nil {
 			return err
 		}
 	}

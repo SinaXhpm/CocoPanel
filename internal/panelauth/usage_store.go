@@ -2,6 +2,7 @@ package panelauth
 
 import (
 	"context"
+	"slices"
 	"time"
 )
 
@@ -44,8 +45,22 @@ func (s *Store) AddUsageSamples(ctx context.Context, samples []UsageSample, now 
 
 // UsageSamplesSince returns an account's samples from a moment on, oldest first.
 func (s *Store) UsageSamplesSince(ctx context.Context, account string, since time.Time) ([]UsageSample, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT account, ts, cpu_usec, mem_bytes, io_read, io_write, pids, disk_bytes, traffic_bytes
+	return s.queryUsageSamples(ctx, `SELECT account, ts, cpu_usec, mem_bytes, io_read, io_write, pids, disk_bytes, traffic_bytes
 		FROM usage_samples WHERE account=? AND ts>=? ORDER BY ts`, account, since.Unix())
+}
+
+// RecentUsageSamples returns the samples of every panel account from a
+// moment on, by account and oldest first. CROSS JOIN keeps the accounts as
+// the outer loop, so each account's samples are read through the (account,
+// ts) key instead of scanning the whole table.
+func (s *Store) RecentUsageSamples(ctx context.Context, since time.Time) ([]UsageSample, error) {
+	return s.queryUsageSamples(ctx, `SELECT u.account, u.ts, u.cpu_usec, u.mem_bytes, u.io_read, u.io_write, u.pids, u.disk_bytes, u.traffic_bytes
+		FROM managed_accounts m CROSS JOIN usage_samples u ON u.account = m.account
+		WHERE u.ts>=? ORDER BY u.account, u.ts`, since.Unix())
+}
+
+func (s *Store) queryUsageSamples(ctx context.Context, query string, args ...any) ([]UsageSample, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -91,10 +106,23 @@ func (s *Store) AddHostSample(ctx context.Context, h HostSample, now time.Time) 
 	return err
 }
 
+const hostSampleColumns = `ts, load1, tasks, cpus, cpu_busy, cpu_total, mem_used, mem_total,
+	swap_used, net_rx, net_tx, mail_queue, disk_percent`
+
 // HostSamplesSince returns the server's samples from a moment on, oldest first.
 func (s *Store) HostSamplesSince(ctx context.Context, since time.Time) ([]HostSample, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT ts, load1, tasks, cpus, cpu_busy, cpu_total, mem_used, mem_total,
-		swap_used, net_rx, net_tx, mail_queue, disk_percent FROM host_samples WHERE ts>=? ORDER BY ts`, since.Unix())
+	return s.queryHostSamples(ctx, "SELECT "+hostSampleColumns+" FROM host_samples WHERE ts>=? ORDER BY ts", since.Unix())
+}
+
+// LatestHostSamples returns the server's newest n samples, oldest first.
+func (s *Store) LatestHostSamples(ctx context.Context, n int) ([]HostSample, error) {
+	out, err := s.queryHostSamples(ctx, "SELECT "+hostSampleColumns+" FROM host_samples ORDER BY ts DESC LIMIT ?", n)
+	slices.Reverse(out)
+	return out, err
+}
+
+func (s *Store) queryHostSamples(ctx context.Context, query string, args ...any) ([]HostSample, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

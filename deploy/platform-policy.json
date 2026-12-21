@@ -1,0 +1,39 @@
+{
+  "debian-13": {
+    "agent": {},
+    "guard": {}
+  },
+  "ubuntu-22.04": {
+    "agent": {
+      "PhpVersions": ["8.1"]
+    },
+    "guard": {}
+  },
+  "ubuntu-24.04": {
+    "agent": {
+      "PhpVersions": ["8.3"]
+    },
+    "guard": {}
+  },
+  "ubuntu-26.04": {
+    "agent": {
+      "PhpVersions": ["8.5"]
+    },
+    "guard": {}
+  },
+  "el-10": {
+    "agent": {
+      "PhpVersions": ["8.3"],
+      "SystemPhpVersion": "8.3",
+      "CustomerNginxGroup": "nginx",
+      "SshUnit": "sshd.service",
+      "CronUnit": "crond.service"
+    },
+    "guard": {
+      "web-group": "nginx",
+      "trusted-units": {
+        "ssh": ["sshd.service"]
+      }
+    }
+  }
+}

@@ -29,7 +29,16 @@ Some hardware does not work after a start without its firmware. The new kernel t
 
 Debian publishes no live patches for its kernels. The service that offers them for Debian 13, KernelCare, is commercial and closed source, and CocoPanel does not install it (owner's decision, 2026-12-20). An operator who adds it should use `--manual-reboots`; otherwise the nightly reboot still happens.
 
+## Candidate platforms
+
+The same script sets up the candidate platforms in [PLATFORMS.md](../PLATFORMS.md). None of this has run on a real host yet.
+
+- **Ubuntu 22.04, 24.04 and 26.04** use the Debian schedule and reboot timer. [90coco-ubuntu](90coco-ubuntu) keeps the origins of Ubuntu's own `50unattended-upgrades` (the security pocket, and ESM with Ubuntu Pro) and adds the release and `-updates` pockets, as Debian's policy does. The kernel tracking package is the installed `linux-image-*` package that depends on the running kernel, such as `linux-image-generic` or `linux-image-generic-hwe-22.04`. If there is none, or more than one, set `COCO_KERNEL_METAPACKAGE`. `update-notifier-common` writes `/run/reboot-required`.
+- **AlmaLinux and Rocky Linux 10** use `dnf-automatic`. Its `dnf-automatic-install.timer` runs at 03:00 with [CocoPanel's settings](dnf-automatic.conf) (all updates, no reboot by dnf). After a successful run and a healthy management endpoint, the service writes `/run/coco-dnf-upgrade-success`. At 04:00 the reboot timer checks [its EL conditions](reboot-el10.conf): a successful run that day, an inactive upgrade service, a default boot kernel from `grubby --default-kernel` that exists, and `dnf needs-restarting -r` reporting that updated core packages (kernel, glibc, systemd and the like) need a reboot. DNF keeps three kernels (`installonly_limit=3`) and never removes the running one. `journalctl -u dnf-automatic-install.service` shows each run.
+
 ## Verification
+
+From a repository checkout on a disposable Debian 13 systemd guest, run `sudo python3 lab/upgrade_policy_live.py`. It exercises the shipped timer schedules and the reboot conditions, with a private HTTP health endpoint, and records reboot eligibility in a temporary file instead of rebooting. It covers the APT conditions only; the EL conditions have no live test yet.
 
 ```sh
 systemctl list-timers --all apt-daily.timer apt-daily-upgrade.timer coco-maintenance-reboot.timer

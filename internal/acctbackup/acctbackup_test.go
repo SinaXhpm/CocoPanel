@@ -504,6 +504,40 @@ func TestContainerUsersKeepTheirFiles(t *testing.T) {
 	}
 }
 
+// A native backup's PostgreSQL database is planned like a MySQL one: it is
+// created with its user's SCRAM-SHA-256 hash, and its dump is handed on.
+func TestNativePostgresReachesThePlanner(t *testing.T) {
+	b, home, dumps := sampleAccount(t)
+	scram := "SCRAM-SHA-256$4096:c2FsdHNhbHRzYWx0c2FsdA==$" + strings.Repeat("A", 43) + "=:" + strings.Repeat("B", 43) + "="
+	b.Databases = append(b.Databases, Database{Engine: "postgresql", Name: "alice_pg", Users: []DBUser{{Name: "alice_pgu", Host: "localhost", PasswordHash: scram}}, Dump: "postgresql/alice_pg.sql"})
+	writeTree(t, dumps, map[string]string{"postgresql/alice_pg.sql": "CREATE TABLE p (id int);\n"})
+	res, _, dumps2 := readInto(t, write(t, ProductNative, b, home, dumps), ProductAuto)
+	if readTree(t, dumps2)["postgresql/alice_pg.sql"] != "CREATE TABLE p (id int);\n" {
+		t.Fatalf("dumps: %v", readTree(t, dumps2))
+	}
+	in := PlannerInputs(res)
+	if in.Files["pgsql_grants.txt"] != "alice_pg|alice_pgu|"+scram+"\n" || in.Files["pgsql_databases.txt"] != "alice_pg\n" || strings.Contains(in.Files["mysql_grants.txt"], "alice_pg") {
+		t.Fatalf("planner files: %q %q", in.Files["pgsql_grants.txt"], in.Files["pgsql_databases.txt"])
+	}
+	plan, err := migration.BuildDryRunPlan(migration.PlanRequest{Inputs: in, RunID: "run-1", SnapshotID: "snap-1"}, 40000, 100000, time.Unix(1765000000, 0))
+	if err != nil || !plan.Report.ReadyToExecute {
+		t.Fatalf("plan: %v %q", err, plan.Report.Holds)
+	}
+	engines := map[string]string{}
+	for _, op := range plan.Operations {
+		var r agentclient.ProvisionDatabaseRequest
+		if err := json.Unmarshal(op, &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Action == "provision-database" {
+			engines[r.DbName] = r.Engine + " " + r.DbUser + " " + r.Host + " " + r.PasswordHash
+		}
+	}
+	if engines["alice_pg"] != "postgresql alice_pgu localhost "+scram || engines["alice_wp"] != "mariadb alice_wpu localhost "+mysqlHash {
+		t.Fatalf("provisioned: %q", engines)
+	}
+}
+
 func TestNativeLayoutIsOnePlainFolder(t *testing.T) {
 	b, home, dumps := sampleAccount(t)
 	arc := write(t, ProductNative, b, home, dumps)
@@ -640,8 +674,18 @@ func TestRealCPanelLayout(t *testing.T) {
 	if readTree(t, home)["public_html/index.php"] != "x" || readTree(t, dumps)["mysql/bob_wp.sql"] != "-- dump\n" {
 		t.Fatal("data not extracted from homedir.tar")
 	}
-	if _, err := migration.BuildDryRunPlan(migration.PlanRequest{Inputs: PlannerInputs(res)}, 40000, 100000, time.Now()); err != nil {
+	plan, err := migration.BuildDryRunPlan(migration.PlanRequest{Inputs: PlannerInputs(res)}, 40000, 100000, time.Now())
+	if err != nil {
 		t.Fatalf("planner: %v", err)
+	}
+	// The plan keeps each domain's folder and PHP version, the addon's too.
+	planned := map[string]string{}
+	for _, d := range plan.Report.Domains {
+		planned[d.Domain] = d.DocrootRel + " " + d.PhpVersion
+	}
+	wantPlanned := map[string]string{"example.com": "public_html 8.1", "addon.net": "addon.net 7.4", "dev.example.com": "public_html/dev 8.1", "parked.org": "public_html 8.1"}
+	if !reflect.DeepEqual(planned, wantPlanned) {
+		t.Fatalf("planned domains %v, want %v", planned, wantPlanned)
 	}
 }
 
@@ -653,9 +697,15 @@ func TestHestiaLayout(t *testing.T) {
 		file("pam/passwd", "carol:x:1003:1003::/home/carol:/bin/bash\n"),
 		file("pam/shadow", "carol:"+sha512Hash+":19000:0:99999:7:::\n"),
 		file("hestia/user.conf", "PACKAGE='default' CONTACT='carol@example.org' SHELL='nologin' SUSPENDED='no'\n"),
-		file("web/example.com/hestia/web.conf", "DOMAIN='example.com' IP='192.0.2.5' ALIAS='www.example.com,shop.example.com' BACKEND='PHP-8_2' SSL_FORCE='yes' FTP_USER='carol_up' FTP_MD5='"+sha512Hash+"' FTP_PATH='uploads'\n"),
+		file("web/example.com/hestia/web.conf", "DOMAIN='example.com' IP='192.0.2.5' ALIAS='www.example.com,shop.example.com' BACKEND='PHP-8_2' SSL_FORCE='yes' FTP_USER='carol_up' FTP_MD5='"+sha512Hash+"' FTP_PATH='/uploads' TIME='09:00:00' DATE='2023-05-01'\n"),
 		file("web/example.com/domain_data.tar.zst", string(web)),
-		file("mail/example.com/hestia/accounts.conf", "ACCOUNT='info' ALIAS='' FWD='boss@example.org' MD5='{SHA512-CRYPT}"+sha512Hash+"' QUOTA='1024'\n"),
+		// Added later, so not the main domain, and served from a folder
+		// of example.com's site.
+		file("web/aaa.example.net/hestia/web.conf", "DOMAIN='aaa.example.net' CUSTOM_DOCROOT='/home/carol/web/example.com/public_html/aaa/' BACKEND='PHP-8_2' TIME='10:00:00' DATE='2024-01-01'\n"),
+		// Hestia keeps a copy unless FWD_ONLY is yes; an account that only
+		// forwards and has no password is a forwarder.
+		file("mail/example.com/hestia/example.com.conf", "ACCOUNT='info' ALIAS='sales,bad alias' FWD='boss@example.org' FWD_ONLY='' MD5='{SHA512-CRYPT}"+sha512Hash+"' QUOTA='1024'\n"+
+			"ACCOUNT='fw' ALIAS='' FWD='x@example.org' FWD_ONLY='yes' MD5='' QUOTA='unlimited'\n"),
 		file("mail/example.com/hestia/mail.conf", "DOMAIN='example.com' CATCHALL='info@example.com'\n"),
 		file("mail/example.com/accounts.tar.zst", string(mail)),
 		file("dns/example.com/hestia/example.com.conf", "ID='1' RECORD='@' TYPE='A' PRIORITY='' VALUE='192.0.2.5' SUSPENDED='no' TTL='3600'\nID='2' RECORD='@' TYPE='MX' PRIORITY='10' VALUE='mail.example.com.' SUSPENDED='no'\nID='3' RECORD='@' TYPE='TXT' VALUE='v=spf1 a mx -all' SUSPENDED='no'\n"),
@@ -668,17 +718,36 @@ func TestHestiaLayout(t *testing.T) {
 	if res.Product != ProductHestia || g.Account != "carol" || g.PrimaryDomain != "example.com" || g.PHPVersion != "8.2" || g.PasswordHash != sha512Hash {
 		t.Fatalf("account: %+v", g)
 	}
-	if !reflect.DeepEqual(names(g.Domains), []string{"alias:shop.example.com", "main:example.com"}) || g.Domains[0].DocrootRel != "web/example.com/public_html" {
+	if !reflect.DeepEqual(names(g.Domains), []string{"addon:aaa.example.net", "alias:shop.example.com", "main:example.com"}) || g.Domains[0].DocrootRel != "web/example.com/public_html" {
 		t.Fatalf("domains %+v", g.Domains)
 	}
-	if len(g.Mailboxes) != 1 || g.Mailboxes[0].PasswordHash != sha512Hash || g.Mailboxes[0].QuotaMiB != 1024 || len(g.Forwarders) != 2 {
-		t.Fatalf("mail: %+v %+v", g.Mailboxes, g.Forwarders)
+	for _, d := range g.Domains {
+		if d.Name == "aaa.example.net" && d.DocrootRel != "web/example.com/public_html/aaa" {
+			t.Fatalf("custom document root: %+v", d)
+		}
+	}
+	if len(g.Mailboxes) != 1 || g.Mailboxes[0].Address != "info@example.com" || g.Mailboxes[0].PasswordHash != sha512Hash || g.Mailboxes[0].QuotaMiB != 1024 {
+		t.Fatalf("mailboxes: %+v", g.Mailboxes)
+	}
+	fwd := map[string]string{}
+	for _, f := range g.Forwarders {
+		fwd[f.Source] = strings.Join(f.Destinations, ",")
+	}
+	wantFwd := map[string]string{
+		"info@example.com": "info@example.com,boss@example.org", "fw@example.com": "x@example.org",
+		"sales@example.com": "info@example.com", "@example.com": "info@example.com",
+	}
+	if !reflect.DeepEqual(fwd, wantFwd) || !strings.Contains(strings.Join(g.Warnings, " "), `"bad alias"`) {
+		t.Fatalf("forwarders %v, warnings %q", fwd, g.Warnings)
+	}
+	if len(g.FTP) != 1 || g.FTP[0].DirRel != "web/example.com/uploads" {
+		t.Fatalf("FTP_PATH is below web/<domain>: %+v", g.FTP)
 	}
 	if len(g.DNSZones) != 1 || !strings.Contains(g.DNSZones[0].Zone, "@\t\tIN\tMX\t10 mail.example.com.") || !strings.Contains(g.DNSZones[0].Zone, `"v=spf1 a mx -all"`) {
 		t.Fatalf("zone: %q", g.DNSZones)
 	}
-	if len(g.Databases) != 1 || g.Databases[0].Dump != "mysql/carol_wp.sql" || len(g.Cron) != 1 || len(g.FTP) != 1 {
-		t.Fatalf("db/cron/ftp: %+v %v %+v", g.Databases, g.Cron, g.FTP)
+	if len(g.Databases) != 1 || g.Databases[0].Dump != "mysql/carol_wp.sql" || len(g.Cron) != 1 {
+		t.Fatalf("db/cron: %+v %v", g.Databases, g.Cron)
 	}
 	files := readTree(t, home)
 	if files["web/example.com/public_html/index.php"] != "hestia site" || files["mail/example.com/info/.Sent/cur/2"+mdName] != "sent" {
@@ -700,6 +769,9 @@ func TestCyberPanelLayout(t *testing.T) {
 <dnsrecords><dnsrecord><type>A</type><name>example.com</name><content>192.0.2.9</content><priority>0</priority></dnsrecord>
 <dnsrecord><type>A</type><name>other.org</name><content>192.0.2.1</content></dnsrecord></dnsrecords>
 <emails><emailAccount><email>info@example.com</email><password>{CRYPT}` + sha512Hash + `</password></emailAccount></emails></metaFile>`
+	// public_html/ as the main site and vmail/<domain>/ are what the reader
+	// expects; CyberPanel 2.3.9 to 3.0.22 write the whole home and
+	// vmail/<user>/ (see TestCyberPanelArchiveLayout and TASKS.md).
 	arc := gz(t, mkTar(t,
 		file("backup-example.com-12.01.2026/meta.xml", meta),
 		file("backup-example.com-12.01.2026/public_html/index.php", "cyber"),
@@ -828,7 +900,7 @@ func TestFormatNamesAndParse(t *testing.T) {
 			t.Fatalf("%s -> %s %v", in, got, err)
 		}
 	}
-	if _, err := ParseProduct("plesk"); err == nil {
+	if _, err := ParseProduct("ispconfig"); err == nil {
 		t.Fatal("unsupported product accepted")
 	}
 }

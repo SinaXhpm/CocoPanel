@@ -11,9 +11,10 @@ import (
 	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
-// Contact addresses, password resets by email, and notices to account
-// owners. A reset link works once, within half an hour; asking for one
-// answers the same whether the login exists or not; 2FA still applies.
+// Contact addresses and password resets by email. A reset link works once,
+// within half an hour; asking for one answers the same whether the login
+// exists or not; 2FA still applies. Owners hear of their accounts'
+// problems through accountalerts.go.
 
 // validEmail accepts a plain address such as owner@example.com.
 func validEmail(e string) bool {
@@ -198,24 +199,4 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.cfg.Auth.AppendAudit(ctx, name, u.Role, "password-reset", name, ip.String(), "ok")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-// notifyOwners mails each account and its reseller about new or worse
-// problems of that account: its disk space, its monthly traffic, its domains'
-// certificates and attacks on its logins. The admin's own channels get every
-// problem anyway.
-func (s *Server) notifyOwners(ctx context.Context, rep alertReport) {
-	idx, _ := s.securityIndex(ctx)
-	for _, list := range [][]panelauth.Alert{rep.Opened, rep.Worse} {
-		for _, a := range list {
-			account := s.alertAccount(ctx, a.Key, idx)
-			if account == "" {
-				continue
-			}
-			text := a.Title + ".\n\n" + a.Detail + "\n\nThis is about your hosting account " + account + "."
-			for _, addr := range s.alertRecipients(ctx, account) {
-				_ = s.sendMailTo(ctx, []string{addr}, "Your hosting account "+account+": "+a.Title, text)
-			}
-		}
-	}
 }

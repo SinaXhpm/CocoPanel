@@ -38,18 +38,21 @@ type UserInfo struct {
 	CreatedAt int64  `json:"created_at"`
 	// Email receives password resets and notices about the login's accounts.
 	Email string `json:"email"`
+	// AlertMail: resellers and account owners get mail about their
+	// accounts' problems unless they turned it off.
+	AlertMail bool `json:"alert_mail"`
 }
 
-const userColumns = "username, role, owner, totp_enabled, allow_cidr, locked_until, created_at, email"
+const userColumns = "username, role, owner, totp_enabled, allow_cidr, locked_until, created_at, email, alert_mail"
 
 func scanUser(row interface{ Scan(...any) error }, now time.Time) (UserInfo, error) {
 	var u UserInfo
-	var totp int
+	var totp, alertMail int
 	var lockedUntil int64
-	if err := row.Scan(&u.Username, &u.Role, &u.Owner, &totp, &u.AllowCIDR, &lockedUntil, &u.CreatedAt, &u.Email); err != nil {
+	if err := row.Scan(&u.Username, &u.Role, &u.Owner, &totp, &u.AllowCIDR, &lockedUntil, &u.CreatedAt, &u.Email, &alertMail); err != nil {
 		return u, err
 	}
-	u.TwoFactor, u.Locked = totp == 1, lockedUntil > now.Unix()
+	u.TwoFactor, u.Locked, u.AlertMail = totp == 1, lockedUntil > now.Unix(), alertMail == 1
 	return u, nil
 }
 
@@ -130,7 +133,8 @@ func (s *Store) RevokeSessions(ctx context.Context, username, keepToken string) 
 	return err
 }
 
-// DeleteUser removes a login with its sessions, API tokens and login links.
+// DeleteUser removes a login with its sessions, API tokens, login links,
+// the networks it signed in from, and what it was told about alerts.
 func (s *Store) DeleteUser(ctx context.Context, username string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -148,6 +152,9 @@ func (s *Store) DeleteUser(ctx context.Context, username string) error {
 		"DELETE FROM sessions WHERE username=?",
 		"DELETE FROM api_tokens WHERE username=?",
 		"DELETE FROM login_links WHERE username=?",
+		"DELETE FROM login_networks WHERE username=?",
+		"DELETE FROM alert_notices WHERE username=?",
+		"DELETE FROM alert_mails WHERE username=?",
 	} {
 		if _, err := tx.ExecContext(ctx, q, username); err != nil {
 			return err
@@ -480,6 +487,18 @@ func (s *Store) ValidateAPIToken(ctx context.Context, raw string, peer netip.Add
 // SetUserEmail sets a login's contact address ("" removes it).
 func (s *Store) SetUserEmail(ctx context.Context, username, email string) error {
 	res, err := s.db.ExecContext(ctx, "UPDATE users SET email=? WHERE username=?", email, username)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrUnknownUser
+	}
+	return nil
+}
+
+// SetAlertMail turns a login's mail about its accounts' problems on or off.
+func (s *Store) SetAlertMail(ctx context.Context, username string, on bool) error {
+	res, err := s.db.ExecContext(ctx, "UPDATE users SET alert_mail=? WHERE username=?", boolToInt(on), username)
 	if err != nil {
 		return err
 	}

@@ -48,6 +48,7 @@ type Options struct {
 	Owner                  string
 	TargetPlan, DefaultPHP string
 	NewIPv4, NewIPv6       string
+	SourceIP, PreviewIP    string
 	Agent                  func(ctx context.Context, req any) (agentclient.Response, error)
 	Reserve                func(ctx context.Context, owner, account string) (uint32, uint32, error)
 	Registry               Registry
@@ -60,7 +61,10 @@ type Options struct {
 	Settings func(ctx context.Context, account string, set acctbackup.Settings) (notes []string, err error)
 	// Images gets what a backup leaves out, the images of the apps that run
 	// in containers, once their settings are back; the notes say how it went.
-	Images                    func(ctx context.Context, account string, apps []string) (notes []string)
+	Images func(ctx context.Context, account string, apps []string) (notes []string)
+	// DNSSECSigned is told of a zone signed with the keys from its backup,
+	// whose key rollovers the panel then follows.
+	DNSSECSigned              func(ctx context.Context, account, domain string)
 	Audit                     func(action, target, status string)
 	Log                       func(format string, args ...any)
 	WaitRestore, PollInterval time.Duration
@@ -72,18 +76,21 @@ type AccountReport struct {
 	Account string `json:"account"`
 	Source  string `json:"source"`
 	// State: planned, held, migrated, synced, skipped or failed.
-	State    string                  `json:"state"`
-	BackupID string                  `json:"backup_id,omitempty"`
-	Report   *migration.DryRunReport `json:"report,omitempty"`
-	Notes    []string                `json:"notes,omitempty"`
-	Error    string                  `json:"error,omitempty"`
+	State        string                  `json:"state"`
+	BackupID     string                  `json:"backup_id,omitempty"`
+	DomainBackup string                  `json:"domain_backup,omitempty"`
+	SiteChecks   []string                `json:"site_checks,omitempty"`
+	Report       *migration.DryRunReport `json:"report,omitempty"`
+	Notes        []string                `json:"notes,omitempty"`
+	Error        string                  `json:"error,omitempty"`
 }
 
 type accountState struct {
-	Spooled  string `json:"spooled,omitempty"` // archive name in the incoming folder
-	Created  bool   `json:"created"`
-	BackupID string `json:"backup_id,omitempty"`
-	Restored int64  `json:"restored_at,omitempty"`
+	DomainBackup string `json:"domain_backup,omitempty"`
+	Spooled      string `json:"spooled,omitempty"` // archive name in the incoming folder
+	Created      bool   `json:"created"`
+	BackupID     string `json:"backup_id,omitempty"`
+	Restored     int64  `json:"restored_at,omitempty"`
 	// Settings wait here for the files; they are put back once, so that a
 	// later sync keeps what changed on this server.
 	Settings *acctbackup.Settings `json:"settings,omitempty"`
@@ -237,6 +244,7 @@ func RunRemote(ctx context.Context, src Source, opt Options) ([]AccountReport, e
 			rep.Notes = append(rep.Notes, fmt.Sprintf("the home folder moves from %s to /home/%s; settings files that name the old path (for example wp-config.php) must be updated", a.Home, a.User))
 		}
 		st := opt.loadState(a.User)
+		rep.DomainBackup = st.DomainBackup
 		if done, why := r.finished(st); done {
 			rep.State, rep.BackupID, rep.Error = "skipped", st.BackupID, why
 			reports = append(reports, rep)
@@ -269,7 +277,8 @@ func RunRemote(ctx context.Context, src Source, opt Options) ([]AccountReport, e
 }
 
 // RunLocal imports backup files that are already on this server: cPanel,
-// DirectAdmin, HestiaCP/VestaCP, CyberPanel or CocoPanel backups.
+// DirectAdmin, HestiaCP/VestaCP, CyberPanel, Plesk, aaPanel, CWP or
+// CocoPanel backups.
 func RunLocal(ctx context.Context, dir string, opt Options) ([]AccountReport, error) {
 	if err := opt.check(); err != nil {
 		return nil, err
@@ -307,6 +316,7 @@ func RunLocal(ctx context.Context, dir string, opt Options) ([]AccountReport, er
 			continue
 		}
 		st := opt.loadState(user)
+		rep.DomainBackup = st.DomainBackup
 		if done, why := r.finished(st); done {
 			rep.State, rep.BackupID, rep.Error = "skipped", st.BackupID, why
 			reports = append(reports, rep)
@@ -402,6 +412,7 @@ func (r *runner) finished(st accountState) (bool, string) {
 // process plans one spooled account and, with Execute, creates and restores it.
 func (r *runner) process(ctx context.Context, user string, st accountState, rep AccountReport) AccountReport {
 	opt := r.opt
+	rep.DomainBackup = st.DomainBackup
 	fail := func(format string, args ...any) AccountReport {
 		rep.State, rep.Error = "failed", fmt.Sprintf(format, args...)
 		opt.Audit("migrate-account", user, "failed")
@@ -456,6 +467,17 @@ func (r *runner) process(ctx context.Context, user string, st accountState, rep 
 			return rep
 		}
 		rep.Report = &plan.Report
+		for _, d := range plan.Report.Domains {
+			if probe := siteProbe(d.Domain, opt.SourceIP); probe != "" {
+				rep.SiteChecks = append(rep.SiteChecks, probe+" # source")
+			}
+			if probe := siteProbe(d.Domain, opt.PreviewIP); probe != "" {
+				rep.SiteChecks = append(rep.SiteChecks, probe+" # destination")
+			}
+		}
+		if len(bundle.DNSZones) == 0 {
+			rep.Notes = append(rep.Notes, "No DNS zones in the source backup. Export externally hosted DNS before cutover.")
+		}
 		if len(plan.Report.Holds) > 0 && !st.Created {
 			rep.State, rep.Error = "held", "fix these first: "+strings.Join(plan.Report.Holds, "; ")
 			return rep
@@ -466,6 +488,19 @@ func (r *runner) process(ctx context.Context, user string, st accountState, rep 
 		return rep
 	}
 
+	if bundle != nil {
+		path, err := saveDomainBackup(opt.runDir(), bundle)
+		if err != nil {
+			return fail("saving original domains and DNS: %v", err)
+		}
+		if st.Created && st.DomainBackup != "" && st.DomainBackup != path {
+			rep.Notes = append(rep.Notes, "Source domains or DNS changed. Compare with "+st.DomainBackup+" and reconcile destination settings before switching DNS.")
+		}
+		st.DomainBackup, rep.DomainBackup = path, path
+		if err := opt.saveState(user, st); err != nil {
+			return fail("saving domain backup reference: %v", err)
+		}
+	}
 	if !st.Created {
 		if err := r.create(ctx, user, plan, bundle); err != nil {
 			return fail("%v", err)
@@ -499,7 +534,9 @@ func (r *runner) process(ctx context.Context, user string, st accountState, rep 
 			return fail("the agent did not return a backup ID")
 		}
 		st.Spooled, st.BackupID, st.Restored = "", imp.BackupID, 0
-		_ = opt.saveState(user, st)
+		if err := opt.saveState(user, st); err != nil {
+			return fail("recording imported backup %s: %v", imp.BackupID, err)
+		}
 	}
 	rep.BackupID = st.BackupID
 	// Containers first, so that files of their users find them. What does not
@@ -508,8 +545,10 @@ func (r *runner) process(ctx context.Context, user string, st accountState, rep 
 		_, _ = opt.Settings(ctx, user, acctbackup.Settings{Apps: apps})
 	}
 	opt.Log("%s: restoring files, mail and databases (backup %s)", user, st.BackupID)
+	// The account was planned and its holds refused above, so the agent's
+	// own check of the backup is skipped.
 	if _, err := r.send(ctx, user, func(acct panelauth.ManagedAccount, gen int64) any {
-		return agentclient.StartRestoreRequest{Action: "start-restore", Account: user, Owner: acct.Owner, BackupID: st.BackupID, Mode: "unpack", Generation: gen}
+		return agentclient.StartRestoreRequest{Action: "start-restore", Account: user, Owner: acct.Owner, BackupID: st.BackupID, Mode: "unpack", SkipCheck: true, Generation: gen}
 	}); err != nil {
 		return fail("starting the restore: %v", err)
 	}
@@ -534,7 +573,9 @@ func (r *runner) process(ctx context.Context, user string, st accountState, rep 
 	}
 	resynced := st.Restored != 0 || opt.Resync
 	st.Restored = opt.Now().Unix()
-	_ = opt.saveState(user, st)
+	if err := opt.saveState(user, st); err != nil {
+		return fail("recording completed restore: %v", err)
+	}
 	rep.State = "migrated"
 	if resynced {
 		rep.State = "synced"
@@ -564,9 +605,11 @@ func (r *runner) create(ctx context.Context, user string, plan migration.PlanRes
 	}
 	opt.Log("%s: creating the account (%d steps)", user, len(plan.Operations))
 	var last int64
+	var signed []string
 	for i, raw := range plan.Operations {
 		var head struct {
 			Action     string `json:"Action"`
+			Domain     string `json:"Domain"`
 			Generation int64  `json:"Generation"`
 		}
 		if err := json.Unmarshal(raw, &head); err != nil {
@@ -581,9 +624,20 @@ func (r *runner) create(ctx context.Context, user string, plan migration.PlanRes
 			}
 			return fmt.Errorf("step %d of %d (%s) was refused by the agent: %v", i+1, len(plan.Operations), head.Action, err)
 		}
+		if head.Action == "import-dnssec-keys" {
+			signed = append(signed, head.Domain)
+		}
 		last = max(last, head.Generation)
 	}
-	return r.register(ctx, plan, last)
+	if err := r.register(ctx, plan, last); err != nil {
+		return err
+	}
+	for _, d := range signed {
+		if opt.DNSSECSigned != nil {
+			opt.DNSSECSigned(ctx, plan.Report.Account, d)
+		}
+	}
+	return nil
 }
 
 func (r *runner) register(ctx context.Context, plan migration.PlanResult, gen int64) error {
@@ -595,13 +649,14 @@ func (r *runner) register(ctx context.Context, plan migration.PlanResult, gen in
 		}
 	}
 	dj, _ := json.Marshal(append([]string{}, domains...))
+	zones, _ := json.Marshal(append([]string{}, rep.DNSZones...))
 	shell := rep.Settings.Shell
 	if shell == "" {
 		shell = "sftp"
 	}
 	return r.opt.Registry.UpsertManagedAccount(ctx, panelauth.ManagedAccount{
 		Account: rep.Account, Owner: rep.Owner, Domain: rep.PrimaryDomain, Plan: rep.TargetPlan, Shell: shell,
-		Suspended: rep.Settings.Suspended, Domains: string(dj), Databases: "[]", DNSZones: "[]", Gen: gen,
+		Suspended: rep.Settings.Suspended, Domains: string(dj), Databases: "[]", DNSZones: string(zones), Gen: gen,
 	})
 }
 

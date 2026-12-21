@@ -8,12 +8,14 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // MetaWithPrefix returns every small value whose key starts with prefix,
 // by the rest of the key.
 func (s *Store) MetaWithPrefix(ctx context.Context, prefix string) (map[string]string, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT key, value FROM panel_meta WHERE substr(key, 1, ?) = ?", len(prefix), prefix)
+	// substr counts characters, not bytes.
+	rows, err := s.db.QueryContext(ctx, "SELECT key, value FROM panel_meta WHERE substr(key, 1, ?) = ?", utf8.RuneCountInString(prefix), prefix)
 	if err != nil {
 		return nil, err
 	}

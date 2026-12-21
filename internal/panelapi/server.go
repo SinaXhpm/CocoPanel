@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coco-panel/cocopanel/billing"
@@ -25,6 +26,10 @@ import (
 type Config struct {
 	Auth        *panelauth.Store
 	AgentSocket string
+	// DefaultPHP is the PHP version the forms suggest for new sites, where
+	// the distribution's is not the built-in 8.4 (COCO_DEFAULT_PHP, set by
+	// the installer). Empty keeps 8.4.
+	DefaultPHP  string
 	IdentityDir string
 	StaticFS    http.FileSystem
 	ApplyAgent  func(context.Context, string, any) (agentclient.Response, error)
@@ -56,6 +61,8 @@ type Config struct {
 	// ACMEDNSWait is how long a DNS-01 record may take to show in public
 	// DNS; 0 means two minutes.
 	ACMEDNSWait time.Duration
+	// CloudflareAPI replaces https://api.cloudflare.com/client/v4 (tests).
+	CloudflareAPI string
 	// IncomingDir is the agent's incoming backup folder, owned by the panel's
 	// user; uploads grow there. Empty turns uploads off.
 	IncomingDir string
@@ -73,6 +80,8 @@ type Config struct {
 	TelegramAPI string
 	// LookupDS replaces the DS lookup through dig (tests).
 	LookupDS func(ctx context.Context, domain string) ([]string, error)
+	// RolloverClock replaces the clock of DNSSEC key rollovers (tests).
+	RolloverClock func() time.Time
 	// TerminalSSHAddr and TerminalHostKey replace this server's sshd
 	// (127.0.0.1:22) and its ed25519 host key (tests).
 	TerminalSSHAddr string
@@ -80,14 +89,17 @@ type Config struct {
 }
 
 type Server struct {
-	cfg      Config
-	mux      *http.ServeMux
+	cfg Config
+	mux *http.ServeMux
+	// routes are the patterns of every API endpoint, in order.
+	routes   []string
 	certs    certJobs
 	uploads  uploadLocks
 	alerts   alertState
 	plans    planCache
 	usage    usageCache
 	resets   resetLimiter
+	notices  noticeJobs
 	git      gitState
 	restores settingsRestores
 	ds       dsState
@@ -95,9 +107,18 @@ type Server struct {
 	files    *fileclient.Client
 	fileSt   fileState
 	disks    webDiskState
-	bl       blocklistState
 	lists    uploadLocks // one change at a time of lists sent whole
 	ai       aiState
+	// cloudflare tracks DNS-01 records added at Cloudflare.
+	cloudflare cloudflareState
+	// firewallNotes serialises copying the agent's own firewall undos
+	// into the audit log.
+	firewallNotes sync.Mutex
+	// underAttackMu gives each switch for every site its own generation.
+	underAttackMu sync.Mutex
+	// webSettingsMu keeps a change of a domain's web settings from losing
+	// another made meanwhile (under-attack mode is changed on its own).
+	webSettingsMu sync.Mutex
 	// whm and da serve the billing APIs (WHM API 1 and DirectAdmin).
 	whm, da http.Handler
 }
@@ -159,179 +180,218 @@ func (s *Server) Handler() http.Handler {
 			bh.ServeHTTP(w, r)
 			return
 		}
+		if r.URL.Path == metricsPath {
+			s.handleMetrics(w, r)
+			return
+		}
 		s.mux.ServeHTTP(w, r)
 	})
 }
 
+// route serves an API endpoint and lists it, so tests can walk them all.
+func (s *Server) route(pattern string, h http.HandlerFunc) {
+	s.routes = append(s.routes, pattern)
+	s.mux.HandleFunc(pattern, h)
+}
+
 func (s *Server) registerRoutes() {
-	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
-	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
-	s.mux.HandleFunc("POST /api/v1/auth/logout", s.withSession(true, s.handleLogout))
-	s.mux.HandleFunc("GET /api/v1/auth/me", s.withSession(false, s.handleMe))
-	s.mux.HandleFunc("POST /api/v1/auth/totp/setup", s.withSession(true, s.handleSetupTOTP))
-	s.mux.HandleFunc("POST /api/v1/auth/totp/enable", s.withSession(true, s.handleEnableTOTP))
-	s.mux.HandleFunc("GET /api/v1/auth/link", s.handleUseLoginLink)
-	s.mux.HandleFunc("POST /api/v1/auth/reset/request", s.handleResetRequest)
-	s.mux.HandleFunc("POST /api/v1/auth/reset", s.handleResetPassword)
-	s.mux.HandleFunc("POST /api/v1/users/email", s.withSession(true, s.handleSetUserEmail))
+	s.route("GET /api/v1/health", s.handleHealth)
+	s.route("POST /api/v1/auth/login", s.handleLogin)
+	s.route("POST /api/v1/auth/logout", s.withSession(true, s.handleLogout))
+	s.route("GET /api/v1/auth/me", s.withSession(false, s.handleMe))
+	s.route("POST /api/v1/auth/totp/setup", s.withSession(true, s.handleSetupTOTP))
+	s.route("POST /api/v1/auth/totp/enable", s.withSession(true, s.handleEnableTOTP))
+	s.route("GET /api/v1/auth/link", s.handleUseLoginLink)
+	s.route("POST /api/v1/auth/reset/request", s.handleResetRequest)
+	s.route("POST /api/v1/auth/reset", s.handleResetPassword)
+	s.route("POST /api/v1/users/email", s.withSession(true, s.handleSetUserEmail))
 
-	s.mux.HandleFunc("POST /api/v1/terminal", s.withSession(true, s.handleTerminalTicket))
-	s.mux.HandleFunc("GET /api/v1/terminal/ws", s.handleTerminalWS)
-	s.mux.HandleFunc("GET /api/v1/apps", s.withSession(false, s.handleListApps))
-	s.mux.HandleFunc("POST /api/v1/apps", s.withSession(true, s.handleSaveApps))
-	s.mux.HandleFunc("POST /api/v1/apps/action", s.withSession(true, s.handleAppAction))
-	s.mux.HandleFunc("POST /api/v1/apps/restore", s.withSession(true, s.handleRestoreApps))
-	s.mux.HandleFunc("POST /api/v1/apps/compose", s.withSession(true, s.handleComposeApp))
-	s.mux.HandleFunc("POST /api/v1/apps/registries", s.withSession(true, s.handleSaveRegistry))
-	s.mux.HandleFunc("GET /api/v1/apps/registries", s.withSession(false, s.handleListRegistries))
-	s.mux.HandleFunc("GET /api/v1/apps/logs", s.withSession(false, s.handleAppLogs))
-	s.mux.HandleFunc("GET /api/v1/apps/install", s.withSession(false, s.handleAppJob("install-status")))
-	s.mux.HandleFunc("GET /api/v1/apps/run", s.withSession(false, s.handleAppJob("run-status")))
-	s.mux.HandleFunc("GET /api/v1/git", s.withSession(false, s.handleListGit))
-	s.mux.HandleFunc("POST /api/v1/git", s.withSession(true, s.handleGitAction))
-	s.mux.HandleFunc("POST /api/v1/git/hook/{account}/{id}/{key}", s.handleGitHook)
-	s.mux.HandleFunc("GET /api/v1/files/uploads", s.withSession(false, s.handleListUploads))
-	s.mux.HandleFunc("POST /api/v1/files/uploads", s.withSession(true, s.handleStartUpload))
-	s.mux.HandleFunc("PUT /api/v1/files/uploads/{id}", s.withSession(true, s.handleUploadChunk))
-	s.mux.HandleFunc("POST /api/v1/files/uploads/{id}/finish", s.withSession(true, s.handleFinishUpload))
-	s.mux.HandleFunc("DELETE /api/v1/files/uploads/{id}", s.withSession(true, s.handleCancelUpload))
-	s.mux.HandleFunc("GET /api/v1/files", s.withSession(false, s.handleListFiles))
+	s.route("POST /api/v1/terminal", s.withSession(true, s.handleTerminalTicket))
+	s.route("GET /api/v1/terminal/ws", s.handleTerminalWS)
+	s.route("GET /api/v1/apps", s.withSession(false, s.handleListApps))
+	s.route("POST /api/v1/apps", s.withSession(true, s.handleSaveApps))
+	s.route("POST /api/v1/apps/action", s.withSession(true, s.handleAppAction))
+	s.route("POST /api/v1/apps/restore", s.withSession(true, s.handleRestoreApps))
+	s.route("POST /api/v1/apps/compose", s.withSession(true, s.handleComposeApp))
+	s.route("POST /api/v1/apps/registries", s.withSession(true, s.handleSaveRegistry))
+	s.route("GET /api/v1/apps/registries", s.withSession(false, s.handleListRegistries))
+	s.route("GET /api/v1/apps/logs", s.withSession(false, s.handleAppLogs))
+	s.route("GET /api/v1/apps/install", s.withSession(false, s.handleAppJob("install-status")))
+	s.route("GET /api/v1/apps/run", s.withSession(false, s.handleAppJob("run-status")))
+	s.route("GET /api/v1/git", s.withSession(false, s.handleListGit))
+	s.route("POST /api/v1/git", s.withSession(true, s.handleGitAction))
+	s.route("POST /api/v1/git/hook/{account}/{id}/{key}", s.handleGitHook)
+	s.route("GET /api/v1/files/uploads", s.withSession(false, s.handleListUploads))
+	s.route("POST /api/v1/files/uploads", s.withSession(true, s.handleStartUpload))
+	s.route("PUT /api/v1/files/uploads/{id}", s.withSession(true, s.handleUploadChunk))
+	s.route("POST /api/v1/files/uploads/{id}/finish", s.withSession(true, s.handleFinishUpload))
+	s.route("DELETE /api/v1/files/uploads/{id}", s.withSession(true, s.handleCancelUpload))
+	s.route("GET /api/v1/files", s.withSession(false, s.handleListFiles))
 	for name := range fileQueries {
-		s.mux.HandleFunc("GET /api/v1/files/"+name, s.withSession(false, s.handleFileQuery))
+		s.route("GET /api/v1/files/"+name, s.withSession(false, s.handleFileQuery))
 	}
-	s.mux.HandleFunc("GET /api/v1/files/jobs/{id}", s.withSession(false, s.handleFileJob))
-	s.mux.HandleFunc("DELETE /api/v1/files/jobs/{id}", s.withSession(true, s.handleFileJob))
-	s.mux.HandleFunc("GET /api/v1/files/settings", s.withSession(false, s.handleGetFileSettings))
-	s.mux.HandleFunc("POST /api/v1/files/settings", s.withSession(true, s.handleSetFileSettings))
-	s.mux.HandleFunc("GET /api/v1/files/download", s.withSession(false, s.handleDownloadFile))
-	s.mux.HandleFunc("GET /api/v1/files/content", s.withSession(false, s.handleFileContent))
-	s.mux.HandleFunc("PUT /api/v1/files/content", s.withSession(true, s.handlePutContent))
-	s.mux.HandleFunc("GET /api/v1/settings", s.withSession(false, s.handleGetSettings))
-	s.mux.HandleFunc("POST /api/v1/settings", s.withSession(true, s.handleSetSettings))
-	s.mux.HandleFunc("GET /api/v1/cron", s.withSession(false, s.handleListCron))
-	s.mux.HandleFunc("POST /api/v1/cron", s.withSession(true, s.handleCronAction))
-	s.mux.HandleFunc("GET /api/v1/cron/log", s.withSession(false, s.handleCronLog))
-	s.mux.HandleFunc("GET /api/v1/databases", s.withSession(false, s.handleListDatabases))
-	s.mux.HandleFunc("POST /api/v1/databases", s.withSession(true, s.handleDatabaseAction))
-	s.mux.HandleFunc("GET /api/v1/ftp", s.withSession(false, s.handleListFTP))
-	s.mux.HandleFunc("POST /api/v1/ftp", s.withSession(true, s.handleFTPAction))
-	s.mux.HandleFunc("GET /api/v1/ssh-keys", s.withSession(false, s.handleListSSHKeys))
-	s.mux.HandleFunc("POST /api/v1/ssh-keys", s.withSession(true, s.handleSSHKeyAction))
-	s.mux.HandleFunc("GET /api/v1/webdisk", s.withSession(false, s.handleListWebDisks))
-	s.mux.HandleFunc("POST /api/v1/webdisk", s.withSession(true, s.handleWebDiskAction))
-	s.mux.HandleFunc("POST /api/v1/files/write", s.withSession(true, s.handleWriteFile))
-	s.mux.HandleFunc("POST /api/v1/files/action", s.withSession(true, s.handleFileAction))
-	s.mux.HandleFunc("GET /api/v1/logs", s.withSession(false, s.handleAccountLogs))
-	s.mux.HandleFunc("GET /api/v1/stats", s.withSession(false, s.handleAccountStats))
-	s.mux.HandleFunc("GET /api/v1/stats/resources", s.withSession(false, s.handleResourceHistory))
-	s.mux.HandleFunc("GET /api/v1/stats/server", s.withSession(false, s.handleServerHistory))
-	s.mux.HandleFunc("GET /api/v1/web/settings", s.withSession(false, s.handleGetWebSettings))
-	s.mux.HandleFunc("POST /api/v1/web/settings", s.withSession(true, s.handleSetWebSettings))
-	s.mux.HandleFunc("GET /api/v1/plans", s.withSession(false, s.handleListPlans))
-	s.mux.HandleFunc("GET /api/v1/plans/features", s.withSession(false, s.handlePlanFeatures))
-	s.mux.HandleFunc("POST /api/v1/plans", s.withSession(true, s.handleSavePlan))
-	s.mux.HandleFunc("POST /api/v1/plans/delete", s.withSession(true, s.handleDeletePlan))
-	s.mux.HandleFunc("GET /api/v1/resellers/limits", s.withSession(false, s.handleGetResellerLimits))
-	s.mux.HandleFunc("POST /api/v1/resellers/limits", s.withSession(true, s.handleSetResellerLimits))
-	s.mux.HandleFunc("GET /api/v1/system/services", s.withSession(false, s.handleServiceStatus))
-	s.mux.HandleFunc("POST /api/v1/system/services", s.withSession(true, s.handleServiceAction))
-	s.mux.HandleFunc("GET /api/v1/system/services/logs", s.withSession(false, s.handleServiceLogs))
-	s.mux.HandleFunc("GET /api/v1/system/processes", s.withSession(false, s.handleProcessList))
-	s.mux.HandleFunc("POST /api/v1/system/processes/kill", s.withSession(true, s.handleKillProcess))
-	s.mux.HandleFunc("GET /api/v1/dns/records", s.withSession(false, s.handleListDNSRecords))
-	s.mux.HandleFunc("POST /api/v1/dns/records", s.withSession(true, s.handleDNSRecordAction))
-	s.mux.HandleFunc("GET /api/v1/dns/settings", s.withSession(false, s.handleGetDNSSettings))
-	s.mux.HandleFunc("POST /api/v1/dns/settings", s.withSession(true, s.handleSetDNSSettings))
-	s.mux.HandleFunc("POST /api/v1/dns/zone/default", s.withSession(true, s.handleDefaultZone))
-	s.mux.HandleFunc("GET /api/v1/dns/transfers", s.withSession(false, s.handleGetDNSTransfers))
-	s.mux.HandleFunc("POST /api/v1/dns/transfers", s.withSession(true, s.handleSetDNSTransfers))
-	s.mux.HandleFunc("GET /api/v1/dns/dnssec", s.withSession(false, s.handleGetDNSSEC))
-	s.mux.HandleFunc("POST /api/v1/dns/dnssec", s.withSession(true, s.handleSetDNSSEC))
-	s.mux.HandleFunc("GET /api/v1/email/routing", s.withSession(false, s.handleGetMailRouting))
-	s.mux.HandleFunc("POST /api/v1/email/routing", s.withSession(true, s.handleSetMailRouting))
-	s.mux.HandleFunc("GET /api/v1/users", s.withSession(false, s.handleListUsers))
-	s.mux.HandleFunc("POST /api/v1/users", s.withSession(true, s.handleCreateUser))
-	s.mux.HandleFunc("POST /api/v1/users/password", s.withSession(true, s.handleSetUserPassword))
-	s.mux.HandleFunc("POST /api/v1/users/action", s.withSession(true, s.handleUserAction))
-	s.mux.HandleFunc("POST /api/v1/users/login-link", s.withSession(true, s.handleLoginLink))
-	s.mux.HandleFunc("GET /api/v1/tokens", s.withSession(false, s.handleListTokens))
-	s.mux.HandleFunc("POST /api/v1/tokens", s.withSession(true, s.handleCreateToken))
-	s.mux.HandleFunc("POST /api/v1/tokens/revoke", s.withSession(true, s.handleRevokeToken))
+	s.route("GET /api/v1/files/jobs/{id}", s.withSession(false, s.handleFileJob))
+	s.route("DELETE /api/v1/files/jobs/{id}", s.withSession(true, s.handleFileJob))
+	s.route("GET /api/v1/files/settings", s.withSession(false, s.handleGetFileSettings))
+	s.route("POST /api/v1/files/settings", s.withSession(true, s.handleSetFileSettings))
+	s.route("GET /api/v1/files/download", s.withSession(false, s.handleDownloadFile))
+	s.route("GET /api/v1/files/content", s.withSession(false, s.handleFileContent))
+	s.route("PUT /api/v1/files/content", s.withSession(true, s.handlePutContent))
+	s.route("GET /api/v1/settings", s.withSession(false, s.handleGetSettings))
+	s.route("POST /api/v1/settings", s.withSession(true, s.handleSetSettings))
+	s.route("GET /api/v1/cron", s.withSession(false, s.handleListCron))
+	s.route("POST /api/v1/cron", s.withSession(true, s.handleCronAction))
+	s.route("GET /api/v1/cron/log", s.withSession(false, s.handleCronLog))
+	s.route("GET /api/v1/databases", s.withSession(false, s.handleListDatabases))
+	s.route("POST /api/v1/databases", s.withSession(true, s.handleDatabaseAction))
+	s.route("GET /api/v1/ftp", s.withSession(false, s.handleListFTP))
+	s.route("POST /api/v1/ftp", s.withSession(true, s.handleFTPAction))
+	s.route("GET /api/v1/ssh-keys", s.withSession(false, s.handleListSSHKeys))
+	s.route("POST /api/v1/ssh-keys", s.withSession(true, s.handleSSHKeyAction))
+	s.route("GET /api/v1/webdisk", s.withSession(false, s.handleListWebDisks))
+	s.route("POST /api/v1/webdisk", s.withSession(true, s.handleWebDiskAction))
+	s.route("POST /api/v1/files/write", s.withSession(true, s.handleWriteFile))
+	s.route("POST /api/v1/files/action", s.withSession(true, s.handleFileAction))
+	s.route("GET /api/v1/logs", s.withSession(false, s.handleAccountLogs))
+	s.route("GET /api/v1/stats", s.withSession(false, s.handleAccountStats))
+	s.route("GET /api/v1/stats/resources", s.withSession(false, s.handleResourceHistory))
+	s.route("GET /api/v1/stats/server", s.withSession(false, s.handleServerHistory))
+	s.route("GET /api/v1/web/settings", s.withSession(false, s.handleGetWebSettings))
+	s.route("POST /api/v1/web/settings", s.withSession(true, s.handleSetWebSettings))
+	s.route("GET /api/v1/plans", s.withSession(false, s.handleListPlans))
+	s.route("GET /api/v1/plans/features", s.withSession(false, s.handlePlanFeatures))
+	s.route("POST /api/v1/plans", s.withSession(true, s.handleSavePlan))
+	s.route("POST /api/v1/plans/delete", s.withSession(true, s.handleDeletePlan))
+	s.route("GET /api/v1/resellers/limits", s.withSession(false, s.handleGetResellerLimits))
+	s.route("POST /api/v1/resellers/limits", s.withSession(true, s.handleSetResellerLimits))
+	s.route("GET /api/v1/system/services", s.withSession(false, s.handleServiceStatus))
+	s.route("POST /api/v1/system/services", s.withSession(true, s.handleServiceAction))
+	s.route("GET /api/v1/system/services/logs", s.withSession(false, s.handleServiceLogs))
+	s.route("GET /api/v1/system/processes", s.withSession(false, s.handleProcessList))
+	s.route("POST /api/v1/system/processes/kill", s.withSession(true, s.handleKillProcess))
+	s.route("GET /api/v1/dns/records", s.withSession(false, s.handleListDNSRecords))
+	s.route("POST /api/v1/dns/records", s.withSession(true, s.handleDNSRecordAction))
+	s.route("GET /api/v1/dns/settings", s.withSession(false, s.handleGetDNSSettings))
+	s.route("POST /api/v1/dns/settings", s.withSession(true, s.handleSetDNSSettings))
+	s.route("POST /api/v1/dns/zone/default", s.withSession(true, s.handleDefaultZone))
+	s.route("GET /api/v1/dns/transfers", s.withSession(false, s.handleGetDNSTransfers))
+	s.route("POST /api/v1/dns/transfers", s.withSession(true, s.handleSetDNSTransfers))
+	s.route("GET /api/v1/dns/dnssec", s.withSession(false, s.handleGetDNSSEC))
+	s.route("POST /api/v1/dns/dnssec", s.withSession(true, s.handleSetDNSSEC))
+	s.route("GET /api/v1/email/routing", s.withSession(false, s.handleGetMailRouting))
+	s.route("POST /api/v1/email/routing", s.withSession(true, s.handleSetMailRouting))
+	s.route("GET /api/v1/users", s.withSession(false, s.handleListUsers))
+	s.route("POST /api/v1/users", s.withSession(true, s.handleCreateUser))
+	s.route("POST /api/v1/users/password", s.withSession(true, s.handleSetUserPassword))
+	s.route("POST /api/v1/users/action", s.withSession(true, s.handleUserAction))
+	s.route("POST /api/v1/users/login-link", s.withSession(true, s.handleLoginLink))
+	s.route("GET /api/v1/tokens", s.withSession(false, s.handleListTokens))
+	s.route("POST /api/v1/tokens", s.withSession(true, s.handleCreateToken))
+	s.route("POST /api/v1/tokens/revoke", s.withSession(true, s.handleRevokeToken))
 
-	s.mux.HandleFunc("GET /api/v1/accounts", s.withSession(false, s.handleListAccounts))
-	s.mux.HandleFunc("POST /api/v1/accounts", s.withSession(true, s.handleCreateAccount))
-	s.mux.HandleFunc("POST /api/v1/accounts/action", s.withSession(true, s.handleAccountAction))
-	s.mux.HandleFunc("POST /api/v1/domains", s.withSession(true, s.handleDomainAction))
-	s.mux.HandleFunc("POST /api/v1/dns", s.withSession(true, s.handleDNSZone))
-	s.mux.HandleFunc("POST /api/v1/services", s.withSession(true, s.handleServices))
-	s.mux.HandleFunc("POST /api/v1/tuning", s.withSession(true, s.handleHostTuning))
-	s.mux.HandleFunc("GET /api/v1/monitoring", s.withSession(false, s.handleMonitoring))
-	s.mux.HandleFunc("GET /api/v1/email/overview", s.withSession(false, s.handleEmailOverview))
-	s.mux.HandleFunc("POST /api/v1/email/diagnose", s.withSession(true, s.handleEmailDiagnose))
-	s.mux.HandleFunc("POST /api/v1/email/spam-check", s.withSession(true, s.handleEmailSpamCheck))
-	s.mux.HandleFunc("POST /api/v1/email/policy", s.withSession(true, s.handleEmailPolicy))
-	s.mux.HandleFunc("POST /api/v1/email/doctor", s.withSession(true, s.handleMailDoctor))
-	s.mux.HandleFunc("GET /api/v1/ssl", s.withSession(false, s.handleListCerts))
-	s.mux.HandleFunc("POST /api/v1/ssl/issue", s.withSession(true, s.handleIssueCert))
-	s.mux.HandleFunc("GET /api/v1/ssl/settings", s.withSession(false, s.handleGetACMESettings))
-	s.mux.HandleFunc("POST /api/v1/ssl/settings", s.withSession(true, s.handleSetACMESettings))
-	s.mux.HandleFunc("GET /api/v1/ssl/host", s.withSession(false, s.handleGetHostCert))
-	s.mux.HandleFunc("POST /api/v1/ssl/host", s.withSession(true, s.handleSetHostCert))
-	s.mux.HandleFunc("POST /api/v1/ssl/host/issue", s.withSession(true, s.handleIssueHostCert))
-	s.mux.HandleFunc("GET /api/v1/email/filters", s.withSession(false, s.handleGetFilters))
-	s.mux.HandleFunc("POST /api/v1/email/filters", s.withSession(true, s.handleSetFilters))
-	s.mux.HandleFunc("GET /api/v1/email/senders", s.withSession(false, s.handleGetSenders))
-	s.mux.HandleFunc("POST /api/v1/email/senders", s.withSession(true, s.handleSetSenders))
-	s.mux.HandleFunc("GET /api/v1/email/spam-filter", s.withSession(false, s.handleGetSpamFilter))
-	s.mux.HandleFunc("POST /api/v1/email/spam-filter", s.withSession(true, s.handleSetSpamFilter))
-	s.mux.HandleFunc("POST /api/v1/email/mailbox", s.withSession(true, s.handleEmailMailbox))
-	s.mux.HandleFunc("POST /api/v1/email/action", s.withSession(true, s.handleEmailAction))
-	s.mux.HandleFunc("POST /api/v1/email/webmail-sso", s.withSession(true, s.handleWebmailSso))
-	s.mux.HandleFunc("GET /api/v1/email/import", s.withSession(false, s.handleMailImportStatus))
-	s.mux.HandleFunc("POST /api/v1/email/import", s.withSession(true, s.handleStartMailImport))
-	s.mux.HandleFunc("POST /api/v1/email/reports", s.withSession(true, s.handleEmailIngestReport))
-	s.mux.HandleFunc("POST /api/v1/snapshots", s.withSession(true, s.handleCreateSnapshot))
-	s.mux.HandleFunc("POST /api/v1/migrations/execute", s.withSession(true, s.handleExecuteMigration))
-	s.mux.HandleFunc("POST /api/v1/whmcs/connect", s.withSession(true, s.handleWHMCSConnect))
-	s.mux.HandleFunc("GET /api/v1/audit", s.withSession(false, s.handleAudit))
+	s.route("GET /api/v1/accounts", s.withSession(false, s.handleListAccounts))
+	s.route("POST /api/v1/accounts", s.withSession(true, s.handleCreateAccount))
+	s.route("POST /api/v1/accounts/action", s.withSession(true, s.handleAccountAction))
+	s.route("POST /api/v1/domains", s.withSession(true, s.handleDomainAction))
+	s.route("POST /api/v1/dns", s.withSession(true, s.handleDNSZone))
+	s.route("POST /api/v1/services", s.withSession(true, s.handleServices))
+	s.route("POST /api/v1/tuning", s.withSession(true, s.handleHostTuning))
+	s.route("GET /api/v1/monitoring", s.withSession(false, s.handleMonitoring))
+	s.route("GET /api/v1/email/overview", s.withSession(false, s.handleEmailOverview))
+	s.route("POST /api/v1/email/diagnose", s.withSession(true, s.handleEmailDiagnose))
+	s.route("POST /api/v1/email/spam-check", s.withSession(true, s.handleEmailSpamCheck))
+	s.route("POST /api/v1/email/policy", s.withSession(true, s.handleEmailPolicy))
+	s.route("POST /api/v1/email/doctor", s.withSession(true, s.handleMailDoctor))
+	s.route("GET /api/v1/ssl", s.withSession(false, s.handleListCerts))
+	s.route("POST /api/v1/ssl/issue", s.withSession(true, s.handleIssueCert))
+	s.route("GET /api/v1/ssl/settings", s.withSession(false, s.handleGetACMESettings))
+	s.route("POST /api/v1/ssl/settings", s.withSession(true, s.handleSetACMESettings))
+	s.route("GET /api/v1/ssl/host", s.withSession(false, s.handleGetHostCert))
+	s.route("POST /api/v1/ssl/host", s.withSession(true, s.handleSetHostCert))
+	s.route("POST /api/v1/ssl/host/issue", s.withSession(true, s.handleIssueHostCert))
+	s.route("GET /api/v1/email/filters", s.withSession(false, s.handleGetFilters))
+	s.route("POST /api/v1/email/filters", s.withSession(true, s.handleSetFilters))
+	s.route("GET /api/v1/email/senders", s.withSession(false, s.handleGetSenders))
+	s.route("POST /api/v1/email/senders", s.withSession(true, s.handleSetSenders))
+	s.route("GET /api/v1/email/spam-filter", s.withSession(false, s.handleGetSpamFilter))
+	s.route("POST /api/v1/email/spam-filter", s.withSession(true, s.handleSetSpamFilter))
+	s.route("POST /api/v1/email/mailbox", s.withSession(true, s.handleEmailMailbox))
+	s.route("POST /api/v1/email/action", s.withSession(true, s.handleEmailAction))
+	s.route("POST /api/v1/email/webmail-sso", s.withSession(true, s.handleWebmailSso))
+	s.route("GET /api/v1/email/import", s.withSession(false, s.handleMailImportStatus))
+	s.route("POST /api/v1/email/import", s.withSession(true, s.handleStartMailImport))
+	s.route("POST /api/v1/email/reports", s.withSession(true, s.handleEmailIngestReport))
+	s.route("POST /api/v1/snapshots", s.withSession(true, s.handleCreateSnapshot))
+	s.route("POST /api/v1/migrations/execute", s.withSession(true, s.handleExecuteMigration))
+	s.route("POST /api/v1/whmcs/connect", s.withSession(true, s.handleWHMCSConnect))
+	s.route("GET /api/v1/audit", s.withSession(false, s.handleAudit))
+	// Mailbox and FTP logins, firewall trials and profiles, under-attack mode,
+	// DNSSEC rollovers, Cloudflare for DNS-01, Prometheus and alert mail.
+	s.route("GET /api/v1/web/under-attack", s.withSession(false, s.handleUnderAttack))
+	s.route("POST /api/v1/web/under-attack", s.withSession(true, s.handleSetUnderAttack))
+	s.route("POST /api/v1/web/under-attack/all", s.withSession(true, s.handleUnderAttackAll))
+	s.route("POST /api/v1/dns/dnssec/ksk", s.withSession(true, s.handleRollDNSSECKSK))
+	s.route("GET /api/v1/dns/dnssec/rollover", s.withSession(false, s.handleGetDNSSECRollover))
+	s.route("POST /api/v1/dns/dnssec/rollover", s.withSession(true, s.handleSetDNSSECRollover))
+	s.route("GET /api/v1/sub/mailbox", s.withSession(false, s.handleSubMailbox))
+	s.route("GET /api/v1/sub/mailbox/usage", s.withSession(false, s.handleSubMailboxUsage))
+	s.route("POST /api/v1/sub/mailbox/forwarders", s.withSession(true, s.handleSubForwarders))
+	s.route("POST /api/v1/sub/mailbox/filters", s.withSession(true, s.handleSubFilters))
+	s.route("GET /api/v1/sub/ftp", s.withSession(false, s.handleSubFTP))
+	s.route("POST /api/v1/sub/password", s.withSession(true, s.handleSubPassword))
+	s.route("GET /api/v1/sublogins", s.withSession(false, s.handleListSubLogins))
+	s.route("POST /api/v1/sublogins", s.withSession(true, s.handleSetSubLogin))
+	s.route("GET /api/v1/monitoring/prometheus", s.withSession(false, s.handleGetPrometheus))
+	s.route("POST /api/v1/monitoring/prometheus", s.withSession(true, s.handleSetPrometheus))
+	s.route("GET /api/v1/ssl/cloudflare", s.withSession(false, s.handleGetCloudflare))
+	s.route("POST /api/v1/ssl/cloudflare", s.withSession(true, s.handleSetCloudflare))
+	s.route("GET /api/v1/firewall", s.withSession(false, s.handleGetFirewall))
+	s.route("POST /api/v1/firewall", s.withSession(true, s.handleApplyFirewall))
+	s.route("POST /api/v1/firewall/confirm", s.withSession(true, s.handleConfirmFirewall))
+	s.route("POST /api/v1/firewall/undo", s.withSession(true, s.handleUndoFirewall))
+	s.route("POST /api/v1/firewall/profiles", s.withSession(true, s.handleSaveFirewallProfile))
+	s.route("POST /api/v1/firewall/profiles/delete", s.withSession(true, s.handleDeleteFirewallProfile))
+	s.route("POST /api/v1/firewall/profiles/apply", s.withSession(true, s.handleApplyFirewallProfile))
+	s.route("POST /api/v1/firewall/countries/update", s.withSession(true, s.handleUpdateCountries))
+	s.route("POST /api/v1/alerts/mail", s.withSession(true, s.handleSetAlertMail))
+	s.route("GET /api/v1/alerts/blocklists", s.withSession(false, s.handleBlocklistStatus))
 	s.registerAIRoutes()
 
-	s.mux.HandleFunc("GET /api/v1/security/overview", s.withSession(false, s.handleSecurityOverview))
-	s.mux.HandleFunc("GET /api/v1/security/incidents", s.withSession(false, s.handleSecurityIncidents))
-	s.mux.HandleFunc("GET /api/v1/security/my-ip", s.withSession(false, s.handleSecurityMyIP))
-	s.mux.HandleFunc("GET /api/v1/security/blocklist", s.withSession(false, s.handleSecurityBlocklist))
-	s.mux.HandleFunc("POST /api/v1/security/lift", s.withSession(true, s.handleSecurityLift))
-	s.mux.HandleFunc("POST /api/v1/security/ban", s.withSession(true, s.handleSecurityBan))
-	s.mux.HandleFunc("POST /api/v1/security/waf", s.withSession(true, s.handleSecurityWaf))
-	s.mux.HandleFunc("POST /api/v1/security/php-guard", s.withSession(true, s.handleSecurityPhpGuard))
-	s.mux.HandleFunc("POST /api/v1/security/malware/scan", s.withSession(true, s.handleMalwareScan))
-	s.mux.HandleFunc("POST /api/v1/security/malware/action", s.withSession(true, s.handleMalwareAction))
+	s.route("GET /api/v1/security/overview", s.withSession(false, s.handleSecurityOverview))
+	s.route("GET /api/v1/security/incidents", s.withSession(false, s.handleSecurityIncidents))
+	s.route("GET /api/v1/security/my-ip", s.withSession(false, s.handleSecurityMyIP))
+	s.route("POST /api/v1/security/lift", s.withSession(true, s.handleSecurityLift))
+	s.route("POST /api/v1/security/ban", s.withSession(true, s.handleSecurityBan))
+	s.route("POST /api/v1/security/waf", s.withSession(true, s.handleSecurityWaf))
+	s.route("POST /api/v1/security/php-guard", s.withSession(true, s.handleSecurityPhpGuard))
+	s.route("POST /api/v1/security/malware/scan", s.withSession(true, s.handleMalwareScan))
+	s.route("POST /api/v1/security/malware/action", s.withSession(true, s.handleMalwareAction))
 
-	s.mux.HandleFunc("GET /api/v1/backups", s.withSession(false, s.handleListBackups))
-	s.mux.HandleFunc("POST /api/v1/backups", s.withSession(true, s.handleStartBackup))
-	s.mux.HandleFunc("POST /api/v1/backups/restore", s.withSession(true, s.handleStartRestore))
-	s.mux.HandleFunc("POST /api/v1/backups/settings", s.withSession(true, s.handleRestoreSettings))
-	s.mux.HandleFunc("GET /api/v1/backups/settings", s.withSession(false, s.handleSettingsRestoreStatus))
-	s.mux.HandleFunc("GET /api/v1/backups/plan", s.withSession(false, s.handleBackupPlan))
-	s.mux.HandleFunc("POST /api/v1/backups/delete", s.withSession(true, s.handleDeleteBackup))
-	s.mux.HandleFunc("GET /api/v1/alerts", s.withSession(false, s.handleListAlerts))
-	s.mux.HandleFunc("POST /api/v1/alerts/check", s.withSession(true, s.handleCheckAlerts))
-	s.mux.HandleFunc("POST /api/v1/alerts/test", s.withSession(true, s.handleTestAlerts))
-	s.mux.HandleFunc("GET /api/v1/alerts/settings", s.withSession(false, s.handleGetAlertSettings))
-	s.mux.HandleFunc("POST /api/v1/alerts/settings", s.withSession(true, s.handleSetAlertSettings))
-	s.mux.HandleFunc("GET /api/v1/backups/uploads", s.withSession(false, s.handleListUploads))
-	s.mux.HandleFunc("POST /api/v1/backups/uploads", s.withSession(true, s.handleStartUpload))
-	s.mux.HandleFunc("PUT /api/v1/backups/uploads/{id}", s.withSession(true, s.handleUploadChunk))
-	s.mux.HandleFunc("POST /api/v1/backups/uploads/{id}/finish", s.withSession(true, s.handleFinishUpload))
-	s.mux.HandleFunc("DELETE /api/v1/backups/uploads/{id}", s.withSession(true, s.handleCancelUpload))
-	s.mux.HandleFunc("GET /api/v1/backups/upload-settings", s.withSession(false, s.handleGetUploadSettings))
-	s.mux.HandleFunc("POST /api/v1/backups/upload-settings", s.withSession(true, s.handleSetUploadSettings))
-	s.mux.HandleFunc("GET /api/v1/backups/offsite", s.withSession(false, s.handleGetOffsite))
-	s.mux.HandleFunc("POST /api/v1/backups/offsite", s.withSession(true, s.handleSetOffsite))
-	s.mux.HandleFunc("POST /api/v1/backups/offsite/run", s.withSession(true, s.handleRunOffsite))
-	s.mux.HandleFunc("POST /api/v1/backups/offsite/recovery", s.withSession(true, s.handleOffsiteRecovery))
-	s.mux.HandleFunc("GET /api/v1/backups/offsite/snapshots", s.withSession(false, s.handleListOffsite))
-	s.mux.HandleFunc("POST /api/v1/backups/offsite/fetch", s.withSession(true, s.handleFetchOffsite))
+	s.route("GET /api/v1/backups", s.withSession(false, s.handleListBackups))
+	s.route("POST /api/v1/backups", s.withSession(true, s.handleStartBackup))
+	s.route("POST /api/v1/backups/restore", s.withSession(true, s.handleStartRestore))
+	s.route("POST /api/v1/backups/settings", s.withSession(true, s.handleRestoreSettings))
+	s.route("GET /api/v1/backups/settings", s.withSession(false, s.handleSettingsRestoreStatus))
+	s.route("GET /api/v1/backups/plan", s.withSession(false, s.handleBackupPlan))
+	s.route("POST /api/v1/backups/delete", s.withSession(true, s.handleDeleteBackup))
+	s.route("GET /api/v1/alerts", s.withSession(false, s.handleListAlerts))
+	s.route("POST /api/v1/alerts/check", s.withSession(true, s.handleCheckAlerts))
+	s.route("POST /api/v1/alerts/test", s.withSession(true, s.handleTestAlerts))
+	s.route("GET /api/v1/alerts/settings", s.withSession(false, s.handleGetAlertSettings))
+	s.route("POST /api/v1/alerts/settings", s.withSession(true, s.handleSetAlertSettings))
+	s.route("GET /api/v1/backups/uploads", s.withSession(false, s.handleListUploads))
+	s.route("POST /api/v1/backups/uploads", s.withSession(true, s.handleStartUpload))
+	s.route("PUT /api/v1/backups/uploads/{id}", s.withSession(true, s.handleUploadChunk))
+	s.route("POST /api/v1/backups/uploads/{id}/finish", s.withSession(true, s.handleFinishUpload))
+	s.route("DELETE /api/v1/backups/uploads/{id}", s.withSession(true, s.handleCancelUpload))
+	s.route("GET /api/v1/backups/upload-settings", s.withSession(false, s.handleGetUploadSettings))
+	s.route("POST /api/v1/backups/upload-settings", s.withSession(true, s.handleSetUploadSettings))
+	s.route("GET /api/v1/backups/offsite", s.withSession(false, s.handleGetOffsite))
+	s.route("POST /api/v1/backups/offsite", s.withSession(true, s.handleSetOffsite))
+	s.route("POST /api/v1/backups/offsite/run", s.withSession(true, s.handleRunOffsite))
+	s.route("POST /api/v1/backups/offsite/recovery", s.withSession(true, s.handleOffsiteRecovery))
+	s.route("GET /api/v1/backups/offsite/snapshots", s.withSession(false, s.handleListOffsite))
+	s.route("POST /api/v1/backups/offsite/fetch", s.withSession(true, s.handleFetchOffsite))
 
 	if s.cfg.StaticFS != nil {
 		fsHandler := http.FileServer(s.cfg.StaticFS)
@@ -454,6 +514,9 @@ func (s *Server) withSession(requireCSRF bool, next authedHandler) http.HandlerF
 				writeErr(w, http.StatusForbidden, panelauth.ErrTokenReadOnly.Error())
 				return
 			}
+			if !s.subLoginGate(w, r, sess) {
+				return
+			}
 			next(w, r, sess, "")
 			return
 		}
@@ -476,6 +539,9 @@ func (s *Server) withSession(requireCSRF bool, next authedHandler) http.HandlerF
 		}
 		if sess.MFASetupRequired && !mfaSetupPaths[r.URL.Path] {
 			writeErr(w, http.StatusForbidden, "two-factor authentication must be set up first")
+			return
+		}
+		if !s.subLoginGate(w, r, sess) {
 			return
 		}
 		next(w, r, sess, cookie.Value)

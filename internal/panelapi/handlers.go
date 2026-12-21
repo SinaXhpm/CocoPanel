@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -30,7 +32,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := peerIP(r)
-	tok, sess, err := s.cfg.Auth.Login(r.Context(), body.Username, body.Password, body.TOTPCode, ip, time.Now())
+	// A name with @ may be a mailbox's or FTP account's own login; when it
+	// is not one, it is tried as an ordinary login.
+	tok, sess, err := "", panelauth.Session{}, panelauth.ErrNoSubLogin
+	if strings.Contains(body.Username, "@") {
+		tok, sess, err = s.subLogin(r.Context(), body.Username, body.Password, ip)
+	}
+	if errors.Is(err, panelauth.ErrNoSubLogin) {
+		tok, sess, err = s.cfg.Auth.Login(r.Context(), body.Username, body.Password, body.TOTPCode, ip, time.Now())
+	}
 	if err != nil {
 		code := http.StatusUnauthorized
 		switch err {
@@ -44,15 +54,34 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.logAuthEvent(true, ip, body.Username)
+	if !panelauth.IsSubRole(sess.Role) {
+		s.noteSignIn(r.Context(), sess.Username, ip, time.Now())
+	}
 	setSessionCookie(w, tok)
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeJSON(w, http.StatusOK, s.withDefaultPHP(map[string]any{
 		"ok":                 true,
 		"username":           sess.Username,
 		"role":               sess.Role,
-		"owner":              sess.Owner,
+		"owner":              sessionOwner(sess),
 		"csrf_token":         sess.CSRFToken,
 		"mfa_setup_required": sess.MFASetupRequired,
-	})
+	}))
+}
+
+// withDefaultPHP adds the PHP version the forms suggest, when the server
+// has one other than the built-in 8.4.
+func (s *Server) withDefaultPHP(resp map[string]any) map[string]any {
+	if s.cfg.DefaultPHP != "" {
+		resp["default_php"] = s.cfg.DefaultPHP
+	}
+	return resp
+}
+
+var phpVersionRe = regexp.MustCompile(`^[0-9]\.[0-9]{1,2}$`)
+
+// ValidDefaultPHP reports whether v can be Config.DefaultPHP, such as 8.3.
+func ValidDefaultPHP(v string) bool {
+	return phpVersionRe.MatchString(v)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, _ panelauth.Session, token string) {
@@ -66,17 +95,17 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, sess panelauth
 	if sess.Role == panelauth.RoleUser {
 		off = append(off, s.disabledFeatures(r.Context(), sess.Username)...)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeJSON(w, http.StatusOK, s.withDefaultPHP(map[string]any{
 		"ok":                 true,
 		"username":           sess.Username,
 		"role":               sess.Role,
-		"owner":              sess.Owner,
+		"owner":              sessionOwner(sess),
 		"csrf_token":         sess.CSRFToken,
 		"mfa_setup_required": sess.MFASetupRequired,
 		"via":                sess.Via,
 		// The parts of the panel this login's plan leaves out.
 		"disabled_features": off,
-	})
+	}))
 }
 
 func (s *Server) handleSetupTOTP(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
@@ -336,15 +365,35 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 		return 0, errCode(http.StatusBadRequest, agentReason(err, "agent rejected operation"))
 	}
 	if in.Action == "terminate" {
+		// Before the account itself: a later account of the same name must
+		// never find this token.
+		_, _ = s.forgetCloudflare(ctx, acct.Account)
 		_ = s.cfg.Auth.DeleteManagedAccount(ctx, acct.Account)
+		// Its mailbox and FTP logins go with it: a later account of the
+		// same name starts without them.
+		_ = s.cfg.Auth.DeleteSubLogins(ctx, acct.Account, "")
+		// After the account itself: an alert round running now cannot
+		// give an alert back to an account that is gone. The account's
+		// alerts stay the admins', and a later account of the same name
+		// never sees them.
+		_ = s.cfg.Auth.DetachAccountAlerts(ctx, acct.Account)
 		// A later account of the same name starts without its repositories
 		// and webhooks.
 		_ = s.cfg.Auth.DeleteMeta(ctx, gitMetaKey(acct.Account))
 		_ = s.cfg.Auth.DeleteMeta(ctx, appsMetaKey(acct.Account))
 		s.forgetFiles(ctx, acct.Account)
+		// Its domains' web settings too, under-attack mode included.
+		s.webSettingsMu.Lock()
+		for _, d := range accountDomainList(acct) {
+			_ = s.cfg.Auth.DeleteMeta(ctx, webSettingsKey(normDomain(d)))
+		}
+		s.webSettingsMu.Unlock()
 	} else {
 		acct.Gen = nextGen
 		_ = s.cfg.Auth.UpsertManagedAccount(ctx, acct)
+	}
+	if in.Action == "suspend" {
+		_ = s.cfg.Auth.RevokeAccountSubSessions(ctx, acct.Account)
 	}
 	// The account's login follows the account.
 	if u, err := s.cfg.Auth.GetUser(ctx, acct.Account); err == nil && u.Role == panelauth.RoleUser {
@@ -489,6 +538,11 @@ func (s *Server) handleDomainAction(w http.ResponseWriter, r *http.Request, sess
 	case "remove":
 		_ = s.cfg.Auth.DeleteTLSCert(r.Context(), body.Domain)
 		s.unwatchDNSSEC(r.Context(), strings.ToLower(body.Domain))
+		// The agent's record drops them too; the domain added again
+		// starts without them (and without under-attack mode).
+		s.webSettingsMu.Lock()
+		_ = s.cfg.Auth.DeleteMeta(r.Context(), webSettingsKey(normDomain(body.Domain)))
+		s.webSettingsMu.Unlock()
 	case "tls":
 		s.recordCustomCert(r.Context(), acct.Account, strings.ToLower(body.Domain), body.CertPEM)
 	}
@@ -585,21 +639,17 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, sess pan
 			writeErr(w, http.StatusForbidden, "admin role and firewall spec required")
 			return
 		}
-		spec := *body.Firewall
-		if spec.TCPPorts == nil && spec.UDPPorts == nil {
-			// Everything not named is closed. A request that names no ports,
-			// as the panel's own form sends it, means the usual ones: without
-			// them every site, mailbox and DNS zone would be unreachable.
-			spec.TCPPorts, spec.UDPPorts, spec.EnableFTPPassive = slices.Clone(serviceTCPPorts), slices.Clone(serviceUDPPorts), true
-		}
-		req := agentclient.ApplyFirewallRequest{Action: "apply-firewall", Owner: sess.Owner, Spec: spec, Generation: generationOrNow(body.Generation)}
-		if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, req); err != nil {
-			_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "apply-firewall", "host", ip, "failed")
-			writeErr(w, http.StatusBadRequest, agentReason(err, "agent rejected firewall change"))
+		if _, bearer := bearerToken(r); bearer {
+			writeErr(w, http.StatusForbidden, "API tokens cannot change the firewall; sign in to the panel")
 			return
 		}
-		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "apply-firewall", "host", ip, "ok")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		// The older way in: the change goes on trial like any other, and is
+		// checked against the admin panel port (POST /api/v1/firewall).
+		port := body.Firewall.AdminPanelPort
+		if port == 0 {
+			port = 2087
+		}
+		s.applyFirewall(w, r, sess, *body.Firewall, "", port, false, false)
 		return
 	}
 	acct, err := s.cfg.Auth.GetManagedAccount(r.Context(), body.Account)
@@ -669,6 +719,14 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, sess pan
 	}
 	acct.Gen = nextGen
 	_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), acct)
+	// A whole new list of FTP accounts or mailboxes brings its own
+	// passwords, so the panel's copies of the old ones go, with their logins.
+	switch body.Kind {
+	case "ftp":
+		_ = s.cfg.Auth.DeleteSubLogins(r.Context(), acct.Account, panelauth.RoleFTP)
+	case "mail":
+		_ = s.cfg.Auth.DeleteSubLogins(r.Context(), acct.Account, panelauth.RoleMailbox)
+	}
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "service-"+body.Kind, acct.Account, ip, "ok")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "generation": nextGen})
 }
@@ -801,48 +859,139 @@ func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, 
 	}
 	ip := peerIP(r).String()
 
-	var firstHeader struct {
-		Action string `json:"Action"`
-	}
-	_ = json.Unmarshal(body.Operations[0], &firstHeader)
-	if body.SnapshotID != "" && firstHeader.Action != "create-snapshot" {
-		snapReq := agentclient.CreateSnapshotRequest{
-			Action:           "create-snapshot",
-			Owner:            owner,
-			SnapshotID:       body.SnapshotID,
-			Reason:           "automated pre-migration snapshot (" + body.SourceProduct + ")",
-			IncludeDatabases: true,
-			IncludeDNS:       true,
-			Generation:       time.Now().UnixNano(),
+	// Validate the full plan before making changes. The server owns the
+	// snapshot flags and generation even when a planner supplied step one.
+	domains, zones, signed := []string{}, []string{}, []string{}
+	var gen int64
+	start := 0
+	for i, op := range body.Operations {
+		var step struct {
+			Action, Account, Owner, Domain, Plan, SnapshotID string
+			Generation                                       int64
 		}
-		if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, snapReq); err != nil {
-			_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "snapshot-failed", body.SnapshotID, "{}")
-			writeErr(w, http.StatusBadRequest, "pre-migration snapshot failed; aborting cleanly")
+		if json.Unmarshal(op, &step) != nil || step.Owner != owner {
+			writeErr(w, http.StatusBadRequest, "invalid migration step or owner")
 			return
 		}
+		if i == 0 && step.Action == "create-snapshot" {
+			if step.Account != "" || (body.SnapshotID != "" && step.SnapshotID != "" && body.SnapshotID != step.SnapshotID) {
+				writeErr(w, http.StatusBadRequest, "inconsistent migration snapshot")
+				return
+			}
+			if body.SnapshotID == "" {
+				body.SnapshotID = step.SnapshotID
+			}
+			start = 1
+			continue
+		}
+		if step.Account != body.Account || (i == start) != (step.Action == "create-account") {
+			writeErr(w, http.StatusBadRequest, "migration must create the specified account first")
+			return
+		}
+		switch step.Action {
+		case "create-account":
+			if step.Domain == "" || (body.PrimaryDomain != "" && body.PrimaryDomain != step.Domain) {
+				writeErr(w, http.StatusBadRequest, "inconsistent primary domain")
+				return
+			}
+			body.PrimaryDomain = step.Domain
+			if body.Plan != "" && body.Plan != step.Plan {
+				writeErr(w, http.StatusBadRequest, "inconsistent plan")
+				return
+			}
+			body.Plan = step.Plan
+		case "add-domain":
+			domains = append(domains, step.Domain)
+		case "configure-dns-zone":
+			zones = append(zones, step.Domain)
+		case "import-dnssec-keys":
+			// Keys only for a zone the plan restored before.
+			if !slices.Contains(zones, step.Domain) || slices.Contains(signed, step.Domain) {
+				writeErr(w, http.StatusBadRequest, "DNSSEC keys must follow their zone")
+				return
+			}
+			signed = append(signed, step.Domain)
+		case "provision-database", "install-tls-certificate", "configure-ftp", "configure-mail", "configure-cron", "suspend-account":
+		default:
+			writeErr(w, http.StatusBadRequest, "unsupported migration step")
+			return
+		}
+		gen = max(gen, step.Generation)
 	}
-
-	applied := 0
-	for _, rawOp := range body.Operations {
-		if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, rawOp); err != nil {
+	if start == len(body.Operations) {
+		writeErr(w, http.StatusBadRequest, "missing account creation step")
+		return
+	}
+	// A migrated account follows the rules of any new account: no reseller's
+	// or admin's login name, and its reseller's limits. Running the same
+	// migration again does not count the account twice.
+	if u, err := s.cfg.Auth.GetUser(r.Context(), body.Account); err == nil && u.Role != panelauth.RoleUser {
+		writeErr(w, http.StatusConflict, "a reseller or admin login has this name")
+		return
+	}
+	changing := ""
+	if a, err := s.cfg.Auth.GetManagedAccount(r.Context(), body.Account); err == nil && a.Owner == owner {
+		changing = body.Account
+	}
+	if err := s.checkResellerLimits(r.Context(), sess, body.Plan, changing); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	if body.SnapshotID == "" {
+		body.SnapshotID = fmt.Sprintf("pre-mig-%d", time.Now().UnixNano())
+	}
+	snapReq := agentclient.CreateSnapshotRequest{
+		Action:           "create-snapshot",
+		Owner:            owner,
+		SnapshotID:       body.SnapshotID,
+		Reason:           "automated pre-migration snapshot (" + body.SourceProduct + ")",
+		IncludeDatabases: true,
+		IncludeDNS:       true,
+		Generation:       time.Now().UnixNano(),
+	}
+	if resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, snapReq); err != nil || !resp.OK {
+		_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "snapshot-failed", body.SnapshotID, "{}")
+		writeErr(w, http.StatusBadRequest, "pre-migration snapshot failed; aborting cleanly")
+		return
+	}
+	applied := start
+	for _, rawOp := range body.Operations[start:] {
+		if resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, rawOp); err != nil || !resp.OK {
 			_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "failed", body.SnapshotID, "{}")
 			_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "migration-execute", body.Account, ip, "failed")
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": agentReason(err, "migration step rejected by agent"), "applied_steps": applied})
 			return
 		}
+		if applied == start {
+			// The agent took the account for this owner. Migrated mailboxes
+			// and FTP accounts bring their own passwords, so the panel's
+			// copies of any earlier ones go, with their logins.
+			_ = s.cfg.Auth.DeleteSubLogins(r.Context(), body.Account, "")
+		}
 		applied++
 	}
-	_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), panelauth.ManagedAccount{
+	dj, _ := json.Marshal(domains)
+	zj, _ := json.Marshal(zones)
+	if err := s.cfg.Auth.UpsertManagedAccount(r.Context(), panelauth.ManagedAccount{
 		Account:   body.Account,
 		Owner:     owner,
 		Domain:    body.PrimaryDomain,
 		Plan:      body.Plan,
 		Shell:     "sftp",
-		Domains:   "[]",
+		Domains:   string(dj),
 		Databases: "[]",
-		DNSZones:  "[]",
-		Gen:       int64(applied),
-	})
+		DNSZones:  string(zj),
+		Gen:       gen,
+	}); err != nil {
+		_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "registration-failed", body.SnapshotID, "{}")
+		writeErr(w, http.StatusInternalServerError, "migration applied but account registration failed")
+		return
+	}
+	now := s.rollClock()
+	for _, d := range signed {
+		_ = s.cfg.Auth.EnsureDNSSECRollover(r.Context(), d, body.Account, now)
+		s.watchDNSSEC(r.Context(), body.Account, d, true, now)
+	}
 	_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "completed", body.SnapshotID, "{}")
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "migration-execute", body.Account, ip, "ok")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "applied_steps": applied, "snapshot_id": body.SnapshotID})

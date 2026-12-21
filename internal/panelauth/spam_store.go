@@ -13,8 +13,11 @@ import (
 type SpamFilterSettings struct {
 	// DQSKey is the Spamhaus Data Query Service key. It is stored sealed and
 	// never returned to the browser; DQSKeySet tells whether one is saved.
+	// DQSKeyGen counts changes of the key, so the blocklist checks notice a
+	// new key without keeping it.
 	DQSKey      string   `json:"-"`
 	DQSKeySet   bool     `json:"spamhaus_dqs_key_set"`
+	DQSKeyGen   int64    `json:"-"`
 	ExtraLists  []string `json:"extra_blocklists"`
 	GlobalAllow []string `json:"global_allow"`
 	GlobalBlock []string `json:"global_block"`
@@ -24,6 +27,7 @@ type SpamFilterSettings struct {
 
 type storedSpamFilter struct {
 	DQSSealed   string   `json:"dqs_sealed,omitempty"`
+	DQSKeyGen   int64    `json:"dqs_key_gen,omitempty"`
 	ExtraLists  []string `json:"extra_blocklists"`
 	GlobalAllow []string `json:"global_allow"`
 	GlobalBlock []string `json:"global_block"`
@@ -53,7 +57,7 @@ func (s *Store) GetSpamFilter(ctx context.Context) (SpamFilterSettings, error) {
 		return out, err
 	}
 	out.DQSKey, out.DQSKeySet = key, key != ""
-	out.Gen, out.UpdatedAt = st.Gen, st.UpdatedAt
+	out.Gen, out.UpdatedAt, out.DQSKeyGen = st.Gen, st.UpdatedAt, st.DQSKeyGen
 	for _, l := range []struct {
 		dst *[]string
 		src []string
@@ -72,7 +76,7 @@ func (s *Store) SaveSpamFilter(ctx context.Context, f SpamFilterSettings) error 
 		return err
 	}
 	raw, err := json.Marshal(storedSpamFilter{
-		DQSSealed: sealed, ExtraLists: f.ExtraLists, GlobalAllow: f.GlobalAllow, GlobalBlock: f.GlobalBlock,
+		DQSSealed: sealed, DQSKeyGen: f.DQSKeyGen, ExtraLists: f.ExtraLists, GlobalAllow: f.GlobalAllow, GlobalBlock: f.GlobalBlock,
 		Gen: f.Gen, UpdatedAt: time.Now().Unix(),
 	})
 	if err != nil {

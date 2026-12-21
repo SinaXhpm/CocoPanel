@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 // Whether the registrar published a signed zone's DS record. A DS record
@@ -47,8 +48,9 @@ const dsRecheck = 6 * time.Hour
 var dnsName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$`)
 
 // normalizeDS turns "12345 13 2 ABCD EF01" or "example.com. 3600 IN DS
-// 12345 13 2 abcdef01" into "12345 13 2 ABCDEF01".
+// 12345 13 2 abcdef01 ; ( SHA256 digest )" into "12345 13 2 ABCDEF01".
 func normalizeDS(line string) (string, bool) {
+	line, _, _ = strings.Cut(line, ";")
 	f := strings.Fields(line)
 	if i := slices.Index(f, "DS"); i >= 0 {
 		f = f[i+1:]
@@ -156,15 +158,22 @@ func (s *Server) watchDNSSEC(ctx context.Context, account, domain string, signed
 }
 
 // dnssecAlerts checks the watched zones (each at most every six hours, 20
-// per run) and raises the dangerous cases. Zones turned off leave the
+// per run) and raises the dangerous cases, as the problem of the zone's
+// account when it still lists the domain. Zones turned off leave the
 // watch once the registrar has dropped their DS.
-func (s *Server) dnssecAlerts(ctx context.Context, now time.Time, add func(key, sev, title, detail string)) (unknown bool) {
+func (s *Server) dnssecAlerts(ctx context.Context, now time.Time, ix accountIndex, put func(alertCondition)) (unknown bool) {
 	s.ds.mu.Lock()
 	defer s.ds.mu.Unlock()
 	if s.ds.checks == nil {
 		s.ds.checks = map[string]dsCheck{}
 	}
 	watch := s.readDNSSECWatch(ctx)
+	rolls := map[string]panelauth.DNSSECRollover{}
+	if rows, err := s.cfg.Auth.ListDNSSECRollovers(ctx, ""); err == nil {
+		for _, r := range rows {
+			rolls[r.Domain] = r
+		}
+	}
 	changed := false
 	for d, w := range watch {
 		// A terminated account's domains may live elsewhere now.
@@ -205,17 +214,39 @@ func (s *Server) dnssecAlerts(ctx context.Context, now time.Time, add func(key, 
 			unknown = true
 			continue
 		}
+		cond, dom := alertCondition{Key: "dnssec:" + d, Severity: "critical"}, cleanName(d)
+		if ix.owns(w.Account, d) {
+			cond.Account = w.Account
+		}
 		switch {
 		case w.Signed && len(c.ours) > 0 && dsStatus(c.ours, c.parent) == "mismatch":
-			add("dnssec:"+d, "critical", "The registrar's DS record for "+d+" does not match its keys",
-				"Validating resolvers cannot reach "+d+". Give the registrar the DS records the panel shows for the domain now (after a restore or a move, the keys are new), or remove the DS there.")
+			cond.Title = "The registrar's DS record for " + dom + " does not match its keys"
+			cond.Detail = "Validating resolvers cannot reach " + dom + ". Give the registrar the DS records the panel shows for the domain now (after a restore or a move, the keys are new), or remove the DS there."
+			cond.OwnerTitle = "Your domain " + dom + "'s DS record at the registrar does not match its keys"
+			cond.OwnerDetail = "Visitors whose resolvers check DNSSEC cannot reach " + dom + ". Give your registrar the DS records the panel shows for the domain now (after a restore or a move, the keys are new), or remove the DS there."
+			put(cond)
 		case !w.Signed && len(c.parent) > 0:
-			add("dnssec:"+d, "critical", d+" has DNSSEC off, but the registrar still publishes a DS record",
-				"Validating resolvers cannot reach "+d+" until the DS record is removed at the registrar, or DNSSEC is turned on again.")
+			cond.Title = dom + " has DNSSEC off, but the registrar still publishes a DS record"
+			cond.Detail = "Validating resolvers cannot reach " + dom + " until the DS record is removed at the registrar, or DNSSEC is turned on again."
+			cond.OwnerTitle = "Your domain " + dom + " has DNSSEC off, but the registrar still publishes a DS record"
+			cond.OwnerDetail = "Visitors whose resolvers check DNSSEC cannot reach " + dom + " until you remove the DS record at your registrar, or turn DNSSEC on again."
+			put(cond)
 		case !w.Signed:
 			delete(watch, d)
 			delete(s.ds.checks, d)
 			changed = true
+		}
+		// A new key with the SEP flag signs: the registrar needs its DS
+		// before the old key can retire.
+		if r, ok := rolls[d]; ok && w.Signed && r.Account == w.Account && r.Kind == "ksk" && r.Phase == "active" &&
+			len(r.NewDS) > 0 && !hasDS(c.parent, r.NewDS) {
+			ds := strings.Join(normDSList(r.NewDS), ", ")
+			put(alertCondition{Key: "dnssec:" + d + ":newds", Severity: "warning", Account: cond.Account,
+				Title:       "The registrar needs the new DS record of " + dom,
+				Detail:      "A new key signs " + dom + " beside the old one, which goes on signing until the registrar publishes the new key's DS record: " + ds + ". The old DS record may stay; the panel retires the old key two days after the new DS shows.",
+				OwnerTitle:  "Give your registrar the new DS record of " + dom,
+				OwnerDetail: "A new key signs " + dom + " beside the old one. Add this DS record for " + dom + " at your registrar: " + ds + ". The old DS record may stay; the old key retires two days after the new DS shows.",
+			})
 		}
 	}
 	if changed {
@@ -226,8 +257,9 @@ func (s *Server) dnssecAlerts(ctx context.Context, now time.Time, add func(key, 
 	return unknown
 }
 
-// unwatchDNSSEC forgets a domain that left the server.
+// unwatchDNSSEC forgets a domain that left the server, and its rollover.
 func (s *Server) unwatchDNSSEC(ctx context.Context, domain string) {
+	_ = s.cfg.Auth.DeleteDNSSECRollover(ctx, domain, 0)
 	s.ds.mu.Lock()
 	defer s.ds.mu.Unlock()
 	w := s.readDNSSECWatch(ctx)
@@ -239,9 +271,4 @@ func (s *Server) unwatchDNSSEC(ctx context.Context, domain string) {
 	if raw, err := json.Marshal(w); err == nil {
 		_ = s.cfg.Auth.SetMeta(ctx, "dnssec_watch", string(raw))
 	}
-}
-
-// dnssecAccount names the account of a watched zone, for owner notices.
-func (s *Server) dnssecAccount(ctx context.Context, domain string) string {
-	return s.readDNSSECWatch(ctx)[domain].Account
 }

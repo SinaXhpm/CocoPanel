@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DbEngine {
     #[serde(rename = "mariadb")]
@@ -136,11 +136,14 @@ pub fn validate_db_password_hash(engine: DbEngine, hash: &str) -> Result<DbHashS
             Err("unsupported MariaDB password hash format".into())
         }
         DbEngine::PostgreSql => {
-            if hash.starts_with("SCRAM-SHA-256$") && hash.len() >= 32 {
+            // PostgreSQL takes any other string as a password to hash.
+            if is_scram_secret(hash) {
                 Ok(DbHashScheme::PostgresScramSha256)
             } else if hash.len() == 35
                 && hash.starts_with("md5")
-                && hash[3..].bytes().all(|b| b.is_ascii_hexdigit())
+                && hash[3..]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             {
                 Ok(DbHashScheme::PostgresMd5)
             } else {
@@ -148,6 +151,37 @@ pub fn validate_db_password_hash(engine: DbEngine, hash: &str) -> Result<DbHashS
             }
         }
     }
+}
+
+/// `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`, the last
+/// three in Base64, as PostgreSQL keeps SCRAM-SHA-256 passwords.
+fn is_scram_secret(hash: &str) -> bool {
+    let b64 = |s: &str| {
+        let body = s.trim_end_matches('=');
+        !body.is_empty()
+            && s.len() - body.len() <= 2
+            && body
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    };
+    let Some((iterations, rest)) = hash
+        .strip_prefix("SCRAM-SHA-256$")
+        .and_then(|r| r.split_once(':'))
+    else {
+        return false;
+    };
+    let Some((salt, keys)) = rest.split_once('$') else {
+        return false;
+    };
+    let Some((stored, server)) = keys.split_once(':') else {
+        return false;
+    };
+    (1..=10).contains(&iterations.len())
+        && !iterations.starts_with('0')
+        && iterations.bytes().all(|b| b.is_ascii_digit())
+        && b64(salt)
+        && b64(stored)
+        && b64(server)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +286,8 @@ FLUSH PRIVILEGES;\n"
             } else {
                 String::new()
             };
+            // CREATE DATABASE cannot run inside a DO block (a function), so
+            // psql's \gexec runs it when the database is missing.
             format!(
                 "DO $$ BEGIN\n\
 IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{db_user}') THEN\n\
@@ -740,6 +776,24 @@ mod tests {
         )
         .unwrap();
         assert!(pg_sql.contains("ENCRYPTED PASSWORD 'SCRAM-SHA-256$4096:c2FsdA==$a2V5:c2ln'"));
+        // PostgreSQL would take these as passwords, not as hashes.
+        for not_a_hash in [
+            "SCRAM-SHA-256$4096:c2FsdA==$a2V5c2lna2V5c2lna2V5c2ln",
+            "SCRAM-SHA-256$0096:c2FsdA==$a2V5:c2ln",
+            "SCRAM-SHA-256$4096:c2Fs$dA==$a2V5:c2ln",
+            "SCRAM-SHA-256$:c2FsdA==$a2V5:c2ln",
+            "md5ABCDEF0123456789ABCDEF0123456789",
+        ] {
+            assert!(
+                validate_db_password_hash(DbEngine::PostgreSql, not_a_hash).is_err(),
+                "{not_a_hash}"
+            );
+        }
+        assert_eq!(
+            validate_db_password_hash(DbEngine::PostgreSql, "md5abcdef0123456789abcdef0123456789")
+                .unwrap(),
+            DbHashScheme::PostgresMd5
+        );
         assert!(pg_sql.contains("statement_timeout = '20000'"));
 
         assert!(validate_db_identifier("alice", "bob_wp").is_err());
@@ -779,6 +833,14 @@ CREATE DEFINER=`root`@`localhost` VIEW v AS SELECT 1;\n";
         )
         .unwrap();
         assert!(pg_sql.contains("REVOKE ALL ON DATABASE \"alice_app\" FROM PUBLIC;"));
+        // Not inside a DO block, where PostgreSQL refuses CREATE DATABASE.
+        assert!(pg_sql.contains("\nSELECT 'CREATE DATABASE \"alice_app\" OWNER \"alice_u\"' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'alice_app')\\gexec\n"));
+        let do_blocks: Vec<&str> = pg_sql.split("DO $$").skip(1).collect();
+        assert!(do_blocks.iter().all(|b| !b
+            .split("END $$")
+            .next()
+            .unwrap()
+            .contains("CREATE DATABASE")));
 
         let tsv = b"alice_app\t2097152\nalice_logs\t1048576\nbob_app\t9999999\n";
         let map = parse_db_sizes_tsv(tsv).unwrap();

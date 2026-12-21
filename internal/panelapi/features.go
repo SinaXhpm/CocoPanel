@@ -28,7 +28,7 @@ var planFeatures = []planFeature{
 	{"apps", "Node.js, Python, Rust and Laravel apps, static sites and containers", []string{"/api/v1/apps"}},
 	{"backups", "Backups and restores", []string{"/api/v1/backups"}},
 	{"logs", "Logs and statistics", []string{"/api/v1/logs", "/api/v1/stats"}},
-	{"web-settings", "Protected folders, hotlink protection, IP blocker and error pages", []string{"/api/v1/web/settings"}},
+	{"web-settings", "Protected folders, hotlink protection, IP blocker, error pages and under-attack mode", []string{"/api/v1/web/settings", "/api/v1/web/under-attack"}},
 	{"dns", "DNS zone editor and DNSSEC", []string{"/api/v1/dns"}},
 	{"processes", "Process list", []string{"/api/v1/system/processes"}},
 	{"terminal", "Terminal (for plans with a shell)", []string{"/api/v1/terminal"}},

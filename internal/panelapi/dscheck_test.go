@@ -18,6 +18,8 @@ func TestNormalizeDS(t *testing.T) {
 		"12345 13 2 ABCD EF01":                            "12345 13 2 ABCDEF01",
 		"alice.example.test. IN DS 12345 13 2 abcdef01":   "12345 13 2 ABCDEF01",
 		"alice.example.test. 3600 IN DS 12345 13 4 ab cd": "12345 13 4 ABCD",
+		// pdnsutil's DS lines end in a comment.
+		"alice.example.test. IN DS 12345 13 2 abcdef01 ; ( SHA256 digest )": "12345 13 2 ABCDEF01",
 	} {
 		if got, ok := normalizeDS(in); !ok || got != want {
 			t.Errorf("%q: %q", in, got)
@@ -79,10 +81,13 @@ func TestDSCheckAlerts(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 	alerts := func() ([]alertCondition, bool) {
+		t.Helper()
+		ix, err := e.srv.loadAccountIndex(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var got []alertCondition
-		unknown := e.srv.dnssecAlerts(ctx, now, func(key, sev, title, detail string) {
-			got = append(got, alertCondition{Key: key, Severity: sev, Title: title, Detail: detail})
-		})
+		unknown := e.srv.dnssecAlerts(ctx, now, ix, func(c alertCondition) { got = append(got, c) })
 		return got, unknown
 	}
 	later := func(parentDS []string) {
@@ -107,6 +112,24 @@ func TestDSCheckAlerts(t *testing.T) {
 	later([]string{"222 13 2 BBBB"})
 	if got, _ := alerts(); len(got) != 1 || got[0].Severity != "critical" || got[0].Key != "dnssec:alice.example.test" || !strings.Contains(got[0].Title, "does not match") {
 		t.Fatalf("mismatch: %v", got)
+	} else if got[0].Account != "alice" || got[0].OwnerTitle != "Your domain alice.example.test's DS record at the registrar does not match its keys" {
+		t.Fatalf("the mismatch is alice's: %+v", got[0])
+	}
+	// While another account lists the domain too, it is the admins' alone.
+	bob, err := e.auth.GetManagedAccount(ctx, "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob.Domains = `["alice.example.test"]`
+	if err := e.auth.UpsertManagedAccount(ctx, bob); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := alerts(); len(got) != 1 || got[0].Account != "" {
+		t.Fatalf("a domain two accounts list: %+v", got)
+	}
+	bob.Domains = "[]"
+	if err := e.auth.UpsertManagedAccount(ctx, bob); err != nil {
+		t.Fatal(err)
 	}
 	if s := registrar(); s != "mismatch" {
 		t.Fatalf("mismatch in the API: %s", s)

@@ -71,8 +71,9 @@ pub struct RenderedSpamFilter {
     pub block_ip_map: String,
 }
 
+/// The key is one DNS label in every query name, so at most 63 characters.
 fn valid_dqs_key(k: &str) -> bool {
-    (16..=64).contains(&k.len())
+    (16..=63).contains(&k.len())
         && k.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
@@ -221,5 +222,17 @@ mod tests {
         ] {
             assert!(render_spam_filter(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn dqs_key_fits_in_one_dns_label() {
+        let with_key = |n: usize| SpamFilterSpec {
+            spamhaus_dqs_key: Some("a".repeat(n)),
+            ..Default::default()
+        };
+        assert!(render_spam_filter(&with_key(63)).is_ok());
+        assert!(render_spam_filter(&with_key(16)).is_ok());
+        assert!(render_spam_filter(&with_key(64)).is_err());
+        assert!(render_spam_filter(&with_key(15)).is_err());
     }
 }

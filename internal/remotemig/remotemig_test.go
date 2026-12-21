@@ -294,14 +294,20 @@ type fakeAgent struct {
 func (a *fakeAgent) apply(_ context.Context, req any) (agentclient.Response, error) {
 	raw, _ := json.Marshal(req)
 	var h struct {
-		Action, Account, FileName, BackupID string
-		Generation                          int64
+		Action, Account, FileName, BackupID, Mode string
+		SkipCheck                                 bool
+		Generation                                int64
 	}
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return agentclient.Response{}, err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// The agent restores an imported backup it never checked only for the
+	// migration tool.
+	if h.Action == "start-restore" && h.Mode == "unpack" && !h.SkipCheck {
+		return agentclient.Response{}, errors.New("the backup needs a current check before it is restored")
+	}
 	if h.Action == "list-backups" {
 		var items []string
 		for id := range a.imported {
@@ -497,6 +503,32 @@ func TestLowDiskOnOldServerStopsBeforeWriting(t *testing.T) {
 	}
 }
 
+func TestDomainBackupRevisions(t *testing.T) {
+	dir := t.TempDir()
+	b := &acctbackup.Bundle{Account: "alice", DNSZones: []acctbackup.DNSZone{{Domain: "example.com", Zone: "original"}}}
+	first, err := saveDomainBackup(dir, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.DNSZones[0].Zone = "updated"
+	next, err := saveDomainBackup(dir, b)
+	if err != nil || first == next {
+		t.Fatalf("revision lost: %v", err)
+	}
+	if data, err := os.ReadFile(first); err != nil || !bytes.Contains(data, []byte("original")) {
+		t.Fatal("original lost")
+	}
+	if err := os.WriteFile(next, []byte("damaged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := saveDomainBackup(dir, b); err == nil {
+		t.Fatal("accepted damaged backup")
+	}
+	if siteProbe("invalid host", "192.0.2.1") != "" {
+		t.Fatal("invalid probe host")
+	}
+}
+
 func TestRemoteRunDryRunThenExecuteThenResync(t *testing.T) {
 	s := newFakeCPanel(t)
 	src := &CPanel{SSH: s.dial(t)}
@@ -504,6 +536,8 @@ func TestRemoteRunDryRunThenExecuteThenResync(t *testing.T) {
 	reg := &fakeRegistry{accts: map[string]panelauth.ManagedAccount{}}
 	opt := options(t, agent, reg)
 	opt.Accounts = []string{"alice", "nobody"}
+	opt.SourceIP, opt.PreviewIP = "192.0.2.10", "2001:db8::8"
+	opt.NewIPv4 = "203.0.113.8"
 	ctx := context.Background()
 
 	// Dry run: copies and plans, changes nothing.
@@ -516,6 +550,9 @@ func TestRemoteRunDryRunThenExecuteThenResync(t *testing.T) {
 	}
 	if len(agent.ops) != 0 || len(reg.accts) != 0 {
 		t.Fatalf("a dry run must not change anything: %v %v", agent.ops, reg.accts)
+	}
+	if reps[0].DomainBackup != "" || len(reps[0].SiteChecks) != 2 || !strings.Contains(reps[0].SiteChecks[1], "example.com:443:[2001:db8::8]") {
+		t.Fatal("missing dry-run verification commands")
 	}
 	if len(reps[0].Notes) == 0 || !strings.Contains(reps[0].Notes[0], "/home/alice") {
 		t.Fatalf("a home outside /home must be reported: %v", reps[0].Notes)
@@ -551,6 +588,11 @@ func TestRemoteRunDryRunThenExecuteThenResync(t *testing.T) {
 		t.Fatalf("a safety snapshot comes first: %v", agent.ops)
 	}
 	acct := reg.accts["alice"]
+	original := reps[0].DomainBackup
+	data, err := os.ReadFile(original)
+	if err != nil || !bytes.Contains(data, []byte("192.0.2.10")) || bytes.Contains(data, []byte(sha512Hash)) || acct.DNSZones != `["example.com"]` {
+		t.Fatalf("invalid source zone backup or registration: %v, %s", err, acct.DNSZones)
+	}
 	if acct.Gen != agent.last["alice"] || acct.Domain != "example.com" || acct.Owner != "root" {
 		t.Fatalf("panel and agent must agree on the account: %+v vs gen %d", acct, agent.last["alice"])
 	}
@@ -568,6 +610,9 @@ func TestRemoteRunDryRunThenExecuteThenResync(t *testing.T) {
 	}
 	if reps[0].State != "synced" {
 		t.Fatalf("resync: %+v", reps[0])
+	}
+	if reps[0].DomainBackup != original {
+		t.Fatal("identical zones should reuse their original backup")
 	}
 	if got := agent.opsFor("alice")[before:]; strings.Join(got, ",") != "import-backup-file,start-restore" {
 		t.Fatalf("resync must only import and restore: %v", got)

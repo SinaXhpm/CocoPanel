@@ -1,16 +1,17 @@
 // coco-backup reads and writes whole-account backups: CocoPanel's own
-// format, cPanel and DirectAdmin (read and write), HestiaCP/VestaCP and
-// CyberPanel (read).
+// format, cPanel, DirectAdmin, HestiaCP and CyberPanel (read and write),
+// VestaCP, Plesk, aaPanel and CWP (read).
 //
 // The root agent runs it as the account's own user, inside the account's
 // slice, so it can only touch what the customer could:
 //
-//	coco-backup inspect [--format F] [--input-in-home FILE --home DIR] < archive
+//	coco-backup inspect [--format F] [--account NAME] [--input-in-home FILE --home DIR] < archive
 //	coco-backup unpack  --home DIR --dumps DIR [--format F] [--account NAME] [--input-in-home FILE] < archive
 //	coco-backup pack    --format F --bundle FILE [--home DIR] [--dumps DIR] > archive
 //	coco-backup convert --to F [--from F] [--account NAME] < archive > archive
 //
-// inspect and unpack print one JSON report on stdout.
+// inspect and unpack print one JSON report on stdout. inspect's report has
+// the check: the holds that stop a restore into --account.
 package main
 
 import (
@@ -39,6 +40,9 @@ type Report struct {
 	Mail          acctbackup.MailSummary  `json:"mail"`
 	MailFix       *acctbackup.MailFix     `json:"mail_fix,omitempty"`
 	PlannerInputs migration.ArchiveInputs `json:"planner_inputs"`
+	// Check (inspect only): what would stop a restore into --account, or
+	// into the backup's own account without it.
+	Check *acctbackup.Check `json:"check,omitempty"`
 }
 
 func main() {
@@ -53,7 +57,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		return errors.New("usage: coco-backup inspect|unpack|pack|convert [flags]")
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	format := fs.String("format", "", "backup format: coco, cpanel, directadmin, hestia, cyberpanel (default: detect)")
+	format := fs.String("format", "", "backup format: coco, cpanel, directadmin, hestia, cyberpanel, plesk, aapanel, cwp (default: detect)")
 	home := fs.String("home", "", "account home directory")
 	dumps := fs.String("dumps", "", "directory for database dumps")
 	account := fs.String("account", "", "account name to restore as")
@@ -105,13 +109,16 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 				return fmt.Errorf("preparing mailboxes: %w", err)
 			}
 			rep.MailFix = &fix
+		} else {
+			check := acctbackup.RestoreCheck(res)
+			rep.Check = &check
 		}
 		return json.NewEncoder(stdout).Encode(rep)
 
 	case "pack":
 		prod, err := acctbackup.ParseProduct(*format)
 		if err != nil || prod == acctbackup.ProductAuto {
-			return errors.New("pack needs --format coco, cpanel or directadmin")
+			return errors.New("pack needs --format coco, cpanel, directadmin, hestia or cyberpanel")
 		}
 		raw, err := os.ReadFile(*bundlePath)
 		if err != nil {
@@ -141,7 +148,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		}
 		dst, err := acctbackup.ParseProduct(*to)
 		if err != nil || dst == acctbackup.ProductAuto {
-			return errors.New("convert needs --to coco, cpanel or directadmin")
+			return errors.New("convert needs --to coco, cpanel, directadmin, hestia or cyberpanel")
 		}
 		return convert(stdin, stdout, src, dst, *account)
 	}
@@ -196,6 +203,9 @@ func convert(in io.Reader, out io.Writer, src, dst acctbackup.Product, account s
 	}
 	for _, w := range append(res.Bundle.Warnings, stats.Warnings...) {
 		fmt.Fprintln(os.Stderr, "warning:", w)
+	}
+	for _, h := range res.Bundle.Holds {
+		fmt.Fprintln(os.Stderr, "hold:", h)
 	}
 	return nil
 }

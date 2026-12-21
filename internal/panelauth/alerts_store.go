@@ -19,9 +19,20 @@ type Alert struct {
 	LastSeen     int64  `json:"last_seen"`
 	LastNotified int64  `json:"last_notified"`
 	ResolvedAt   int64  `json:"resolved_at,omitempty"`
+	// Account is the account the problem belongs to, "" for the server's
+	// own. Its owner and its reseller see it too; OwnerTitle and
+	// OwnerDetail say it to the owner.
+	Account     string `json:"account,omitempty"`
+	OwnerTitle  string `json:"-"`
+	OwnerDetail string `json:"-"`
 }
 
-const alertColumns = "id, key, severity, title, detail, opened_at, last_seen, last_notified, resolved_at"
+const alertColumns = "id, key, severity, title, detail, opened_at, last_seen, last_notified, resolved_at, account, owner_title, owner_detail"
+
+// alertAccount stores an alert's account only while that account exists,
+// so an alert written while its account is terminated never reaches a later
+// account of the same name.
+const alertAccount = "COALESCE((SELECT account FROM managed_accounts WHERE account=?), '')"
 
 func (s *Store) queryAlerts(ctx context.Context, where string, args ...any) ([]Alert, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+alertColumns+" FROM alerts WHERE "+where, args...)
@@ -32,7 +43,8 @@ func (s *Store) queryAlerts(ctx context.Context, where string, args ...any) ([]A
 	out := []Alert{}
 	for rows.Next() {
 		var a Alert
-		if err := rows.Scan(&a.ID, &a.Key, &a.Severity, &a.Title, &a.Detail, &a.OpenedAt, &a.LastSeen, &a.LastNotified, &a.ResolvedAt); err != nil {
+		if err := rows.Scan(&a.ID, &a.Key, &a.Severity, &a.Title, &a.Detail, &a.OpenedAt, &a.LastSeen, &a.LastNotified, &a.ResolvedAt,
+			&a.Account, &a.OwnerTitle, &a.OwnerDetail); err != nil {
 			return nil, err
 		}
 		out = append(out, a)
@@ -50,10 +62,25 @@ func (s *Store) ResolvedAlertsSince(ctx context.Context, since int64) ([]Alert, 
 	return s.queryAlerts(ctx, "resolved_at >= ? AND resolved_at > 0 ORDER BY resolved_at DESC LIMIT 200", since)
 }
 
+// ResolvedAccountAlertsSince returns the alerts of these accounts resolved
+// at or after a time, newest first.
+func (s *Store) ResolvedAccountAlertsSince(ctx context.Context, since int64, accounts []string) ([]Alert, error) {
+	if len(accounts) == 0 {
+		return []Alert{}, nil
+	}
+	names, err := json.Marshal(accounts)
+	if err != nil {
+		return nil, err
+	}
+	return s.queryAlerts(ctx, `resolved_at >= ? AND resolved_at > 0 AND account <> ''
+		AND account IN (SELECT value FROM json_each(?)) ORDER BY resolved_at DESC, id DESC LIMIT 200`, since, string(names))
+}
+
 // InsertAlert opens an alert and returns its ID.
 func (s *Store) InsertAlert(ctx context.Context, a Alert) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO alerts(key, severity, title, detail, opened_at, last_seen, last_notified)
-		VALUES(?,?,?,?,?,?,?)`, a.Key, a.Severity, a.Title, a.Detail, a.OpenedAt, a.LastSeen, a.LastNotified)
+	res, err := s.db.ExecContext(ctx, `INSERT INTO alerts(key, severity, title, detail, opened_at, last_seen, last_notified,
+		account, owner_title, owner_detail) VALUES(?,?,?,?,?,?,?,`+alertAccount+`,?,?)`,
+		a.Key, a.Severity, a.Title, a.Detail, a.OpenedAt, a.LastSeen, a.LastNotified, a.Account, a.OwnerTitle, a.OwnerDetail)
 	if err != nil {
 		return 0, err
 	}
@@ -62,15 +89,116 @@ func (s *Store) InsertAlert(ctx context.Context, a Alert) (int64, error) {
 
 // UpdateAlert stores what changed in an open alert.
 func (s *Store) UpdateAlert(ctx context.Context, a Alert) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE alerts SET severity=?, title=?, detail=?, last_seen=?, last_notified=?, resolved_at=?
-		WHERE id=?`, a.Severity, a.Title, a.Detail, a.LastSeen, a.LastNotified, a.ResolvedAt, a.ID)
+	_, err := s.db.ExecContext(ctx, `UPDATE alerts SET severity=?, title=?, detail=?, last_seen=?, last_notified=?, resolved_at=?,
+		account=`+alertAccount+`, owner_title=?, owner_detail=? WHERE id=?`,
+		a.Severity, a.Title, a.Detail, a.LastSeen, a.LastNotified, a.ResolvedAt, a.Account, a.OwnerTitle, a.OwnerDetail, a.ID)
 	return err
 }
 
-// PruneAlerts forgets alerts resolved before a time.
+// PruneAlerts forgets alerts resolved before a time, what logins were told
+// about alerts that are gone, and mails counted before that time.
 func (s *Store) PruneAlerts(ctx context.Context, before int64) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM alerts WHERE resolved_at > 0 AND resolved_at < ?", before)
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM alerts WHERE resolved_at > 0 AND resolved_at < ?", before); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM alert_notices WHERE alert_id NOT IN (SELECT id FROM alerts)"); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, "DELETE FROM alert_mails WHERE sent_at < ?", before)
 	return err
+}
+
+// AlertNotice is what a login was last told about an alert: its severity
+// then, and when.
+type AlertNotice struct {
+	AlertID  int64
+	Username string
+	Severity string
+	ToldAt   int64
+}
+
+// AlertNotices returns what every login was told.
+func (s *Store) AlertNotices(ctx context.Context) ([]AlertNotice, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT alert_id, username, severity, told_at FROM alert_notices ORDER BY username, alert_id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AlertNotice
+	for rows.Next() {
+		var n AlertNotice
+		if err := rows.Scan(&n.AlertID, &n.Username, &n.Severity, &n.ToldAt); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// NoticedSolvedAlerts returns the solved alerts some login was told about
+// and not yet told solved.
+func (s *Store) NoticedSolvedAlerts(ctx context.Context) ([]Alert, error) {
+	return s.queryAlerts(ctx, "resolved_at > 0 AND id IN (SELECT alert_id FROM alert_notices) ORDER BY resolved_at, id")
+}
+
+// SaveAlertNotices stores what a login was told (set) and forgets its
+// notices of the alerts in drop. A mailedAt above 0 also counts a mail to
+// the login then; counts older than an hour before it go.
+func (s *Store) SaveAlertNotices(ctx context.Context, username string, set []AlertNotice, drop []int64, mailedAt int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, n := range set {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO alert_notices(alert_id, username, severity, told_at) VALUES(?,?,?,?)
+			ON CONFLICT(alert_id, username) DO UPDATE SET severity=excluded.severity, told_at=excluded.told_at`,
+			n.AlertID, username, n.Severity, n.ToldAt); err != nil {
+			return err
+		}
+	}
+	for _, id := range drop {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM alert_notices WHERE alert_id=? AND username=?", id, username); err != nil {
+			return err
+		}
+	}
+	if mailedAt > 0 {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM alert_mails WHERE username=? AND sent_at<=?", username, mailedAt-3600); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO alert_mails(username, sent_at) VALUES(?,?)", username, mailedAt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// AlertMailsSince counts the mails a login got about alerts after a time.
+func (s *Store) AlertMailsSince(ctx context.Context, username string, since int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM alert_mails WHERE username=? AND sent_at>?", username, since).Scan(&n)
+	return n, err
+}
+
+// DetachAccountAlerts takes an account's alerts, open and solved, away from
+// it and forgets what logins were told about them, as when the account is
+// terminated: nobody but the admins sees them any more.
+func (s *Store) DetachAccountAlerts(ctx context.Context, account string) error {
+	if account == "" {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM alert_notices WHERE alert_id IN (SELECT id FROM alerts WHERE account=?)", account); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE alerts SET account='', owner_title='', owner_detail='' WHERE account=?", account); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // AlertSettings say where alerts go and when they fire. The SMTP password,

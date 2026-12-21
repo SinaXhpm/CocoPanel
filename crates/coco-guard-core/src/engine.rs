@@ -623,6 +623,13 @@ impl Engine {
         WebVerdict::Allow
     }
 
+    /// Loopback and the allow list: never challenged, also not by a site
+    /// in under-attack mode (the server's own requests, monitoring).
+    pub fn trusted(&self, ip: IpAddr) -> bool {
+        let ip = canonical_ip(ip);
+        ip.is_loopback() || self.allow.contains(ip)
+    }
+
     /// True while many sources are attacking the logins of `host`.
     pub fn host_under_attack(&self, host: &str, now: u64) -> bool {
         let label = host.to_ascii_lowercase();

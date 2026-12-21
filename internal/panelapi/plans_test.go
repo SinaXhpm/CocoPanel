@@ -1,6 +1,7 @@
 package panelapi
 
 import (
+	"context"
 	"net/url"
 	"strings"
 	"testing"
@@ -74,5 +75,57 @@ func TestPlansAndResellerLimits(t *testing.T) {
 	// Admins are not limited.
 	if code, _ := root.do("POST", "/api/v1/accounts", map[string]any{"account": "nina", "owner": "seller1", "domain": "nina.example.test", "plan": "starter", "password": "Nina-pass-1"}); code != 201 {
 		t.Fatal("an admin was limited")
+	}
+}
+
+func TestMigrationObeysResellerLimits(t *testing.T) {
+	e := newBillingEnv(t)
+	seller := e.signIn(t, "seller1")
+	root := e.signIn(t, "root")
+	migrate := func(c *testClient, account, plan string, extra map[string]any) (int, map[string]any) {
+		body := map[string]any{
+			"run_id": "run-" + account, "account": account, "source_product": "cpanel",
+			"operations": []any{map[string]any{
+				"Action": "create-account", "Account": account, "Owner": "seller1",
+				"Domain": account + ".example.test", "Plan": plan, "Generation": 2,
+			}},
+		}
+		for k, v := range extra {
+			body[k] = v
+		}
+		return c.do("POST", "/api/v1/migrations/execute", body)
+	}
+	refused := func(what string, code, want int, out map[string]any, text string) {
+		t.Helper()
+		msg, _ := out["error"].(string)
+		if code != want || !strings.Contains(msg, text) || len(e.calls("create-snapshot")) != 0 {
+			t.Fatalf("%s: %d %v", what, code, out)
+		}
+	}
+
+	// seller1 already has erin: one account, on starter only.
+	if code, _ := root.do("POST", "/api/v1/resellers/limits", map[string]any{"reseller": "seller1", "max_accounts": 1, "plans": []string{"starter"}}); code != 200 {
+		t.Fatal("set limits")
+	}
+	code, out := migrate(seller, "frank", "starter", nil)
+	refused("past the account limit", code, 403, out, "all the accounts")
+	code, out = migrate(seller, "frank", "pro", nil)
+	refused("a plan outside the list", code, 403, out, "may not use the plan")
+	// The panel records the plan the agent is told to use.
+	code, out = migrate(seller, "frank", "starter", map[string]any{"plan": "pro"})
+	refused("two plans", code, 400, out, "inconsistent plan")
+	code, out = migrate(root, "seller1", "starter", map[string]any{"owner": "seller1"})
+	refused("a reseller's login name", code, 409, out, "login has this name")
+
+	// Running erin's migration again is not one more account.
+	if code, out := migrate(seller, "erin", "starter", nil); code != 200 {
+		t.Fatalf("a second run: %d %v", code, out)
+	}
+	// Admins are not limited.
+	if code, out := migrate(root, "gina", "pro", map[string]any{"owner": "seller1"}); code != 200 {
+		t.Fatalf("an admin was limited: %d %v", code, out)
+	}
+	if a, err := e.auth.GetManagedAccount(context.Background(), "gina"); err != nil || a.Owner != "seller1" || a.Plan != "pro" {
+		t.Fatalf("recorded plan: %+v %v", a, err)
 	}
 }

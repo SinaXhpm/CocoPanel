@@ -1,7 +1,7 @@
 use crate::fs_ops::open_root_dir_locked;
 use coco_agent_core::state::{
-    AccountRecord, AccountStatus, MutationKind, PlannedMutation, RecordedOp, RetiredIdentity,
-    StoreSnapshot,
+    is_host_key, AccountRecord, AccountStatus, MutationKind, PlannedMutation, RecordedOp,
+    RetiredIdentity, StoreSnapshot, HOST_KEY_PREFIX,
 };
 use coco_agent_core::usage::TrafficLedger;
 use coco_agent_core::Result;
@@ -13,6 +13,12 @@ use std::path::Path;
 pub fn open_state(path: &Path) -> Result<(Flock<File>, Connection)> {
     let lock = open_root_dir_locked(path, 0o700)?;
     let db = Connection::open(path.join("agent.sqlite3"))?;
+    prepare(&db)?;
+    Ok((lock, db))
+}
+
+/// Sets the connection up and brings the tables to this release's shape.
+fn prepare(db: &Connection) -> Result<()> {
     db.execute_batch(
         "PRAGMA journal_mode=WAL;
         PRAGMA synchronous=FULL;
@@ -63,7 +69,24 @@ pub fn open_state(path: &Path) -> Result<(Flock<File>, Connection)> {
             event TEXT NOT NULL
         );",
     )?;
-    Ok((lock, db))
+    // Releases before this one kept a placeholder account (uid and project
+    // 0) for each kind of server-wide change: the second kind then failed
+    // on the unique uid, and reconciliation, log rotation and the process
+    // list took the placeholders for accounts.
+    let stale: i64 = db.query_row(
+        "SELECT count(*) FROM accounts WHERE instr(account, ?1) = 1",
+        [HOST_KEY_PREFIX],
+        |r| r.get(0),
+    )?;
+    if stale > 0 {
+        for table in ["accounts", "retired_identities"] {
+            db.execute(
+                &format!("DELETE FROM {table} WHERE instr(account, ?1) = 1"),
+                [HOST_KEY_PREFIX],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub fn load_snapshot(db: &Connection) -> Result<StoreSnapshot> {
@@ -146,6 +169,7 @@ pub fn save_traffic_ledger(db: &Connection, ledger: &TrafficLedger) -> Result<()
     Ok(())
 }
 
+/// The firewall rules releases before trials saved (no spec with them).
 pub fn load_firewall_ruleset(db: &Connection) -> Result<Option<String>> {
     db.query_row(
         "SELECT value FROM host_config WHERE key='firewall'",
@@ -195,13 +219,7 @@ pub fn record_planned(db: &mut Connection, caller_uid: u32, plan: &PlannedMutati
 pub fn record_applied(db: &mut Connection, caller_uid: u32, plan: &PlannedMutation) -> Result<()> {
     let rec = &plan.next_record;
     let tx = db.transaction()?;
-    if let MutationKind::ApplyFirewall { ref ruleset } = plan.kind {
-        tx.execute(
-            "INSERT INTO host_config(key,generation,value) VALUES('firewall',?,?)
-             ON CONFLICT(key) DO UPDATE SET generation=excluded.generation, value=excluded.value",
-            params![rec.generation, ruleset],
-        )?;
-    } else if let MutationKind::ApplyHostTuning {
+    if let MutationKind::ApplyHostTuning {
         ref host_slice_dropin,
         ..
     } = plan.kind
@@ -210,6 +228,18 @@ pub fn record_applied(db: &mut Connection, caller_uid: u32, plan: &PlannedMutati
             "INSERT INTO host_config(key,generation,value) VALUES('tuning',?,?)
              ON CONFLICT(key) DO UPDATE SET generation=excluded.generation, value=excluded.value",
             params![rec.generation, host_slice_dropin],
+        )?;
+    } else if let MutationKind::SetUnderAttackAll { on } = plan.kind {
+        // A host switch, not an account: saved with the operation, so the
+        // two never disagree.
+        tx.execute(
+            "INSERT INTO host_config(key,generation,value) VALUES(?,?,?)
+             ON CONFLICT(key) DO UPDATE SET generation=excluded.generation, value=excluded.value",
+            params![
+                crate::underattack::KEY,
+                rec.generation,
+                crate::underattack::value(on)
+            ],
         )?;
     } else if let MutationKind::CreateSnapshot {
         ref snapshot_id,
@@ -229,7 +259,9 @@ pub fn record_applied(db: &mut Connection, caller_uid: u32, plan: &PlannedMutati
                 params![rec.generation, rec_json, rec.account],
             )?;
         }
-    } else {
+    } else if !is_host_key(&rec.account) {
+        // An account. A server-wide change has none: the operation below is
+        // its whole record.
         let rec_json = serde_json::to_string(rec)?;
         tx.execute(
             "INSERT INTO accounts(account,owner,uid,project,status,generation,record_json) VALUES(?,?,?,?,?,?,?)
@@ -289,4 +321,99 @@ pub fn record_failed(db: &Connection, caller_uid: u32, plan: &PlannedMutation) -
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coco_agent_core::policy::AgentPolicy;
+    use coco_agent_core::protocol::AgentRequest;
+    use coco_agent_core::state::plan_mutation;
+    use serde_json::json;
+
+    fn policy() -> AgentPolicy {
+        AgentPolicy::from_json_bytes(
+            json!({
+                "PanelUID": 10003,
+                "VolumeUUID": "00000000-0000-4000-8000-000000000001",
+                "UIDRange": {"First": 40000, "Last": 49999},
+                "ProjectRange": {"First": 100000, "Last": 109999},
+                "Plans": {"starter": {
+                    "DiskMiB": 1024, "Inodes": 50000, "MemoryMaxMiB": 512,
+                    "MemoryHighMiB": 384, "CPUQuotaPercent": 100, "PhpBudgetMiB": 256,
+                    "PhpReserveMiB": 64, "PhpWorkerMiB": 64, "PhpConcurrencyCap": 4
+                }}
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    fn count(db: &Connection, table: &str) -> i64 {
+        db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn server_wide_changes_keep_no_account() {
+        let mut db = Connection::open_in_memory().unwrap();
+        prepare(&db).unwrap();
+        let policy = policy();
+        let request = |v: serde_json::Value| AgentRequest::parse(v.to_string().as_bytes()).unwrap();
+        let tls = request(json!({
+            "Action": "install-host-certificate",
+            "Owner": "root",
+            "CertPem": "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n",
+            "KeyPem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49\n-----END PRIVATE KEY-----\n",
+            "Generation": 1
+        }));
+        let plan = serde_json::to_value(&policy.plans["starter"]).unwrap();
+        let save = request(json!(
+            {"Action": "save-plan", "Owner": "root", "Name": "gold", "Plan": plan, "Generation": 1}
+        ));
+
+        // What a release before this one left behind: a placeholder account
+        // and its retired identity. Opening the store removes both.
+        let old = plan_mutation(&policy, &load_snapshot(&db).unwrap(), &save).unwrap();
+        let rec = &old.next_record;
+        db.execute(
+            "INSERT INTO accounts(account,owner,uid,project,status,generation,record_json) VALUES(?,?,0,0,'active',1,?)",
+            params![rec.account, rec.owner, serde_json::to_string(rec).unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO retired_identities(uid,project,account,owner) VALUES(0,0,?,?)",
+            params![rec.account, rec.owner],
+        )
+        .unwrap();
+        prepare(&db).unwrap();
+        assert_eq!(
+            (count(&db, "accounts"), count(&db, "retired_identities")),
+            (0, 0)
+        );
+
+        // Two kinds of server-wide change, one after the other: the second
+        // used to fail on the unique uid.
+        for req in [&tls, &save] {
+            let p = plan_mutation(&policy, &load_snapshot(&db).unwrap(), req).unwrap();
+            record_planned(&mut db, 0, &p).unwrap();
+            record_applied(&mut db, 0, &p).unwrap();
+        }
+        assert_eq!(
+            (count(&db, "accounts"), count(&db, "retired_identities")),
+            (0, 0)
+        );
+        let snap = load_snapshot(&db).unwrap();
+        for key in ["__host_tls__", "__host_plans__"] {
+            let op = &snap.last_ops[key];
+            assert!(op.completed && op.generation == 1, "{key}: {op:?}");
+        }
+        // Their generations still count.
+        assert!(
+            plan_mutation(&policy, &snap, &tls)
+                .unwrap()
+                .is_idempotent_noop
+        );
+    }
 }

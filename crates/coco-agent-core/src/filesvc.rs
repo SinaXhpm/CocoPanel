@@ -5,7 +5,7 @@
 //! an account that does not use its files costs no memory. Root only writes
 //! these two units; no file operation passes through the root agent.
 
-use crate::render::{AccountPaths, TENANT_PRIVATE_TMP};
+use crate::render::AccountPaths;
 use crate::state::AccountRecord;
 
 /// The socket, in a folder only root can write: the account cannot put a
@@ -76,7 +76,7 @@ ExecStart={files_bin} serve --home {home_dir}\n",
         account = rec.account,
         slice = paths.slice_name,
         home_dir = paths.home_dir,
-        private_tmp = TENANT_PRIVATE_TMP,
+        private_tmp = paths.tenant_tmp.unit_lines(),
     )
 }
 

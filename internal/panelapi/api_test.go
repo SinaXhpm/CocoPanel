@@ -15,6 +15,61 @@ import (
 	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
+func TestMigrationSnapshotAndZones(t *testing.T) {
+	auth, err := panelauth.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auth.Close()
+	var calls int
+	var snapshot agentclient.CreateSnapshotRequest
+	allow := false
+	s, err := NewServer(Config{Auth: auth, AgentSocket: "/run/coco-agent.sock",
+		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
+			calls++
+			if calls == 1 {
+				var ok bool
+				snapshot, ok = req.(agentclient.CreateSnapshotRequest)
+				if !ok || !snapshot.IncludeDNS || !snapshot.IncludeDatabases || snapshot.SnapshotID == "" {
+					t.Fatalf("missing safety snapshot: %+v", req)
+				}
+			}
+			return agentclient.Response{OK: allow}, nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops := []any{
+		agentclient.CreateAccountRequest{Action: "create-account", Account: "alice", Owner: "root", Domain: "example.com", Generation: 2},
+		agentclient.AddDomainRequest{Action: "add-domain", Account: "alice", Owner: "root", Domain: "alias.example.com", Generation: 3},
+		map[string]any{"Action": "configure-dns-zone", "Account": "alice", "Owner": "root", "Domain": "example.com", "Generation": 4},
+	}
+	run := func() int {
+		calls = 0
+		body, _ := json.Marshal(map[string]any{"run_id": "test-run", "account": "alice", "source_product": "cpanel", "operations": ops})
+		r := httptest.NewRequest("POST", "/api/v1/migrations/execute", bytes.NewReader(body))
+		w := httptest.NewRecorder()
+		s.handleExecuteMigration(w, r, panelauth.Session{Username: "admin", Role: panelauth.RoleAdmin, Owner: "root"}, "")
+		return w.Code
+	}
+	if run() != 400 || calls != 1 {
+		t.Fatal("snapshot failure must stop migration")
+	}
+	allow = true
+	ops = append([]any{agentclient.CreateSnapshotRequest{Action: "create-snapshot", Owner: "root", SnapshotID: "pre-test"}}, ops...)
+	if run() != 200 || calls != 4 || snapshot.SnapshotID != "pre-test" {
+		t.Fatal("expected exactly one snapshot before account steps")
+	}
+	a, err := auth.GetManagedAccount(context.Background(), "alice")
+	if err != nil || a.DNSZones != `["example.com"]` || a.Domains != `["alias.example.com"]` || a.Gen != 4 {
+		t.Fatalf("bad migration metadata %+v, %v", a, err)
+	}
+	ops = append(ops, agentclient.AddDomainRequest{Action: "add-domain", Account: "bob", Owner: "root"})
+	if run() != 400 || calls != 0 {
+		t.Fatal("out-of-scope operation should fail before the snapshot")
+	}
+}
+
 func TestPanelAPILifecycleCSRFResellerScopeAndAudit(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	if err := os.MkdirAll(dir, 0700); err != nil {

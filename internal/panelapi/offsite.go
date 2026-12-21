@@ -1,6 +1,7 @@
 package panelapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"regexp"
@@ -24,8 +25,25 @@ func offsiteSpec(o panelauth.OffsiteSettings) agentclient.OffsiteSpec {
 	}
 }
 
+// offsiteUnavailable is why nightly backups cannot run on this server (no
+// restic, or one older than 0.17), as the agent says; "" when they can or the
+// agent did not answer. The agent refuses such changes itself, but its
+// refusals reach the panel without their reason.
+func offsiteUnavailable(ctx context.Context, apply ApplyFunc, gen int64) string {
+	resp, err := apply(ctx, agentclient.HostRequest{Action: "offsite-status", Owner: "root", Generation: gen})
+	if err != nil {
+		return ""
+	}
+	var st struct {
+		Unavailable string `json:"unavailable"`
+	}
+	_ = json.Unmarshal(resp.Details, &st)
+	return st.Unavailable
+}
+
 // GET /api/v1/backups/offsite (admin): settings without secrets, this
-// server's SSH key for SFTP targets, and the last nightly run.
+// server's SSH key for SFTP targets, the last nightly run, and why restic
+// cannot run here, if it cannot.
 func (s *Server) handleGetOffsite(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
 	if !requireAdmin(w, sess) {
 		return
@@ -108,6 +126,13 @@ func (s *Server) handleSetOffsite(w http.ResponseWriter, r *http.Request, sess p
 			return
 		}
 	}
+	// Turning them off always works, and so does saving a target while off.
+	if next.Enabled {
+		if why := offsiteUnavailable(r.Context(), apply, saved.Gen+1); why != "" {
+			writeErr(w, http.StatusConflict, why)
+			return
+		}
+	}
 	// The agent records an attempt before running it, so every attempt
 	// takes a new generation, kept even when the agent refuses it.
 	next.Gen = saved.Gen + 1
@@ -144,6 +169,10 @@ func (s *Server) handleRunOffsite(w http.ResponseWriter, r *http.Request, sess p
 	st, err := s.cfg.Auth.GetOffsite(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not read the backup settings")
+		return
+	}
+	if why := offsiteUnavailable(r.Context(), apply, st.Gen+1); why != "" {
+		writeErr(w, http.StatusConflict, why)
 		return
 	}
 	st.Gen++
@@ -197,7 +226,7 @@ func (s *Server) handleListOffsite(w http.ResponseWriter, r *http.Request, sess 
 	var out map[string]json.RawMessage
 	_ = json.Unmarshal(resp.Details, &out)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "configured": out["configured"],
-		"snapshots": out["snapshots"], "last": out["last"]})
+		"unavailable": out["unavailable"], "snapshots": out["snapshots"], "last": out["last"]})
 }
 
 var snapshotIDRe = regexp.MustCompile(`^[0-9a-f]{8,64}$`)

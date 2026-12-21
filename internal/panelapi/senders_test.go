@@ -158,10 +158,23 @@ func TestSenderListsAndSpamFilter(t *testing.T) {
 	if code, _ = root.do("POST", "/api/v1/email/spam-filter", settings); code != 200 || !strings.Contains(sent[len(sent)-1], `"SpamhausDqsKey":"abcdefghijklmnop1234567890"`) || !strings.Contains(sent[len(sent)-1], `"Generation":2`) {
 		t.Fatalf("key kept: %s", sent[len(sent)-1])
 	}
-	for _, bad := range []map[string]any{{"global_block": []string{"10.0.0.0/4"}}, {"extra_blocklists": []string{"uceprotect"}}, {"global_allow": []string{"192.0.2.7"}}} {
-		if code, _ = root.do("POST", "/api/v1/email/spam-filter", bad); code != 400 {
-			t.Fatalf("accepted %v: %d", bad, code)
+	// A key is one DNS label in every query name: at most 63 characters.
+	// The panel refuses others itself, without showing the key.
+	sentBefore := len(sent)
+	for _, bad := range []map[string]any{{"global_block": []string{"10.0.0.0/4"}}, {"extra_blocklists": []string{"uceprotect"}}, {"global_allow": []string{"192.0.2.7"}},
+		{"spamhaus_dqs_key": strings.Repeat("k", 64)}, {"spamhaus_dqs_key": "too-short-key"}, {"spamhaus_dqs_key": "abcdefghijklmnop12345678.0"}} {
+		if code, out = root.do("POST", "/api/v1/email/spam-filter", bad); code != 400 || strings.Contains(mustJSON(out), "kkkk") {
+			t.Fatalf("accepted %v: %d %v", bad, code, out)
 		}
+	}
+	if len(sent) != sentBefore {
+		t.Fatalf("refused settings reached the agent: %v", sent[sentBefore:])
+	}
+	if f, _ := auth.GetSpamFilter(ctx); f.DQSKey != "abcdefghijklmnop1234567890" {
+		t.Fatalf("a refused key replaced the saved one: %q", f.DQSKey)
+	}
+	if code, _ = root.do("POST", "/api/v1/email/spam-filter", map[string]any{"spamhaus_dqs_key": strings.Repeat("k", 63)}); code != 200 || !strings.Contains(sent[len(sent)-1], strings.Repeat("k", 63)) {
+		t.Fatalf("a 63-character key: %d", code)
 	}
 }
 

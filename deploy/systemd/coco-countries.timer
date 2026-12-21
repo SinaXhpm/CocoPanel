@@ -1,0 +1,11 @@
+[Unit]
+Description=CocoPanel weekly update of the firewall's country data
+
+# Does nothing while the firewall blocks no country.
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=12h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

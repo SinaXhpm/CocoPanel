@@ -25,7 +25,8 @@ import (
 // server serves for every domain, and hands the new certificate to the agent
 // with the same install-tls-certificate action a manual upload uses.
 // Wildcard certificates are checked over DNS instead (DNS-01): the agent
-// puts the answer into the domain's zone on this server's PowerDNS.
+// puts the answer into the domain's zone on this server's PowerDNS, or the
+// panel adds it at Cloudflare (certs_cloudflare.go).
 
 const (
 	certRetryAfter  = 12 * time.Hour
@@ -178,24 +179,37 @@ func (s *Server) setChallenge(ctx context.Context, account, domain string, value
 // _acme-challenge.<domain>. CAs limit failed checks, so a record nobody can
 // see is reported here instead of at the CA.
 func (s *Server) waitTXT(ctx context.Context, domain string, values []string) error {
+	return s.waitPublicTXT(ctx, domain, values, false, "the domain's name servers must be this server's")
+}
+
+// waitPublicTXT is waitTXT with the hint given when the record does not
+// show. settle waits a little before the first lookup: a record at an
+// outside DNS host takes a few seconds to reach all its servers, and a
+// resolver that asks too early remembers "no such name" for a long time.
+func (s *Server) waitPublicTXT(ctx context.Context, domain string, values []string, settle bool, hint string) error {
 	wait := s.cfg.ACMEDNSWait
 	if wait <= 0 {
 		wait = 2 * time.Minute
 	}
 	poll := min(5*time.Second, wait/10)
 	deadline := time.Now().Add(wait)
+	next := time.Duration(0)
+	if settle {
+		next = 2 * poll
+	}
 	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(next):
+		}
+		next = poll
 		got, _ := s.cfg.DoctorDNS.LookupTXT(ctx, "_acme-challenge."+domain)
 		if !slices.ContainsFunc(values, func(v string) bool { return !slices.Contains(got, v) }) {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return errors.New("public DNS does not show the check record yet; the domain's name servers must be this server's")
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(poll):
+			return errors.New("public DNS does not show the check record yet; " + hint)
 		}
 	}
 }
@@ -273,13 +287,8 @@ func (s *Server) issueCert(ctx context.Context, account, domain string, wildcard
 		return rec, err
 	}
 	is := &acmeissue.Issuer{ChallengeDir: s.cfg.ACMEChallengeDir, HTTPClient: s.cfg.ACMEHTTPClient}
-	var names []string
-	if wildcard {
-		// Checked over DNS, so the names need no address yet: a site can
-		// get its certificate before it moves here.
-		names = []string{domain, "*." + domain}
-		is.DNS, is.DNSWait = agentDNS{s: s, account: account}, s.waitTXT
-	} else if names, err = s.certNames(ctx, domain); err != nil {
+	names, err := s.planChecks(ctx, account, domain, wildcard, is)
+	if err != nil {
 		return rec, err
 	}
 	accts, err := s.acmeAccounts(ctx, st)
@@ -442,6 +451,7 @@ func (s *Server) renewDue(ctx context.Context, now time.Time) {
 		}
 	}
 	s.renewHost(ctx, now)
+	s.sweepLeftoverDNS(ctx)
 }
 
 // recordCustomCert remembers an uploaded certificate, so it is not renewed

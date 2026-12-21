@@ -286,9 +286,16 @@ func run(args []string, out io.Writer) error {
 				return fmt.Errorf("-acme-webroot: %w", err)
 			}
 		}
+		// The installer sets this where the distribution's PHP is not 8.4.
+		defaultPHP := strings.TrimSpace(os.Getenv("COCO_DEFAULT_PHP"))
+		if defaultPHP != "" && !panelapi.ValidDefaultPHP(defaultPHP) {
+			fmt.Fprintf(os.Stderr, "ignoring COCO_DEFAULT_PHP=%q: not a PHP version such as 8.3\n", defaultPHP)
+			defaultPHP = ""
+		}
 		apiSrv, err := panelapi.NewServer(panelapi.Config{
 			Auth:        store,
 			AgentSocket: agentSocket,
+			DefaultPHP:  defaultPHP,
 			IdentityDir: identityDir,
 			StaticFS:    staticFS,
 			// systemd sends stderr to the journal, where coco-guard reads it.
@@ -306,6 +313,7 @@ func run(args []string, out io.Writer) error {
 			go apiSrv.RunCertRenewals(ctx)
 		}
 		go apiSrv.RunAlerts(ctx)
+		go apiSrv.RunDNSSECRollovers(ctx)
 		srv := http.Server{
 			Addr:              listen,
 			Handler:           apiSrv.Handler(),

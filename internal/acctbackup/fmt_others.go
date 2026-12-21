@@ -6,9 +6,13 @@ import (
 	"encoding/xml"
 	"fmt"
 	"path"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/coco-panel/cocopanel/internal/migration"
 )
 
 func publicOf(k any) any {
@@ -36,11 +40,20 @@ func buildNative(meta map[string]string) (*Bundle, error) {
 	for i := range b.Databases {
 		b.Databases[i].Dump = ""
 	}
-	b.DNSZones, b.TLS, b.Cron = nil, nil, nil
+	b.DNSZones, b.DNSSEC, b.TLS, b.Cron = nil, nil, nil, nil
 	for _, k := range sortedKeys(meta) {
 		if rest, ok := strings.CutPrefix(k, "dns/"); ok {
 			if dom, ok := normDomain(strings.TrimSuffix(rest, ".zone")); ok && strings.HasSuffix(rest, ".zone") {
 				b.DNSZones = append(b.DNSZones, DNSZone{Domain: dom, Zone: meta[k]})
+			}
+			if name, ok := strings.CutSuffix(rest, ".dnssec.json"); ok {
+				if dom, ok := normDomain(name); ok {
+					if keys, err := migration.ParseDNSSECKeyFile(meta[k]); err != nil {
+						b.warn("the DNSSEC keys of %s cannot be used (%v), so its zone is restored unsigned", dom, err)
+					} else {
+						b.DNSSEC = append(b.DNSSEC, DNSSECZone{Domain: dom, Keys: keys})
+					}
+				}
 			}
 		}
 		if rest, ok := strings.CutPrefix(k, "ssl/"); ok && strings.HasSuffix(rest, ".crt") && !strings.HasSuffix(rest, ".chain.crt") {
@@ -276,6 +289,11 @@ func quotedLines(text string) []map[string]string {
 	return out
 }
 
+var (
+	hestiaDateRe = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
+	hestiaTimeRe = regexp.MustCompile(`^[0-9]{2}:[0-9]{2}:[0-9]{2}$`)
+)
+
 // hestiaMeta finds a configuration file under hestia/ or vesta/.
 func hestiaMeta(meta map[string]string, rel string) (string, bool) {
 	return firstMeta(meta, "hestia/"+rel, "vesta/"+rel)
@@ -318,36 +336,62 @@ func buildHestia(meta map[string]string, wrapper string) (*Bundle, error) {
 	}
 
 	// Web domains: web/<domain>/hestia/web.conf (one record per file).
+	webConf := map[string]map[string]string{}
 	var webDomains []string
 	for k := range meta {
 		parts := strings.Split(k, "/")
 		if len(parts) == 4 && parts[0] == "web" && (parts[2] == "hestia" || parts[2] == "vesta") && parts[3] == "web.conf" {
-			webDomains = append(webDomains, parts[1])
+			domRaw := parts[1]
+			dom, ok := normDomain(domRaw)
+			if _, seen := webConf[domRaw]; seen || !ok {
+				continue
+			}
+			conf, _ := firstMeta(meta, "web/"+domRaw+"/hestia/web.conf", "web/"+domRaw+"/vesta/web.conf")
+			rec := map[string]string{}
+			for _, r := range quotedLines(conf) {
+				if strings.EqualFold(r["DOMAIN"], dom) || len(rec) == 0 {
+					rec = r
+				}
+			}
+			webConf[domRaw] = rec
+			webDomains = append(webDomains, domRaw)
 		}
 	}
-	sort.Strings(webDomains)
+	// Hestia has no main domain; the one added first is taken.
+	added := func(rec map[string]string) string {
+		if d, t := rec["DATE"], rec["TIME"]; hestiaDateRe.MatchString(d) && hestiaTimeRe.MatchString(t) {
+			return d + " " + t
+		}
+		return "~" // after every date
+	}
+	sort.Slice(webDomains, func(i, j int) bool {
+		ai, aj := added(webConf[webDomains[i]]), added(webConf[webDomains[j]])
+		if ai != aj {
+			return ai < aj
+		}
+		return webDomains[i] < webDomains[j]
+	})
 	for _, domRaw := range webDomains {
 		dom, ok := normDomain(domRaw)
 		if !ok {
 			continue
 		}
-		conf, _ := firstMeta(meta, "web/"+domRaw+"/hestia/web.conf", "web/"+domRaw+"/vesta/web.conf")
-		var rec map[string]string
-		for _, r := range quotedLines(conf) {
-			if strings.EqualFold(r["DOMAIN"], dom) || rec == nil {
-				rec = r
-			}
-		}
+		rec := webConf[domRaw]
 		php := hestiaPHP(rec["BACKEND"])
 		kind := KindAddon
 		if b.PrimaryDomain == "" {
 			b.PrimaryDomain, kind = dom, KindMain
 			b.PHPVersion = php
 		}
-		b.addDomain(Domain{Name: dom, Kind: kind, DocrootRel: "web/" + dom + "/public_html", PHPVersion: php, ForceHTTPS: rec["SSL_FORCE"] == "yes"})
+		docroot := "web/" + dom + "/public_html"
+		// A custom document root is a folder of the user's web/ tree.
+		if c, ok := strings.CutPrefix(path.Clean("/"+rec["CUSTOM_DOCROOT"]), "/home/"+acct+"/"); ok && strings.HasPrefix(c, "web/") && safeRel(c) {
+			docroot = c
+		}
+		b.addDomain(Domain{Name: dom, Kind: kind, DocrootRel: docroot, PHPVersion: php, ForceHTTPS: rec["SSL_FORCE"] == "yes"})
 		for _, a := range strings.Split(rec["ALIAS"], ",") {
 			if a = strings.TrimSpace(a); a != "" && a != "www."+dom {
-				b.addDomain(Domain{Name: a, Kind: KindAlias, DocrootRel: "web/" + dom + "/public_html"})
+				b.addDomain(Domain{Name: a, Kind: KindAlias, DocrootRel: docroot})
 			}
 		}
 		if rec["FTP_USER"] != "" {
@@ -358,32 +402,48 @@ func buildHestia(meta map[string]string, wrapper string) (*Bundle, error) {
 				if u == "" || i >= len(hashes) {
 					continue
 				}
-				dir := "web/" + dom + "/public_html"
-				if i < len(paths) && paths[i] != "" && safeRel(strings.Trim(paths[i], "/")) {
-					dir = "web/" + dom + "/public_html/" + strings.Trim(paths[i], "/")
+				// FTP_PATH is below the domain's folder, web/<domain>.
+				dir := "web/" + dom
+				if i < len(paths) && strings.Trim(paths[i], "/") != "" && safeRel(strings.Trim(paths[i], "/")) {
+					dir += "/" + strings.Trim(paths[i], "/")
 				}
 				b.FTP = append(b.FTP, FTPAccount{Login: u, PasswordHash: cleanCrypt(hashes[i]), DirRel: dir})
 			}
 		}
-		// Certificates kept beside the configuration.
-		var pems []string
-		for k, v := range meta {
+		// Certificates kept beside the configuration. <domain>.pem is the
+		// certificate followed by its chain, so it is paired first.
+		var files []string
+		for k := range meta {
 			if strings.HasPrefix(k, "web/"+domRaw+"/") && (strings.HasSuffix(k, ".crt") || strings.HasSuffix(k, ".key") || strings.HasSuffix(k, ".ca") || strings.HasSuffix(k, ".pem")) {
-				pems = append(pems, v)
+				files = append(files, k)
 			}
 		}
-		sort.Strings(pems)
+		sort.Slice(files, func(i, j int) bool {
+			if pi, pj := strings.HasSuffix(files[i], ".pem"), strings.HasSuffix(files[j], ".pem"); pi != pj {
+				return pi
+			}
+			return files[i] < files[j]
+		})
+		pems := make([]string, len(files))
+		for i, k := range files {
+			pems[i] = meta[k]
+		}
 		collectTLS(b, pems)
 	}
 	if b.PrimaryDomain == "" {
 		return nil, errInvalid("Hestia backup has no web domain")
 	}
 
-	// Mail: mail/<domain>/hestia/accounts.conf.
+	// Mail: v-backup-user of Hestia, Vesta and myVesta copies the domain's
+	// line of mail.conf and its accounts, mail/<domain>.conf, to
+	// mail/<domain>/hestia/ (vesta/).
+	mailSeen := map[string]bool{}
 	var mailDomains []string
 	for k := range meta {
 		parts := strings.Split(k, "/")
-		if len(parts) == 4 && parts[0] == "mail" && (parts[2] == "hestia" || parts[2] == "vesta") && parts[3] == "accounts.conf" {
+		if len(parts) == 4 && parts[0] == "mail" && (parts[2] == "hestia" || parts[2] == "vesta") &&
+			(parts[3] == parts[1]+".conf" || parts[3] == "mail.conf") && !mailSeen[parts[1]] {
+			mailSeen[parts[1]] = true
 			mailDomains = append(mailDomains, parts[1])
 		}
 	}
@@ -393,16 +453,41 @@ func buildHestia(meta map[string]string, wrapper string) (*Bundle, error) {
 		if !ok {
 			continue
 		}
-		conf, _ := firstMeta(meta, "mail/"+domRaw+"/hestia/accounts.conf", "mail/"+domRaw+"/vesta/accounts.conf")
+		conf, _ := firstMeta(meta, "mail/"+domRaw+"/hestia/"+domRaw+".conf", "mail/"+domRaw+"/vesta/"+domRaw+".conf")
 		for _, r := range quotedLines(conf) {
 			addr, ok := normAddress(r["ACCOUNT"] + "@" + dom)
 			if !ok {
 				continue
 			}
-			q, _ := strconv.ParseUint(r["QUOTA"], 10, 32)
-			b.Mailboxes = append(b.Mailboxes, Mailbox{Address: addr, PasswordHash: cleanCrypt(r["MD5"]), QuotaMiB: uint32(q)})
+			var fwd []Forwarder
 			if r["FWD"] != "" {
-				b.Forwarders = append(b.Forwarders, parseForwarders(dom, addr+": "+r["FWD"], b)...)
+				fwd = parseForwarders(dom, addr+": "+r["FWD"], b)
+			}
+			hash := cleanCrypt(r["MD5"])
+			// An account that only forwards and has no password is a
+			// forwarder.
+			if r["FWD_ONLY"] != "yes" || len(fwd) == 0 || cryptHashLike(hash) {
+				q, _ := strconv.ParseUint(r["QUOTA"], 10, 32)
+				b.Mailboxes = append(b.Mailboxes, Mailbox{Address: addr, PasswordHash: hash, QuotaMiB: uint32(q)})
+			}
+			for _, f := range fwd {
+				// Hestia keeps a copy unless the account only forwards; a
+				// Postfix forwarder delivers only to the addresses it names.
+				if r["FWD_ONLY"] != "yes" && !slices.Contains(f.Destinations, addr) {
+					f.Destinations = append([]string{addr}, f.Destinations...)
+				}
+				b.Forwarders = append(b.Forwarders, f)
+			}
+			// Aliases are more addresses of the account.
+			for _, a := range strings.Split(r["ALIAS"], ",") {
+				if a = strings.TrimSpace(a); a == "" {
+					continue
+				}
+				if src, ok := normAddress(a + "@" + dom); ok {
+					b.Forwarders = append(b.Forwarders, Forwarder{Source: src, Destinations: []string{addr}})
+				} else {
+					b.warn("the alias %q of %s was not carried over: it is not a valid address", clip(a), addr)
+				}
 			}
 		}
 		mc, _ := firstMeta(meta, "mail/"+domRaw+"/hestia/mail.conf", "mail/"+domRaw+"/vesta/mail.conf")
@@ -461,7 +546,9 @@ func buildHestia(meta map[string]string, wrapper string) (*Bundle, error) {
 			if r["SUSPENDED"] == "yes" || r["CMD"] == "" {
 				continue
 			}
-			cmd := strings.NewReplacer("%quote%", "'", "%dquote%", "\"").Replace(r["CMD"])
+			// Hestia turns %quote% back into ' and %dots% into : as it
+			// writes the crontab.
+			cmd := strings.NewReplacer("%quote%", "'", "%dquote%", "\"", "%dots%", ":").Replace(r["CMD"])
 			b.Cron = append(b.Cron, strings.Join([]string{r["MIN"], r["HOUR"], r["DAY"], r["MONTH"], r["WDAY"], cmd}, " "))
 		}
 	}
@@ -508,6 +595,12 @@ type cpMeta struct {
 		Name     string `xml:"dbName"`
 		User     string `xml:"dbUser"`
 		Password string `xml:"password"`
+		// CyberPanel 2.1 and later list every user of the database.
+		Users []struct {
+			User     string `xml:"dbUser"`
+			Host     string `xml:"dbHost"`
+			Password string `xml:"password"`
+		} `xml:"databaseUsers"`
 	} `xml:"Databases>database"`
 	DNS []struct {
 		Type     string `xml:"type"`
@@ -569,6 +662,15 @@ func buildCyberPanel(meta map[string]string, wrapper string) (*Bundle, error) {
 		if d.User != "" {
 			db.Users = []DBUser{{Name: d.User, Host: "localhost", PasswordHash: d.Password}}
 		}
+		for _, u := range d.Users {
+			host := u.Host
+			if host == "" {
+				host = "localhost"
+			}
+			if u.User != "" {
+				db.Users = append(db.Users, DBUser{Name: u.User, Host: host, PasswordHash: u.Password})
+			}
+		}
 		b.Databases = append(b.Databases, db)
 	}
 	for _, e := range m.Emails {
@@ -588,12 +690,42 @@ func buildCyberPanel(meta map[string]string, wrapper string) (*Bundle, error) {
 			default:
 				continue // records for other zones
 			}
-			recs = append(recs, map[string]string{"RECORD": name, "TYPE": r.Type, "VALUE": r.Content, "PRIORITY": r.Priority, "TTL": r.TTL})
+			recs = append(recs, map[string]string{"RECORD": name, "TYPE": r.Type, "VALUE": absoluteTarget(r.Type, r.Content), "PRIORITY": r.Priority, "TTL": r.TTL})
 		}
 		b.DNSZones = []DNSZone{{Domain: primary, Zone: zoneFromRecords(primary, recs)}}
 	}
+	// Certificates: a full chain names the chain after the certificate, so
+	// those files are paired first.
+	var pems, leaves []string
+	for _, k := range sortedKeys(meta) {
+		switch {
+		case strings.Contains(k, "/") || !strings.HasSuffix(k, ".pem"):
+		case strings.HasSuffix(k, ".cert.pem"):
+			leaves = append(leaves, meta[k])
+		default:
+			pems = append(pems, meta[k])
+		}
+	}
+	collectTLS(b, append(pems, leaves...))
 	if wrapper != "" {
 		b.SourceVersion = path.Base(wrapper)
 	}
 	return b, nil
+}
+
+// absoluteTarget adds the final dot to the host name that ends the data of
+// a CNAME, NS, PTR, MX or SRV record as PowerDNS, and so CyberPanel, keeps
+// it: a zone file reads a name without the dot as one below the zone.
+func absoluteTarget(typ, content string) string {
+	switch strings.ToUpper(typ) {
+	case "CNAME", "NS", "PTR", "MX", "SRV":
+	default:
+		return content
+	}
+	f := strings.Fields(content)
+	if len(f) == 0 || strings.HasSuffix(f[len(f)-1], ".") {
+		return content
+	}
+	f[len(f)-1] += "."
+	return strings.Join(f, " ")
 }

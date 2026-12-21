@@ -28,6 +28,7 @@
         <label>2FA TOTP Code (if enabled) <input name="totp_code" inputmode="numeric" maxlength="6" placeholder="123456"></label>
         <button type="submit">Sign In</button>
       </form>
+      <p class="msg">Mailbox and FTP logins use their whole address, such as you@example.com, and need no 2FA code.</p>
       <p id="loginMsg" class="msg"></p>
     </section>
 
@@ -38,7 +39,7 @@
         <button type="button" class="tab" data-tab="dns">DNS Zone Editor</button>
         <button type="button" class="tab" data-tab="email">Email Hub</button>
         <button type="button" class="tab" data-tab="services">Services &amp; Containers</button>
-        <button type="button" class="tab" data-tab="monitoring">Monitoring</button>
+        <button type="button" class="tab" data-tab="monitoring">Monitoring<span id="monAlertBadge" class="badge hidden"></span></button>
         <button type="button" class="tab" data-tab="migrate">cPanel / DA Migration &amp; WHMCS</button>
         <button type="button" class="tab" data-tab="backups">Backups</button>
         <button type="button" class="tab" data-tab="security">Security &amp; Audit</button>
@@ -102,6 +103,16 @@
             <button type="button" id="sslLoadBtn" class="secondary">Show certificates</button>
           </div>
           <div id="sslList" class="card-stack"></div>
+          <div id="cfBox" class="grid hidden">
+            <h4>DNS at Cloudflare</h4>
+            <p class="msg">If a domain's DNS is at Cloudflare, for example behind its proxy, the panel can check the domain there. In Cloudflare, create an API token with the permission Zone &gt; DNS &gt; Edit for those zones (not the Global API Key) and paste it here. It is stored encrypted and never shown again.</p>
+            <p class="msg" id="cfState"></p>
+            <div class="row">
+              <input id="cfToken" type="password" autocomplete="off" placeholder="Cloudflare API token">
+              <button type="button" id="cfSaveBtn" class="secondary">Save token</button>
+              <button type="button" id="cfRemoveBtn" class="secondary hidden">Remove token</button>
+            </div>
+          </div>
         </div>
         <form id="acmeSettingsForm" class="card grid admin-only hidden">
           <h3>Automatic SSL settings</h3>
@@ -140,6 +151,28 @@
           <textarea name="zone_text" rows="6" placeholder="Paste BIND / cPanel / DirectAdmin zone records"></textarea>
           <button type="submit">Apply Zone</button>
         </form>
+
+        <h3>DNSSEC</h3>
+        <form id="dnssecForm" class="grid">
+          <input name="account" placeholder="Account" required>
+          <input name="domain" placeholder="Domain" required>
+          <button type="submit" class="secondary">Show DNSSEC</button>
+          <button type="button" id="dnssecOnBtn">Sign the Zone</button>
+          <button type="button" id="dnssecOffBtn" class="secondary">Stop Signing</button>
+          <button type="button" id="dnssecKskBtn" class="secondary">Replace the KSK</button>
+        </form>
+        <div id="dnssecView" class="msg"></div>
+
+        <div class="admin-only hidden">
+          <h3>DNSSEC Key Rollovers</h3>
+          <p class="msg">Each signed zone's ZSK is replaced on its own; the KSK only when the domain's owner asks, since the registrar needs its new DS record.</p>
+          <form id="dnssecRolloverForm" class="grid">
+            <label><input type="checkbox" name="enabled"> Replace ZSKs automatically</label>
+            <input name="zsk_days" type="number" min="30" max="365" placeholder="Days between ZSK rollovers (30-365)">
+            <button type="submit">Save Rollover Settings</button>
+          </form>
+          <div id="dnssecRollovers" class="msg"></div>
+        </div>
       </section>
 
       <section id="tab-email" class="panel card hidden">
@@ -380,10 +413,11 @@
             </div>
             <form class="card grid admin-only hidden" id="spamFilterForm">
               <h3>Server-wide spam blocklists</h3>
-              <p class="msg">The spam filter already checks Spamhaus, Mailspike, SURBL, URIBL and other public blocklists through this server's own DNS resolver. Spamhaus is free only for small, non-commercial servers; for anything else get a free Data Query Service key and enter it here.</p>
+              <p class="msg">The spam filter already checks Spamhaus, Mailspike, SURBL, URIBL and other public blocklists through this server's own DNS resolver. Spamhaus is free only for small, non-commercial servers; for anything else get a free Data Query Service key and enter it here. The hourly blocklist checks under Monitoring use it too.</p>
               <label>Spamhaus DQS key
                 <input name="dqs_key" type="password" autocomplete="off" placeholder="Not set">
               </label>
+              <button type="button" id="dqsRemoveBtn" class="secondary hidden">Remove the saved key</button>
               <div id="extraBlocklists" class="grid"></div>
               <label>Senders blocked on the whole server (one per line: address, domain, IP or network)
                 <textarea name="global_block" rows="4" placeholder="spam.example&#10;198.51.100.0/24"></textarea>
@@ -421,6 +455,7 @@
           <div class="split-grid">
             <div class="card">
               <h3>Active Mailboxes</h3>
+              <p class="msg">With panel sign-in on, a mailbox can sign in here with its address and password, and manage its own password, forwarding, filters and autoreply.</p>
               <div id="mailboxList" class="card-stack">None configured yet.</div>
             </div>
             <div class="card">
@@ -474,6 +509,22 @@
           </label>
           <button type="submit">Apply DB Quota Lock</button>
         </form>
+        <div class="grid" id="ftpCard">
+          <h3>FTP Accounts</h3>
+          <p class="msg">An FTP account works in one folder of the account's home. Its login is a name at one of the account's domains, such as deploy@example.com. With panel sign-in on, it can sign in here too, with the same login and password, and then sees only the file manager of its folder.</p>
+          <div class="row">
+            <input id="ftpAccount" placeholder="Account">
+            <button type="button" id="ftpLoadBtn" class="secondary">Show FTP accounts</button>
+          </div>
+          <div id="ftpList" class="card-stack"></div>
+          <form id="ftpAddForm" class="grid">
+            <input name="login" placeholder="Login, e.g. deploy@example.com" required autocomplete="off">
+            <input name="password" type="password" placeholder="Password (8 characters or more)" required minlength="8" autocomplete="new-password">
+            <input name="folder" placeholder="Folder, e.g. public_html/shop (empty: the whole home)" autocomplete="off">
+            <input name="quota_mib" type="number" min="0" value="0" placeholder="Quota MiB (0 = none)">
+            <button type="submit">Add FTP Account</button>
+          </form>
+        </div>
         <form id="containerForm" class="grid">
           <h3>Deploy Rootless Container (Podman + Tenant Slice)</h3>
           <input name="account" placeholder="Account" required>
@@ -550,6 +601,17 @@
             <div id="monDelivCount" class="kpi-val">0</div>
           </div>
         </div>
+        <div id="myAlertsCard" class="card grid hidden">
+          <h3>Alerts</h3>
+          <p id="myAlertIntro" class="msg"></p>
+          <div id="myAlertOpen"></div>
+          <details class="adv-box">
+            <summary>Solved in the last 7 days</summary>
+            <div id="myAlertSolved"></div>
+          </details>
+          <label class="row"><input type="checkbox" id="myAlertMail"> Email me about these problems</label>
+          <p id="myAlertMailOut" class="msg"></p>
+        </div>
         <div id="monUsageList" class="card-stack">Loading resource metrics...</div>
         <div id="alertsCard" class="card grid admin-only hidden">
           <h3>Alerts</h3>
@@ -603,6 +665,25 @@
             <button type="submit">Save alert settings</button>
           </form>
         </div>
+        <div id="blocklistCard" class="card grid admin-only hidden">
+          <h3>Blocklists</h3>
+          <p class="msg">Once an hour, while alerts are on, the panel asks Spamhaus ZEN and SpamCop whether one of this server's public addresses is listed; Spamhaus through DQS when the spam filter has a DQS key. A listing is a critical alert. "Not checked" means the list did not answer; it neither raises nor solves an alert.</p>
+          <div id="blocklistStatus"></div>
+        </div>
+        <div id="promCard" class="card grid admin-only hidden">
+          <h3>Prometheus metrics</h3>
+          <p class="msg">Off by default. When on, Prometheus can read the usage of the server and the accounts, open alerts, certificate expiry, the last good nightly backup and the blocklist results at /metrics on the admin port (2087), with a scrape token. The usage values come from the alert checks, so they need alerts on.</p>
+          <form id="promForm" class="grid">
+            <label class="row"><input type="checkbox" name="enabled"> Serve metrics at /metrics</label>
+            <label>Addresses or networks that may read them, one per line (empty: any address with the token) <textarea name="allow_cidrs" rows="2" placeholder="192.0.2.10&#10;2001:db8:1::/48"></textarea></label>
+            <div class="row">
+              <button type="submit">Save metrics settings</button>
+              <button type="button" id="promNewTokenBtn" class="secondary">Make a new token</button>
+              <span id="promState" class="msg"></span>
+            </div>
+          </form>
+          <div id="promToken" class="notice hidden"></div>
+        </div>
       </section>
 
       <section id="tab-migrate" class="panel card hidden">
@@ -631,7 +712,7 @@
 
       <section id="tab-backups" class="panel card hidden">
         <h2>Account Backups</h2>
-        <p class="msg">A backup holds the account's files, mail, databases, DNS and settings. An CocoPanel backup is one plain folder per account (files, mail, databases, dns, ssl, account.json). cPanel and DirectAdmin backups can also be restored on those panels.</p>
+        <p class="msg">A backup holds the account's files, mail, databases, DNS and settings. An CocoPanel backup is one plain folder per account (files, mail, databases, dns, ssl, account.json). cPanel and DirectAdmin backups can also be restored on those panels. A backup is checked before it is restored, and is not restored while its check finds problems.</p>
         <form id="backupForm" class="row">
           <input name="account" placeholder="Account" required>
           <select name="format" aria-label="Backup format">
@@ -662,7 +743,7 @@
 
         <form id="uploadSettingsForm" class="card grid admin-only hidden">
           <h3>Backup uploads</h3>
-          <p class="msg">Upload an CocoPanel, cPanel, DirectAdmin, Hestia or CyberPanel backup above, then check and restore it. Admins and resellers can always upload backups of the accounts they manage.</p>
+          <p class="msg">Upload an CocoPanel, cPanel, DirectAdmin, Hestia, CyberPanel, Plesk, aaPanel or CWP backup above, then check and restore it. Admins and resellers can always upload backups of the accounts they manage.</p>
           <label class="row"><input type="checkbox" name="users_may_upload"> Account owners may upload their own backups</label>
           <div class="row">
             <label>Largest file for owners, GiB <input name="user_max_gib" type="number" min="1" max="1000"></label>
@@ -674,6 +755,7 @@
         <form id="offsiteForm" class="card grid admin-only hidden">
           <h3>Nightly off-server backups</h3>
           <p class="msg">Every account is backed up each night with restic: encrypted, and only changes are stored after the first night. Each account is packed as its own user; restic never reads account files.</p>
+          <p id="offsiteUnavailable" class="notice hidden"></p>
           <label class="row"><input type="checkbox" name="enabled"> Back up every night</label>
           <label>Where backups go
             <select name="kind">
@@ -746,6 +828,32 @@
           <h3>Recent security events</h3>
           <div id="guardIncidents" class="mono"></div>
         </div>
+        <div id="guardMine" class="hidden">
+          <div class="row">
+            <button id="guardMineRefreshBtn" type="button" class="secondary">Refresh</button>
+            <span id="guardMineOut" class="msg"></span>
+          </div>
+          <h3>Addresses blocked for attacking your accounts</h3>
+          <div id="guardMineActive" class="mono"></div>
+          <h3>Under attack from many addresses now</h3>
+          <div id="guardMineAttacked" class="mono"></div>
+          <h3>Recent security events for your accounts</h3>
+          <div id="guardMineIncidents" class="mono"></div>
+        </div>
+        <section id="uaCard" class="hidden">
+          <h2>Under-attack mode</h2>
+          <p class="msg">A site in this mode first shows every visitor a browser check that takes a few seconds; a visitor who passed it gets through for an hour, on that site only. Use it while a site is flooded with requests. Visitors without JavaScript, feed readers, apps and other servers cannot pass, except on the paths listed for the site; /.well-known/ (certificates) always passes, login pages never skip the check.</p>
+          <div class="row">
+            <button id="uaRefreshBtn" type="button" class="secondary">Refresh</button>
+            <span id="uaStatusOut" class="msg"></span>
+          </div>
+          <p id="uaGuardDown" class="notice hidden" role="alert"></p>
+          <div class="row admin-only hidden">
+            <span id="uaAllText" class="msg"></span>
+            <button id="uaAllBtn" type="button" class="secondary">Turn on for every site</button>
+          </div>
+          <div id="uaSites"></div>
+        </section>
         <h2>Malware Scan</h2>
         <form id="malwareScanForm" class="row">
           <input name="account" placeholder="Account" required>
@@ -820,20 +928,117 @@
           <input name="command" placeholder="Command path (e.g. /usr/local/bin/php)" required>
           <button type="submit" class="secondary">Save Cron Job</button>
         </form>
-        <form id="firewallForm" class="grid">
-          <h3>Host Firewall (nftables &amp; Port-25 Isolation — Admin)</h3>
-          <label>SSH Port <input name="ssh_port" type="number" min="1" max="65535" value="22"></label>
-          <label>User Panel Port <input name="user_panel_port" type="number" min="1" max="65535" value="2083"></label>
-          <label>Admin Panel Port <input name="admin_panel_port" type="number" min="1" max="65535" value="2087"></label>
-          <label>Webmail Port <input name="webmail_port" type="number" min="1" max="65535" value="2096"></label>
-          <input name="admin_allow_cidrs" placeholder="Admin Allow CIDRs (comma-separated, optional)">
-          <label class="row">
-            <input type="checkbox" name="restrict_outbound_smtp" checked>
-            Block non-Postfix outbound SMTP port 25 traffic per tenant UID
-          </label>
-          <button type="submit">Apply Firewall Ruleset</button>
-        </form>
+        <section id="fwCard" class="admin-only hidden">
+          <h2>Host firewall</h2>
+          <div class="row">
+            <button id="fwRefreshBtn" type="button" class="secondary">Refresh</button>
+            <span id="fwStatusOut" class="msg"></span>
+          </div>
+          <div id="fwTrial" class="notice hidden" role="alert">
+            <p id="fwTrialText"></p>
+            <div class="row">
+              <button id="fwKeepBtn" type="button">Keep these rules</button>
+              <button id="fwUndoBtn" type="button" class="secondary">Undo now</button>
+            </div>
+          </div>
+          <p id="fwLastUndo" class="msg"></p>
+          <form id="fwForm" class="grid">
+            <h3>Rules</h3>
+            <p class="msg">Every change runs on trial for 2 minutes: unless you keep it here, the server puts the previous rules back by itself, also when this page is closed.</p>
+            <label>SSH port <input name="SshPort" type="number" min="1" max="65535" value="22" required></label>
+            <label>User panel port <input name="UserPanelPort" type="number" min="1" max="65535" value="2083" required></label>
+            <label>Admin panel port <input name="AdminPanelPort" type="number" min="1" max="65535" value="2087" required></label>
+            <label>Webmail port <input name="WebmailPort" type="number" min="1" max="65535" value="2096" required></label>
+            <label>Open TCP ports <input name="TcpPorts" value="21, 25, 53, 80, 110, 143, 443, 465, 587, 993, 995, 2222"></label>
+            <label>Open UDP ports <input name="UdpPorts" value="53, 443"></label>
+            <input name="AdminAllowCidrs" placeholder="Networks allowed to the admin panel, comma-separated (empty: any address)">
+            <label class="row"><input type="checkbox" name="EnableFtpPassive" checked> Open the FTP passive ports (49152-65534)</label>
+            <label class="row"><input type="checkbox" name="RestrictOutboundSmtp" checked> Only the mail server may send out on port 25</label>
+            <h3>Country blocks</h3>
+            <select name="BlockedCountries" multiple size="10" aria-label="Countries to block"></select>
+            <p class="msg">Hold Ctrl (⌘ on a Mac) to pick more than one country.</p>
+            <p id="fwBlockedSummary" class="msg"></p>
+            <select name="CountryScope" aria-label="What a country block covers">
+              <option value="all">Block every new connection from these countries</option>
+              <option value="logins">Block logins only (SSH, FTP, panels, webmail, mail apps); websites, incoming mail and DNS stay open</option>
+            </select>
+            <input name="CountryAllowCidrs" placeholder="Networks country blocks never touch, comma-separated (optional)">
+            <div class="row">
+              <button type="submit">Apply on trial</button>
+              <button id="fwCheckBtn" type="button" class="secondary">Check only</button>
+            </div>
+            <div id="fwWarnings" class="msg"></div>
+          </form>
+          <h3>Profiles</h3>
+          <div id="fwProfiles" class="mono"></div>
+          <form id="fwProfileForm" class="row">
+            <input name="name" placeholder="Profile name (e.g. maintenance)" maxlength="64" required>
+            <button type="submit" class="secondary">Save the rules above as a profile</button>
+          </form>
+          <h3>Country data</h3>
+          <div id="fwCountries" class="msg"></div>
+          <div class="row">
+            <button id="fwCountriesBtn" type="button" class="secondary">Download now</button>
+          </div>
+          <p class="msg"><a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a>: DB-IP IP to Country Lite, under the Creative Commons Attribution 4.0 license, updated weekly while a country is blocked.</p>
+        </section>
       </section>
+    </section>
+
+    <!-- A mailbox's or FTP account's own login sees only this. -->
+    <section id="subView" class="hidden">
+      <div id="subStatus" class="msg" role="status"></div>
+      <section id="subMailbox" class="card hidden">
+        <div class="hub-head">
+          <div>
+            <h2 id="subMailTitle">Your mailbox</h2>
+            <p id="subMailUsage" class="msg"></p>
+          </div>
+          <a id="subWebmail" class="button-link" href="/" target="_blank" rel="noopener noreferrer">Open webmail</a>
+        </div>
+        <div class="split-grid">
+          <form id="subForwardForm" class="grid">
+            <h3>Forwarding</h3>
+            <p class="msg">Send your mail on to up to 10 other addresses.</p>
+            <textarea name="forward_to" rows="3" placeholder="One address per line, e.g. me@example.com"></textarea>
+            <label class="row"><input type="checkbox" name="keep_copy" checked> Keep a copy here too</label>
+            <button type="submit">Save forwarding</button>
+          </form>
+          <div>
+            <h3>Spam filter</h3>
+            <p id="subSpam" class="msg"></p>
+            <p class="msg">The account's owner sets these. Spam goes to your Junk folder.</p>
+          </div>
+        </div>
+        <h3>Filters and autoreply</h3>
+        <p class="msg">Sort, forward or delete incoming mail automatically, and answer mail while you are away. Rules are checked from the top; "move", "forward" and "delete" stop the rules below.</p>
+        <div id="subFilterRules" class="card-stack"></div>
+        <button type="button" id="subFilterAddBtn" class="secondary">Add a rule</button>
+        <fieldset class="autoreply">
+          <legend>Autoreply</legend>
+          <label class="row"><input type="checkbox" id="subArEnabled"> Answer incoming mail automatically</label>
+          <input id="subArSubject" placeholder="Subject, e.g. Out of office" maxlength="200">
+          <textarea id="subArMessage" rows="4" placeholder="Message" maxlength="4000"></textarea>
+          <div class="row">
+            <label>From <input type="date" id="subArStart"></label>
+            <label>Until <input type="date" id="subArEnd"></label>
+            <label>Answer the same sender once every (days) <input type="number" id="subArDays" min="1" max="30" value="1"></label>
+          </div>
+        </fieldset>
+        <button type="button" id="subFilterSaveBtn">Save filters</button>
+      </section>
+      <section id="subFtp" class="card hidden">
+        <h2 id="subFtpTitle">Your FTP folder</h2>
+        <p id="subFtpInfo" class="msg"></p>
+        <p id="subFtpConnect" class="msg"></p>
+      </section>
+      <form id="subPasswordForm" class="card grid">
+        <h3>Your password</h3>
+        <p id="subPasswordNote" class="msg"></p>
+        <input name="current_password" type="password" placeholder="Current password" required autocomplete="current-password">
+        <input name="new_password" type="password" placeholder="New password (8 characters or more)" required minlength="8" autocomplete="new-password">
+        <button type="submit">Change password</button>
+      </form>
     </section>
   </main>
   <script src="/app.js"></script>

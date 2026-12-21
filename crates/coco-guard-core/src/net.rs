@@ -252,6 +252,14 @@ impl IpSet {
         }
     }
 
+    /// A set of inclusive ranges (`lo <= hi`), merged.
+    pub fn from_ranges(v4: Vec<(u32, u32)>, v6: Vec<(u128, u128)>) -> Self {
+        IpSet {
+            v4: merge(v4),
+            v6: merge(v6),
+        }
+    }
+
     /// Parses a blocklist or allow-list feed: one address or CIDR per line.
     /// Blank lines and text after `#` or `;` are ignored. Only the first
     /// whitespace-separated token of a line is used, which accepts common
@@ -288,6 +296,11 @@ impl IpSet {
     /// Number of stored ranges (not addresses).
     pub fn range_count(&self) -> usize {
         self.v4.len() + self.v6.len()
+    }
+
+    /// Stored ranges per family: (IPv4, IPv6).
+    pub fn range_counts(&self) -> (usize, usize) {
+        (self.v4.len(), self.v6.len())
     }
 
     pub fn union(&self, other: &IpSet) -> IpSet {

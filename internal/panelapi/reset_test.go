@@ -7,8 +7,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/coco-panel/cocopanel/internal/panelauth"
 )
 
 func (e *loginEnv) post(path string, body any) (int, map[string]any) {
@@ -88,27 +86,4 @@ func TestEmailResetAndNotices(t *testing.T) {
 		t.Fatalf("no limit: %d", code)
 	}
 
-}
-
-func TestOwnerNotices(t *testing.T) {
-	e := newCertEnv(t, Config{})
-	ctx := context.Background()
-	_ = e.auth.SetUserEmail(ctx, "alice", "owner@alice.example.test")
-	_ = e.auth.SaveTLSCert(ctx, panelauth.TLSCert{Domain: "alice.example.test", Account: "alice", Source: "acme", State: "ok"})
-	e.srv.notifyOwners(ctx, alertReport{
-		Opened: []panelauth.Alert{
-			{Key: "traffic:alice", Title: "Account alice has used all of its monthly traffic", Detail: "1 GiB of 1 GiB."},
-			{Key: "disk:/", Title: "Disk / is 91% full"},
-		},
-		Worse: []panelauth.Alert{{Key: "cert:alice.example.test", Title: "The certificate for alice.example.test expires in 2 days"}},
-	})
-	mails := e.actions("send-alert-mail")
-	if len(mails) != 2 {
-		t.Fatalf("notices: %v", mails)
-	}
-	for _, m := range mails {
-		if m["To"].([]any)[0] != "owner@alice.example.test" || !strings.HasPrefix(m["Subject"].(string), "Your hosting account alice: ") {
-			t.Fatalf("notice: %v", m)
-		}
-	}
 }

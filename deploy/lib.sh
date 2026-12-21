@@ -118,6 +118,11 @@ install_web_config() {
   done
   # A server without webmail has nothing to lead to there.
   [[ -d /var/lib/roundcube ]] || sed -i '/:2096/d' /etc/nginx/coco-panel-paths.conf
+  # The distribution's own changes when deploy/platform.sh is loaded (the
+  # installer loads it): older nginx, the guard's groups, the firewall.
+  if declare -F coco_configure_host >/dev/null; then
+    coco_configure_host
+  fi
   nginx -t -c /etc/nginx/nginx.conf
 }
 

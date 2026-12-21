@@ -39,6 +39,19 @@ pub enum CliMode {
     /// Brings every hosted zone under the zone transfer settings, started
     /// by the agent after they change.
     ApplyDnsTransfers,
+    /// Undoes the firewall change on trial `id`: `-firewall-undo=<id>`,
+    /// from the trial's timer.
+    FirewallUndo {
+        id: String,
+    },
+    /// Puts the confirmed firewall rules back, at boot; a trial is undone.
+    RestoreFirewall,
+    /// Downloads the firewall's country data: `-update-countries`, or
+    /// `-update-countries=if-used` (the weekly timer) only while a country
+    /// is blocked.
+    UpdateCountries {
+        forced: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +137,20 @@ where
                         spec: value.to_string(),
                     }
                 }
+                "-firewall-undo" | "--firewall-undo" => {
+                    if !coco_agent_core::firewall::valid_trial_id(value) {
+                        return Err("invalid firewall trial id".into());
+                    }
+                    cfg.mode = CliMode::FirewallUndo {
+                        id: value.to_string(),
+                    }
+                }
+                "-update-countries" | "--update-countries" => {
+                    if value != "if-used" {
+                        return Err("-update-countries takes only =if-used".into());
+                    }
+                    cfg.mode = CliMode::UpdateCountries { forced: false }
+                }
                 _ => return Err("unknown argument".into()),
             }
             continue;
@@ -142,6 +169,10 @@ where
             "-db-watchdog" | "--db-watchdog" => cfg.mode = CliMode::DbWatchdog,
             "-offsite-run" | "--offsite-run" => cfg.mode = CliMode::OffsiteRun,
             "-rotate-logs" | "--rotate-logs" => cfg.mode = CliMode::RotateLogs,
+            "-restore-firewall" | "--restore-firewall" => cfg.mode = CliMode::RestoreFirewall,
+            "-update-countries" | "--update-countries" => {
+                cfg.mode = CliMode::UpdateCountries { forced: true }
+            }
             "-scan" | "--scan" | "scan" => {
                 let val = iter.next().ok_or("missing scan document root path")?;
                 cfg.mode = CliMode::Scan {
@@ -254,5 +285,38 @@ mod tests {
         let snap = parse_args(["-snapshot", "pre-mig-2026"]).unwrap();
         assert!(matches!(snap.mode, CliMode::Snapshot { ref id, .. } if id == "pre-mig-2026"));
         assert!(parse_args(["-snapshot", "../escape"]).is_err());
+    }
+
+    #[test]
+    fn parses_firewall_modes() {
+        assert_eq!(
+            parse_args(["-firewall-undo=00112233445566aa"])
+                .unwrap()
+                .mode,
+            CliMode::FirewallUndo {
+                id: "00112233445566aa".to_string()
+            }
+        );
+        for bad in [
+            "-firewall-undo=",
+            "-firewall-undo=../../etc",
+            "-firewall-undo=00112233445566AA",
+            "-firewall-undo=00112233445566aa.timer",
+        ] {
+            assert!(parse_args([bad]).is_err(), "{bad}");
+        }
+        assert_eq!(
+            parse_args(["-restore-firewall"]).unwrap().mode,
+            CliMode::RestoreFirewall
+        );
+        assert_eq!(
+            parse_args(["-update-countries"]).unwrap().mode,
+            CliMode::UpdateCountries { forced: true }
+        );
+        assert_eq!(
+            parse_args(["-update-countries=if-used"]).unwrap().mode,
+            CliMode::UpdateCountries { forced: false }
+        );
+        assert!(parse_args(["-update-countries=always"]).is_err());
     }
 }

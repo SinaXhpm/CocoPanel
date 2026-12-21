@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# One-command CocoPanel installer for a fresh, minimal Debian 13 (trixie) host.
+# One-command CocoPanel installer for a fresh, minimal Debian 13 (trixie)
+# host, or a candidate platform from deploy/PLATFORMS.md. What differs per
+# distribution is in deploy/platform.sh and deploy/platform-policy.json.
 set -euo pipefail
 
 COCO_PROFILE="full"     # full | web-only
@@ -7,18 +9,25 @@ COCO_HOME_BASE="/home"
 COCO_PUBLIC_IPS=""
 COCO_ADMIN_USER="admin"
 COCO_REBOOT_POLICY=--manual-reboots
+check_only=false
+binary_dir=""
 
 usage() {
   cat <<'EOF'
-Usage: sudo bash deploy/install.sh [--profile full|web-only] [--home-base /home] [--public-ip IP[,IP]] [--admin-user admin] [--scheduled-reboots|--fast-reboots]
+Usage: sudo bash deploy/install.sh [--check] [--bin-dir PATH] [--profile full|web-only] [--home-base /home] [--public-ip IP[,IP]] [--admin-user admin] [--scheduled-reboots|--fast-reboots]
+--check runs preflight checks without changing the host. --bin-dir uses trusted prebuilt Linux binaries.
 Requires a clean Debian 13 (trixie) host with ext4 + prjquota support on home storage;
-deploy/home-volume.sh sets that up. Programs are taken from bin/ when
-deploy/build.sh has put them there, and are built here otherwise.
+deploy/home-volume.sh sets that up. Programs are taken from --bin-dir, or from bin/ when
+deploy/build.sh has put them there, and are built here otherwise. Ubuntu 22.04,
+24.04 and 26.04 LTS, AlmaLinux 10 and Rocky Linux 10 are untested candidates for --profile web-only
+(see deploy/PLATFORMS.md); --fast-reboots is for Debian and Ubuntu only.
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --check) check_only=true; shift ;;
+    --bin-dir) binary_dir="${2:?--bin-dir requires a directory}"; shift 2 ;;
     --profile) COCO_PROFILE="${2:-}"; shift 2 ;;
     --home-base) COCO_HOME_BASE="${2:-}"; shift 2 ;;
     --public-ip) COCO_PUBLIC_IPS="${2:-}"; shift 2 ;;
@@ -29,26 +38,58 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# --bin-dir is relative to where the installer was started.
+if [[ -n "$binary_dir" ]]; then
+  binary_dir="$(cd "$binary_dir" && pwd)"
+fi
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo_root"
+# shellcheck source=deploy/lib.sh
+. deploy/lib.sh
+# shellcheck source=deploy/platform.sh
+. deploy/platform.sh
+[[ "$COCO_PROFILE" == full || "$COCO_PROFILE" == web-only ]] || die "--profile is full or web-only."
+for tool in python3 ss ip findmnt systemctl; do
+  command -v "$tool" >/dev/null || { echo "Missing preflight command: $tool" >&2; exit 1; }
+done
+management_ips="$(python3 - "$COCO_PUBLIC_IPS" <<'PY'
+import ipaddress, sys
+try:
+    for raw in sys.argv[1].split(",") if sys.argv[1] else []:
+        ip = ipaddress.ip_address(raw)
+        if ip.is_unspecified or ip.is_multicast or "%" in raw:
+            raise ValueError()
+        print(ip)
+except ValueError:
+    sys.exit("Invalid --public-ip. Supply comma-separated IPv4 or IPv6 addresses.")
+PY
+)"
+
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "ERROR: deploy/install.sh must run as root." >&2
   exit 1
 fi
 
-repo_root="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$repo_root"
-# shellcheck source=deploy/lib.sh
-. deploy/lib.sh
-[[ "$COCO_PROFILE" == full || "$COCO_PROFILE" == web-only ]] || die "--profile is full or web-only."
-
 echo "==> Running CocoPanel pre-flight checks..."
 
-if [[ -r /etc/os-release ]]; then
+if [[ ! -r /etc/os-release ]]; then
+  echo "ERROR: Cannot verify Debian 13 without /etc/os-release." >&2
+  exit 1
+else
   # shellcheck source=/dev/null
   . /etc/os-release
-  if [[ "${ID:-}" != "debian" || "${VERSION_ID:-}" != "13" ]]; then
-    echo "ERROR: Debian 13 (trixie) required; found ID=${ID:-unknown} VERSION_ID=${VERSION_ID:-unknown}" >&2
+  if ! platform="$(coco_platform "${ID:-}" "${VERSION_ID:-}")"; then
+    echo "ERROR: Debian 13 (trixie) required; found ID=${ID:-unknown} VERSION_ID=${VERSION_ID:-unknown}. deploy/PLATFORMS.md lists the candidate platforms." >&2
     exit 1
   fi
+  coco_platform_load "$platform"
+fi
+# The checks for this distribution (nothing more on Debian 13).
+coco_preflight "$COCO_PROFILE" || exit 1
+# coco-fast-reboot knows Debian's and Ubuntu's kernel names only, and the
+# maintenance setup refuses it elsewhere: say so now, not after installing.
+if [[ "$COCO_REBOOT_POLICY" == --fast-reboots && "$coco_pkg" != apt ]]; then
+  die "--fast-reboots is for Debian and Ubuntu; use --scheduled-reboots on ${PRETTY_NAME:-$platform}."
 fi
 
 # An installation that stopped before its end (a download that hung, a lost
@@ -99,14 +140,14 @@ if (( free_gib < 8 )); then
 fi
 
 fqdn="$(hostname -f 2>/dev/null || true)"
-if [[ -z "$fqdn" || "$fqdn" != *.* ]]; then
+if [[ ! "$fqdn" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z0-9-]+$ ]]; then
   echo "ERROR: Set a valid FQDN hostname first (hostnamectl set-hostname panel.example.com)." >&2
   exit 1
 fi
 
 if ! timedatectl status 2>/dev/null | grep -qiE "System clock synchronized:\s*yes|NTP service:\s*active"; then
-  echo "WARN: NTP time sync is not active yet; enabling systemd-timesyncd..."
-  systemctl enable --now systemd-timesyncd 2>/dev/null || true
+  echo "WARN: NTP time sync is not active yet."
+  need_ntp=true
 fi
 
 if ip -6 route show default 2>/dev/null | grep -q .; then
@@ -125,36 +166,65 @@ This sets it up, if ${COCO_HOME_BASE} is empty; run one of them and start again:
   bash deploy/home-volume.sh disk /dev/NAME     with an empty disk or partition
   bash deploy/home-volume.sh image 50           with 50 GiB of the system disk
 EOF
+  [[ -z "$coco_fs_hint" ]] || echo "$coco_fs_hint" >&2
   exit 1
 fi
 
 # The SSH/SFTP account jail (bubblewrap) and accounts' containers (Podman) run
 # without privileges and need unprivileged user namespaces, which Debian 13
-# allows by default.
+# allows by default. (EL's kernel has no kernel.unprivileged_userns_clone,
+# only the second setting; Ubuntu's AppArmor limit is checked by
+# coco_preflight.)
 if [[ "$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || echo 1)" != "1" \
    || "$(sysctl -n user.max_user_namespaces 2>/dev/null || echo 1)" == "0" ]]; then
   echo "ERROR: Unprivileged user namespaces are disabled; the SSH/SFTP account jail needs them." >&2
   exit 1
 fi
 
-# Ready-made programs, or the packages to build them.
+# Ready-made programs: from --bin-dir, or from bin/ when deploy/build.sh put
+# them there. Otherwise they are built here: on Debian 13 with Debian's
+# packages, installed below; elsewhere with a toolchain that is already here.
 build=false
-programs_ready bin || build=true
+if [[ -n "$binary_dir" ]]; then
+  programs_ready "$binary_dir" || die "--bin-dir ${binary_dir} needs every one of: ${coco_sbin[*]} ${coco_bin[*]}"
+elif programs_ready bin; then
+  binary_dir="$repo_root/bin"
+else
+  build=true
+  binary_dir="$repo_root/bin"
+  if [[ "$platform" != debian-13 ]]; then
+    for tool in go cargo rustc cc; do
+      command -v "$tool" >/dev/null || die "Missing build tool: $tool. Install the project toolchain or use --bin-dir."
+    done
+  fi
+fi
+
+if $check_only; then
+  echo "Preflight passed for $fqdn ($COCO_PROFILE)."
+  exit 0
+fi
 
 install -d -m 0755 /etc/coco
 printf '%s\n' "$COCO_PROFILE" > "$unfinished"
 
-echo "==> Installing base Debian packages..."
-export DEBIAN_FRONTEND=noninteractive
-# Packages that a stopped run left half set up.
-if $again; then dpkg --configure -a; fi
-apt-get -o Acquire::Retries=2 update
-base_pkgs=(nginx "${php_pkgs[@]}" openssl acl quota e2fsprogs libsqlite3-0 nftables openssh-server openssh-sftp-server openssh-client bubblewrap logrotate cron ca-certificates curl restic git bind9-dnsutils)
-if [[ "$COCO_PROFILE" == "full" ]]; then
-  base_pkgs+=(mariadb-server postgresql pdns-server pdns-backend-sqlite3 postfix postfix-pcre postsrsd dovecot-imapd dovecot-pop3d pure-ftpd unbound dns-root-data "${container_pkgs[@]}" "${project_pkgs[@]}")
+if $build && [[ "$platform" != debian-13 ]]; then
+  echo "==> Building the programs before changing system packages..."
+  bash deploy/build.sh bin
+  build=false
 fi
+if [[ "${need_ntp:-false}" == true ]]; then systemctl enable --now "$coco_ntp_unit" 2>/dev/null || true; fi
+echo "==> Installing base $coco_label packages..."
+# Packages that a stopped run left half set up.
+if $again && [[ "$coco_pkg" == apt ]]; then DEBIAN_FRONTEND=noninteractive dpkg --configure -a; fi
+coco_pkg_update
+base_pkgs=("${coco_base_pkgs[@]}")
+if [[ "$COCO_PROFILE" == "full" ]]; then
+  base_pkgs+=("${coco_full_pkgs[@]}")
+fi
+# Only Debian 13 gets here with programs still to build (see above).
 if $build; then base_pkgs+=("${build_pkgs[@]}"); fi
-apt-get install -y --no-install-recommends "${base_pkgs[@]}"
+coco_pkg_install "${base_pkgs[@]}"
+coco_after_packages
 
 if [[ "$COCO_PROFILE" == "full" ]]; then
   echo "==> Adding Rspamd's signed package repository (Debian's copy lags)..."
@@ -198,7 +268,10 @@ panel_uid="$(id -u coco-panel)"
 
 echo "==> Installing CocoPanel's programs..."
 if $build; then bash deploy/build.sh bin; fi
-install_programs bin
+# Programs, and the SSH/SFTP account jail's login shells.
+install_programs "$binary_dir"
+# The jail's SFTP server and /etc names on this distribution.
+coco_configure_jail /usr/local/lib/coco/coco-jail
 install_commands
 
 install -d -m 0755 /etc/coco /etc/coco/tls /etc/coco/traffic /etc/coco/nginx-accounts /etc/coco/php-fpm /etc/nginx/coco-sites.d /etc/postfix/coco /etc/powerdns/coco-zones /etc/rspamd/local.d
@@ -216,7 +289,7 @@ install -d -m 0700 -o root -g root /etc/coco/backup /etc/coco/backup/ssh /var/ca
 install -d -m 0700 -o coco-panel -g coco-panel /var/backups/coco-incoming
 # Front web server traffic log: root-owned, outside every home.
 install -d -m 0750 -o root -g adm /var/log/coco-web
-install -m 0644 deploy/logrotate/coco-web /etc/logrotate.d/coco-web
+install -m 0644 "deploy/logrotate/$coco_logrotate" /etc/logrotate.d/coco-web
 
 if [[ ! -f /var/lib/coco-account-id/identities.sqlite3 ]]; then
   runuser -u coco-panel -- /usr/local/bin/coco-account-id init -state /var/lib/coco-account-id -uid-range 40000-49999 -project-range 100000-109999
@@ -226,7 +299,10 @@ fi
 # until the panel gets one from a CA (hostname and panel addresses), which
 # happens by itself once the hostname points to this server.
 if [[ ! -f /etc/coco/management-chain.pem ]]; then
+  names="DNS:$fqdn,IP:127.0.0.1"
+  for address in $management_ips; do names+=",IP:$address"; done
   openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+    -addext "subjectAltName=$names" \
     -subj "/CN=${fqdn}" \
     -keyout /etc/coco/management-key.pem \
     -out /etc/coco/management-chain.pem
@@ -235,10 +311,23 @@ fi
 
 if [[ ! -f /etc/coco/guard.json ]]; then
   install -m 0640 -o root -g coco-guard deploy/guard.json.example /etc/coco/guard.json
+  # This distribution's guard settings, if it has any (none on Debian 13).
+  python3 - "$platform" <<'PY'
+import json, sys
+with open("deploy/platform-policy.json", "r", encoding="utf-8") as f:
+    override = json.load(f)[sys.argv[1]]["guard"]
+if override:
+    with open("/etc/coco/guard.json", "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    cfg.update(override)
+    with open("/etc/coco/guard.json", "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+PY
 fi
 
 if [[ ! -f /etc/coco/agent.json ]]; then
-  python3 - "$panel_uid" "$vol_uuid" "$COCO_HOME_BASE" "$COCO_PROFILE" <<'PY'
+  python3 - "$panel_uid" "$vol_uuid" "$COCO_HOME_BASE" "$COCO_PROFILE" "$platform" "${coco_nginx_version:-}" "${coco_systemd_version:-}" <<'PY'
 import json, os, sys
 with open("deploy/agent.json.example", "r", encoding="utf-8") as f:
     pol = json.load(f)
@@ -251,6 +340,13 @@ if sys.argv[4] == "web-only":
     # What is not installed is refused with a clear answer.
     for service in ("Databases", "Ftp", "Mail", "Dns", "Containers"):
         pol["Manage" + service] = False
+# This distribution's PHP, names and versions; Debian 13 has none.
+with open("deploy/platform-policy.json", "r", encoding="utf-8") as f:
+    pol.update(json.load(f)[sys.argv[5]]["agent"])
+if sys.argv[6]:
+    pol["NginxVersion"] = sys.argv[6]
+if sys.argv[7]:
+    pol["SystemdVersion"] = int(sys.argv[7])
 with open("/etc/coco/agent.json", "w", encoding="utf-8") as f:
     json.dump(pol, f, indent=2)
 PY
@@ -361,25 +457,32 @@ fi
 # The panel's public addresses, for servers behind NAT (the Mail Doctor
 # compares them with MX records). Interface addresses are found on their own.
 if [[ -n "$COCO_PUBLIC_IPS" || ! -f /etc/coco/panel.env ]]; then
-  if [[ -n "$COCO_PUBLIC_IPS" && ! "$COCO_PUBLIC_IPS" =~ ^[0-9A-Fa-f.:,]+$ ]]; then
-    echo "ERROR: --public-ip takes IP addresses separated by commas." >&2
-    exit 1
-  fi
   printf 'COCO_PUBLIC_IPS=%s\n' "$COCO_PUBLIC_IPS" > /etc/coco/panel.env
   chmod 0644 /etc/coco/panel.env
+fi
+# The panel's forms suggest this distribution's PHP for new sites where it
+# is not the panel's built-in 8.4.
+if [[ -n "$coco_panel_php" ]]; then
+  install -d -m 0755 /etc/systemd/system/coco-panel.service.d
+  printf '[Service]\nEnvironment=COCO_DEFAULT_PHP=%s\n' "$coco_panel_php" > /etc/systemd/system/coco-panel.service.d/50-coco-platform.conf
 fi
 
 echo "==> Installing hardened systemd slices, sockets, and management proxy..."
 install_units
+# install_web_config also runs coco_configure_host before it checks nginx:
+# older nginx, the guard's groups and the firewall (nothing on Debian 13).
 install_web_config
 own_postgres_tuning
+# The drop-ins coco_configure_host may have written.
+systemctl daemon-reload
 systemctl reload-or-restart nginx.service
 # The panel serves the WHM and DirectAdmin billing APIs itself (2087 and 2222).
-systemctl enable --now coco-agent.socket coco-quota.socket coco-panel.socket coco-management-nginx.service coco-guard.service coco-db-watchdog.timer coco-usage.timer coco-logrotate.timer
+systemctl enable --now coco-agent.socket coco-quota.socket coco-panel.socket coco-management-nginx.service coco-guard.service coco-usage.timer coco-logrotate.timer coco-firewall.service coco-countries.timer
+if [[ "$COCO_PROFILE" == "full" ]]; then systemctl enable --now coco-db-watchdog.timer; fi
 
 echo "==> Applying initial §13 hardware auto-tuning..."
 cores="$(nproc)"
-runuser -u coco-panel -- python3 - "$cores" "$ram_mib" <<'PY'
+runuser -u coco-panel -- python3 - "$cores" "$ram_mib" "$COCO_PROFILE" <<'PY'
 import json, socket, sys
 req = {
     "Action": "apply-host-tuning",
@@ -390,9 +493,9 @@ req = {
         "disk_kind": "ssd",
         "active_accounts": 10,
         "enable_clamav": False,
-        "host_databases": True,
+        "host_databases": sys.argv[3] == "full",
     },
-    "ApplyDatabases": True,
+    "ApplyDatabases": sys.argv[3] == "full",
     "ApplySysctl": True,
     "Generation": 1,
 }
@@ -441,4 +544,16 @@ The first sign-in asks for two-factor authentication. Then, in the panel:
 
 Coming from cPanel, WHM or DirectAdmin? whmapi1, uapi and the scripts in
 /scripts work here too, and FAMILIAR.md says where everything is.
+
+Until ${fqdn} points here, the panel is also at these addresses, with the
+server's own certificate (compare its fingerprint below with your browser's):
 EOF
+for address in $management_ips; do
+  if [[ "$address" == *:* ]]; then address="[$address]"; fi
+  echo "  https://$address:2087/"
+done
+echo "  https://127.0.0.1:2087/   (on the server itself)"
+openssl x509 -in /etc/coco/management-chain.pem -noout -fingerprint -sha256
+if $coco_candidate; then
+  echo "NOTE: ${PRETTY_NAME:-$platform} is a candidate platform that has not been tested yet. deploy/PLATFORMS.md lists what to check before hosting customers."
+fi

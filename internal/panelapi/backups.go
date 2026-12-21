@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/coco-panel/cocopanel/internal/acctbackup"
 	"github.com/coco-panel/cocopanel/internal/agentclient"
 	"github.com/coco-panel/cocopanel/internal/migration"
 	"github.com/coco-panel/cocopanel/internal/panelauth"
@@ -107,13 +108,16 @@ func (s *Server) handleStartRestore(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 	ip := peerIP(r).String()
-	resp, err := s.applyNextGen(r, &acct, func(gen int64) any {
-		return agentclient.StartRestoreRequest{Action: "start-restore", Account: acct.Account, Owner: acct.Owner, BackupID: body.BackupID, Mode: body.Mode, Generation: gen}
-	})
 	action := "restore-backup"
 	if body.Mode == "inspect" {
 		action = "inspect-backup"
+	} else if !s.restoreAllowed(w, r, acct, body.BackupID) {
+		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, action, acct.Account+":"+body.BackupID, ip, "refused")
+		return
 	}
+	resp, err := s.applyNextGen(r, &acct, func(gen int64) any {
+		return agentclient.StartRestoreRequest{Action: "start-restore", Account: acct.Account, Owner: acct.Owner, BackupID: body.BackupID, Mode: body.Mode, Generation: gen}
+	})
 	if err != nil {
 		_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, action, acct.Account+":"+body.BackupID, ip, "failed")
 		writeErr(w, http.StatusBadRequest, "the restore could not be started")
@@ -121,6 +125,70 @@ func (s *Server) handleStartRestore(w http.ResponseWriter, r *http.Request, sess
 	}
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, action, acct.Account+":"+body.BackupID, ip, "ok")
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "job": resp.Details})
+}
+
+// restoreRefusals are the agent's reasons for not restoring a backup now.
+var restoreRefusals = map[string]bool{"incomplete": true, "check-needed": true, "check-running": true, "held": true}
+
+// restoreAllowed asks the agent whether it would restore a backup now. It
+// restores one only after a check, made after the backup and for this
+// account, found no holds, and refuses the rest itself too. When not, the
+// answer is 409 with the reason and, for holds, the holds.
+func (s *Server) restoreAllowed(w http.ResponseWriter, r *http.Request, acct panelauth.ManagedAccount, id string) bool {
+	resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, agentclient.ListBackupsRequest{
+		Action: "list-backups", Account: acct.Account, Owner: acct.Owner, Generation: acct.Gen + 1,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "could not read the backup")
+		return false
+	}
+	var list struct {
+		Backups []struct {
+			ID         string `json:"id"`
+			Restorable *bool  `json:"restorable"`
+			Refused    *struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"restore_refused"`
+			Inspect *struct {
+				Check *struct {
+					HoldCount int      `json:"hold_count"`
+					Holds     []string `json:"holds"`
+				} `json:"check"`
+			} `json:"inspect"`
+		} `json:"backups"`
+	}
+	if err := json.Unmarshal(resp.Details, &list); err != nil {
+		writeErr(w, http.StatusBadGateway, "malformed backup list")
+		return false
+	}
+	for _, b := range list.Backups {
+		if b.ID != id {
+			continue
+		}
+		if b.Restorable == nil {
+			writeErr(w, http.StatusConflict, "this agent does not check backups before a restore; update CocoPanel first")
+			return false
+		}
+		if *b.Restorable {
+			return true
+		}
+		out := map[string]any{"ok": false, "code": "refused", "error": "the backup cannot be restored now"}
+		if f := b.Refused; f != nil && restoreRefusals[f.Code] {
+			out["code"], out["error"] = f.Code, acctbackup.CleanNote(f.Message)
+		}
+		if c := b.Inspect; out["code"] == "held" && c != nil && c.Check != nil {
+			holds := []string{}
+			for _, h := range c.Check.Holds[:min(len(c.Check.Holds), 20)] {
+				holds = append(holds, acctbackup.CleanNote(h))
+			}
+			out["hold_count"], out["holds"] = max(c.Check.HoldCount, len(holds)), holds
+		}
+		writeJSON(w, http.StatusConflict, out)
+		return false
+	}
+	writeErr(w, http.StatusNotFound, "unknown backup")
+	return false
 }
 
 // GET /api/v1/backups/plan?account=NAME&backup_id=ID
@@ -149,6 +217,7 @@ func (s *Server) handleBackupPlan(w http.ResponseWriter, r *http.Request, sess p
 	}
 	plan, err := migration.BuildDryRunPlan(migration.PlanRequest{
 		Inputs: backup.PlannerInputs, Account: acct.Account, Owner: acct.Owner, RunID: "restore-" + id, SnapshotID: "restore-" + id,
+		DefaultPHP: s.cfg.DefaultPHP,
 	}, 0, 0, time.Now())
 	if err != nil {
 		writeErr(w, http.StatusUnprocessableEntity, "the backup cannot be planned: "+err.Error())

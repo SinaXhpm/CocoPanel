@@ -134,8 +134,13 @@ pub struct BackupInputs {
     pub zones: Vec<(String, String)>,
     /// (domain, fullchain PEM, key PEM)
     pub tls: Vec<(String, String, String)>,
-    /// (user, host) -> password hash, read from the database server.
-    pub db_hashes: BTreeMap<(String, String), String>,
+    /// A signed zone's DNSSEC keys, or why they could not be read.
+    pub dnssec: Vec<(
+        String,
+        std::result::Result<Vec<crate::dnssec::KeyMaterial>, String>,
+    )>,
+    /// (engine, user, host) -> password hash, read from the database server.
+    pub db_hashes: BTreeMap<(DbEngine, String, String), String>,
     /// Database names with a dump in the staging directory.
     pub dumped: Vec<String>,
     /// (domain, folder) -> its password file, as names and hashes.
@@ -374,7 +379,10 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
             DbEngine::PostgreSql => "postgresql",
         };
         let mut users = Vec::new();
-        if let Some(h) = inp.db_hashes.get(&(b.db_user.clone(), b.host.clone())) {
+        if let Some(h) = inp
+            .db_hashes
+            .get(&(b.engine, b.db_user.clone(), b.host.clone()))
+        {
             users.push(json!({"name": b.db_user, "host": b.host, "password_hash": h}));
         } else {
             warnings.push(format!(
@@ -400,6 +408,27 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
         .iter()
         .map(|(d, c, k)| json!({"domain": d, "cert_pem": c, "key_pem": k}))
         .collect();
+    let mut dnssec = Vec::new();
+    for (domain, keys) in &inp.dnssec {
+        match keys {
+            Ok(keys) => dnssec.push(json!({
+                "domain": domain,
+                "keys": keys
+                    .iter()
+                    .map(|k| json!({
+                        "flags": k.flags,
+                        "algorithm": k.algorithm,
+                        "active": k.active,
+                        "published": k.published,
+                        "private": k.private,
+                    }))
+                    .collect::<Vec<_>>(),
+            })),
+            Err(e) => warnings.push(format!(
+                "the DNSSEC keys of {domain} are not in the backup ({e}): restored from it, the zone is unsigned until DNSSEC is turned on again, with new keys whose DS record the registrar needs"
+            )),
+        }
+    }
     let cron = cron_lines(rec, &mut warnings);
     let apps: Vec<Value> = rec.apps.iter().map(app_value).collect();
     let sites = site_values(rec, inp, &mut warnings);
@@ -425,6 +454,7 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
         "forwarders": forwarders,
         "databases": databases,
         "dns_zones": zones,
+        "dnssec": dnssec,
         "tls": tls,
         "cron": cron,
         "ftp": ftp,
@@ -480,6 +510,161 @@ pub fn strip_definer(line: &str) -> String {
         out.replace_range(i..i + 8 + end, "");
     }
     out.replace("SQL SECURITY DEFINER", "SQL SECURITY INVOKER")
+}
+
+/// Numbers the rules coco-backup uses to find holds; equals `CheckVersion`
+/// in internal/acctbackup. A check made under an older number must be made
+/// again before a restore.
+pub const CHECK_VERSION: u64 = 2;
+
+/// How many holds are listed with a backup; `hold_count` counts them all.
+pub const LISTED_HOLDS: usize = 20;
+
+/// Text from a backup made safe to show: control, direction and line
+/// separator characters become spaces, and it is cut at 500 bytes.
+pub fn clean_note(s: &str) -> String {
+    let mut out: String = s
+        .trim()
+        .chars()
+        .map(|c| {
+            let hidden = matches!(
+                c,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+            ) || ('\u{202a}'..='\u{202e}').contains(&c)
+                || ('\u{2066}'..='\u{2069}').contains(&c);
+            if c.is_control() || hidden {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    if out.len() > 500 {
+        let mut end = 500;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push_str("...");
+    }
+    out
+}
+
+/// What a backup's check found: the holds that stop a restore into
+/// `account`, from the report of `coco-backup inspect --account`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckSummary {
+    pub version: u64,
+    pub account: String,
+    pub hold_count: usize,
+    pub holds: Vec<String>,
+}
+
+impl CheckSummary {
+    /// Reads the check from an inspect report; None for reports without one
+    /// (made before checks existed) or with an unreadable one.
+    pub fn from_report(report: &Value) -> Option<CheckSummary> {
+        let c = report.get("check")?;
+        let all = c.get("holds")?.as_array()?;
+        let counted = c.get("hold_count").and_then(Value::as_u64).unwrap_or(0);
+        Some(CheckSummary {
+            version: c.get("version")?.as_u64()?,
+            account: c.get("account")?.as_str()?.to_string(),
+            hold_count: usize::try_from(counted)
+                .unwrap_or(usize::MAX)
+                .max(all.len()),
+            holds: all
+                .iter()
+                .take(LISTED_HOLDS)
+                .map(|h| clean_note(h.as_str().unwrap_or("a hold that could not be read")))
+                .collect(),
+        })
+    }
+}
+
+/// The parts of a job's status file the restore rule reads.
+#[derive(Debug, Clone, Copy)]
+pub struct JobTimes<'a> {
+    pub state: &'a str,
+    pub started: i64,
+    pub finished: Option<i64>,
+}
+
+/// Why a backup may not be restored yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreBlock {
+    /// The backup is still being made, or making it failed.
+    Incomplete,
+    /// Never checked, or the check failed or is out of date: made before
+    /// the backup was finished, under older rules or for another account.
+    CheckNeeded,
+    CheckRunning,
+    Held(usize),
+}
+
+impl RestoreBlock {
+    /// A short name for the panel: what has to happen before a restore.
+    pub fn code(&self) -> &'static str {
+        match self {
+            RestoreBlock::Incomplete => "incomplete",
+            RestoreBlock::CheckNeeded => "check-needed",
+            RestoreBlock::CheckRunning => "check-running",
+            RestoreBlock::Held(_) => "held",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            RestoreBlock::Incomplete => "the backup is not complete".into(),
+            RestoreBlock::CheckNeeded => {
+                "the backup needs a current check before it is restored".into()
+            }
+            RestoreBlock::CheckRunning => "the backup's check is still running".into(),
+            RestoreBlock::Held(n) => {
+                format!("the backup's check found {n} hold(s); restore refused")
+            }
+        }
+    }
+}
+
+/// The restore rule: a backup is restored into `account` only when it is
+/// complete (`backup` is status.json, absent for an archive put there by
+/// hand) and its check (inspect.json and the summary of its report) was made
+/// after it, under the current rules, for this account, and found no holds.
+pub fn restore_block(
+    backup: Option<JobTimes<'_>>,
+    check: Option<(JobTimes<'_>, Option<&CheckSummary>)>,
+    account: &str,
+) -> Option<RestoreBlock> {
+    if backup.is_some_and(|b| b.state != "done") {
+        return Some(RestoreBlock::Incomplete);
+    }
+    let (job, summary) = match check {
+        None => return Some(RestoreBlock::CheckNeeded),
+        Some((j, _)) if j.state == "queued" || j.state == "running" => {
+            return Some(RestoreBlock::CheckRunning)
+        }
+        Some((j, Some(s))) if j.state == "done" => (j, s),
+        Some(_) => return Some(RestoreBlock::CheckNeeded),
+    };
+    let finished = backup.and_then(|b| b.finished).unwrap_or(i64::MIN);
+    if job.started < finished || summary.version < CHECK_VERSION || summary.account != account {
+        return Some(RestoreBlock::CheckNeeded);
+    }
+    (summary.hold_count > 0).then_some(RestoreBlock::Held(summary.hold_count))
+}
+
+/// The restore rule's answer as the backup list gives it for each backup:
+/// `restorable`, and `restore_refused` when not. The panel reads these
+/// fields (restoreAllowed in internal/panelapi/backups.go).
+pub fn restore_fields(block: Option<&RestoreBlock>) -> Value {
+    match block {
+        None => json!({"restorable": true}),
+        Some(b) => json!({
+            "restorable": false,
+            "restore_refused": {"code": b.code(), "message": b.message()},
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -538,7 +723,13 @@ mod tests {
 
     #[test]
     fn bundle_from_agent_files() {
-        let r = rec();
+        let mut r = rec();
+        r.databases.push(DatabaseBinding {
+            engine: DbEngine::PostgreSql,
+            db_name: "alice_pg".into(),
+            db_user: "alice_wpu".into(),
+            host: "localhost".into(),
+        });
         let mut inp = BackupInputs {
             account_hash: shadow_hash("root:!:1::\nalice:$6$s$h:19000:0:99999:7:::\n", "alice"),
             dovecot_passwd: "info@example.com:{SHA512-CRYPT}$6$a$b:40000:40000::/home/alice::userdb_mail_driver=maildir userdb_mail_path=/home/alice/mail/example.com/info userdb_quota_storage_size=500M\nother@x.org:{CRYPT}$6$x$y:40001:40001::/home/bob::\n".into(),
@@ -547,10 +738,23 @@ mod tests {
             zones: vec![("example.com".into(), "@ IN A 192.0.2.1\n".into())],
             ..Default::default()
         };
-        inp.db_hashes
-            .insert(("alice_wpu".into(), "localhost".into()), "*ABC".into());
-        inp.dumped = vec!["alice_wp".into()];
+        inp.db_hashes.insert(
+            (DbEngine::MariaDb, "alice_wpu".into(), "localhost".into()),
+            "*ABC".into(),
+        );
+        // A PostgreSQL user of the same name keeps its own hash.
+        inp.db_hashes.insert(
+            (DbEngine::PostgreSql, "alice_wpu".into(), "localhost".into()),
+            "SCRAM-SHA-256$4096:x".into(),
+        );
+        inp.dumped = vec!["alice_wp".into(), "alice_pg".into()];
         let b = render_bundle(&r, &inp, 1_797_199_738).unwrap();
+        assert_eq!(b["databases"][1]["engine"], "postgresql");
+        assert_eq!(
+            b["databases"][1]["users"][0]["password_hash"],
+            "SCRAM-SHA-256$4096:x"
+        );
+        assert_eq!(b["databases"][1]["dump"], "postgresql/alice_pg.sql");
         assert_eq!(b["account"], "alice");
         assert_eq!(b["password_hash"], "$6$s$h");
         assert_eq!(b["shell"], "jailed");
@@ -569,7 +773,39 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("systemd schedule"));
+        assert_eq!(b["dnssec"].as_array().unwrap().len(), 0);
         let _ = AccountStatus::Active;
+
+        // Signed zones bring their keys; one whose keys could not be read
+        // says so.
+        let key = crate::dnssec::KeyMaterial {
+            flags: 257,
+            algorithm: 13,
+            active: true,
+            published: true,
+            private: "Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: x\n"
+                .into(),
+        };
+        inp.dnssec = vec![
+            ("example.com".into(), Ok(vec![key])),
+            (
+                "shop.example.com".into(),
+                Err("key 4 is missing or defunct".into()),
+            ),
+        ];
+        let b = render_bundle(&r, &inp, 1_797_199_738).unwrap();
+        assert_eq!(b["dnssec"].as_array().unwrap().len(), 1);
+        assert_eq!(b["dnssec"][0]["domain"], "example.com");
+        assert_eq!(b["dnssec"][0]["keys"][0]["flags"], 257);
+        assert_eq!(b["dnssec"][0]["keys"][0]["active"], true);
+        assert!(b["dnssec"][0]["keys"][0]["private"]
+            .as_str()
+            .unwrap()
+            .starts_with("Private-key-format: v1.2\n"));
+        assert!(b["warnings"].as_array().unwrap().iter().any(|w| w
+            .as_str()
+            .unwrap()
+            .contains("DNSSEC keys of shop.example.com")));
     }
 
     /// The panel reads these lines back (internal/panelapi/apps_test.go,
@@ -683,5 +919,166 @@ mod tests {
             assert!(validate_incoming_name(bad).is_err(), "{bad}");
         }
         assert_eq!(archive_suffix("a.tar.gz"), Some(".tar.gz"));
+    }
+
+    #[test]
+    fn check_summaries_are_bounded_and_clean() {
+        let holds: Vec<String> = (0..25)
+            .map(|i| format!("hold {i}\u{1b}[2J\u{202e}\u{2028}\r\n"))
+            .collect();
+        let report = json!({"product": "cpanel", "check": {"version": 1, "account": "alice", "hold_count": 30, "holds": holds}});
+        let s = CheckSummary::from_report(&report).unwrap();
+        assert_eq!(
+            (s.version, s.account.as_str(), s.hold_count, s.holds.len()),
+            (1, "alice", 30, LISTED_HOLDS)
+        );
+        for h in &s.holds {
+            assert!(
+                !h.contains(['\u{1b}', '\u{202e}', '\u{2028}', '\r', '\n']),
+                "{h:?}"
+            );
+        }
+        // A count below the list is not believed; a hold that is not text
+        // still counts.
+        let s = CheckSummary::from_report(
+            &json!({"check": {"version": 1, "account": "alice", "hold_count": 0, "holds": [7, "x"]}}),
+        )
+        .unwrap();
+        assert_eq!(
+            (s.hold_count, s.holds[0].as_str()),
+            (2, "a hold that could not be read")
+        );
+        // Reports from before checks, or with a broken one, have none.
+        for bad in [
+            json!({"product": "cpanel"}),
+            json!({"check": {"version": 1, "account": "alice"}}),
+            json!({"check": {"version": "1", "account": "alice", "holds": []}}),
+            json!({"check": {"version": 1, "holds": []}}),
+        ] {
+            assert!(CheckSummary::from_report(&bad).is_none(), "{bad}");
+        }
+        let long = clean_note(&"é".repeat(400));
+        assert!(long.len() <= 503 && long.ends_with("..."));
+    }
+
+    fn job(state: &'static str, started: i64, finished: Option<i64>) -> JobTimes<'static> {
+        JobTimes {
+            state,
+            started,
+            finished,
+        }
+    }
+
+    fn checked(s: &CheckSummary) -> Option<(JobTimes<'static>, Option<&CheckSummary>)> {
+        Some((job("done", 300, Some(310)), Some(s)))
+    }
+
+    #[test]
+    fn restore_needs_a_current_check_without_holds() {
+        let clean = CheckSummary {
+            version: CHECK_VERSION,
+            account: "alice".into(),
+            hold_count: 0,
+            holds: vec![],
+        };
+        let done = Some(job("done", 100, Some(200)));
+        assert_eq!(restore_block(done, checked(&clean), "alice"), None);
+        // An archive put in place by hand has no status file.
+        assert_eq!(restore_block(None, checked(&clean), "alice"), None);
+        let held = CheckSummary {
+            hold_count: 2,
+            holds: vec!["a".into(), "b".into()],
+            ..clean.clone()
+        };
+        assert_eq!(
+            restore_block(done, checked(&held), "alice"),
+            Some(RestoreBlock::Held(2))
+        );
+        let old = CheckSummary {
+            version: CHECK_VERSION - 1,
+            ..clean.clone()
+        };
+        for (backup, check, account, want) in [
+            (
+                Some(job("running", 100, None)),
+                checked(&clean),
+                "alice",
+                RestoreBlock::Incomplete,
+            ),
+            (
+                Some(job("failed", 100, Some(200))),
+                checked(&clean),
+                "alice",
+                RestoreBlock::Incomplete,
+            ),
+            (done, None, "alice", RestoreBlock::CheckNeeded),
+            (
+                done,
+                Some((job("queued", 300, None), None)),
+                "alice",
+                RestoreBlock::CheckRunning,
+            ),
+            (
+                done,
+                Some((job("running", 300, None), Some(&clean))),
+                "alice",
+                RestoreBlock::CheckRunning,
+            ),
+            (
+                done,
+                Some((job("failed", 300, Some(310)), None)),
+                "alice",
+                RestoreBlock::CheckNeeded,
+            ),
+            // Done by an coco-backup from before checks.
+            (
+                done,
+                Some((job("done", 300, Some(310)), None)),
+                "alice",
+                RestoreBlock::CheckNeeded,
+            ),
+            // Started before the backup was finished.
+            (
+                done,
+                Some((job("done", 150, Some(310)), Some(&clean))),
+                "alice",
+                RestoreBlock::CheckNeeded,
+            ),
+            (done, checked(&old), "alice", RestoreBlock::CheckNeeded),
+            (done, checked(&clean), "bob", RestoreBlock::CheckNeeded),
+        ] {
+            assert_eq!(restore_block(backup, check, account), Some(want));
+        }
+        assert_eq!(
+            RestoreBlock::Held(2).message(),
+            "the backup's check found 2 hold(s); restore refused"
+        );
+        assert_eq!(
+            [
+                RestoreBlock::Incomplete,
+                RestoreBlock::CheckNeeded,
+                RestoreBlock::CheckRunning,
+                RestoreBlock::Held(1),
+            ]
+            .map(|b| b.code()),
+            ["incomplete", "check-needed", "check-running", "held"]
+        );
+    }
+
+    /// The exact fields internal/panelapi/backups_test.go gives the panel
+    /// (TestRestoreRefusedWhileHeld).
+    #[test]
+    fn backup_list_restore_fields() {
+        let held = restore_fields(Some(&RestoreBlock::Held(3)));
+        assert_eq!(
+            held.to_string(),
+            r#"{"restorable":false,"restore_refused":{"code":"held","message":"the backup's check found 3 hold(s); restore refused"}}"#
+        );
+        let unchecked = restore_fields(Some(&RestoreBlock::CheckNeeded));
+        assert_eq!(
+            unchecked.to_string(),
+            r#"{"restorable":false,"restore_refused":{"code":"check-needed","message":"the backup needs a current check before it is restored"}}"#
+        );
+        assert_eq!(restore_fields(None).to_string(), r#"{"restorable":true}"#);
     }
 }

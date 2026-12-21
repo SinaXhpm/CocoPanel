@@ -519,9 +519,93 @@ pub fn explain_exit(code: Option<i32>) -> Option<&'static str> {
     }
 }
 
+/// The oldest restic the agent works with. Accounts are backed up from a pipe
+/// (`backup --stdin-from-command`), and exit code 10 tells that a target has
+/// no repository yet; both came with restic 0.17.0.
+pub const MIN_RESTIC: (u32, u32, u32) = (0, 17, 0);
+
+/// Why off-server backups cannot run with the restic at `bin`, or None when
+/// they can. `version` is what `restic version` printed, None when there is
+/// no restic there or it did not run.
+pub fn restic_problem(bin: &str, version: Option<&str>) -> Option<String> {
+    let need = format!(
+        "off-server backups need restic {}.{} or later",
+        MIN_RESTIC.0, MIN_RESTIC.1
+    );
+    let Some(out) = version else {
+        return Some(format!(
+            "There is no restic at {bin}, or it does not run; {need}."
+        ));
+    };
+    match restic_version(out) {
+        Some(v) if v >= MIN_RESTIC => None,
+        Some((a, b, c)) => Some(format!("{bin} is restic {a}.{b}.{c}; {need}.")),
+        None => Some(format!("{bin} did not report a restic version; {need}.")),
+    }
+}
+
+/// `restic 0.16.4 compiled with go1.22.2 on linux/amd64` gives (0, 16, 4); a
+/// development build's `0.17.0-dev` counts as 0.17.0.
+fn restic_version(out: &str) -> Option<(u32, u32, u32)> {
+    let word = out
+        .trim_start()
+        .strip_prefix("restic ")?
+        .split_whitespace()
+        .next()?;
+    let mut parts = word.split(['-', '+']).next()?.split('.');
+    let mut next = || parts.next().map(str::parse::<u32>);
+    match (next(), next(), next(), next()) {
+        (Some(Ok(a)), Some(Ok(b)), Some(Ok(c)), None) => Some((a, b, c)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restic_versions() {
+        let bin = "/usr/bin/restic";
+        for ok in [
+            "restic 0.17.0 compiled with go1.22.5 on linux/amd64",
+            "restic 0.18.1 compiled with go1.24.4 on linux/arm64\n",
+            "restic 0.17.0-dev (compiled manually) compiled with go1.22.1 on linux/amd64",
+            "restic 1.0.0 compiled with go1.30.0 on linux/amd64",
+        ] {
+            assert_eq!(restic_problem(bin, Some(ok)), None, "{ok}");
+        }
+        // Ubuntu 24.04's and 22.04's.
+        assert_eq!(
+            restic_problem(
+                bin,
+                Some("restic 0.16.4 compiled with go1.22.2 on linux/amd64")
+            )
+            .unwrap(),
+            "/usr/bin/restic is restic 0.16.4; off-server backups need restic 0.17 or later."
+        );
+        assert!(restic_problem(
+            bin,
+            Some("restic 0.12.1 compiled with go1.18.1 on linux/amd64")
+        )
+        .unwrap()
+        .contains("is restic 0.12.1;"));
+        for odd in [
+            "",
+            "restic",
+            "rustic 0.9.5",
+            "restic 0.17",
+            "restic 0.17.x",
+            "restic 0.17.0.1",
+        ] {
+            let why = restic_problem(bin, Some(odd)).unwrap();
+            assert!(why.contains("did not report a restic version"), "{odd}");
+        }
+        assert_eq!(
+            restic_problem(bin, None).unwrap(),
+            "There is no restic at /usr/bin/restic, or it does not run; off-server backups need restic 0.17 or later."
+        );
+    }
 
     fn spec(kind: &str) -> OffsiteSpec {
         OffsiteSpec {

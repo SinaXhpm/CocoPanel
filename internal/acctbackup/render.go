@@ -1,9 +1,11 @@
 package acctbackup
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/coco-panel/cocopanel/internal/migration"
 )
@@ -57,7 +59,11 @@ func renderCPanelMeta(b *Bundle, d cpanelDialect) map[string]string {
 		plan = "default"
 	}
 	f["version"] = "pkgacct version: 10\narchive version: 4\n"
-	f["shadow"] = b.PasswordHash + "\n"
+	// The planner holds an account whose shadow file names no password;
+	// PlannerInputs warns about a missing one instead.
+	if d == cpanelReal || b.PasswordHash != "" {
+		f["shadow"] = b.PasswordHash + "\n"
+	}
 	f["shell"] = cpanelShell(b.Shell, d) + "\n"
 	if b.QuotaMiB > 0 {
 		f["quota"] = fmt.Sprintf("%d\n", b.QuotaMiB)
@@ -186,19 +192,42 @@ func renderCPanelMeta(b *Bundle, d cpanelDialect) map[string]string {
 	for _, z := range b.DNSZones {
 		f["dnszones/"+z.Domain+".db"] = z.Zone
 	}
+	// cPanel backups hold no DNSSEC keys; the planner reads them here.
+	if d == cpanelPlanner {
+		for _, z := range b.DNSSEC {
+			if raw, err := json.Marshal(migration.DNSSECKeyFile{Keys: z.Keys}); err == nil {
+				f["dnssec/"+z.Domain+".json"] = string(raw)
+			}
+		}
+	}
 
 	// Databases and grants.
-	var grants, plannerGrants strings.Builder
+	var grants, plannerGrants, plannerDBs, pgGrants, pgDBs strings.Builder
 	for _, db := range b.Databases {
+		if db.Engine == "postgresql" {
+			// PostgreSQL roles have no client host.
+			pgDBs.WriteString(db.Name + "\n")
+			for _, u := range db.Users {
+				fmt.Fprintf(&pgGrants, "%s|%s|%s\n", db.Name, u.Name, u.PasswordHash)
+			}
+			continue
+		}
 		if db.Engine != "mysql" {
 			continue
 		}
 		f["mysql/"+db.Name+".create"] = fmt.Sprintf("CREATE DATABASE `%s` /*!40100 DEFAULT CHARACTER SET utf8mb4 */;\n", db.Name)
+		plannerDBs.WriteString(db.Name + "\n")
 		for _, u := range db.Users {
 			fmt.Fprintf(&grants, "GRANT USAGE ON *.* TO '%s'@'%s' IDENTIFIED BY PASSWORD '%s';\n", u.Name, u.Host, u.PasswordHash)
 			fmt.Fprintf(&grants, "GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'%s';\n", escapeLikeDB(db.Name), u.Name, u.Host)
 			fmt.Fprintf(&plannerGrants, "%s|%s|%s|%s\n", db.Name, u.Name, u.PasswordHash, u.Host)
 		}
+	}
+	if d == cpanelPlanner && pgGrants.Len() > 0 {
+		f["pgsql_grants.txt"] = pgGrants.String()
+	}
+	if d == cpanelPlanner && pgDBs.Len() > 0 {
+		f["pgsql_databases.txt"] = pgDBs.String()
 	}
 	// The planner reads grants from mysql_grants.txt. It treats mysql.sql as
 	// a dump it cannot restore, while here the dumps are restored by the job.
@@ -207,6 +236,9 @@ func renderCPanelMeta(b *Bundle, d cpanelDialect) map[string]string {
 	}
 	if d == cpanelPlanner && plannerGrants.Len() > 0 {
 		f["mysql_grants.txt"] = plannerGrants.String()
+	}
+	if d == cpanelPlanner && plannerDBs.Len() > 0 {
+		f["mysql_databases.txt"] = plannerDBs.String()
 	}
 
 	for _, t := range b.TLS {
@@ -264,6 +296,34 @@ func PlannerInputs(res *ReadResult) migration.ArchiveInputs {
 	for _, a := range res.Bundle.Apps {
 		apps = append(apps, migration.MigratedApp{Name: a.Name, Kind: a.Kind, Root: a.Root, Domain: a.Domain, Path: a.Path, Enabled: a.Enabled})
 	}
+	// What the reader could not carry over goes into the planner's report.
+	b := &res.Bundle
+	warnings := append([]string(nil), b.Warnings...)
+	holds := append([]string(nil), b.Holds...)
+	if b.PasswordHash == "" {
+		warnings = append(warnings, note("the backup has no usable password for the account %s; it is created without one, so set a password after the move", b.Account))
+	}
+	for _, d := range b.Domains {
+		if d.Kind == KindRedirect {
+			warnings = append(warnings, note("%s redirects to %s on the old server; the restore adds it as an alias of %s, so set up the redirect again after the move", d.Name, d.RedirectTarget, b.PrimaryDomain))
+		}
+	}
+	for _, db := range b.Databases {
+		if db.Dump == "" {
+			holds = append(holds, note("database %s is listed in the backup, but its data is not in it", db.Name))
+		}
+		// The planner's files separate fields with | and :.
+		for _, u := range db.Users {
+			if strings.ContainsAny(u.Name+u.Host+u.PasswordHash, "|\r\n") {
+				holds = append(holds, note("the database user %q of %s cannot be passed to the restore: its name, host or password hash holds | or a line break", clip(u.Name), db.Name))
+			}
+		}
+	}
+	for _, f := range b.FTP {
+		if strings.ContainsAny(f.Login+f.PasswordHash+f.DirRel, ":\r\n") {
+			holds = append(holds, note("the FTP account %q cannot be passed to the restore: its login, folder or password hash holds : or a line break", clip(f.Login)))
+		}
+	}
 	return migration.ArchiveInputs{
 		Product:     "cpanel",
 		VersionHint: string(res.Product),
@@ -273,5 +333,50 @@ func PlannerInputs(res *ReadResult) migration.ArchiveInputs {
 		Sites:       res.Bundle.SiteNames(),
 		MailFilters: res.Bundle.FilterAddresses(),
 		GitRepos:    res.Bundle.RepoPaths(),
+		Warnings:    warnings,
+		Holds:       holds,
 	}
+}
+
+// CheckVersion numbers the rules that find holds. Raise it whenever a reader,
+// PlannerInputs or the planner finds a new kind of hold: backups checked
+// under an older number must be checked again before they are restored. The
+// agent keeps the same number (CHECK_VERSION in
+// crates/coco-agent-core/src/account_backup.rs).
+const CheckVersion = 2
+
+// maxCheckHolds bounds the holds a check lists; HoldCount has them all.
+const maxCheckHolds = 100
+
+// Check is what stops a restore of a backup into Account: the reader's holds
+// and the restore planner's, the same that hold an account in migrate
+// -execute. The panel and the agent refuse a restore while it has holds.
+type Check struct {
+	Version   int      `json:"version"`
+	Account   string   `json:"account"`
+	HoldCount int      `json:"hold_count"`
+	Holds     []string `json:"holds"`
+}
+
+// RestoreCheck checks a read backup for a restore into its account
+// (ReadOptions.Account renames it). A backup the planner cannot plan at all
+// is held too. The holds come from the archive, so they are cleaned and
+// bounded like every note.
+func RestoreCheck(res *ReadResult) Check {
+	c := Check{Version: CheckVersion, Account: res.Bundle.Account, Holds: []string{}}
+	var holds []string
+	plan, err := migration.BuildDryRunPlan(migration.PlanRequest{Inputs: PlannerInputs(res), Account: res.Bundle.Account}, 0, 0, time.Now())
+	if err != nil {
+		holds = []string{"the restore cannot be planned: " + err.Error()}
+	} else {
+		holds = plan.Report.Holds
+	}
+	c.HoldCount = len(holds)
+	for _, h := range holds {
+		if len(c.Holds) == maxCheckHolds {
+			break
+		}
+		c.Holds = append(c.Holds, CleanNote(h))
+	}
+	return c
 }

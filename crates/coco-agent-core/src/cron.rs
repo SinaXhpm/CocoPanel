@@ -183,10 +183,13 @@ pub fn validate_cron_jobs(jobs: &[CronJobSpec], max_jobs: u32) -> Result<()> {
     Ok(())
 }
 
+/// `private_tmp` is the account's `/tmp` sandbox block
+/// ([`crate::render::TenantTmp::unit_lines`]).
 pub fn render_cron_units(
     account: &str,
     home_dir: &str,
     slice_name: &str,
+    private_tmp: &str,
     job: &CronJobSpec,
 ) -> Result<(String, String)> {
     validate_account_name(account)?;
@@ -232,7 +235,6 @@ ProtectKernelModules=yes\n\
 RestrictSUIDSGID=yes\n\
 ExecStart={exec_line}\n",
         name = job.name,
-        private_tmp = crate::render::TENANT_PRIVATE_TMP,
     );
 
     let timer = format!(
@@ -395,7 +397,14 @@ ExecMainStartTimestamp=\nExecMainStatus=0\nId=coco-cron-alice-b.service\nActiveS
             command: "/usr/bin/curl".into(),
             args: vec!["https://example.com/cron?key=a%20b".into()],
         };
-        let (svc, _) = render_cron_units("alice", "/home/alice", "a.slice", &job).unwrap();
+        let (svc, _) = render_cron_units(
+            "alice",
+            "/home/alice",
+            "a.slice",
+            crate::render::TENANT_PRIVATE_TMP,
+            &job,
+        )
+        .unwrap();
         assert!(
             svc.contains("ExecStart=:/usr/bin/curl \"https://example.com/cron?key=a%%20b\"\n"),
             "{svc}"
@@ -411,8 +420,14 @@ ExecMainStartTimestamp=\nExecMainStatus=0\nId=coco-cron-alice-b.service\nActiveS
             args: vec!["/home/alice/public_html/wp-cron.php".to_string()],
         };
         validate_cron_jobs(std::slice::from_ref(&job), 5).unwrap();
-        let (svc, tmr) =
-            render_cron_units("alice", "/home/alice", "coco-acct-alice.slice", &job).unwrap();
+        let (svc, tmr) = render_cron_units(
+            "alice",
+            "/home/alice",
+            "coco-acct-alice.slice",
+            crate::render::TENANT_PRIVATE_TMP,
+            &job,
+        )
+        .unwrap();
         assert!(svc.contains("Slice=coco-acct-alice.slice"));
         assert!(svc.contains("ProtectHome=tmpfs"));
         assert!(svc.contains("PrivateTmp=disconnected\n"));
@@ -470,8 +485,14 @@ ExecMainStartTimestamp=\nExecMainStatus=0\nId=coco-cron-alice-b.service\nActiveS
             command: "/usr/bin/true".to_string(),
             args: vec![],
         };
-        let (_, timer) =
-            render_cron_units("alice", "/home/alice", "coco-acct-alice.slice", &job).unwrap();
+        let (_, timer) = render_cron_units(
+            "alice",
+            "/home/alice",
+            "coco-acct-alice.slice",
+            crate::render::TENANT_PRIVATE_TMP,
+            &job,
+        )
+        .unwrap();
         assert!(timer.contains(
             "[Timer]\nOnCalendar=Fri *-*-* 4:0:00\nOnCalendar=*-*-13 4:0:00\nPersistent"
         ));

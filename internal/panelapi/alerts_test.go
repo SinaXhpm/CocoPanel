@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ const testBotToken = "123456789:AAexampleexampleexampleexample123"
 type alertEnv struct {
 	srv  *Server
 	auth *panelauth.Store
+	dir  string // the panel's state directory
 	mu   sync.Mutex
 	// What the fake agent reports.
 	diskUsed    int
@@ -43,22 +45,18 @@ type alertEnv struct {
 }
 
 func newAlertEnv(t *testing.T) *alertEnv {
-	auth, err := panelauth.Open(filepath.Join(t.TempDir(), "state"))
+	dir := filepath.Join(t.TempDir(), "state")
+	auth, err := panelauth.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { auth.Close() })
-	e := &alertEnv{auth: auth, diskUsed: 91, failed: []string{"coco-offsite-backup.service"}, hookSecret: "hook-secret-1"}
+	e := &alertEnv{auth: auth, dir: dir, diskUsed: 91, failed: []string{"coco-offsite-backup.service"}, hookSecret: "hook-secret-1"}
 	ctx := context.Background()
 	e.rootSecret, _ = auth.CreateUser(ctx, "root", panelauth.RoleAdmin, "root", "Password-1234!", "")
 	now, _ := panelauth.ComputeTOTP(e.rootSecret, time.Now())
 	_ = auth.EnableTOTP(ctx, "root", now)
 	if _, err := auth.CreateUser(ctx, "alice", panelauth.RoleUser, "seller1", "Password-1234!", ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := auth.UpsertManagedAccount(ctx, panelauth.ManagedAccount{
-		Account: "alice", Owner: "seller1", Domain: "alice.example.test", Plan: "starter", Shell: "sftp", Gen: 1,
-	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -93,6 +91,9 @@ func newAlertEnv(t *testing.T) *alertEnv {
 	e.srv, _ = NewServer(Config{
 		Auth: auth, AgentSocket: "/run/coco-agent.sock", TelegramAPI: tg.URL,
 		AlertHTTPClient: &http.Client{Timeout: 5 * time.Second},
+		// One public address, on no blocklist.
+		BlocklistDNS: fakeDNS{},
+		LocalIPs:     func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("46.4.10.20")} },
 		ApplyAgent: func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 			b, _ := json.Marshal(req)
 			var m map[string]any
@@ -255,36 +256,16 @@ func TestAlertLifecycle(t *testing.T) {
 
 func TestAlertSettingsAPI(t *testing.T) {
 	e := newAlertEnv(t)
-	ctx := context.Background()
-	// Two problems of the server's own and one of alice's.
-	for _, a := range []panelauth.Alert{
-		{Key: "disk:/", Severity: "high", Title: "Disk / is 91% full", OpenedAt: 1, LastSeen: 1},
-		{Key: "guard:attacked:panel:root", Severity: "high", Title: "Many addresses are trying the panel login of root", OpenedAt: 1, LastSeen: 1},
-		{Key: "quota:alice", Severity: "warning", Title: "Account alice has used 92% of its disk quota", OpenedAt: 1, LastSeen: 1},
-	} {
-		if _, err := e.auth.InsertAlert(ctx, a); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// An account sees its own problems and none of the server's.
 	alice := login(t, e.srv.Handler(), "alice", "Password-1234!", "")
-	code, out := alice.do("GET", "/api/v1/alerts", nil)
-	open, _ := out["open"].([]any)
-	if code != 200 || out["scope"] != "account" || out["account"] != "alice" || len(open) != 1 {
-		t.Fatalf("own alerts: %d %v", code, out)
-	}
-	if open[0].(map[string]any)["key"] != "quota:alice" {
-		t.Fatalf("own alerts: %v", open)
-	}
-	if _, has := out["delivery"]; has {
-		t.Fatalf("the admin's own channels were shown to an account: %v", out)
-	}
-	if code, _ := alice.do("GET", "/api/v1/alerts?account=bob", nil); code != 404 && code != 403 {
-		t.Fatalf("a user read another account's alerts: %d", code)
+	for _, c := range [][2]string{{"GET", "/api/v1/alerts/settings"}, {"POST", "/api/v1/alerts/settings"}, {"POST", "/api/v1/alerts/check"},
+		{"POST", "/api/v1/alerts/test"}, {"GET", "/api/v1/alerts/blocklists"}} {
+		if code, _ := alice.do(c[0], c[1], map[string]any{}); code != 403 {
+			t.Fatalf("a user reached %s %s: %d", c[0], c[1], code)
+		}
 	}
 	next, _ := panelauth.ComputeTOTP(e.rootSecret, time.Now().Add(30*time.Second))
 	root := login(t, e.srv.Handler(), "root", "Password-1234!", next)
-	code, out = root.do("GET", "/api/v1/alerts/settings", nil)
+	code, out := root.do("GET", "/api/v1/alerts/settings", nil)
 	raw, _ := json.Marshal(out)
 	if code != 200 || strings.Contains(string(raw), testBotToken) || strings.Contains(string(raw), "hook-secret-1") {
 		t.Fatalf("settings: %d %s", code, raw)
@@ -333,6 +314,21 @@ func TestAlertSettingsAPI(t *testing.T) {
 	}
 	if code, out := root.do("GET", "/api/v1/alerts", nil); code != 200 || len(out["open"].([]any)) != 4 || out["open"].([]any)[0].(map[string]any)["severity"] != "critical" {
 		t.Fatalf("list: %d %v", code, out)
+	}
+	// alice has a login but no account here: the shop.example certificate
+	// that names her stays the admins', and so does the server.
+	code, out = alice.do("GET", "/api/v1/alerts", nil)
+	if code != 200 || len(out["open"].([]any)) != 0 || len(out["resolved"].([]any)) != 0 {
+		t.Fatalf("alice's list: %d %v", code, out)
+	}
+	if _, ok := out["delivery"]; ok {
+		t.Fatalf("alice saw how the admins' reports went: %v", out)
+	}
+	if _, ok := out["server"]; ok {
+		t.Fatalf("alice saw the server's name: %v", out)
+	}
+	if m, _ := out["mail"].(map[string]any); m["enabled"] != true || m["email"] != "" {
+		t.Fatalf("alice's mail setting: %v", out)
 	}
 }
 

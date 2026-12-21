@@ -176,6 +176,18 @@ fn check(out: Output) -> Result<Output> {
     Err(line.chars().take(400).collect::<String>().into())
 }
 
+/// Why off-server backups cannot run on this server (no restic, or one older
+/// than 0.17), or None.
+fn restic_problem(policy: &AgentPolicy) -> Option<String> {
+    let out = run_timeout(
+        Instant::now() + Duration::from_secs(10),
+        &policy.restic_bin,
+        &["version"],
+        None,
+    );
+    offsite::restic_problem(&policy.restic_bin, out.as_deref().ok())
+}
+
 /// The SSH key this server uses for SFTP targets, made on first use.
 fn ensure_ssh_key(f: &Files) -> Result<String> {
     root_dir(&f.ssh)?;
@@ -268,6 +280,12 @@ pub fn configure(policy: &AgentPolicy, spec: &OffsiteSpec) -> Result<Value> {
     if cfg.kind.is_empty() {
         let _ = fs::remove_file(&f.pass);
     } else {
+        // Turning them on needs a restic that works; turning them off not.
+        if cfg.enabled {
+            if let Some(why) = restic_problem(policy) {
+                return Err(why.into());
+            }
+        }
         if cfg.kind == "sftp" {
             ssh_public_key = Some(ensure_ssh_key(&f)?);
         }
@@ -332,13 +350,16 @@ fn read_json(path: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Settings without secrets, this server's SSH key and the last nightly run.
+/// Settings without secrets, this server's SSH key, the last nightly run,
+/// and why off-server backups cannot run here (`unavailable`), if they
+/// cannot.
 pub fn status(policy: &AgentPolicy) -> Result<Value> {
     let f = files(policy);
     let public = read_optional_regular_bounded(&f.key.with_extension("pub"), 4096)
         .map(|b| String::from_utf8_lossy(&b).trim().to_string())
         .unwrap_or_default();
     Ok(json!({
+        "unavailable": restic_problem(policy),
         "settings": load(policy).ok().map(|c| c.summary()),
         "server_name": hostname(),
         "ssh_public_key": (!public.is_empty()).then_some(public),
@@ -360,6 +381,9 @@ pub fn list(policy: &AgentPolicy, rec: &AccountRecord) -> Result<Value> {
     let Ok((cfg, pass)) = ready(policy) else {
         return Ok(json!({"configured": false, "snapshots": [], "last": last}));
     };
+    if let Some(why) = restic_problem(policy) {
+        return Ok(json!({"configured": true, "unavailable": why, "snapshots": [], "last": last}));
+    }
     let out = check(restic(
         policy,
         &cfg,
@@ -390,6 +414,9 @@ pub fn dump_snapshot(
     offsite::validate_snapshot_id(snapshot)?;
     let (cfg, pass) = ready(policy)?;
     let listed = list(policy, rec)?;
+    if let Some(why) = listed["unavailable"].as_str() {
+        return Err(why.into());
+    }
     let id = listed["snapshots"]
         .as_array()
         .and_then(|s| {
@@ -416,6 +443,9 @@ pub fn run_now(policy: &AgentPolicy) -> Result<Value> {
     let cfg = load(policy)?;
     if !cfg.enabled {
         return Err("off-server backups are turned off".into());
+    }
+    if let Some(why) = restic_problem(policy) {
+        return Err(why.into());
     }
     if policy.manage_services {
         run_timeout(
@@ -654,6 +684,10 @@ pub fn nightly(
     if !cfg.enabled {
         return Ok(json!({"skipped": "off-server backups are turned off"}));
     }
+    // The unit fails with the reason; the panel's alert names it too.
+    if let Some(why) = restic_problem(policy) {
+        return Err(why.into());
+    }
     root_dir(Path::new(&policy.backup_dir))?;
     let started = now();
     // Locks left by a run that was killed.
@@ -727,6 +761,130 @@ mod tests {
     fn sundays() {
         assert!(is_sunday(1_797_724_800)); // 2026-12-20, a Sunday
         assert!(!is_sunday(1_797_638_400)); // 2026-12-19, a Saturday
+    }
+
+    /// A missing, broken or old restic is named in the status, and nothing
+    /// that needs restic runs; turning nightly backups off still works. A
+    /// script stands in for restic and reads its answer from a file.
+    #[test]
+    fn needs_restic_0_17() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("coco-restic-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let answer = base.join("answer");
+        let answer_with = |line: &str| fs::write(&answer, line).unwrap();
+        let script = base.join("restic");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = version ] || exit 2\n. {}\n",
+                answer.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        answer_with("echo 'restic 0.18.1 compiled with go1.24.4 on linux/amd64'");
+        // A temporary folder mounted noexec, or a file just written that is
+        // still busy: skipped rather than failed.
+        let runs = (0..5).any(|_| {
+            let ok = Command::new(&script)
+                .arg("version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !ok {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            ok
+        });
+        if !runs || !Path::new("/usr/bin/timeout").exists() {
+            eprintln!("skipped: cannot run a script in {}", base.display());
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+        let mut policy: AgentPolicy = serde_json::from_value(json!({
+            "PanelUID": 65534, "VolumeUUID": "00000000-0000-4000-8000-000000000001",
+            "UIDRange": {"First": 40000, "Last": 49999}, "ProjectRange": {"First": 100000, "Last": 109999},
+            "PhpVersions": ["8.4"], "Plans": {}
+        }))
+        .unwrap();
+        let sub = |s: &str| base.join(s).display().to_string();
+        policy.offsite_dir = sub("backup");
+        policy.restic_cache_dir = sub("cache");
+        policy.backup_dir = sub("backups");
+        policy.manage_services = false;
+        policy.restic_bin = script.display().to_string();
+
+        assert_eq!(restic_problem(&policy), None);
+        assert_eq!(status(&policy).unwrap()["unavailable"], Value::Null);
+        answer_with("exit 1");
+        assert!(restic_problem(&policy)
+            .unwrap()
+            .ends_with("or it does not run; off-server backups need restic 0.17 or later."));
+        answer_with("echo 'rustic 0.9.5'");
+        assert!(restic_problem(&policy)
+            .unwrap()
+            .contains("did not report a restic version"));
+        policy.restic_bin = sub("no-restic");
+        assert!(restic_problem(&policy)
+            .unwrap()
+            .starts_with("There is no restic at "));
+        policy.restic_bin = script.display().to_string();
+        answer_with("echo 'restic 0.16.4 compiled with go1.22.2 on linux/amd64'");
+        let why = format!(
+            "{} is restic 0.16.4; off-server backups need restic 0.17 or later.",
+            script.display()
+        );
+        assert_eq!(restic_problem(&policy).as_deref(), Some(why.as_str()));
+        assert_eq!(status(&policy).unwrap()["unavailable"], why.as_str());
+
+        // Turning nightly backups on is refused before anything is saved;
+        // turning them off is saved.
+        let mut spec = OffsiteSpec {
+            enabled: true,
+            kind: "s3".into(),
+            endpoint: "s3.example.com".into(),
+            bucket: "acme-backups".into(),
+            access_key: "AKIAEXAMPLE".into(),
+            secret_key: "secret-key-1".into(),
+            password: "correct-horse-battery-staple".into(),
+            ..Default::default()
+        };
+        let f = files(&policy);
+        assert_eq!(configure(&policy, &spec).unwrap_err().to_string(), why);
+        assert!(!f.config.exists() && !f.pass.exists());
+        spec.enabled = false;
+        assert_eq!(
+            configure(&policy, &spec).unwrap()["settings"]["enabled"],
+            false
+        );
+        assert!(f.config.exists() && f.pass.exists());
+
+        // Turned on before restic went away: nothing runs, and each says why.
+        spec.enabled = true;
+        let cfg = offsite::render(&spec, &f.ssh.display().to_string(), "web1", &[]).unwrap();
+        write_private(&f.config, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!(run_now(&policy).unwrap_err().to_string(), why);
+        assert_eq!(nightly(&policy, &[], None).unwrap_err().to_string(), why);
+        let alice: AccountRecord = serde_json::from_value(json!({
+            "account": "alice", "owner": "root", "uid": 65534, "project": 100001, "domain": "example.com",
+            "docroot_rel": "public_html", "plan": "starter", "shell": "sftp", "php_version": null,
+            "htaccess": null, "status": "active", "suspend_reason": "", "keep_dns": false, "generation": 1
+        }))
+        .unwrap();
+        let listed = list(&policy, &alice).unwrap();
+        assert_eq!(
+            (&listed["configured"], &listed["unavailable"]),
+            (&json!(true), &json!(why))
+        );
+        let out = File::create(base.join("dump.tar")).unwrap();
+        assert_eq!(
+            dump_snapshot(&policy, &alice, "0123abcd", out)
+                .unwrap_err()
+                .to_string(),
+            why
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// The whole path for real, as root with systemd: restic, and the pack

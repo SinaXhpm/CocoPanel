@@ -12,6 +12,9 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhpPoolPaths {
     pub version: String,
+    /// `/usr/sbin/php-fpm8.4`, or `/usr/sbin/php-fpm` for the policy's
+    /// `SystemPhpVersion`.
+    pub fpm_binary: String,
     pub tag: String,
     pub socket: String,
     pub service_name: String,
@@ -73,6 +76,8 @@ pub struct AccountPaths {
     pub web_socket: String,
     pub customer_nginx_group: String,
     pub php_pools: Vec<PhpPoolPaths>,
+    /// The policy's `SystemPhpVersion`: its CLI is `/usr/bin/php`.
+    pub system_php_version: Option<String>,
     pub cron_units: Vec<CronUnitPaths>,
     pub slice_name: String,
     pub slice_unit_path: String,
@@ -114,8 +119,16 @@ pub struct AccountPaths {
     pub php_guard_rules_path: String,
     /// Brute-force gate socket, when the guard is enabled in policy.
     pub guard_gate_socket: Option<String>,
+    /// Under-attack mode for every site of the server.
+    pub under_attack_all: bool,
     /// A path on the tenant volume; systemd applies `IO*Max=` to its disk.
     pub io_limit_path: String,
+    /// How units that run account code get their own `/tmp`.
+    pub tenant_tmp: TenantTmp,
+    /// nginx before 1.25.1: `listen ... ssl http2` instead of `http2 on;`.
+    pub nginx_http2_on_listen: bool,
+    /// nginx 1.19.5 and later: account web servers start with `-e stderr`.
+    pub nginx_stderr_flag: bool,
 }
 
 impl AccountPaths {
@@ -144,6 +157,11 @@ impl AccountPaths {
             .map(|version| {
                 let tag = version.replace('.', "");
                 PhpPoolPaths {
+                    fpm_binary: if policy.system_php_version.as_ref() == Some(&version) {
+                        "/usr/sbin/php-fpm".into()
+                    } else {
+                        format!("/usr/sbin/php-fpm{version}")
+                    },
                     socket: format!("{run_dir}/php{tag}.sock"),
                     service_name: format!("coco-fpm-{a}-{tag}.service"),
                     service_path: format!("{}/coco-fpm-{a}-{tag}.service", policy.systemd_unit_dir),
@@ -197,6 +215,14 @@ impl AccountPaths {
         });
 
         Self {
+            system_php_version: policy.system_php_version.clone(),
+            tenant_tmp: if policy.systemd_disconnected_tmp() {
+                TenantTmp::Disconnected
+            } else {
+                TenantTmp::Tmpfs
+            },
+            nginx_http2_on_listen: policy.nginx_http2_on_listen(),
+            nginx_stderr_flag: policy.nginx_stderr_flag(),
             docroot_dir: format!("{home_dir}/{}", rec.docroot_rel),
             logs_dir: format!("{home_dir}/logs"),
             tmp_dir: format!("{home_dir}/tmp"),
@@ -239,6 +265,7 @@ impl AccountPaths {
             htpasswd_dir: format!("{}/{a}", policy.htpasswd_dir),
             php_guard_rules_path: format!("{}/{a}.rules", policy.php_guard_dir),
             guard_gate_socket: policy.guard_gate_socket.clone(),
+            under_attack_all: policy.under_attack_all,
             io_limit_path: policy.home_base.clone(),
             home_dir,
             run_dir,
@@ -257,6 +284,35 @@ impl AccountPaths {
             .iter()
             .find(|p| p.version == ver)
             .map(|p| p.socket.as_str())
+    }
+
+    /// The PHP command line binary of a version: `/usr/bin/php8.4`, or
+    /// `/usr/bin/php` for the system version.
+    pub fn php_cli_path(&self, ver: &str) -> String {
+        if self.system_php_version.as_deref() == Some(ver) {
+            "/usr/bin/php".to_string()
+        } else {
+            format!("/usr/bin/php{ver}")
+        }
+    }
+
+    /// The listen lines of a customer HTTPS server, with HTTP/2 as this
+    /// nginx takes it: `http2 on;` from 1.25.1, `listen ... ssl http2` before.
+    pub fn https_listen(&self) -> String {
+        let extra = if self.nginx_http2_on_listen {
+            " ssl http2"
+        } else {
+            " ssl"
+        };
+        let port = self.customer_https_port;
+        let mut l = format!("listen {port}{extra};\n");
+        if self.customer_ipv6 {
+            l.push_str(&format!("listen [::]:{port}{extra};\n"));
+        }
+        if !self.nginx_http2_on_listen {
+            l.push_str("http2 on;\n");
+        }
+        l
     }
 }
 
@@ -435,6 +491,50 @@ pub const TENANT_PRIVATE_TMP: &str = "PrivateTmp=disconnected\n\
 PrivateIPC=yes\n\
 TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev\n";
 
+/// [`TENANT_PRIVATE_TMP`] for systemd before 257, which does not know
+/// `PrivateTmp=disconnected`: the same private tmpfs mounts, made with
+/// `TemporaryFileSystem=`.
+pub const TENANT_PRIVATE_TMP_TMPFS: &str =
+    "TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev /var/tmp:mode=1777,nosuid,nodev\n\
+PrivateIPC=yes\n\
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev\n";
+
+/// How units that run account code get their own `/tmp` and `/var/tmp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenantTmp {
+    /// `PrivateTmp=disconnected`, systemd 257 and later.
+    Disconnected,
+    /// `TemporaryFileSystem=` on older systemd.
+    Tmpfs,
+}
+
+impl TenantTmp {
+    /// The line for `/tmp` and `/var/tmp` alone.
+    pub fn tmp_line(self) -> &'static str {
+        match self {
+            TenantTmp::Disconnected => "PrivateTmp=disconnected\n",
+            TenantTmp::Tmpfs => {
+                "TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev /var/tmp:mode=1777,nosuid,nodev\n"
+            }
+        }
+    }
+
+    /// `/tmp`, `/var/tmp`, `/dev/shm` and IPC lines.
+    pub fn unit_lines(self) -> &'static str {
+        match self {
+            TenantTmp::Disconnected => TENANT_PRIVATE_TMP,
+            TenantTmp::Tmpfs => TENANT_PRIVATE_TMP_TMPFS,
+        }
+    }
+
+    fn manifest_name(self) -> &'static str {
+        match self {
+            TenantTmp::Disconnected => "disconnected",
+            TenantTmp::Tmpfs => "tmpfs",
+        }
+    }
+}
+
 pub fn render_php_fpm_service(
     paths: &AccountPaths,
     pool: &PhpPoolPaths,
@@ -470,8 +570,8 @@ ProtectKernelTunables=yes\n\
 ProtectControlGroups=yes\n\
 ProtectKernelModules=yes\n\
 RestrictSUIDSGID=yes\n\
-ExecStartPre=/usr/sbin/php-fpm{php_ver}{guard} -t -y {conf}\n\
-ExecStart=/usr/sbin/php-fpm{php_ver}{guard} --nodaemonize --fpm-config {conf}\n\
+ExecStartPre={fpm}{guard} -t -y {conf}\n\
+ExecStart={fpm}{guard} --nodaemonize --fpm-config {conf}\n\
 ExecReload=/bin/kill -USR2 $MAINPID\n\
 Restart=on-failure\n\
 RestartSec=2s\n\
@@ -479,13 +579,14 @@ RestartSec=2s\n\
 [Install]\n\
 WantedBy=multi-user.target\n",
         php_ver = pool.version,
+        fpm = pool.fpm_binary,
         account = rec.account,
         slice = paths.slice_name,
         home_dir = paths.home_dir,
         run_dir = paths.run_dir,
         conf = pool.conf_path,
         guard = php_guard_flag(paths, rec),
-        private_tmp = TENANT_PRIVATE_TMP,
+        private_tmp = paths.tenant_tmp.unit_lines(),
     )
 }
 
@@ -730,8 +831,8 @@ ProtectKernelModules=yes\n\
 RestrictSUIDSGID=yes\n\
 UMask=0000\n\
 ExecStartPre=/usr/bin/setfacl -m g:{frontend_group}:--x {run_dir}\n\
-ExecStartPre=/usr/sbin/nginx -e stderr -t -c {conf}\n\
-ExecStart=/usr/sbin/nginx -e stderr -g \"daemon off;\" -c {conf}\n\
+ExecStartPre=/usr/sbin/nginx {stderr}-t -c {conf}\n\
+ExecStart=/usr/sbin/nginx {stderr}-g \"daemon off;\" -c {conf}\n\
 ExecReload=/bin/kill -HUP $MAINPID\n\
 Restart=on-failure\n\
 RestartSec=2s\n\
@@ -744,7 +845,12 @@ WantedBy=multi-user.target\n",
         run_dir = paths.run_dir,
         conf = paths.account_nginx_conf_path,
         frontend_group = paths.customer_nginx_group,
-        private_tmp = TENANT_PRIVATE_TMP,
+        private_tmp = paths.tenant_tmp.unit_lines(),
+        stderr = if paths.nginx_stderr_flag {
+            "-e stderr "
+        } else {
+            ""
+        },
     )
 }
 
@@ -838,6 +944,42 @@ fn render_proxy_location(paths: &AccountPaths, directives: &str) -> String {
     )
 }
 
+/// A site in under-attack mode: every request passes the guard's browser
+/// check first, except `/.well-known/` and the exempt paths. Without the
+/// guard's gate in the policy there is nothing to check with, and the site
+/// is served as usual.
+fn render_site_proxy(
+    paths: &AccountPaths,
+    directives: &str,
+    exempt: &[String],
+    well_known: bool,
+) -> String {
+    let body = render_proxy_body(paths, directives);
+    // Validated with the settings; anything else is left out.
+    let mut usable: Vec<String> = Vec::new();
+    for p in exempt {
+        if coco_guard_core::gate::valid_exempt_path(p) && !usable.contains(p) {
+            usable.push(p.clone());
+        }
+    }
+    usable.truncate(coco_guard_core::gate::MAX_EXEMPT_PATHS);
+    paths
+        .guard_gate_socket
+        .as_deref()
+        .and_then(|sock| {
+            coco_guard_core::gate::render_site_locations(sock, &body, &usable, well_known).ok()
+        })
+        .map_or_else(
+            || render_proxy_location(paths, directives),
+            |gate| {
+                format!(
+                    "{gate}    location / {{\n{}{body}    }}\n",
+                    coco_guard_core::gate::site_check(false)
+                )
+            },
+        )
+}
+
 /// What passes a request on to the account's web server. The traffic
 /// snippet may be missing (no limit reached yet): an include pattern with a
 /// wildcard matches nothing without an error.
@@ -903,14 +1045,26 @@ limit_conn_zone $coco_fe_{a} zone=coco_fe_{a}:32k;\n"
         let body = SiteSettings::of(rec, &dom).body_limit_mib();
         let (names, moved) = site_names(rec, &dom);
         let names = names.join(" ");
+        let ws = rec.web_settings.get(&dom.domain);
+        // Under-attack mode: the site's own switch or the host's for all
+        // sites. Redirects serve nothing to protect.
+        let attack = dom.kind != DomainKind::Redirect
+            && paths.guard_gate_socket.is_some()
+            && (paths.under_attack_all || ws.is_some_and(|w| w.under_attack_on()));
+        let check = if attack {
+            coco_guard_core::gate::site_check(false)
+        } else {
+            String::new()
+        };
         // Protected folders and hotlink rules go before the site's own
         // location; blocked addresses and a whole-site password on the server.
-        let (guard_lines, protect) = match rec.web_settings.get(&dom.domain) {
+        let (guard_lines, protect) = match ws {
             Some(ws) if dom.kind != DomainKind::Redirect => crate::webprotect::render_front(
                 ws,
                 &dom.domain,
                 &paths.htpasswd_dir,
                 &render_proxy_body(paths, &directives),
+                &check,
             ),
             _ => (String::new(), String::new()),
         };
@@ -919,7 +1073,18 @@ limit_conn_zone $coco_fe_{a} zone=coco_fe_{a}:32k;\n"
         } else {
             format!("    include {PANEL_PATHS};\n")
         };
-        let site = format!("{protect}{panel}{proxy}");
+        let site = if attack {
+            // A protected folder called .well-known has that location.
+            let well_known =
+                !ws.is_some_and(|w| w.protected_dirs.iter().any(|d| d.path == "/.well-known"));
+            let exempt = ws.map_or(&[][..], |w| w.exempt_paths());
+            format!(
+                "{protect}{panel}{}",
+                render_site_proxy(paths, &directives, exempt, well_known)
+            )
+        } else {
+            format!("{protect}{panel}{proxy}")
+        };
         let http_body = if dom.kind == DomainKind::Redirect {
             let target = dom.redirect_target.as_deref().unwrap_or("");
             format!(
@@ -966,7 +1131,6 @@ limit_conn_zone $coco_fe_{a} zone=coco_fe_{a}:32k;\n"
             out.push_str(&format!(
                 "server {{\n\
 {listen_https}\
-    http2 on;\n\
     server_name {names};\n\
     client_max_body_size {body}m;\n\
     ssl_certificate {cert};\n\
@@ -977,7 +1141,7 @@ limit_conn_zone $coco_fe_{a} zone=coco_fe_{a}:32k;\n"
 {guard_lines}\
     if (!-x {web_access}) {{ return 403; }}\n\
 {https_body}}}\n",
-                listen_https = listen(paths.customer_https_port, " ssl"),
+                listen_https = paths.https_listen(),
                 web_access = paths.web_access_file,
             ));
         }
@@ -1003,7 +1167,6 @@ limit_conn_zone $coco_fe_{a} zone=coco_fe_{a}:32k;\n"
                 out.push_str(&format!(
                     "server {{\n\
 {listen_https}\
-    http2 on;\n\
     server_name {from};\n\
     ssl_certificate {cert};\n\
     ssl_certificate_key {key};\n\
@@ -1011,7 +1174,7 @@ limit_conn_zone $coco_fe_{a} zone=coco_fe_{a}:32k;\n"
 {limits}\
     return 301 https://{to}$request_uri;\n\
 }}\n",
-                    listen_https = listen(paths.customer_https_port, " ssl"),
+                    listen_https = paths.https_listen(),
                 ));
             }
         }
@@ -1065,7 +1228,6 @@ fn render_webmail_vhosts(paths: &AccountPaths, rec: &AccountRecord) -> String {
         out.push_str(&format!(
             "server {{\n\
 {listen_https}\
-    http2 on;\n\
     server_name {name};\n\
     ssl_certificate {cert};\n\
     ssl_certificate_key {key};\n\
@@ -1080,7 +1242,7 @@ fn render_webmail_vhosts(paths: &AccountPaths, rec: &AccountRecord) -> String {
         proxy_pass http://127.0.0.1:{webmail_http};\n\
     }}\n\
 }}\n",
-            listen_https = listen(paths.customer_https_port, " ssl"),
+            listen_https = paths.https_listen(),
             webmail_http = paths.webmail_http_port,
         ));
         // A site of the account's own with such a name stays what it is.
@@ -1096,14 +1258,13 @@ fn render_webmail_vhosts(paths: &AccountPaths, rec: &AccountRecord) -> String {
         out.push_str(&format!(
             "server {{\n\
 {listen_https}\
-    http2 on;\n\
     server_name {names};\n\
     ssl_certificate {cert};\n\
     ssl_certificate_key {key};\n\
     ssl_protocols TLSv1.2 TLSv1.3;\n\
     include {PANEL_NAMES};\n\
 }}\n",
-            listen_https = listen(paths.customer_https_port, " ssl"),
+            listen_https = paths.https_listen(),
             names = names.join(" "),
         ));
     }
@@ -1113,10 +1274,11 @@ fn render_webmail_vhosts(paths: &AccountPaths, rec: &AccountRecord) -> String {
 pub fn render_sandbox_manifest(paths: &AccountPaths, rec: &AccountRecord) -> String {
     let php_shims = rec.php_version.as_deref().map(|v| {
         let short = v.replace('.', "");
+        let cli = paths.php_cli_path(v);
         json!({
-            "/usr/local/bin/php": format!("/usr/bin/php{v}"),
-            format!("/opt/cpanel/ea-php{short}/root/usr/bin/php"): format!("/usr/bin/php{v}"),
-            format!("/usr/local/php{short}/bin/php"): format!("/usr/bin/php{v}"),
+            "/usr/local/bin/php": cli,
+            format!("/opt/cpanel/ea-php{short}/root/usr/bin/php"): cli,
+            format!("/usr/local/php{short}/bin/php"): cli,
         })
     });
     serde_json::to_string_pretty(&json!({
@@ -1128,7 +1290,7 @@ pub fn render_sandbox_manifest(paths: &AccountPaths, rec: &AccountRecord) -> Str
         "slice": paths.slice_name,
         "home": paths.home_dir,
         "domains": rec.all_domains().into_iter().map(|d| d.domain).collect::<Vec<_>>(),
-        "private_tmp": "disconnected",
+        "private_tmp": paths.tenant_tmp.manifest_name(),
         "private_ipc": true,
         "private_dev_shm": true,
         "protect_home": "tmpfs",
@@ -1144,7 +1306,23 @@ pub fn render_account_cron_units(
 ) -> Result<Vec<(CronUnitPaths, String, String)>> {
     let mut rendered = Vec::with_capacity(rec.cron_jobs.len());
     for (unit_paths, job) in paths.cron_units.iter().zip(rec.cron_jobs.iter()) {
-        let (svc, tmr) = render_cron_units(&rec.account, &paths.home_dir, &paths.slice_name, job)?;
+        // Jobs name a versioned PHP (from the panel or a migration); the
+        // system version has only the unversioned binary.
+        let mut job = job.clone();
+        if job
+            .command
+            .strip_prefix("/usr/bin/php")
+            .is_some_and(|ver| paths.system_php_version.as_deref() == Some(ver))
+        {
+            job.command = "/usr/bin/php".to_string();
+        }
+        let (svc, tmr) = render_cron_units(
+            &rec.account,
+            &paths.home_dir,
+            &paths.slice_name,
+            paths.tenant_tmp.unit_lines(),
+            &job,
+        )?;
         rendered.push((unit_paths.clone(), svc, tmr));
     }
     Ok(rendered)
@@ -1409,6 +1587,7 @@ mod tests {
                     allowed_sites: vec![],
                     allow_direct: true,
                 }),
+                under_attack: None,
             },
         );
         let gv = render_customer_vhost(&paths, &guarded, 8);
@@ -1527,6 +1706,146 @@ mod tests {
         assert!(!vhost.contains("access_log"));
     }
 
+    /// The server block whose first name is `name` (HTTPS or plain HTTP).
+    fn server_block(vhost: &str, name: &str, https: bool) -> String {
+        vhost
+            .split("server {\n")
+            .skip(1)
+            .find(|b| {
+                b.lines()
+                    .filter_map(|l| l.trim_start().strip_prefix("server_name "))
+                    .any(|names| names.trim_end_matches(';').split(' ').next() == Some(name))
+                    && b.contains("ssl_certificate") == https
+            })
+            .unwrap_or_else(|| panic!("no server block for {name}"))
+            .to_string()
+    }
+
+    #[test]
+    fn under_attack_mode() {
+        use crate::webprotect::UnderAttack;
+        let mut policy = debian_policy();
+        policy.guard_gate_socket = Some("/run/coco-guard/gate.sock".into());
+        let mut rec = platform_record("8.4", "8.3");
+        let paths = AccountPaths::for_account(&policy, &rec);
+        let before = render_customer_vhost(&paths, &rec, 8);
+        assert!(before.contains("auth_request /__coco_gate;"));
+        assert!(!before.contains("__coco_site_gate"));
+        // Off, with paths kept for next time: nothing changes.
+        rec.web_settings
+            .get_mut("alice.example.test")
+            .unwrap()
+            .under_attack = Some(UnderAttack {
+            on: false,
+            exempt_paths: vec!["/api".into(), "/hooks/pay".into()],
+        });
+        assert_eq!(render_customer_vhost(&paths, &rec, 8), before);
+
+        // On for alice.example.test (HTTPS only, plain HTTP redirects).
+        let ws = rec.web_settings.get_mut("alice.example.test").unwrap();
+        ws.under_attack.as_mut().unwrap().on = true;
+        let v = render_customer_vhost(&paths, &rec, 8);
+        // For live nginx checks.
+        if std::env::var_os("COCO_PRINT_ATTACK").is_some() {
+            println!("BEGIN-VHOST\n{v}END-VHOST");
+        }
+        let site = server_block(&v, "alice.example.test", true);
+        let check =
+            "        auth_request /__coco_site_gate;\n        auth_request_set $coco_verdict";
+        assert!(site.contains(&format!("    location / {{\n{check}")));
+        assert!(site.contains(&format!("    location ^~ /admin/ {{\n{check}")));
+        assert!(site.contains(&format!("    location = /admin {{\n{check}")));
+        assert!(site.contains("        auth_request /__coco_site_gate_login;\n"));
+        assert!(site.contains("    location = /__coco_site_gate {\n        internal;\n"));
+        assert!(site.contains("    location @coco_closed {\n"));
+        assert!(!site.contains("location = /__coco_gate {") && !site.contains("@coco_open"));
+        // Every location that reaches the site checks first, except
+        // /.well-known/ and the exempt paths (two locations each).
+        let web = format!("proxy_pass http://unix:{};", paths.web_socket);
+        let checks = site
+            .matches("        auth_request /__coco_site_gate")
+            .count();
+        assert_eq!(checks, 4);
+        assert_eq!(site.matches(&web).count(), checks + 1 + 4);
+        let exempt = |path: &str| {
+            format!("    location {path} {{\n        include /etc/coco/traffic/alice.conf*;\n")
+        };
+        for path in [
+            "^~ /.well-known/",
+            "= /api",
+            "/api/",
+            "= /hooks/pay",
+            "/hooks/pay/",
+        ] {
+            assert!(site.contains(&exempt(path)), "{path} is not exempt");
+        }
+        // Plain HTTP only redirects, and ACME is answered there as before.
+        let http = server_block(&v, "alice.example.test", false);
+        assert_eq!(http, server_block(&before, "alice.example.test", false));
+        // Other sites of the account keep the login-only check.
+        for (name, https) in [("shop.example.test", true), ("shop.example.test", false)] {
+            assert_eq!(
+                server_block(&v, name, https),
+                server_block(&before, name, https)
+            );
+        }
+
+        // A protected folder called .well-known keeps its location.
+        let mut odd = rec.clone();
+        odd.web_settings
+            .get_mut("alice.example.test")
+            .unwrap()
+            .protected_dirs[0]
+            .path = "/.well-known".into();
+        let site = server_block(
+            &render_customer_vhost(&paths, &odd, 8),
+            "alice.example.test",
+            true,
+        );
+        assert_eq!(site.matches("location ^~ /.well-known/ {").count(), 1);
+        assert!(site.contains(&format!("    location ^~ /.well-known/ {{\n{check}")));
+
+        // Every site of the server, each with its own exempt paths.
+        let mut all = paths.clone();
+        all.under_attack_all = true;
+        let v = render_customer_vhost(&all, &platform_record("8.4", "8.3"), 8);
+        for (name, https) in [
+            ("alice.example.test", true),
+            ("shop.example.test", true),
+            ("shop.example.test", false),
+            ("blog.alice.example.test", false),
+            ("alias.example.test", false),
+        ] {
+            let b = server_block(&v, name, https);
+            assert!(b.contains(&format!("    location / {{\n{check}")), "{name}");
+        }
+        // Plain HTTP answers ACME from the panel's files, then the site,
+        // with no check; the rest of /.well-known/ skips it too.
+        let http = server_block(&v, "shop.example.test", false);
+        let acme = http
+            .split("location ^~ /.well-known/acme-challenge/ {")
+            .nth(1)
+            .unwrap()
+            .split("location @coco_site {")
+            .next()
+            .unwrap();
+        assert!(acme.contains("try_files $uri @coco_site;") && !acme.contains("auth_request"));
+        let named = http.split("location @coco_site {").nth(1).unwrap();
+        assert!(!named
+            .split("    }\n")
+            .next()
+            .unwrap()
+            .contains("auth_request"));
+        assert!(http.contains(&exempt("^~ /.well-known/")));
+        let redirect = server_block(&v, "old.example.test", false);
+        assert!(!redirect.contains("auth_request"));
+
+        // Without the guard's gate there is nothing to check with.
+        let mut no_gate = all.clone();
+        no_gate.guard_gate_socket = None;
+        assert!(!render_customer_vhost(&no_gate, &rec, 8).contains("auth_request"));
+    }
+
     #[test]
     fn leaves_out_disabled_disk_limits() {
         let mut policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
@@ -1539,5 +1858,441 @@ mod tests {
         assert!(!rendered.contains("IOWriteIOPSMax"));
         assert!(rendered.contains("IOWriteBandwidthMax=/home 50M\n"));
         assert!(rendered.contains("IOReadIOPSMax=/home 2000\n"));
+    }
+
+    /// The policy the installer writes: the shipped example with this
+    /// host's identifiers and the platform's settings from
+    /// `deploy/platform-policy.json`, plus the component versions it detects.
+    fn platform_policy(platform: &str, versions: serde_json::Value) -> AgentPolicy {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../deploy/agent.json.example")).unwrap();
+        v["PanelUID"] = json!(997);
+        v["VolumeUUID"] = json!("6f1d2c3b-4a59-4e8f-9d7c-1b2a3c4d5e6f");
+        let platforms: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../deploy/platform-policy.json")).unwrap();
+        let settings = platforms[platform]["agent"].as_object().unwrap().clone();
+        assert!(versions
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|k| k.ends_with("Version")));
+        for (key, value) in settings
+            .into_iter()
+            .chain(versions.as_object().unwrap().clone())
+        {
+            v[key] = value;
+        }
+        AgentPolicy::from_json_bytes(&serde_json::to_vec(&v).unwrap()).unwrap()
+    }
+
+    fn debian_policy() -> AgentPolicy {
+        platform_policy("debian-13", json!({}))
+    }
+
+    /// One account that uses every per-account file the agent writes: two
+    /// PHP versions (the main domain's and an addon's), TLS, a redirect,
+    /// protected folders, PHP protection, cron jobs (PHP and not), apps and
+    /// a container.
+    fn platform_record(main_php: &str, addon_php: &str) -> AccountRecord {
+        let domain =
+            |domain: &str, kind, docroot: &str, php: Option<&str>, tls: bool| DomainEntry {
+                domain: domain.into(),
+                kind,
+                docroot_rel: docroot.into(),
+                php_version: php.map(Into::into),
+                htaccess: None,
+                force_https: false,
+                has_tls: tls,
+                redirect_target: None,
+                redirect_status: 301,
+            };
+        let mut redirect = domain(
+            "old.example.test",
+            DomainKind::Redirect,
+            "public_html",
+            None,
+            false,
+        );
+        redirect.redirect_target = Some("https://alice.example.test/".into());
+        let mut web_settings = std::collections::BTreeMap::new();
+        web_settings.insert(
+            "alice.example.test".to_string(),
+            crate::webprotect::DomainWebSettings {
+                deny_ips: vec!["198.51.100.7".into()],
+                protected_dirs: vec![crate::webprotect::ProtectedDir {
+                    path: "/admin".into(),
+                    realm: "Staff".into(),
+                    users: vec![crate::webprotect::DirUser {
+                        name: "ana".into(),
+                        password_hash: None,
+                    }],
+                }],
+                error_pages: vec![crate::webprotect::ErrorPage {
+                    code: 404,
+                    path: "/missing.html".into(),
+                }],
+                hotlink: None,
+                under_attack: None,
+            },
+        );
+        let cron =
+            |name: &str, schedule: &str, command: &str, args: &[&str]| crate::cron::CronJobSpec {
+                name: name.into(),
+                schedule: schedule.into(),
+                command: command.into(),
+                args: args.iter().map(|a| a.to_string()).collect(),
+            };
+        let app = |name: &str,
+                   kind: crate::apps::AppKind,
+                   root: &str,
+                   startup: &str,
+                   path: &str,
+                   enabled: bool|
+         -> crate::apps::AppSpec {
+            serde_json::from_value(json!({
+                "Name": name, "Kind": kind, "Root": root, "Startup": startup,
+                "Domain": "alice.example.test", "Path": path,
+                "Env": {"MODE": "live"}, "Enabled": enabled,
+            }))
+            .unwrap()
+        };
+        AccountRecord {
+            account: "alice".into(),
+            owner: "seller".into(),
+            uid: 40001,
+            project: 100001,
+            domain: "alice.example.test".into(),
+            docroot_rel: "public_html".into(),
+            plan: "starter".into(),
+            shell: ShellMode::Jailed,
+            php_version: Some(main_php.into()),
+            htaccess: Some("Options -Indexes\n".into()),
+            force_https: true,
+            has_tls: true,
+            extra_domains: vec![
+                domain(
+                    "shop.example.test",
+                    DomainKind::Addon,
+                    "shop",
+                    Some(addon_php),
+                    true,
+                ),
+                domain(
+                    "blog.alice.example.test",
+                    DomainKind::Subdomain,
+                    "public_html/blog",
+                    Some(main_php),
+                    false,
+                ),
+                domain(
+                    "alias.example.test",
+                    DomainKind::Alias,
+                    "public_html",
+                    Some(main_php),
+                    false,
+                ),
+                redirect,
+            ],
+            databases: vec![],
+            cron_jobs: vec![
+                cron(
+                    "wp",
+                    "*:0/15",
+                    &format!("/usr/bin/php{main_php}"),
+                    &["/home/alice/public_html/wp-cron.php"],
+                ),
+                cron(
+                    "shop",
+                    "hourly",
+                    &format!("/usr/bin/php{addon_php}"),
+                    &["/home/alice/shop/cron.php", "--quiet"],
+                ),
+                cron("report", "daily", "/home/alice/bin/report.sh", &[]),
+            ],
+            apps: vec![
+                app(
+                    "web",
+                    crate::apps::AppKind::Node,
+                    "apps/web",
+                    "server.js",
+                    "/app",
+                    true,
+                ),
+                app(
+                    "api",
+                    crate::apps::AppKind::Python,
+                    "apps/api",
+                    "app:app",
+                    "/api",
+                    false,
+                ),
+                serde_json::from_value(json!({
+                    "Name": "cache", "Kind": "container", "Root": "apps/cache",
+                    "Image": "docker.io/library/redis:7",
+                }))
+                .unwrap(),
+            ],
+            ssh_keys_only: false,
+            ftp_logins: vec![],
+            mailbox_addresses: vec![],
+            dns_zones: vec![],
+            app_ports: Default::default(),
+            site_settings: Default::default(),
+            remote_mail_domains: vec![],
+            dnssec_zones: vec![],
+            web_settings,
+            db_read_only: false,
+            mail_policy: Default::default(),
+            php_guard: Some(coco_guard_core::phpguard::PhpGuardPolicy {
+                mode: coco_guard_core::phpguard::PhpGuardMode::Enforce,
+                ..Default::default()
+            }),
+            status: AccountStatus::Active,
+            suspend_reason: String::new(),
+            keep_dns: false,
+            generation: 7,
+        }
+    }
+
+    /// Every file the agent writes for `platform_record`, with its path, in
+    /// a fixed order, and the services the panel may control.
+    fn render_account(policy: &AgentPolicy, main_php: &str, addon_php: &str) -> String {
+        let rec = platform_record(main_php, addon_php);
+        let plan = &policy.plans[&rec.plan];
+        let cfg = crate::state::render_configs(policy, &rec, plan).unwrap();
+        let mut out = String::new();
+        let mut put = |name: &str, body: &str| {
+            out.push_str(&format!("=== {name}\n{body}"));
+            if !body.ends_with('\n') {
+                out.push('\n');
+            }
+        };
+        put(&cfg.paths.slice_unit_path, &cfg.slice_unit);
+        put(&cfg.paths.user_slice_dropin_path, &cfg.user_slice_dropin);
+        for pool in &cfg.php_pools {
+            put(&pool.paths.service_path, &pool.service_unit);
+            put(&pool.paths.conf_path, &pool.pool_conf);
+        }
+        put(&cfg.paths.account_nginx_conf_path, &cfg.account_nginx_conf);
+        put(&cfg.paths.web_service_path, &cfg.account_nginx_service);
+        put(&cfg.paths.customer_vhost_path, &cfg.customer_vhost);
+        for (unit, service, timer) in &cfg.cron_units {
+            put(&unit.service_path, service);
+            put(&unit.timer_path, timer);
+        }
+        put(&cfg.paths.files_socket_path, &cfg.files_socket_unit);
+        put(&cfg.paths.files_service_path, &cfg.files_service_unit);
+        for app in &cfg.apps {
+            if let Some((path, text)) = &app.slice {
+                put(path, text);
+            }
+            for env in &app.envs {
+                put(&env.path, &env.text);
+            }
+            for unit in &app.units {
+                put(&unit.paths.service_path, &unit.service);
+                if let (Some((_, path)), Some(timer)) = (&unit.paths.timer, &unit.timer) {
+                    put(path, timer);
+                }
+            }
+        }
+        if let Some(holder) = &cfg.containers_service {
+            put("containers service", holder);
+        }
+        put(&cfg.paths.sandbox_manifest_path, &cfg.sandbox_manifest);
+        put(&cfg.paths.sshd_dropin_path, &cfg.sshd_dropin);
+        let units = crate::services::managed_units(policy);
+        let stoppable: Vec<&str> = units
+            .iter()
+            .map(|u| {
+                if crate::services::may_stop(policy, u) {
+                    "stop"
+                } else {
+                    "keep"
+                }
+            })
+            .collect();
+        put("managed units", &format!("{units:?}\n{stoppable:?}"));
+        out
+    }
+
+    /// Debian 13 output is fixed: this file was rendered by the agent before
+    /// other platforms were added. Set COCO_WRITE_GOLDEN=1 to write it again
+    /// after a deliberate change.
+    #[test]
+    fn debian_render_matches_golden_file() {
+        let got = render_account(&debian_policy(), "8.4", "8.3");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/debian13-account.txt");
+        if std::env::var_os("COCO_WRITE_GOLDEN").is_some() {
+            std::fs::write(path, &got).unwrap();
+        }
+        let want = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        assert!(got == want, "Debian render changed; compare with {path}");
+    }
+
+    /// Asserts that `platform` renders exactly the Debian 13 files with
+    /// `changes` applied, each of which must occur.
+    fn assert_render_differs_by(
+        platform: &str,
+        versions: serde_json::Value,
+        changes: &[(&str, &str)],
+    ) {
+        // 8.3 is the main domain's version, so EL's system PHP shows up in
+        // the PHP shims of the sandbox manifest too.
+        let debian = render_account(&debian_policy(), "8.3", "8.4");
+        let mut want = debian.clone();
+        for (from, to) in changes {
+            assert!(
+                debian.contains(from),
+                "{platform}: Debian render has no {from:?}"
+            );
+            want = want.replace(from, to);
+        }
+        let got = render_account(&platform_policy(platform, versions), "8.3", "8.4");
+        if got != want {
+            let (g, w): (Vec<_>, Vec<_>) = (got.lines().collect(), want.lines().collect());
+            let first = g
+                .iter()
+                .zip(&w)
+                .position(|(a, b)| a != b)
+                .unwrap_or(g.len().min(w.len()));
+            panic!(
+                "{platform}: line {} is {:?}, expected {:?}",
+                first + 1,
+                g.get(first),
+                w.get(first)
+            );
+        }
+    }
+
+    const PRIVATE_TMP_TMPFS: &str =
+        "TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev /var/tmp:mode=1777,nosuid,nodev\n";
+
+    // Versions are the ones each release ships (Launchpad and the AlmaLinux
+    // repositories, December 2026); the installer reads them from the host.
+    #[test]
+    fn ubuntu_2204_renders_for_nginx_118_and_systemd_249() {
+        assert_render_differs_by(
+            "ubuntu-22.04",
+            json!({"NginxVersion": "1.18.0", "SystemdVersion": 249}),
+            &[
+                ("PrivateTmp=disconnected\n", PRIVATE_TMP_TMPFS),
+                (
+                    "\"private_tmp\": \"disconnected\"",
+                    "\"private_tmp\": \"tmpfs\"",
+                ),
+                (
+                    "listen 443 ssl;\nlisten [::]:443 ssl;\nhttp2 on;\n",
+                    "listen 443 ssl http2;\nlisten [::]:443 ssl http2;\n",
+                ),
+                ("/usr/sbin/nginx -e stderr ", "/usr/sbin/nginx "),
+            ],
+        );
+    }
+
+    #[test]
+    fn ubuntu_2404_renders_for_nginx_124_and_systemd_255() {
+        assert_render_differs_by(
+            "ubuntu-24.04",
+            json!({"NginxVersion": "1.24.0", "SystemdVersion": 255}),
+            &[
+                ("PrivateTmp=disconnected\n", PRIVATE_TMP_TMPFS),
+                (
+                    "\"private_tmp\": \"disconnected\"",
+                    "\"private_tmp\": \"tmpfs\"",
+                ),
+                (
+                    "listen 443 ssl;\nlisten [::]:443 ssl;\nhttp2 on;\n",
+                    "listen 443 ssl http2;\nlisten [::]:443 ssl http2;\n",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn ubuntu_2604_renders_like_debian() {
+        assert_render_differs_by(
+            "ubuntu-26.04",
+            json!({"NginxVersion": "1.28.3", "SystemdVersion": 259}),
+            &[],
+        );
+    }
+
+    #[test]
+    fn el10_renders_system_php_and_its_unit_and_group_names() {
+        assert_render_differs_by(
+            "el-10",
+            json!({"NginxVersion": "1.26.3", "SystemdVersion": 257}),
+            &[
+                ("/usr/sbin/php-fpm8.3 ", "/usr/sbin/php-fpm "),
+                ("/usr/bin/php8.3\"", "/usr/bin/php\""),
+                ("ExecStart=:/usr/bin/php8.3 ", "ExecStart=:/usr/bin/php "),
+                ("g:www-data:--x", "g:nginx:--x"),
+                ("\"ssh.service\"", "\"sshd.service\""),
+                ("\"cron.service\"", "\"crond.service\""),
+            ],
+        );
+    }
+
+    #[test]
+    fn el_traffic_log_rotation_differs_only_in_user_and_reopen() {
+        let settings = |text: &str| -> String {
+            text.lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        };
+        let debian = settings(include_str!("../../../deploy/logrotate/coco-web"));
+        let el = settings(include_str!("../../../deploy/logrotate/coco-web-el"));
+        let mut want = debian.clone();
+        for (from, to) in [
+            ("\tcreate 0640 www-data adm\n", "\tcreate 0640 nginx adm\n"),
+            (
+                "\t\tinvoke-rc.d nginx rotate >/dev/null 2>&1 || true\n",
+                "\t\t/bin/kill -USR1 `cat /run/nginx.pid 2>/dev/null` 2>/dev/null || true\n",
+            ),
+        ] {
+            assert!(debian.contains(from), "coco-web has no {from:?}");
+            want = want.replace(from, to);
+        }
+        assert_eq!(el, want);
+    }
+
+    #[test]
+    fn every_installer_platform_has_a_valid_policy() {
+        let platforms: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../deploy/platform-policy.json")).unwrap();
+        let script = include_str!("../../../deploy/platform.sh");
+        let mut names: Vec<&str> = platforms
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "debian-13",
+                "el-10",
+                "ubuntu-22.04",
+                "ubuntu-24.04",
+                "ubuntu-26.04"
+            ]
+        );
+        for name in names {
+            assert!(
+                script.contains(&format!(") echo {name} ;;")),
+                "deploy/platform.sh does not detect {name}"
+            );
+            let policy = platform_policy(
+                name,
+                json!({"NginxVersion": "1.18.0", "SystemdVersion": 249}),
+            );
+            assert!(!policy.php_versions.is_empty());
+            if let Some(native) = &policy.system_php_version {
+                assert!(policy.php_versions.contains(native));
+            }
+        }
     }
 }

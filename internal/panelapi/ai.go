@@ -28,18 +28,18 @@ import (
 // turn, internal/panelai for the tools.
 
 func (s *Server) registerAIRoutes() {
-	s.mux.HandleFunc("GET /api/v1/ai", s.withSession(false, s.handleAIStatus))
-	s.mux.HandleFunc("GET /api/v1/ai/settings", s.withSession(false, s.handleGetAISettings))
-	s.mux.HandleFunc("POST /api/v1/ai/settings", s.withSession(true, s.handleSetAISettings))
-	s.mux.HandleFunc("POST /api/v1/ai/settings/check", s.withSession(true, s.handleCheckAISettings))
-	s.mux.HandleFunc("GET /api/v1/ai/usage", s.withSession(false, s.handleAIUsage))
-	s.mux.HandleFunc("GET /api/v1/ai/conversations", s.withSession(false, s.aiChat(s.handleListAIConversations)))
-	s.mux.HandleFunc("POST /api/v1/ai/conversations", s.withSession(true, s.aiChat(s.handleNewAIConversation)))
-	s.mux.HandleFunc("GET /api/v1/ai/conversations/{id}", s.withSession(false, s.aiChat(s.handleGetAIConversation)))
-	s.mux.HandleFunc("DELETE /api/v1/ai/conversations/{id}", s.withSession(true, s.aiChat(s.handleDeleteAIConversation)))
-	s.mux.HandleFunc("POST /api/v1/ai/conversations/{id}/messages", s.withSession(true, s.aiChat(s.handleAIMessage)))
-	s.mux.HandleFunc("POST /api/v1/ai/conversations/{id}/actions/{action}", s.withSession(true, s.aiChat(s.handleAIDecision)))
-	s.mux.HandleFunc("POST /api/v1/ai/conversations/{id}/stop", s.withSession(true, s.aiChat(s.handleStopAI)))
+	s.route("GET /api/v1/ai", s.withSession(false, s.handleAIStatus))
+	s.route("GET /api/v1/ai/settings", s.withSession(false, s.handleGetAISettings))
+	s.route("POST /api/v1/ai/settings", s.withSession(true, s.handleSetAISettings))
+	s.route("POST /api/v1/ai/settings/check", s.withSession(true, s.handleCheckAISettings))
+	s.route("GET /api/v1/ai/usage", s.withSession(false, s.handleAIUsage))
+	s.route("GET /api/v1/ai/conversations", s.withSession(false, s.aiChat(s.handleListAIConversations)))
+	s.route("POST /api/v1/ai/conversations", s.withSession(true, s.aiChat(s.handleNewAIConversation)))
+	s.route("GET /api/v1/ai/conversations/{id}", s.withSession(false, s.aiChat(s.handleGetAIConversation)))
+	s.route("DELETE /api/v1/ai/conversations/{id}", s.withSession(true, s.aiChat(s.handleDeleteAIConversation)))
+	s.route("POST /api/v1/ai/conversations/{id}/messages", s.withSession(true, s.aiChat(s.handleAIMessage)))
+	s.route("POST /api/v1/ai/conversations/{id}/actions/{action}", s.withSession(true, s.aiChat(s.handleAIDecision)))
+	s.route("POST /api/v1/ai/conversations/{id}/stop", s.withSession(true, s.aiChat(s.handleStopAI)))
 }
 
 // aiChat keeps conversations for people signed in to the panel: an API

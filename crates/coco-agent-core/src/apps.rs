@@ -38,7 +38,7 @@ use crate::containers::{
 };
 use crate::policy::{AgentPolicy, IdRange, PlanPolicy};
 use crate::protocol::DomainKind;
-use crate::render::{AccountPaths, AppSlicePaths, AppUnitPaths, TENANT_PRIVATE_TMP};
+use crate::render::{AccountPaths, AppSlicePaths, AppUnitPaths};
 use crate::state::AccountRecord;
 use crate::validate::validate_php_version;
 use crate::Result;
@@ -1495,7 +1495,7 @@ Environment=HOME={home_dir}\n\
         memory = app.limits_in(plan).memory_mib,
         home_dir = paths.home_dir,
         run_dir = paths.run_dir,
-        private_tmp = TENANT_PRIVATE_TMP,
+        private_tmp = paths.tenant_tmp.unit_lines(),
     ))
 }
 

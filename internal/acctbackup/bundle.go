@@ -15,6 +15,10 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
+
+	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/migration"
 )
 
 // Product names a backup format.
@@ -27,6 +31,9 @@ const (
 	ProductDirectAdmin Product = "directadmin"
 	ProductHestia      Product = "hestia" // HestiaCP, VestaCP and myVesta
 	ProductCyberPanel  Product = "cyberpanel"
+	ProductPlesk       Product = "plesk"
+	ProductAAPanel     Product = "aapanel"
+	ProductCWP         Product = "cwp" // Control Web Panel, formerly CentOS Web Panel
 )
 
 // ParseProduct accepts the names users type.
@@ -44,6 +51,12 @@ func ParseProduct(s string) (Product, error) {
 		return ProductHestia, nil
 	case "cyberpanel":
 		return ProductCyberPanel, nil
+	case "plesk":
+		return ProductPlesk, nil
+	case "aapanel":
+		return ProductAAPanel, nil
+	case "cwp", "centoswebpanel", "controlwebpanel":
+		return ProductCWP, nil
 	}
 	return "", fmt.Errorf("unsupported backup format %q", s)
 }
@@ -100,6 +113,13 @@ type DNSZone struct {
 	Zone   string `json:"zone"` // BIND master-file text
 }
 
+// DNSSECZone is a signed zone's keys. Only CocoPanel backups carry them:
+// other panels document no format for theirs.
+type DNSSECZone struct {
+	Domain string                `json:"domain"`
+	Keys   []migration.DNSSECKey `json:"keys"`
+}
+
 type TLSCert struct {
 	Domain   string `json:"domain"`
 	CertPEM  string `json:"cert_pem"`
@@ -137,6 +157,7 @@ type Bundle struct {
 	Forwarders []Forwarder  `json:"forwarders,omitempty"`
 	Databases  []Database   `json:"databases,omitempty"`
 	DNSZones   []DNSZone    `json:"dns_zones,omitempty"`
+	DNSSEC     []DNSSECZone `json:"dnssec,omitempty"`
 	TLS        []TLSCert    `json:"tls,omitempty"`
 	Cron       []string     `json:"cron,omitempty"` // crontab lines
 	FTP        []FTPAccount `json:"ftp,omitempty"`
@@ -148,6 +169,9 @@ type Bundle struct {
 	Settings
 
 	Warnings []string `json:"warnings,omitempty"`
+	// Holds name what is missing or unusable in the backup itself; the
+	// restore planner stops the account until someone looks at them.
+	Holds []string `json:"holds,omitempty"`
 }
 
 var (
@@ -168,6 +192,59 @@ func normAccount(raw string) (string, bool) {
 	return a, accountRe.MatchString(a)
 }
 
+// reservedAccounts are the host and service users the agent refuses as
+// account names (validate_account_name in crates/coco-agent-core). Names
+// with hyphens are left out: CocoPanel account names never have them.
+var reservedAccounts = map[string]bool{
+	"root": true, "daemon": true, "bin": true, "sys": true, "sync": true, "games": true, "man": true,
+	"lp": true, "mail": true, "news": true, "uucp": true, "proxy": true, "backup": true, "list": true,
+	"irc": true, "_apt": true, "nobody": true, "messagebus": true, "sshd": true, "postfix": true,
+	"dovecot": true, "dovenull": true, "rspamd": true, "_rspamd": true, "pdns": true, "unbound": true,
+	"mysql": true, "mariadb": true, "postgres": true, "pureftpd": true, "ftp": true, "clamav": true,
+	"coco": true,
+}
+
+var agentAccountRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+
+// agentAccount reports whether name can be an CocoPanel account: a letter,
+// then letters, digits or underscores, at most 32 bytes, not a system user.
+func agentAccount(name string) bool {
+	return agentAccountRe.MatchString(name) && !reservedAccounts[name]
+}
+
+// deriveAccount makes an account name from a name the old panel used: lower
+// case, letters, digits and underscores only, a letter first ("u" is put in
+// front otherwise), at most 16 bytes, and "1" added to a system user's name.
+func deriveAccount(raw string) string {
+	var sb strings.Builder
+	for _, r := range strings.ToLower(raw) {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' {
+			sb.WriteRune(r)
+		}
+	}
+	s := sb.String()
+	if s == "" || s[0] < 'a' || s[0] > 'z' {
+		s = "u" + s
+	}
+	if len(s) > 16 {
+		s = s[:16]
+	}
+	if reservedAccounts[s] {
+		s = s[:min(len(s), 15)] + "1"
+	}
+	return s
+}
+
+// accountFromDomain names an account after the first label of a domain,
+// skipping a leading "www": shop.example.com becomes shop.
+func accountFromDomain(dom string) string {
+	labels := strings.Split(dom, ".")
+	if len(labels) > 2 && labels[0] == "www" {
+		labels = labels[1:]
+	}
+	return deriveAccount(labels[0])
+}
+
 func normAddress(raw string) (string, bool) {
 	a := strings.ToLower(strings.TrimSpace(raw))
 	local, dom, ok := strings.Cut(a, "@")
@@ -183,7 +260,7 @@ func normAddress(raw string) (string, bool) {
 // planner decides whether they are usable.
 func cleanCrypt(h string) string {
 	h = strings.TrimSpace(h)
-	for _, p := range []string{"{CRYPT}", "{MD5-CRYPT}", "{SHA256-CRYPT}", "{SHA512-CRYPT}", "{BLF-CRYPT}"} {
+	for _, p := range []string{"{CRYPT}", "{MD5-CRYPT}", "{SHA256-CRYPT}", "{SHA512-CRYPT}", "{BLF-CRYPT}", "{ARGON2ID}"} {
 		if rest, ok := strings.CutPrefix(h, p); ok {
 			return rest
 		}
@@ -191,9 +268,111 @@ func cleanCrypt(h string) string {
 	return h
 }
 
+// cryptHashLike reports a crypt(3) hash of a scheme CocoPanel accepts.
+func cryptHashLike(h string) bool {
+	if len(h) < 16 || len(h) > 256 || strings.ContainsAny(h, ": \t\r\n") {
+		return false
+	}
+	for _, p := range []string{"$1$", "$5$", "$6$", "$y$", "$2a$", "$2b$", "$2y$", "$argon2id$"} {
+		if strings.HasPrefix(h, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// maxPlainHashes bounds the plain passwords one backup may have hashed:
+// SHA-512 crypt is slow on purpose, and an account has at most 512
+// mailboxes and 256 FTP accounts.
+const maxPlainHashes = 1024
+
+// hasher hashes the plain passwords a backup holds; the plain text is not
+// kept.
+type hasher struct{ n int }
+
+func (h *hasher) sha512(pw string) string {
+	if pw == "" || h.n >= maxPlainHashes {
+		return ""
+	}
+	h.n++
+	s, err := agentclient.HashPasswordSHA512(pw)
+	if err != nil {
+		return ""
+	}
+	return s
+}
+
+// mailHash turns a stored mail password into a crypt(3) hash: Dovecot's
+// {PLAIN} and {CLEARTEXT} passwords are hashed, a crypt hash loses its
+// scheme prefix, and anything else is dropped.
+func (h *hasher) mailHash(pw string) string {
+	pw = strings.TrimSpace(pw)
+	for _, s := range []string{"{PLAIN}", "{CLEARTEXT}"} {
+		if len(pw) >= len(s) && strings.EqualFold(pw[:len(s)], s) {
+			return h.sha512(pw[len(s):])
+		}
+	}
+	if c := cleanCrypt(pw); cryptHashLike(c) {
+		return c
+	}
+	return ""
+}
+
 func (b *Bundle) warn(format string, args ...any) {
 	if len(b.Warnings) < 500 {
-		b.Warnings = append(b.Warnings, fmt.Sprintf(format, args...))
+		b.Warnings = append(b.Warnings, note(format, args...))
+	}
+}
+
+func (b *Bundle) hold(format string, args ...any) {
+	if len(b.Holds) < 100 {
+		b.Holds = append(b.Holds, note(format, args...))
+	}
+}
+
+// note formats a warning or hold. Names from the backup lose their control
+// characters and the text is clipped, so a hostile backup cannot garble a
+// terminal or flood a report.
+func note(format string, args ...any) string {
+	s := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return ' '
+		}
+		return r
+	}, fmt.Sprintf(format, args...))
+	if len(s) > 500 {
+		s = strings.ToValidUTF8(s[:500], "") + "..."
+	}
+	return s
+}
+
+// CleanNote makes text that came from a backup safe to show, as note does.
+func CleanNote(s string) string { return note("%s", s) }
+
+// maxForwardTargets is how many destinations an CocoPanel forwarder may
+// have.
+const maxForwardTargets = 32
+
+// tidyForwarders keeps the first forwarder of each address and leaves out
+// those CocoPanel cannot hold, saying so.
+func (b *Bundle) tidyForwarders() {
+	seen := map[string]bool{}
+	var twice []string
+	kept := b.Forwarders[:0]
+	for _, f := range b.Forwarders {
+		switch {
+		case len(f.Destinations) > maxForwardTargets:
+			b.warn("the forwarder %s has more than %d destinations, more than CocoPanel allows; it was not carried over", f.Source, maxForwardTargets)
+		case seen[f.Source]:
+			twice = append(twice, f.Source)
+		default:
+			seen[f.Source] = true
+			kept = append(kept, f)
+		}
+	}
+	b.Forwarders = kept
+	if len(twice) > 0 {
+		b.warn("the backup forwards %s more than once; only the first forwarder of each was carried over", listSome(twice))
 	}
 }
 
@@ -235,6 +414,11 @@ func (b *Bundle) Validate() error {
 	for _, db := range b.Databases {
 		if !dbNameRe.MatchString(db.Name) || (db.Engine != "mysql" && db.Engine != "postgresql") {
 			return fmt.Errorf("invalid database %q", db.Name)
+		}
+	}
+	for _, z := range b.DNSSEC {
+		if d, ok := normDomain(z.Domain); !ok || d != z.Domain {
+			return fmt.Errorf("invalid DNSSEC zone %q", z.Domain)
 		}
 	}
 	for _, list := range [][]string{b.MailAllow, b.MailBlock} {

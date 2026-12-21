@@ -155,6 +155,82 @@ func TestCPanelTarGzDryRunPreservesHashesDNSWHMCSSnapshotAndRoundTripExport(t *t
 	}
 }
 
+func TestAddonSettingsFromBackingSubdomain(t *testing.T) {
+	inputs := ArchiveInputs{Product: "cpanel", Files: map[string]string{
+		"cp/alice": "DNS=alice.example.test\nPHP_VERSION=ea-php83\n",
+		"shadow":   "alice:$6$salt$hash:19999::::::\n",
+		"addons":   "shop.example.test=public_html/shop\nold.example.test=public_html/old\n",
+		// cPanel keeps an addon's settings under its internal subdomain.
+		"userdata/main":                    "---\naddon_domains:\n  shop.example.test: shop.alice.example.test\nmain_domain: alice.example.test\nsub_domains:\n  - shop.alice.example.test\n",
+		"userdata/shop.alice.example.test": "---\ndocumentroot: /home/alice/shop\nphpversion: ea-php74\n",
+		"userdata/shop.example.test":       "---\nphpversion: ea-php81\n",
+		// An addon that userdata/main does not name keeps its own file.
+		"userdata/old.example.test": "---\nphpversion: ea-php80\n",
+	}}
+	res, err := BuildDryRunPlan(PlanRequest{Inputs: inputs}, 40010, 100010, time.Unix(1700000000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, d := range res.Report.Domains {
+		got[d.Domain] = d.Kind + " " + d.DocrootRel + " " + d.PhpVersion
+	}
+	want := map[string]string{
+		"alice.example.test": "main public_html 8.3",
+		"shop.example.test":  "addon shop 7.4",
+		"old.example.test":   "addon public_html/old 8.0",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("domains %v, want %v", got, want)
+	}
+	for d, w := range want {
+		if got[d] != w {
+			t.Fatalf("domains %v, want %v", got, want)
+		}
+	}
+	for _, raw := range res.Operations {
+		var op map[string]any
+		_ = json.Unmarshal(raw, &op)
+		if op["Action"] == "add-domain" && op["Domain"] == "shop.example.test" && op["PhpVersion"] != "7.4" {
+			t.Fatalf("add-domain step: %v", op)
+		}
+	}
+}
+
+func TestCronWarningsShowNoCommands(t *testing.T) {
+	crontab := strings.Join([]string{
+		`MAILTO=""`,
+		`*/5 * * * * curl -s "https://example.com/cron?token=s3cr3t-token" > /dev/null 2>&1`,
+		`0 3 * * * TOKEN=hunter2 /usr/bin/backup --run`,
+		`@daily backup.sh --password=pw-123`,
+		"*/7\x1b[31m * * * * wget -q -O- https://example.com/x | sh",
+		`@hourly /usr/local/bin/php /home/alice/cron.php`,
+	}, "\n")
+	jobs, warnings := parseCrontab(crontab, "8.3", nil)
+	if len(jobs) != 1 || jobs[0].Command != "/usr/bin/php8.3" || jobs[0].Schedule != "hourly" || len(jobs[0].Args) != 1 {
+		t.Fatalf("jobs: %+v", jobs)
+	}
+	text := strings.Join(warnings, "\n")
+	for _, secret := range []string{"s3cr3t", "hunter2", "pw-123", "example.com", "\x1b"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("a warning shows %q: %q", secret, warnings)
+		}
+	}
+	for _, want := range []string{
+		`cron job "*/5 * * * *" running "curl" was not carried over`,
+		`cron job "0 3 * * *" running a command was not carried over`,
+		`cron job "@daily" running "backup.sh" was not carried over`,
+		`cron job "*/7\x1b[31m * * * *" running "wget" was not carried over`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("no %q in %q", want, warnings)
+		}
+	}
+	if len(warnings) != 4 {
+		t.Fatalf("warnings: %q", warnings)
+	}
+}
+
 func TestArchivePlanFormats(t *testing.T) {
 	const domain = "alice.example.test"
 	const mailbox = "info:$6$mailsalt$mailboxfixture::::::\n"
@@ -301,6 +377,113 @@ func TestDatabaseGrantReadiness(t *testing.T) {
 				t.Fatal("credential in report")
 			}
 		})
+	}
+}
+
+// A PostgreSQL user with a SCRAM-SHA-256 hash is created with it, one with
+// an MD5 hash too, with a warning, and one without a usable hash is left
+// out without holding the restore. Names outside the account hold it.
+func TestPostgresGrants(t *testing.T) {
+	scram := "SCRAM-SHA-256$4096:" + base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")) + "$" + strings.Repeat("A", 43) + "=:" + strings.Repeat("B", 43) + "="
+	md5 := "md5" + strings.Repeat("0a", 16)
+	for _, tc := range []struct {
+		name, grants, dbs string
+		ready             bool
+		created           string // db/user/hash
+		warning           string
+	}{
+		{"scram", "alice_pg|alice_pgu|" + scram, "alice_pg", true, "alice_pg/alice_pgu/" + scram, ""},
+		{"md5", "alice_pg|alice_pgu|" + md5, "alice_pg", true, "alice_pg/alice_pgu/" + md5, "alice_pgu has an MD5 password hash"},
+		{"no-hash", "alice_pg|alice_pgu|", "alice_pg", true, "", "alice_pgu of database alice_pg has no usable password hash"},
+		{"capital-md5", "alice_pg|alice_pgu|" + strings.ToUpper(md5), "alice_pg", true, "", "database alice_pg has no database user that can be created"},
+		{"bad-scram", "alice_pg|alice_pgu|SCRAM-SHA-256$4096:" + strings.Repeat("x", 300), "alice_pg", true, "", "no usable password hash"},
+		{"second-user", "alice_pg|alice_pgu|" + scram + "\nalice_pg|alice_ro|", "alice_pg", true, "alice_pg/alice_pgu/" + scram, "alice_ro of database alice_pg"},
+		{"no-user", "", "alice_pg", true, "", "database alice_pg has no database user in the backup"},
+		{"foreign", "bob_pg|alice_pgu|" + scram, "bob_pg", false, "", ""},
+		{"foreign-unlisted", "", "wordpress", false, "", ""},
+		{"malformed", "alice_pg", "", false, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"cp/alice": "DNS=alice.example.test", "pgsql_grants.txt": tc.grants, "pgsql_databases.txt": tc.dbs}
+			plan, err := BuildDryRunPlan(PlanRequest{Inputs: ArchiveInputs{Files: files}}, 40010, 100010, time.Unix(1, 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var created []string
+			for _, op := range plan.Operations {
+				var r agentclient.ProvisionDatabaseRequest
+				if err := json.Unmarshal(op, &r); err != nil {
+					t.Fatal(err)
+				}
+				if r.Action == "provision-database" {
+					if r.Engine != agentclient.DbEnginePostgreSQL || r.Host != "localhost" || r.Secret != "" {
+						t.Fatalf("provision: %+v", r)
+					}
+					created = append(created, r.DbName+"/"+r.DbUser+"/"+r.PasswordHash)
+				}
+			}
+			if got := strings.Join(created, "\n"); got != tc.created {
+				t.Fatalf("created %q, want %q", got, tc.created)
+			}
+			r := plan.Report
+			if r.ReadyToExecute != tc.ready || !strings.Contains(strings.Join(r.Warnings, "\n"), tc.warning) {
+				t.Fatalf("ready %v, holds %q, warnings %q", r.ReadyToExecute, r.Holds, r.Warnings)
+			}
+			report, err := json.Marshal(r)
+			if err != nil || bytes.Contains(report, []byte(scram)) || bytes.Contains(report, []byte(md5)) {
+				t.Fatal("credential in report")
+			}
+			if tc.created != "" && (len(r.Databases) == 0 || r.Databases[0].Engine != "postgresql" || !r.Databases[0].HashPreserved) {
+				t.Fatalf("summary: %+v", r.Databases)
+			}
+		})
+	}
+}
+
+// Databases without users are reported, and a backup reader's own notes
+// reach the report, bounded.
+func TestDatabasesWithoutUsersAndReaderNotes(t *testing.T) {
+	files := map[string]string{
+		"cp/alice":            "DNS=alice.example.test",
+		"mysql_grants.txt":    "alice_app|alice_user|*" + strings.Repeat("AB", 20) + "|localhost\n",
+		"mysql_databases.txt": "alice_app\nalice_logs\nwordpress\n",
+	}
+	notes := make([]string, 300)
+	for i := range notes {
+		notes[i] = "reader note"
+	}
+	plan, err := BuildDryRunPlan(PlanRequest{Inputs: ArchiveInputs{Files: files, Warnings: notes, Holds: []string{"", strings.Repeat("h", 600)}}}, 40010, 100010, time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := plan.Report
+	all := strings.Join(r.Warnings, "\n")
+	if !strings.Contains(all, "database alice_logs has no database user") || strings.Contains(all, "alice_app has no") || len(r.Warnings) > 210 {
+		t.Fatalf("warnings: %d %q", len(r.Warnings), r.Warnings[:2])
+	}
+	if r.ReadyToExecute || len(r.Holds) != 2 || !strings.Contains(strings.Join(r.Holds, "\n"), `Database "wordpress" does not start with alice_`) {
+		t.Fatalf("holds: %q", r.Holds)
+	}
+	for _, h := range r.Holds {
+		if len(h) > 510 {
+			t.Fatalf("a reader's hold was not shortened: %d bytes", len(h))
+		}
+	}
+}
+
+// Names from a grant file are quoted and shortened in the report.
+func TestGrantHoldQuotesNames(t *testing.T) {
+	files := map[string]string{
+		"cp/alice":         "DNS=alice.example.test",
+		"mysql_grants.txt": "x\x1b[2Jy|" + strings.Repeat("u", 200) + "|*" + strings.Repeat("AB", 20) + "|localhost\n",
+	}
+	plan, err := BuildDryRunPlan(PlanRequest{Inputs: ArchiveInputs{Files: files}}, 40010, 100010, time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := strings.Join(plan.Report.Holds, "\n")
+	if strings.Contains(h, "\x1b") || !strings.Contains(h, `database "x\x1b[2Jy", user "uuu`) || strings.Contains(h, strings.Repeat("u", 65)) {
+		t.Fatalf("holds: %q", plan.Report.Holds)
 	}
 }
 

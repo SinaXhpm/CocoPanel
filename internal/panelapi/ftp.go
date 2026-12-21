@@ -47,12 +47,15 @@ func (s *Server) ftpConnect(r *http.Request) map[string]any {
 }
 
 // POST /api/v1/ftp {account, op, login, folder, quota_mib, password}. op is
-// add, change, password or delete. A login without @ gets the account's
-// main domain. Without a password one is made and shown once.
+// add, change, password or delete ("action" is read as "op" too). A login
+// without @ gets the account's main domain. Without a password one is made
+// and shown once. A login that may sign in to the panel (see subusers.go)
+// gets the same new password there, and is removed with its FTP account.
 func (s *Server) handleFTPAction(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
 	var body struct {
 		Account  string  `json:"account"`
 		Op       string  `json:"op"`
+		Action   string  `json:"action"`
 		Login    string  `json:"login"`
 		Folder   *string `json:"folder"`
 		QuotaMiB *int    `json:"quota_mib"`
@@ -61,6 +64,9 @@ func (s *Server) handleFTPAction(w http.ResponseWriter, r *http.Request, sess pa
 	if err := decodeJSON(r, 8<<10, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request: "+err.Error())
 		return
+	}
+	if body.Op == "" {
+		body.Op = body.Action
 	}
 	acct, d, ok := s.ownAccount(w, r, sess, body.Account)
 	if !ok {
@@ -144,6 +150,12 @@ func (s *Server) handleFTPAction(w http.ResponseWriter, r *http.Request, sess pa
 	if err != nil {
 		writeAgentErr(w, err)
 		return
+	}
+	switch {
+	case change.Delete:
+		_ = s.cfg.Auth.DeleteSubLogin(r.Context(), panelauth.RoleFTP, login)
+	case password != "":
+		_ = s.cfg.Auth.SetSubLoginPassword(r.Context(), panelauth.RoleFTP, login, acct.Account, password, "")
 	}
 	if password != "" {
 		out["password"], out["connect"] = password, s.ftpConnect(r)
