@@ -111,7 +111,7 @@ func TestCertNamesFollowDNS(t *testing.T) {
 		"whm.alice.example.test":     {"198.51.100.1"},
 		"away.example.test":          {"198.51.100.1"},
 	}}
-	srv, _ := NewServer(Config{Auth: &panelauth.Store{}, DoctorDNS: dns, LocalIPs: func() []netip.Addr { return []netip.Addr{here} }})
+	srv, _ := NewServer(Config{Auth: emptyStore(t), DoctorDNS: dns, LocalIPs: func() []netip.Addr { return []netip.Addr{here} }})
 	ctx := context.Background()
 	want := []string{"alice.example.test", "www.alice.example.test", "webmail.alice.example.test", "cpanel.alice.example.test"}
 	if got, err := srv.certNames(ctx, "alice.example.test"); err != nil || !slices.Equal(got, want) {

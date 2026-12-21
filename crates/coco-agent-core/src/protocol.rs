@@ -598,6 +598,16 @@ pub enum AgentRequest {
         remote: bool,
         generation: i64,
     },
+    /// Gives an account IP addresses of its own, in place of those it had;
+    /// none takes them away. Its sites answer there too, and mail of the
+    /// domains named leaves from there.
+    #[serde(rename_all = "PascalCase")]
+    ConfigureAddresses {
+        account: String,
+        owner: String,
+        addresses: crate::addresses::AccountAddresses,
+        generation: i64,
+    },
     /// Creates a domain's DNS zone from the server's template (SOA, NS, CAA,
     /// and every record mail needs). Refused when the domain already has a
     /// zone here.
@@ -963,6 +973,7 @@ impl AgentRequest {
             | AgentRequest::FetchOffsiteSnapshot { account, .. }
             | AgentRequest::SetAcmeChallenge { account, .. }
             | AgentRequest::ConfigureMailRouting { account, .. }
+            | AgentRequest::ConfigureAddresses { account, .. }
             | AgentRequest::ConfigureWebProtection { account, .. }
             | AgentRequest::AccountLogs { account, .. }
             | AgentRequest::OpenFiles { account, .. }
@@ -1078,6 +1089,7 @@ impl AgentRequest {
             | AgentRequest::ConfigureDnsTransfers { owner, .. }
             | AgentRequest::DeletePlan { owner, .. }
             | AgentRequest::ConfigureMailRouting { owner, .. }
+            | AgentRequest::ConfigureAddresses { owner, .. }
             | AgentRequest::ConfigureWebProtection { owner, .. }
             | AgentRequest::AccountLogs { owner, .. }
             | AgentRequest::OpenFiles { owner, .. }
@@ -1168,6 +1180,7 @@ impl AgentRequest {
             | AgentRequest::ConfigureDnsTransfers { generation, .. }
             | AgentRequest::DeletePlan { generation, .. }
             | AgentRequest::ConfigureMailRouting { generation, .. }
+            | AgentRequest::ConfigureAddresses { generation, .. }
             | AgentRequest::ConfigureWebProtection { generation, .. }
             | AgentRequest::AccountLogs { generation, .. }
             | AgentRequest::OpenFiles { generation, .. }
@@ -1258,6 +1271,7 @@ impl AgentRequest {
             AgentRequest::ConfigureDnsTransfers { .. } => "configure-dns-transfers",
             AgentRequest::DeletePlan { .. } => "delete-plan",
             AgentRequest::ConfigureMailRouting { .. } => "configure-mail-routing",
+            AgentRequest::ConfigureAddresses { .. } => "configure-addresses",
             AgentRequest::ConfigureWebProtection { .. } => "configure-web-protection",
             AgentRequest::AccountLogs { .. } => "account-logs",
             AgentRequest::OpenFiles { .. } => "open-files",
@@ -1635,6 +1649,16 @@ mod tests {
             (
                 r#"{"Action":"configure-mail-routing","Account":"alice","Owner":"seller1","Domain":"alice.example","Remote":true,"Generation":9}"#,
                 "configure-mail-routing",
+                "alice",
+            ),
+            (
+                r#"{"Action":"configure-addresses","Account":"alice","Owner":"seller1","Addresses":{"Ipv4":"203.0.113.5","Ipv6":"2001:db8::5","MailDomains":["alice.example"],"Helo":"mail.alice.example"},"Generation":9}"#,
+                "configure-addresses",
+                "alice",
+            ),
+            (
+                r#"{"Action":"configure-addresses","Account":"alice","Owner":"seller1","Addresses":{},"Generation":10}"#,
+                "configure-addresses",
                 "alice",
             ),
             (

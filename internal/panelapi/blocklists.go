@@ -331,7 +331,7 @@ func (s *Server) zenList(ctx context.Context, key string, keyErr error) (dnsbl, 
 // lookups at a time, all within blocklistTimeout. The first ZEN lookup
 // finds out how to ask ZEN; the others wait for it.
 func (s *Server) checkBlocklists(ctx context.Context, now time.Time, filter panelauth.SpamFilterSettings, filterErr error) blocklistStatus {
-	addrs, skipped := blocklistAddrs(s.cfg.LocalIPs())
+	addrs, skipped := blocklistAddrs(s.serverIPs(ctx))
 	st := blocklistStatus{CheckedAt: now.Unix(), Skipped: skipped, Results: []blocklistResult{},
 		DQS: filterErr == nil && filter.DQSKey != "", DQSKeyGen: filter.DQSKeyGen}
 	for _, ip := range addrs {

@@ -30,6 +30,7 @@ type fakeDNS struct {
 	mx   map[string][]*net.MX
 	txt  map[string][]string
 	host map[string][]string
+	ptr  map[string][]string
 }
 
 func notFound(name string) error {
@@ -47,6 +48,12 @@ func (f fakeDNS) LookupTXT(_ context.Context, n string) ([]string, error) {
 		return v, nil
 	}
 	return nil, notFound(n)
+}
+func (f fakeDNS) LookupAddr(_ context.Context, a string) ([]string, error) {
+	if v, ok := f.ptr[a]; ok {
+		return v, nil
+	}
+	return nil, notFound(a)
 }
 func (f fakeDNS) LookupHost(_ context.Context, n string) ([]string, error) {
 	if v, ok := f.host[n]; ok {

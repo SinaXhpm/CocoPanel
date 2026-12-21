@@ -32,6 +32,8 @@ mod mailhost;
 #[cfg(unix)]
 mod mailimportjob;
 #[cfg(unix)]
+mod mailsource;
+#[cfg(unix)]
 mod mailtrace;
 #[cfg(unix)]
 mod offsite;

@@ -50,6 +50,9 @@ type Config struct {
 	DoctorDNS    DNSResolver
 	BlocklistDNS DNSResolver
 	LocalIPs     func() []netip.Addr
+	// HostAddrs lists the addresses on this server's interfaces, private
+	// ones too, and those the server itself sends from; nil asks the system.
+	HostAddrs func() (all, own []netip.Addr)
 	// ACMEChallengeDir receives HTTP-01 answers; the front web server serves
 	// it as /.well-known/acme-challenge/ for every domain. Empty turns
 	// automatic certificates off.
@@ -144,6 +147,9 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.LocalIPs == nil {
 		cfg.LocalIPs = publicIPs
+	}
+	if cfg.HostAddrs == nil {
+		cfg.HostAddrs = hostAddrs
 	}
 	s := &Server{cfg: cfg, mux: http.NewServeMux(), files: fileclient.New(cfg.FilesDir, cfg.FilesDial)}
 	s.cfg.ApplyAgent = s.numbered(cfg.ApplyAgent)
@@ -280,6 +286,8 @@ func (s *Server) registerRoutes() {
 	s.route("POST /api/v1/dns/dnssec", s.withSession(true, s.handleSetDNSSEC))
 	s.route("GET /api/v1/email/routing", s.withSession(false, s.handleGetMailRouting))
 	s.route("POST /api/v1/email/routing", s.withSession(true, s.handleSetMailRouting))
+	s.route("GET /api/v1/addresses", s.withSession(false, s.handleGetAddresses))
+	s.route("POST /api/v1/addresses", s.withSession(true, s.handleSetAddresses))
 	s.route("GET /api/v1/users", s.withSession(false, s.handleListUsers))
 	s.route("POST /api/v1/users", s.withSession(true, s.handleCreateUser))
 	s.route("POST /api/v1/users/password", s.withSession(true, s.handleSetUserPassword))

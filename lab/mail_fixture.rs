@@ -1,4 +1,5 @@
 //! Emit synthetic inputs for the private Debian SMTP/IMAP fixture.
+use coco_agent_core::addresses::{master_changes, render_transport_map, MailSource};
 use coco_agent_core::mail::{
     build_deliverability_autofix_zone, render_dovecot_passwd, render_postfix_virtual_maps,
     DeliverabilityInput, MailForwarderSpec, MailboxSpec,
@@ -37,10 +38,19 @@ fn main() -> Result<()> {
     let passwd =
         render_dovecot_passwd("alice", 48201, "/run/coco-mail-lab/home", &domains, &boxes)?;
     let (domains, mailboxes, aliases) = render_postfix_virtual_maps(&domains, &boxes, &aliases)?;
+    // For lab/mail_source_live.py: an account that sends from its own address.
+    let source = [MailSource {
+        account: "alice".to_owned(),
+        ipv4: "198.51.100.7".parse()?,
+        helo: Some("mail.mailbox.example.test".to_owned()),
+        domains: vec!["mailbox.example.test".to_owned()],
+    }];
+    let services = master_changes("smtp unix - - n - - smtp\n", &source).set;
     println!(
         "{}",
         serde_json::json!({"passwd":passwd, "domains":domains,
-                                     "mailboxes":mailboxes, "aliases":aliases, "mail_zone":mail_zone})
+                                     "mailboxes":mailboxes, "aliases":aliases, "mail_zone":mail_zone,
+                                     "transports":render_transport_map(&source), "services":services})
     );
     Ok(())
 }

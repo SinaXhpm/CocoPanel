@@ -853,6 +853,12 @@ impl AgentPolicy {
         self.nginx_older_than((1, 25, 1))
     }
 
+    /// nginx before 1.19.4 has no `ssl_reject_handshake`: a server for
+    /// unknown names shows the server's own certificate instead.
+    pub fn nginx_rejects_handshakes(&self) -> bool {
+        !self.nginx_older_than((1, 19, 4))
+    }
+
     /// `nginx -e stderr` (1.19.5) keeps an account's nginx from opening the
     /// system error log, which it cannot write, before it reads its own
     /// configuration. Older nginx only warns about that log.

@@ -1,6 +1,7 @@
 package panelapi
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -66,10 +67,14 @@ func (b *panelBilling) Accounts(ctx context.Context) ([]billing.Account, error) 
 		return nil, err
 	}
 	usage := b.s.usageByAccount(ctx)
-	ip := b.s.primaryIP()
+	shared := b.s.primaryIP(ctx)
+	own := map[string]string{}
+	for _, a := range b.s.assignedAddresses(ctx) {
+		own[a.Account] = a.PublicIPv4
+	}
 	out := make([]billing.Account, 0, len(rows))
 	for _, a := range rows {
-		acct := billing.Account{User: a.Account, Domain: a.Domain, Owner: a.Owner, Plan: a.Plan, Suspended: a.Suspended, IP: ip, Role: "user"}
+		acct := billing.Account{User: a.Account, Domain: a.Domain, Owner: a.Owner, Plan: a.Plan, Suspended: a.Suspended, IP: cmp.Or(own[a.Account], shared), Role: "user"}
 		var extras []string
 		if json.Unmarshal([]byte(a.Domains), &extras) == nil {
 			acct.ExtraDomains = extras
@@ -119,7 +124,7 @@ func (b *panelBilling) Plans(ctx context.Context) ([]billing.Plan, error) {
 
 func (b *panelBilling) Apply(ctx context.Context, c billing.Change) (billing.Account, error) {
 	user := strings.ToLower(strings.TrimSpace(c.User))
-	out := billing.Account{User: user, Domain: c.Domain, Plan: c.Plan, Owner: b.sess.Owner, IP: b.s.primaryIP(), Role: "user"}
+	out := billing.Account{User: user, Domain: c.Domain, Plan: c.Plan, Owner: b.sess.Owner, IP: b.s.accountIP(ctx, user), Role: "user"}
 	var err error
 	switch c.Operation {
 	case "create":
@@ -167,15 +172,15 @@ func (b *panelBilling) CreateSession(ctx context.Context, user, service string) 
 	return "https://" + host + ":2083/api/v1/auth/link?t=" + raw, nil
 }
 
-// ResellerIPs lists the server's public addresses (DirectAdmin).
-func (b *panelBilling) ResellerIPs(context.Context) ([]netip.Addr, error) {
-	return b.s.cfg.LocalIPs(), nil
+// ResellerIPs lists the public addresses accounts share (DirectAdmin).
+func (b *panelBilling) ResellerIPs(ctx context.Context) ([]netip.Addr, error) {
+	return b.s.sharedIPs(ctx), nil
 }
 
-// primaryIP is the address billing systems show for accounts: the first
-// public IPv4, else the first address.
-func (s *Server) primaryIP() string {
-	ips := s.cfg.LocalIPs()
+// primaryIP is the address accounts share, as billing systems show it: the
+// first public IPv4, else the first address.
+func (s *Server) primaryIP(ctx context.Context) string {
+	ips := s.sharedIPs(ctx)
 	for _, ip := range ips {
 		if ip.Is4() {
 			return ip.String()

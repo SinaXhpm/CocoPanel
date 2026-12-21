@@ -369,6 +369,7 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 		// never find this token.
 		_, _ = s.forgetCloudflare(ctx, acct.Account)
 		_ = s.cfg.Auth.DeleteManagedAccount(ctx, acct.Account)
+		_ = s.cfg.Auth.DeleteAccountAddress(ctx, acct.Account) // free for the next
 		// Its mailbox and FTP logins go with it: a later account of the
 		// same name starts without them.
 		_ = s.cfg.Auth.DeleteSubLogins(ctx, acct.Account, "")

@@ -178,6 +178,10 @@ func Open(dir string) (*Store, error) {
 	  domain TEXT PRIMARY KEY, account TEXT NOT NULL, mode TEXT NOT NULL,
 	  effective TEXT NOT NULL, checked_at INTEGER NOT NULL, note TEXT NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS account_addresses (
+	  account TEXT PRIMARY KEY, ipv4 TEXT NOT NULL, public_ipv4 TEXT NOT NULL,
+	  ipv6 TEXT NOT NULL, mail INTEGER NOT NULL, state_json TEXT NOT NULL
+	);
 	CREATE TABLE IF NOT EXISTS managed_accounts (
 	  account TEXT PRIMARY KEY, owner TEXT NOT NULL, domain TEXT NOT NULL,
 	  plan TEXT NOT NULL, shell TEXT NOT NULL, suspended INTEGER NOT NULL DEFAULT 0,
