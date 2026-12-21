@@ -1553,14 +1553,27 @@ fn execute_pre_migration_snapshot(
             SnapshotScope::SystemAndAllAccounts => snapshot.accounts.values().collect(),
         };
         for rec in targets {
+            if rec.status == AccountStatus::Terminated {
+                continue;
+            }
             for zdom in &rec.dns_zones {
                 let src = Path::new(&policy.dns_zone_dir).join(format!("{zdom}.zone"));
-                let bytes = read_optional_regular_bounded(&src, 4 << 20)?;
-                if !bytes.is_empty() {
-                    let dst = snap_dir.join("dns-zones").join(format!("{zdom}.zone"));
-                    fs::write(&dst, &bytes)?;
-                    backed_up_zones.push(zdom.clone());
+                let bytes = read_optional_regular_bounded(&src, (4 << 20) + 1)?;
+                if bytes.len() > 4 << 20 {
+                    return Err(format!("managed DNS zone {zdom} exceeds 4 MiB").into());
                 }
+                if bytes.iter().all(u8::is_ascii_whitespace) {
+                    return Err(format!("managed DNS zone {zdom} is missing or empty").into());
+                }
+                let dst = snap_dir.join("dns-zones").join(format!("{zdom}.zone"));
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(dst)?;
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                backed_up_zones.push(zdom.clone());
             }
         }
     }

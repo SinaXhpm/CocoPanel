@@ -7,16 +7,21 @@ ADIOS_HOME_BASE="/home"
 ADIOS_PUBLIC_IPS=""
 ADIOS_ADMIN_USER="admin"
 ADIOS_REBOOT_POLICY=--manual-reboots
+check_only=false
+binary_dir=""
 
 usage() {
   cat <<'EOF'
-Usage: sudo bash deploy/install.sh [--profile full|web-only] [--home-base /home] [--public-ip IP[,IP]] [--admin-user admin] [--scheduled-reboots]
+Usage: sudo bash deploy/install.sh [--check] [--bin-dir PATH] [--profile full|web-only] [--home-base /home] [--public-ip IP[,IP]] [--admin-user admin] [--scheduled-reboots]
+--check runs preflight checks without changing the host. --bin-dir uses trusted prebuilt Linux binaries.
 Requires a clean Debian 13 (trixie) host with ext4 + prjquota support on home storage.
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --check) check_only=true; shift ;;
+    --bin-dir) binary_dir="${2:?--bin-dir requires a directory}"; shift 2 ;;
     --profile) ADIOS_PROFILE="${2:-}"; shift 2 ;;
     --home-base) ADIOS_HOME_BASE="${2:-}"; shift 2 ;;
     --public-ip) ADIOS_PUBLIC_IPS="${2:-}"; shift 2 ;;
@@ -27,6 +32,36 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "$ADIOS_PROFILE" in full|web-only) ;; *) echo "Invalid --profile. Choose full or web-only." >&2; exit 2 ;; esac
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+rust_bins=(adios-agent adios-quota-agent adios-guard)
+go_bins=(adios-panel adios-billing adios-account-id adios-web-access adios-fpm-plan adios-backup)
+if [[ -n "$binary_dir" ]]; then
+  binary_dir="$(cd "$binary_dir" && pwd)"
+  for name in "${rust_bins[@]}" "${go_bins[@]}"; do
+    [[ -f "$binary_dir/$name" && -x "$binary_dir/$name" ]] || { echo "Missing executable: $binary_dir/$name" >&2; exit 1; }
+  done
+else
+  for tool in go cargo rustc cc; do
+    command -v "$tool" >/dev/null || { echo "Missing build tool: $tool. Install the project toolchain or use --bin-dir." >&2; exit 1; }
+  done
+fi
+for tool in python3 ss ip findmnt systemctl; do
+  command -v "$tool" >/dev/null || { echo "Missing preflight command: $tool" >&2; exit 1; }
+done
+management_ips="$(python3 - "$ADIOS_PUBLIC_IPS" <<'PY'
+import ipaddress, sys
+try:
+    for raw in sys.argv[1].split(",") if sys.argv[1] else []:
+        ip = ipaddress.ip_address(raw)
+        if ip.is_unspecified or ip.is_multicast or "%" in raw:
+            raise ValueError()
+        print(ip)
+except ValueError:
+    sys.exit("Invalid --public-ip. Supply comma-separated IPv4 or IPv6 addresses.")
+PY
+)"
+
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "ERROR: deploy/install.sh must run as root." >&2
   exit 1
@@ -34,7 +69,10 @@ fi
 
 echo "==> Running AdiosPanel pre-flight checks..."
 
-if [[ -r /etc/os-release ]]; then
+if [[ ! -r /etc/os-release ]]; then
+  echo "ERROR: Cannot verify Debian 13 without /etc/os-release." >&2
+  exit 1
+else
   # shellcheck source=/dev/null
   . /etc/os-release
   if [[ "${ID:-}" != "debian" || "${VERSION_ID:-}" != "13" ]]; then
@@ -74,14 +112,14 @@ if (( free_gib < 8 )); then
 fi
 
 fqdn="$(hostname -f 2>/dev/null || true)"
-if [[ -z "$fqdn" || "$fqdn" != *.* ]]; then
+if [[ ! "$fqdn" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z0-9-]+$ ]]; then
   echo "ERROR: Set a valid FQDN hostname first (hostnamectl set-hostname panel.example.com)." >&2
   exit 1
 fi
 
 if ! timedatectl status 2>/dev/null | grep -qiE "System clock synchronized:\s*yes|NTP service:\s*active"; then
-  echo "WARN: NTP time sync is not active yet; enabling systemd-timesyncd..."
-  systemctl enable --now systemd-timesyncd 2>/dev/null || true
+  echo "WARN: NTP time sync is not active yet."
+  need_ntp=true
 fi
 
 if ip -6 route show default 2>/dev/null | grep -q .; then
@@ -110,6 +148,20 @@ if [[ "$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || echo 1)" != "
   exit 1
 fi
 
+if $check_only; then
+  echo "Preflight passed for $fqdn ($ADIOS_PROFILE)."
+  exit 0
+fi
+cd "$repo_root"
+if [[ -z "$binary_dir" ]]; then
+  echo "==> Building binaries before changing system packages..."
+  cargo build --workspace --release --locked
+  binary_dir="$repo_root/target/release"
+  for cmd in "${go_bins[@]}"; do
+    CGO_ENABLED=0 go build -o "$binary_dir/$cmd" "./cmd/$cmd"
+  done
+fi
+if [[ "${need_ntp:-false}" == true ]]; then systemctl enable --now systemd-timesyncd 2>/dev/null || true; fi
 echo "==> Installing base Debian packages..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=2 update
@@ -158,16 +210,12 @@ id -u adios-management >/dev/null 2>&1 || useradd --system --user-group --no-cre
 id -u adios-guard >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin adios-guard
 panel_uid="$(id -u adios-panel)"
 
-echo "==> Building or installing binaries..."
-repo_root="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$repo_root"
-cargo build --workspace --release --locked
-install -m 0755 target/release/adios-agent /usr/local/sbin/adios-agent
-install -m 0755 target/release/adios-quota-agent /usr/local/sbin/adios-quota-agent
-install -m 0755 target/release/adios-guard /usr/local/sbin/adios-guard
-for cmd in adios-panel adios-billing adios-account-id adios-web-access adios-fpm-plan adios-backup; do
-  CGO_ENABLED=0 go build -o "/usr/local/bin/${cmd}" "./cmd/${cmd}"
-  chmod 0755 "/usr/local/bin/${cmd}"
+echo "==> Installing binaries..."
+for cmd in "${rust_bins[@]}"; do
+  install -m 0755 "$binary_dir/$cmd" "/usr/local/sbin/$cmd"
+done
+for cmd in "${go_bins[@]}"; do
+  install -m 0755 "$binary_dir/$cmd" "/usr/local/bin/$cmd"
 done
 # SSH/SFTP account jail: login shells for SFTP-only and jailed-shell accounts.
 install -d -m 0755 /usr/local/lib/adios
@@ -193,7 +241,10 @@ if [[ ! -f /var/lib/adios-account-id/identities.sqlite3 ]]; then
 fi
 
 if [[ ! -f /etc/adios/management-chain.pem ]]; then
+  names="DNS:$fqdn,IP:127.0.0.1"
+  for address in $management_ips; do names+=",IP:$address"; done
   openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+    -addext "subjectAltName=$names" \
     -subj "/CN=${fqdn}" \
     -keyout /etc/adios/management-key.pem \
     -out /etc/adios/management-chain.pem
@@ -205,13 +256,16 @@ if [[ ! -f /etc/adios/guard.json ]]; then
 fi
 
 if [[ ! -f /etc/adios/agent.json ]]; then
-  python3 - "$panel_uid" "$vol_uuid" "$ADIOS_HOME_BASE" <<'PY'
+  python3 - "$panel_uid" "$vol_uuid" "$ADIOS_HOME_BASE" "$ADIOS_PROFILE" <<'PY'
 import json, sys
 with open("deploy/agent.json.example", "r", encoding="utf-8") as f:
     pol = json.load(f)
 pol["PanelUID"] = int(sys.argv[1])
 pol["VolumeUUID"] = sys.argv[2]
 pol["HomeBase"] = sys.argv[3]
+if sys.argv[4] == "web-only":
+    for service in ("Databases", "Ftp", "Mail", "Dns", "Containers"):
+        pol["Manage" + service] = False
 with open("/etc/adios/agent.json", "w", encoding="utf-8") as f:
     json.dump(pol, f, indent=2)
 PY
@@ -253,10 +307,6 @@ fi
 # The panel's public addresses, for servers behind NAT (the Mail Doctor
 # compares them with MX records). Interface addresses are found on their own.
 if [[ -n "$ADIOS_PUBLIC_IPS" || ! -f /etc/adios/panel.env ]]; then
-  if [[ -n "$ADIOS_PUBLIC_IPS" && ! "$ADIOS_PUBLIC_IPS" =~ ^[0-9A-Fa-f.:,]+$ ]]; then
-    echo "ERROR: --public-ip takes IP addresses separated by commas." >&2
-    exit 1
-  fi
   printf 'ADIOS_PUBLIC_IPS=%s\n' "$ADIOS_PUBLIC_IPS" > /etc/adios/panel.env
   chmod 0644 /etc/adios/panel.env
 fi
@@ -275,11 +325,12 @@ install -m 0644 deploy/nginx/adios-guard.conf /etc/nginx/conf.d/adios-guard.conf
 nginx -t -c /etc/nginx/nginx.conf
 systemctl reload-or-restart nginx.service
 systemctl daemon-reload
-systemctl enable --now adios-agent.socket adios-quota.socket adios-panel.socket adios-billing@whm.socket adios-billing@directadmin.socket adios-management-nginx.service adios-guard.service adios-db-watchdog.timer adios-usage.timer
+systemctl enable --now adios-agent.socket adios-quota.socket adios-panel.socket adios-billing@whm.socket adios-billing@directadmin.socket adios-management-nginx.service adios-guard.service adios-usage.timer
+if [[ "$ADIOS_PROFILE" == "full" ]]; then systemctl enable --now adios-db-watchdog.timer; fi
 
 echo "==> Applying initial §13 hardware auto-tuning..."
 cores="$(nproc)"
-runuser -u adios-panel -- python3 - "$cores" "$ram_mib" <<'PY'
+runuser -u adios-panel -- python3 - "$cores" "$ram_mib" "$ADIOS_PROFILE" <<'PY'
 import json, socket, sys
 req = {
     "Action": "apply-host-tuning",
@@ -290,9 +341,9 @@ req = {
         "disk_kind": "ssd",
         "active_accounts": 10,
         "enable_clamav": False,
-        "host_databases": True,
+        "host_databases": sys.argv[3] == "full",
     },
-    "ApplyDatabases": True,
+    "ApplyDatabases": sys.argv[3] == "full",
     "ApplySysctl": True,
     "Generation": 1,
 }
@@ -319,3 +370,9 @@ curl -kfsS https://127.0.0.1:2087/api/v1/health
 echo ""
 bash deploy/configure-upgrades.sh "$ADIOS_REBOOT_POLICY"
 echo "AdiosPanel installed successfully. Admin recovery URL: https://${fqdn}:2087"
+for address in $management_ips; do
+  if [[ "$address" == *:* ]]; then address="[$address]"; fi
+  echo "Direct management URL: https://$address:2087/"
+done
+echo "Local management URL (on the server): https://127.0.0.1:2087/"
+openssl x509 -in /etc/adios/management-chain.pem -noout -fingerprint -sha256

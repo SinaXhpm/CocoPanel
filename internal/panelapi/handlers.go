@@ -2,6 +2,7 @@ package panelapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -643,14 +644,14 @@ func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	var body struct {
-		RunID         string              `json:"run_id"`
-		SourceProduct string              `json:"source_product"`
-		SnapshotID    string              `json:"snapshot_id"`
-		Account       string              `json:"account"`
-		Owner         string              `json:"owner"`
-		PrimaryDomain string              `json:"primary_domain"`
-		Plan          string              `json:"plan"`
-		Operations    []json.RawMessage   `json:"operations"`
+		RunID         string            `json:"run_id"`
+		SourceProduct string            `json:"source_product"`
+		SnapshotID    string            `json:"snapshot_id"`
+		Account       string            `json:"account"`
+		Owner         string            `json:"owner"`
+		PrimaryDomain string            `json:"primary_domain"`
+		Plan          string            `json:"plan"`
+		Operations    []json.RawMessage `json:"operations"`
 	}
 	if err := decodeJSON(r, 2<<20, &body); err != nil || body.RunID == "" || body.Account == "" || len(body.Operations) == 0 {
 		writeErr(w, http.StatusBadRequest, "invalid migration execution payload")
@@ -662,30 +663,77 @@ func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, 
 	}
 	ip := peerIP(r).String()
 
-	var firstHeader struct {
-		Action string `json:"Action"`
-	}
-	_ = json.Unmarshal(body.Operations[0], &firstHeader)
-	if body.SnapshotID != "" && firstHeader.Action != "create-snapshot" {
-		snapReq := agentclient.CreateSnapshotRequest{
-			Action:           "create-snapshot",
-			Owner:            owner,
-			SnapshotID:       body.SnapshotID,
-			Reason:           "automated pre-migration snapshot (" + body.SourceProduct + ")",
-			IncludeDatabases: true,
-			IncludeDNS:       true,
-			Generation:       time.Now().UnixNano(),
+	// Validate the full plan before making changes. The server owns the
+	// snapshot flags and generation even when a planner supplied step one.
+	domains, zones := []string{}, []string{}
+	var gen int64
+	start := 0
+	for i, op := range body.Operations {
+		var step struct {
+			Action, Account, Owner, Domain, SnapshotID string
+			Generation                                 int64
 		}
-		if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, snapReq); err != nil {
-			_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "snapshot-failed", body.SnapshotID, "{}")
-			writeErr(w, http.StatusBadRequest, "pre-migration snapshot failed; aborting cleanly")
+		if json.Unmarshal(op, &step) != nil || step.Owner != owner {
+			writeErr(w, http.StatusBadRequest, "invalid migration step or owner")
 			return
 		}
+		if i == 0 && step.Action == "create-snapshot" {
+			if step.Account != "" || (body.SnapshotID != "" && step.SnapshotID != "" && body.SnapshotID != step.SnapshotID) {
+				writeErr(w, http.StatusBadRequest, "inconsistent migration snapshot")
+				return
+			}
+			if body.SnapshotID == "" {
+				body.SnapshotID = step.SnapshotID
+			}
+			start = 1
+			continue
+		}
+		if step.Account != body.Account || (i == start) != (step.Action == "create-account") {
+			writeErr(w, http.StatusBadRequest, "migration must create the specified account first")
+			return
+		}
+		switch step.Action {
+		case "create-account":
+			if step.Domain == "" || (body.PrimaryDomain != "" && body.PrimaryDomain != step.Domain) {
+				writeErr(w, http.StatusBadRequest, "inconsistent primary domain")
+				return
+			}
+			body.PrimaryDomain = step.Domain
+		case "add-domain":
+			domains = append(domains, step.Domain)
+		case "configure-dns-zone":
+			zones = append(zones, step.Domain)
+		case "provision-database", "install-tls-certificate", "configure-ftp", "configure-mail", "configure-cron", "suspend-account":
+		default:
+			writeErr(w, http.StatusBadRequest, "unsupported migration step")
+			return
+		}
+		gen = max(gen, step.Generation)
 	}
-
-	applied := 0
-	for _, rawOp := range body.Operations {
-		if _, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, rawOp); err != nil {
+	if start == len(body.Operations) {
+		writeErr(w, http.StatusBadRequest, "missing account creation step")
+		return
+	}
+	if body.SnapshotID == "" {
+		body.SnapshotID = fmt.Sprintf("pre-mig-%d", time.Now().UnixNano())
+	}
+	snapReq := agentclient.CreateSnapshotRequest{
+		Action:           "create-snapshot",
+		Owner:            owner,
+		SnapshotID:       body.SnapshotID,
+		Reason:           "automated pre-migration snapshot (" + body.SourceProduct + ")",
+		IncludeDatabases: true,
+		IncludeDNS:       true,
+		Generation:       time.Now().UnixNano(),
+	}
+	if resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, snapReq); err != nil || !resp.OK {
+		_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "snapshot-failed", body.SnapshotID, "{}")
+		writeErr(w, http.StatusBadRequest, "pre-migration snapshot failed; aborting cleanly")
+		return
+	}
+	applied := start
+	for _, rawOp := range body.Operations[start:] {
+		if resp, err := s.cfg.ApplyAgent(r.Context(), s.cfg.AgentSocket, rawOp); err != nil || !resp.OK {
 			_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "failed", body.SnapshotID, "{}")
 			_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "migration-execute", body.Account, ip, "failed")
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "migration step rejected by agent", "applied_steps": applied})
@@ -693,17 +741,23 @@ func (s *Server) handleExecuteMigration(w http.ResponseWriter, r *http.Request, 
 		}
 		applied++
 	}
-	_ = s.cfg.Auth.UpsertManagedAccount(r.Context(), panelauth.ManagedAccount{
+	dj, _ := json.Marshal(domains)
+	zj, _ := json.Marshal(zones)
+	if err := s.cfg.Auth.UpsertManagedAccount(r.Context(), panelauth.ManagedAccount{
 		Account:   body.Account,
 		Owner:     owner,
 		Domain:    body.PrimaryDomain,
 		Plan:      body.Plan,
 		Shell:     "sftp",
-		Domains:   "[]",
+		Domains:   string(dj),
 		Databases: "[]",
-		DNSZones:  "[]",
-		Gen:       int64(applied),
-	})
+		DNSZones:  string(zj),
+		Gen:       gen,
+	}); err != nil {
+		_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "registration-failed", body.SnapshotID, "{}")
+		writeErr(w, http.StatusInternalServerError, "migration applied but account registration failed")
+		return
+	}
 	_ = s.cfg.Auth.SaveMigrationRun(r.Context(), body.RunID, sess.Username, body.Account, body.SourceProduct, "completed", body.SnapshotID, "{}")
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "migration-execute", body.Account, ip, "ok")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "applied_steps": applied, "snapshot_id": body.SnapshotID})

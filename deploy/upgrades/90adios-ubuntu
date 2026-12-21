@@ -1,0 +1,10 @@
+APT::Periodic::Enable "1";
+APT::Periodic::Update-Package-Lists "always";
+APT::Periodic::Unattended-Upgrade "always";
+// Ubuntu's vendor security and Ubuntu Pro origin rules remain in effect.
+Unattended-Upgrade::Allowed-Origins {
+    "Ubuntu:${distro_codename}";
+    "Ubuntu:${distro_codename}-updates";
+};
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";
