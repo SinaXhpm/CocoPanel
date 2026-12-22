@@ -525,7 +525,10 @@ func undot(s string) string {
 }
 
 // cyberMailHash gives a crypt(3) hash the scheme CyberPanel's Dovecot reads.
+// A hash that has a scheme already, as the agent's own records keep them
+// ("{SHA512-CRYPT}$6$..."), loses it first.
 func cyberMailHash(hash string) (string, bool) {
+	hash = cleanCrypt(hash)
 	if !cryptHashLike(hash) || !hestiaHashRe.MatchString(hash) {
 		return "{CRYPT}!", false
 	}

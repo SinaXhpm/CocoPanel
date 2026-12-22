@@ -83,6 +83,47 @@ func writeWithStats(t *testing.T, p Product, b *Bundle, home, dumps string) ([]b
 	return buf.Bytes(), st
 }
 
+// Archives inside a backup are written in TempDir first, not in the
+// system's temporary folder, which is in memory in the agent's jobs.
+func TestNestedArchivesUseTheTempDir(t *testing.T) {
+	for _, p := range []Product{ProductDirectAdmin, ProductHestia} {
+		b, home, dumps := sampleAccount(t)
+		var buf bytes.Buffer
+		missing := filepath.Join(t.TempDir(), "missing")
+		if _, err := Write(&buf, WriteOptions{Product: p, Bundle: b, HomeDir: home, DumpDir: dumps, TempDir: missing}); err == nil || !strings.Contains(err.Error(), "missing") {
+			t.Fatalf("%s: a temporary folder that is not there: %v", p, err)
+		}
+		tmp := t.TempDir()
+		buf.Reset()
+		if _, err := Write(&buf, WriteOptions{Product: p, Bundle: b, HomeDir: home, DumpDir: dumps, TempDir: tmp}); err != nil {
+			t.Fatalf("%s: %v", p, err)
+		}
+		if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
+			t.Fatalf("%s left %v behind (%v)", p, left, err)
+		}
+	}
+}
+
+// The agent keeps mailbox hashes as Dovecot does, with their scheme
+// ("{SHA512-CRYPT}$6$..."). Hestia and CyberPanel backups of them keep the
+// passwords: these writers used to lock every such mailbox.
+func TestPanelWritersTakeDovecotSchemes(t *testing.T) {
+	for _, p := range []Product{ProductHestia, ProductCyberPanel} {
+		b, home, dumps := sampleAccount(t)
+		b.Mailboxes[0].PasswordHash = "{SHA512-CRYPT}" + sha512Hash
+		arc, st := writeWithStats(t, p, b, home, dumps)
+		for _, w := range st.Warnings {
+			if strings.Contains(w, "locked") {
+				t.Fatalf("%s: %s", p, w)
+			}
+		}
+		res, _, _ := readInto(t, arc, ProductAuto)
+		if len(res.Bundle.Mailboxes) != 1 || res.Bundle.Mailboxes[0].PasswordHash != sha512Hash {
+			t.Fatalf("%s: mailboxes %+v", p, res.Bundle.Mailboxes)
+		}
+	}
+}
+
 // ---------- Hestia ----------
 
 func TestHestiaRoundTrip(t *testing.T) {

@@ -134,7 +134,9 @@ Control Web Panel, formerly CentOS Web Panel. The reader takes `<user>.tar.gz` f
 
 ## Writing Hestia and CyberPanel backups
 
-`coco-backup pack --format hestia|cyberpanel` and `convert --to hestia|cyberpanel` write a backup that the panel's own restore takes. The Backups tab does not offer these formats yet. The writers build the archives inside the backup in the temporary folder, and the job sandbox keeps that folder in memory (see `TASKS.md`).
+`coco-backup pack --format hestia|cyberpanel` and `convert --to hestia|cyberpanel` write a backup that the panel's own restore takes. The agent's backup job writes them too (`POST /api/v1/backups` with `format` `hestia` or `cyberpanel`), and such a backup checks clean for its own account, so it can be restored on CocoPanel as well. The Backups tab's list does not show these two formats yet.
+
+The archives inside a Hestia or DirectAdmin backup are built in a temporary folder first, because a tar needs each entry's size before its contents. The job names one on disk (`--temp`, in its staging folder): its own `/tmp` is private and, on Debian 13, in memory, where a large site would not fit. Mailbox hashes that carry Dovecot's scheme, as the agent keeps them (`{SHA512-CRYPT}$6$...`), are written without it; the Hestia and CyberPanel writers used to lock such mailboxes.
 
 - **HestiaCP:** a plain tar, `<user>.<date>.tar`. Copy it to `/backup/` on the Hestia server and run `v-restore-user <user> <file>`.
   - Carried over: web domains with their aliases, redirects and PHP versions, certificates (as fixed certificates, which Hestia does not renew), FTP accounts (renamed `<user>_<name>`), DNS zones, mailboxes with their aliases, forwarding and catch-all address, MySQL databases with one user each, cron jobs, SSH keys and the rest of the home.
@@ -174,16 +176,16 @@ Off-server backups need restic 0.17 or later: `--stdin-from-command` and exit co
 ```sh
 coco-backup inspect [--format F] [--account NAME] < archive     # JSON report and its check, nothing written
 coco-backup unpack  --home DIR --dumps DIR [--account NAME] < archive
-coco-backup pack    --format coco|cpanel|directadmin|hestia|cyberpanel [--compress none] --bundle account.json --home DIR --dumps DIR > archive
-coco-backup convert --to coco|cpanel|directadmin|hestia|cyberpanel [--from F] [--account NAME] < archive > archive
+coco-backup pack    --format coco|cpanel|directadmin|hestia|cyberpanel [--compress none] --bundle account.json --home DIR --dumps DIR [--temp DIR] > archive
+coco-backup convert --to coco|cpanel|directadmin|hestia|cyberpanel [--from F] [--account NAME] [--temp DIR] < archive > archive
 ```
 
-`F` is one of `coco`, `cpanel`, `directadmin`, `hestia`, `cyberpanel`, `plesk`, `aapanel` or `cwp`; without it the format is detected.
+`F` is one of `coco`, `cpanel`, `directadmin`, `hestia`, `cyberpanel`, `plesk`, `aapanel` or `cwp`; without it the format is detected. `--temp` is the folder for temporary files instead of `$TMPDIR`: pack builds the archives inside a DirectAdmin or Hestia backup there, and convert unpacks the whole account there.
 
 ## Not done yet
 
 - **Tested:** synthetic archives built to each panel's documented layout, round trips through all five writers, and Debian runs as an unprivileged user inside the job sandbox. The tests of the Plesk, aaPanel and CWP readers, and of the Hestia and CyberPanel writers, have run on Windows only; for Linux the code was built but not run.
 - **Not yet tested:** backups made by real cPanel, DirectAdmin, Hestia, CyberPanel, Plesk, aaPanel or CWP servers (see `TASKS.md`, licensed round trips), and the agent's job path end to end with MariaDB.
-- **Formats:** the Backups tab writes CocoPanel, cPanel and DirectAdmin backups only; Hestia and CyberPanel backups are written with `coco-backup`.
+- **Formats:** the Backups tab lists CocoPanel, cPanel and DirectAdmin backups only; the API and the agent's job also write Hestia and CyberPanel backups.
 - **Older CyberPanel backups:** before 2.3, a child domain's folder outside `public_html/` came as `<domain>-docroot/`. The reader names such folders in the report but does not read them.
 - **PostgreSQL:** the import has not run against a real PostgreSQL server yet. It needs password sign-in over 127.0.0.1: Debian's default (`scram-sha-256`) allows it, AlmaLinux's (`ident`) does not, and the installer does not change it. Users are created from SCRAM-SHA-256 hashes, and from MD5 hashes with a warning to set a new password; users without a hash (Plesk keeps none) are left out with a warning. cPanel's PostgreSQL users (`psql_users.sql`, `psql_grants.sql`) are not read, so add those databases and their users to the account, then restore the backup again.

@@ -205,7 +205,7 @@ The Security tab shows the trial with a countdown and "Keep these rules" and "Un
 | Endpoint | Who | What |
 |---|---|---|
 | `GET /api/v1/backups?account=` | account in scope | Backups and the state of their jobs; `restorable`, or `restore_refused` with a `code` (`incomplete`, `check-needed`, `check-running` or `held`) |
-| `POST /api/v1/backups` | account in scope | Start a backup: `format` is `coco`, `cpanel` or `directadmin` |
+| `POST /api/v1/backups` | account in scope | Start a backup: `format` is `coco`, `cpanel`, `directadmin`, `hestia` (`<user>.<date>.tar`, for `v-restore-user`) or `cyberpanel` (`backup-<domain>-<date>.tar.gz`, for its Restore Website page) |
 | `POST /api/v1/backups/restore` | account in scope | `mode` `inspect` checks a backup; `unpack` restores its files, mail and databases into the account ([apps](#apps-nodejs-python-rust-laravel-static-sites-and-containers) afterwards), only after a check made for it since the backup found no holds. Otherwise 409 with the `code` and, for `held`, `hold_count` and up to 20 `holds` |
 | `GET /api/v1/backups/plan?account=&backup_id=` | account in scope | What a checked backup holds, as the restore planner's report (no hashes or keys, and apps without their variables) |
 | `POST /api/v1/backups/settings` | account in scope | `{account, backup_id, parts}` puts the settings of a checked backup back ([below](#settings-in-backups)) |

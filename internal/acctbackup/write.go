@@ -33,6 +33,11 @@ type WriteOptions struct {
 	// restic deduplicates a plain tar from night to night, but not a
 	// compressed one, and compresses it itself.
 	Uncompressed bool
+	// TempDir holds the archives that go inside the backup (a DirectAdmin
+	// home, Hestia's and CyberPanel's parts) while they are written: a tar
+	// needs an entry's size first. Empty means the system's temporary
+	// folder, which can be in memory; the agent's jobs name one on disk.
+	TempDir string
 	// owner says whose a file is (see owner.go); tests set it.
 	owner func(fs.FileInfo) (uid, gid int)
 }
@@ -98,6 +103,8 @@ type tarOut struct {
 	linkRoot func(name string) string
 	dropped  []string
 	droppedN int
+	// tmpDir is WriteOptions.TempDir.
+	tmpDir string
 }
 
 func (o *tarOut) header(name string, typ byte, size int64, mode int64, mtime time.Time) *tar.Header {
@@ -303,7 +310,7 @@ func excluded(rel string, list []string) bool {
 // spool writes what fill produces to a temporary file, then adds the file
 // as name: a tar header needs the size first.
 func (o *tarOut) spool(name string, mode int64, fill func(w io.Writer) error) error {
-	tmp, err := os.CreateTemp("", "coco-pack-*")
+	tmp, err := os.CreateTemp(o.tmpDir, "coco-pack-*")
 	if err != nil {
 		return err
 	}
@@ -334,7 +341,7 @@ func (t timedInfo) ModTime() time.Time { return t.t }
 // nest adds a gzip-compressed tar as name, filled by fill through inner,
 // which writes as o's owner unless fill sets another.
 func (o *tarOut) nest(name string, mode int64, fill func(inner *tarOut) error) error {
-	inner := &tarOut{stats: &WriteStats{}, now: o.now, uid: o.uid, gid: o.gid, uname: o.uname, gname: o.gname, keepModes: o.keepModes}
+	inner := &tarOut{stats: &WriteStats{}, now: o.now, uid: o.uid, gid: o.gid, uname: o.uname, gname: o.gname, keepModes: o.keepModes, tmpDir: o.tmpDir}
 	err := o.spool(name, mode, func(w io.Writer) error {
 		gz, err := gzip.NewWriterLevel(w, gzip.DefaultCompression)
 		if err != nil {
@@ -452,7 +459,7 @@ func Write(w io.Writer, opt WriteOptions) (*WriteStats, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := &tarOut{t: tar.NewWriter(cw), stats: stats, now: opt.Now, owner: opt.owner}
+	out := &tarOut{t: tar.NewWriter(cw), stats: stats, now: opt.Now, owner: opt.owner, tmpDir: opt.TempDir}
 	if out.owner == nil && inNamespace() {
 		out.owner = fileOwner
 	}
@@ -856,7 +863,7 @@ func writeDirectAdmin(out *tarOut, opt WriteOptions, home, dumps *os.Root) error
 
 	// Everything else goes into backup/home.tar.gz, which DirectAdmin
 	// restores into the home directory.
-	tmp, err := os.CreateTemp("", "coco-da-home-*.tar.gz")
+	tmp, err := os.CreateTemp(out.tmpDir, "coco-da-home-*.tar.gz")
 	if err != nil {
 		return err
 	}
@@ -866,7 +873,7 @@ func writeDirectAdmin(out *tarOut, opt WriteOptions, home, dumps *os.Root) error
 	if err != nil {
 		return err
 	}
-	inner := &tarOut{t: tar.NewWriter(gz), stats: &WriteStats{}, now: out.now}
+	inner := &tarOut{t: tar.NewWriter(gz), stats: &WriteStats{}, now: out.now, tmpDir: out.tmpDir}
 	if err := inner.walkHome(home, ".", func(rel string, dir bool) (string, bool) {
 		if excluded(rel, excl) || rel == "mail" || strings.HasPrefix(rel, "mail/") {
 			return "", false

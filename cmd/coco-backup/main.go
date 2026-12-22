@@ -7,11 +7,14 @@
 //
 //	coco-backup inspect [--format F] [--account NAME] [--input-in-home FILE --home DIR] < archive
 //	coco-backup unpack  --home DIR --dumps DIR [--format F] [--account NAME] [--input-in-home FILE] < archive
-//	coco-backup pack    --format F --bundle FILE [--home DIR] [--dumps DIR] > archive
-//	coco-backup convert --to F [--from F] [--account NAME] < archive > archive
+//	coco-backup pack    --format F --bundle FILE [--home DIR] [--dumps DIR] [--temp DIR] > archive
+//	coco-backup convert --to F [--from F] [--account NAME] [--temp DIR] < archive > archive
 //
 // inspect and unpack print one JSON report on stdout. inspect's report has
-// the check: the holds that stop a restore into --account.
+// the check: the holds that stop a restore into --account. --temp names the
+// folder for temporary files, instead of $TMPDIR: the archives inside a
+// DirectAdmin or Hestia backup are written there first, and convert
+// unpacks the whole account there.
 package main
 
 import (
@@ -66,6 +69,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	to := fs.String("to", "", "target format for convert")
 	compress := fs.String("compress", "", "pack: \"none\" writes a plain tar (for restic); default compresses")
 	from := fs.String("from", "", "source format for convert (default: detect)")
+	temp := fs.String("temp", "", "pack and convert: folder for temporary files (default: $TMPDIR)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -132,7 +136,8 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 			return errors.New("--compress takes only \"none\"")
 		}
 		odd := b.TidySenders()
-		stats, err := acctbackup.Write(stdout, acctbackup.WriteOptions{Product: prod, Bundle: &b, HomeDir: *home, DumpDir: *dumps, Uncompressed: *compress == "none"})
+		stats, err := acctbackup.Write(stdout, acctbackup.WriteOptions{Product: prod, Bundle: &b, HomeDir: *home, DumpDir: *dumps,
+			Uncompressed: *compress == "none", TempDir: *temp})
 		if err != nil {
 			return err
 		}
@@ -150,7 +155,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		if err != nil || dst == acctbackup.ProductAuto {
 			return errors.New("convert needs --to coco, cpanel, directadmin, hestia or cyberpanel")
 		}
-		return convert(stdin, stdout, src, dst, *account)
+		return convert(stdin, stdout, src, dst, *account, *temp)
 	}
 	return fmt.Errorf("unknown command %q", args[0])
 }
@@ -176,8 +181,8 @@ func openInput(stdin io.Reader, home, rel string) (io.Reader, func(), error) {
 	return f, func() { f.Close(); root.Close() }, nil
 }
 
-func convert(in io.Reader, out io.Writer, src, dst acctbackup.Product, account string) error {
-	work, err := os.MkdirTemp("", "coco-convert-*")
+func convert(in io.Reader, out io.Writer, src, dst acctbackup.Product, account, temp string) error {
+	work, err := os.MkdirTemp(temp, "coco-convert-*")
 	if err != nil {
 		return err
 	}
@@ -197,7 +202,7 @@ func convert(in io.Reader, out io.Writer, src, dst acctbackup.Product, account s
 	if err != nil {
 		return err
 	}
-	stats, err := acctbackup.Write(out, acctbackup.WriteOptions{Product: dst, Bundle: &res.Bundle, HomeDir: home, DumpDir: dumps, Now: time.Now()})
+	stats, err := acctbackup.Write(out, acctbackup.WriteOptions{Product: dst, Bundle: &res.Bundle, HomeDir: home, DumpDir: dumps, Now: time.Now(), TempDir: work})
 	if err != nil {
 		return err
 	}

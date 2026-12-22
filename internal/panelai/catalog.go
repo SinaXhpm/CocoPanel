@@ -398,8 +398,8 @@ var catalog = []Tool{
 	{
 		Name: "start_backup", Kind: Change, Roles: ForAll, Feature: "backups", Method: "POST", Path: "/api/v1/backups",
 		Account: NeedAccount, Params: []Param{
-			{Name: "format", Type: "string", Enum: []string{"coco", "cpanel", "directadmin"}, Required: true,
-				Desc: "coco unless the person wants a cPanel or DirectAdmin archive."},
+			{Name: "format", Type: "string", Enum: []string{"coco", "cpanel", "directadmin", "hestia", "cyberpanel"}, Required: true,
+				Desc: "coco unless the person wants a cPanel, DirectAdmin, HestiaCP or CyberPanel archive."},
 		},
 		Summary:     func(in Input) string { return "Make a backup of the account (" + in.Str("format") + " format)" },
 		Description: "Make a new backup of an account now.",

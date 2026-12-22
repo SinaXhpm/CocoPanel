@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 func TestCatalogIsComplete(t *testing.T) {
@@ -65,6 +66,10 @@ func TestCatalogIsComplete(t *testing.T) {
 					t.Error("app_action runs commands")
 				}
 			}
+		}
+		// Every format the agent writes a backup in, and no other.
+		if tool.Name == "start_backup" && !slices.Equal(tool.Params[0].Enum, agentclient.BackupFormats) {
+			t.Errorf("start_backup offers %v, the agent writes %v", tool.Params[0].Enum, agentclient.BackupFormats)
 		}
 	}
 }

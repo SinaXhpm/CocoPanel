@@ -49,6 +49,21 @@ func TestBackupRequestsMatchAgentWireFormat(t *testing.T) {
 // parses it.
 const goSkipCheckRestoreJSON = `{"Action":"start-restore","Account":"alice","Owner":"seller1","BackupId":"imp-1","Mode":"unpack","SkipCheck":true,"Generation":18}`
 
+// A backup can be asked for in every format the agent writes, and in no
+// other.
+func TestBackupFormats(t *testing.T) {
+	for _, f := range []string{"coco", "cpanel", "directadmin", "hestia", "cyberpanel"} {
+		if !validBackupFormat(f) {
+			t.Errorf("%q refused", f)
+		}
+	}
+	for _, f := range []string{"", "auto", "plesk", "aapanel", "cwp", "Hestia", "vesta"} {
+		if validBackupFormat(f) {
+			t.Errorf("%q accepted", f)
+		}
+	}
+}
+
 func TestSkipCheckWireFormat(t *testing.T) {
 	got, _ := json.Marshal(agentclient.StartRestoreRequest{Action: "start-restore", Account: "alice", Owner: "seller1", BackupID: "imp-1", Mode: "unpack", SkipCheck: true, Generation: 18})
 	if string(got) != goSkipCheckRestoreJSON {

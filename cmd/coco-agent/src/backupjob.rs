@@ -88,12 +88,9 @@ impl JobKind {
 pub fn parse_job(spec: &str) -> Result<(JobKind, String, String)> {
     let parts: Vec<&str> = spec.split(':').collect();
     let kind = match (parts.first().copied(), parts.len()) {
-        (Some("backup"), 4) => JobKind::Backup(match parts[3] {
-            "coco" => BackupFormat::Coco,
-            "cpanel" => BackupFormat::Cpanel,
-            "directadmin" => BackupFormat::Directadmin,
-            _ => return Err("unknown backup format".into()),
-        }),
+        (Some("backup"), 4) => {
+            JobKind::Backup(BackupFormat::from_name(parts[3]).ok_or("unknown backup format")?)
+        }
         (Some("fetch"), 4) => {
             coco_agent_core::offsite::validate_snapshot_id(parts[3])?;
             JobKind::Fetch(parts[3].to_string())
@@ -775,7 +772,7 @@ fn backup(
 ) -> Result<Done> {
     let paths = AccountPaths::for_account(policy, rec);
     let (bundle_path, mut warnings) = prepare_staging(policy, rec, staging)?;
-    let name = format.file_name(&rec.account, &rec.owner);
+    let name = format.file_name(rec, now());
     let archive = dir.join(&name);
     let out = OpenOptions::new()
         .write(true)
@@ -798,6 +795,12 @@ fn backup(
     })
 }
 
+/// The folder in the staging folder for coco-backup's temporary files: the
+/// archives inside a DirectAdmin or Hestia backup are written there first.
+/// The job's own /tmp is private and, on Debian 13, in memory, where a large
+/// site would not fit.
+const STAGING_TMP: &str = "tmp";
+
 /// `coco-backup pack` arguments, after `tenant_cmd`. `plain` writes an
 /// uncompressed tar for restic.
 pub(crate) fn pack_args(
@@ -818,6 +821,8 @@ pub(crate) fn pack_args(
         paths.home_dir.clone(),
         "--dumps".into(),
         staging.display().to_string(),
+        "--temp".into(),
+        staging.join(STAGING_TMP).display().to_string(),
     ]);
     a
 }
@@ -881,6 +886,7 @@ pub(crate) fn prepare_staging(
     traverse_dir(Path::new(&policy.backup_staging_dir))?;
     let _ = fs::remove_dir_all(staging);
     root_dir(staging)?;
+    root_dir(&staging.join(STAGING_TMP))?;
 
     // Databases: one dump each, made by root.
     let mut inputs = BackupInputs::default();
@@ -1724,6 +1730,10 @@ mod tests {
             parse_job("backup:alice:20261214-100000:cpanel").unwrap().0,
             JobKind::Backup(BackupFormat::Cpanel)
         );
+        for f in BackupFormat::ALL {
+            let spec = format!("backup:alice:20261214-100000:{}", f.as_str());
+            assert_eq!(parse_job(&spec).unwrap().0, JobKind::Backup(f));
+        }
         assert_eq!(
             parse_job("restore:alice:upload-1").unwrap().0,
             JobKind::Restore

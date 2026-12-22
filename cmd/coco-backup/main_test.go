@@ -96,6 +96,25 @@ func TestPackUnpackConvertInspect(t *testing.T) {
 			}
 		}
 	}
+
+	// --temp: pack and convert write their temporary files there, and
+	// leave none behind.
+	tmp := t.TempDir()
+	if err := run([]string{"pack", "--format", "hestia", "--bundle", bpath, "--home", home, "--dumps", dumps, "--temp", filepath.Join(tmp, "missing")}, nil, &out); err == nil {
+		t.Fatal("pack wrote without its temporary folder")
+	}
+	for _, args := range [][]string{
+		{"pack", "--format", "hestia", "--bundle", bpath, "--home", home, "--dumps", dumps, "--temp", tmp},
+		{"convert", "--to", "directadmin", "--temp", tmp},
+	} {
+		out.Reset()
+		if err := run(args, bytes.NewReader(native.Bytes()), &out); err != nil {
+			t.Fatalf("%s: %v", args[0], err)
+		}
+		if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
+			t.Fatalf("%s left %v behind (%v)", args[0], left, err)
+		}
+	}
 }
 
 // The nightly off-server backup packs each account with "pack --format coco
@@ -156,6 +175,8 @@ func TestInspectChecksAgentBackups(t *testing.T) {
 		{"coco", []string{"--format", "coco"}},
 		{"cpanel", []string{"--format", "cpanel"}},
 		{"directadmin", []string{"--format", "directadmin"}},
+		{"hestia", []string{"--format", "hestia", "--temp", t.TempDir()}},
+		{"cyberpanel", []string{"--format", "cyberpanel", "--temp", t.TempDir()}},
 	} {
 		var arc bytes.Buffer
 		if err := run(append([]string{"pack", "--bundle", bpath, "--home", home, "--dumps", dumps}, c.args...), nil, &arc); err != nil {
