@@ -40,14 +40,18 @@ cp -r deploy "$repo/deploy"
 for d in cmd crates internal billing; do mkdir "$repo/$d" && echo source > "$repo/$d/file"; done
 echo > "$repo/go.mod"
 echo > "$repo/Cargo.lock"
-into_root='s#(^|[^A-Za-z0-9_.-])/(etc|usr|var|run|scripts|proc)(/|[" ;]|$)#\1'"$root"'/\2\3#g'
+# So does one that is a default value: ${2:-/etc/...}.
+into_root='s#(^|:-|[^A-Za-z0-9_.-])/(etc|usr|var|run|scripts|proc)(/|[" ;]|$)#\1'"$root"'/\2\3#g'
 for f in update.sh lib.sh; do sed -i -E "2,\$ $into_root; 2,\$ $into_root" "$repo/deploy/$f"; done
 # The jail's own settings stay the real server's: they are what is checked.
 sed -i -E "s#(coco_fpm=|coco_nginx_compat |install -d -m 0755 |coco_guard_groups > )/#\1$root/#" "$repo/deploy/platform.sh"
-left="$(grep -nE '(^|[^A-Za-z0-9_.-])/(etc|usr|var|run|scripts|proc)(/|[" ;]|$)' "$repo"/deploy/{update,lib}.sh | grep -v '^[^:]*:1:' || true)"
+left="$(grep -nE '(^|:-|[^A-Za-z0-9_.-])/(etc|usr|var|run|scripts|proc)(/|[" ;]|$)' "$repo"/deploy/{update,lib}.sh | grep -v '^[^:]*:1:' || true)"
 if [[ -n "$left" ]]; then echo "FAIL the copy still has paths of this computer: $left"; exit 1; fi
 # Steps with files of their own.
 echo 'echo "pure-ftpd.sh $*" >> "$work/calls"' > "$repo/deploy/ftp/pure-ftpd.sh"
+for f in wordpress/wp-cli frankenphp/frankenphp; do
+  echo "echo ${f##*/}.sh"' >> "$work/calls"; [[ "${STOP:-}" != download ]]' > "$repo/deploy/$f.sh"
+done
 cat > "$repo/deploy/build.sh" <<'SH'
 echo "build.sh $* with ${PATH%%"$work"*}" >> "$work/calls"
 cp -r "$work/new" "$1"
@@ -122,6 +126,7 @@ echo "dnf $*" >> "$work/calls"
 printf '%s\n' "$@" >> "$work/installed"
 SH
 stub firewall-cmd <<<'echo "firewall-cmd $*" >> "$work/calls"'
+stub ssh <<<'echo "OpenSSH_${SSH:-10.0}p2, OpenSSL 3.5.1 1 Jul 2025" >&2'
 for t in cargo go gcc; do stub "$t" <<<':'; done
 stub pkg-config <<<'[[ "${TOOLS:-yes}" == yes ]] || grep -q "sqlite.*-dev" "$work/installed"'
 export PATH="$work/bin:$PATH"
@@ -132,7 +137,7 @@ server() {
   export DISTRO=apt
   [[ "$1" != el-10 ]] || DISTRO=el
   rm -rf -- "${work:?}/root" "${work:?}/repo/bin"
-  mkdir -p "$root"/{etc/{coco,nginx/{conf.d,sites-enabled},systemd/system},usr/{sbin,local/{bin,sbin,lib/coco}},var/lib/coco-panel,proc/net}
+  mkdir -p "$root"/{etc/{coco,pam.d,nginx/{conf.d,sites-enabled},systemd/system},usr/{sbin,local/{bin,sbin,lib/coco}},var/lib/coco-panel,proc/net}
   touch "$root/proc/net/if_inet6"
   printf 'ID=%s\nVERSION_ID="%s"\nPRETTY_NAME="%s %s"\n' "$2" "$3" "$2" "$3" > "$root/etc/os-release"
   echo '{}' > "$root/etc/coco/agent.json"
@@ -160,8 +165,8 @@ server() {
   cp -r "$work/new" "$repo/bin"
 }
 debian() { server debian-13 debian 13 php-fpm8.4 8.4; }
-jammy() { server ubuntu-22.04 ubuntu 22.04 php-fpm8.1 8.1; export NGINX=1.18.0 SYSTEMD=249; }
-alma() { server el-10 almalinux 10.3 php-fpm 8.3; }
+jammy() { server ubuntu-22.04 ubuntu 22.04 php-fpm8.1 8.1; export NGINX=1.18.0 SYSTEMD=249 SSH=8.9; }
+alma() { server el-10 almalinux 10.3 php-fpm 8.3; export SSH=9.9; }
 without() { local p; for p in "$@"; do sed -i "/^$p\$/d" "$work/installed"; done; }
 update() { : > "$calls"; ( cd "$work" && bash "$repo/deploy/update.sh" "$@" ) > "$work/out" 2>&1; echo "rc=$?"; }
 packages() { grep -E '^(apt-get|dnf|build.sh|firewall-cmd)' "$calls"; }
@@ -189,7 +194,9 @@ check "and the units" cmp -s deploy/systemd/coco-countries.timer "$root/etc/syst
 check "no settings of another platform" test ! -e "$root/etc/systemd/system/coco-guard.service.d/50-coco-platform.conf"
 check "the old programs are kept" grep -q 'coco-panel old' "$root/usr/local/lib/coco/previous/coco-panel"
 check "with a copy of the panel's data" test -s "$root/var/lib/coco-panel/before-update.sqlite3"
-eq "$(tail -n 2 "$calls")" "systemctl reload-or-restart nginx.service
+check "the accounts' SSH logins have their PAM service" cmp -s deploy/pam/coco-account "$root/etc/pam.d/coco-account"
+eq "$(tail -n 3 "$calls")" "systemctl reload-or-restart nginx.service
+wp-cli.sh
 coco-agent new -reconcile" "the accounts' files come last, by the new agent"
 ;;
 packages)
@@ -201,10 +208,16 @@ apt-get install -y --no-install-recommends php8.4-zip" "installs it, and nothing
 has "$(cat "$calls")" "try-reload-or-restart coco-fpm-*.service" "the accounts' PHP is reloaded"
 debian
 cp "$work/bin/nginx" "$root/usr/sbin/pure-ftpd"
+touch "$root/usr/local/lib/coco/frankenphp"
 without php8.4-zip podman nodejs
 eq "$(update)" "rc=0" "the same on the full profile"
 has "$(packages)" "install -y --no-install-recommends php8.4-zip podman nodejs" "installs the full profile's too"
 has "$(cat "$calls")" "pure-ftpd.sh" "and sets the FTP server up"
+has "$(cat "$calls")" "frankenphp.sh" "FrankenPHP is brought up to date where it is installed"
+eq "$(STOP=download update)" "rc=0" "downloads that fail do not stop the update"
+has "$(cat "$work/out")" "try again: bash deploy/wordpress/wp-cli.sh" "it says what to run for WP-CLI"
+has "$(cat "$work/out")" "try again: bash deploy/frankenphp/frankenphp.sh" "and for FrankenPHP"
+eq "$(tail -n 1 "$calls")" "coco-agent new -reconcile" "and the accounts' files are still written again"
 debian
 without php8.4-zip
 eq "$(STOP=packages update)" "rc=0" "packages that cannot be installed do not stop the update"
@@ -258,11 +271,14 @@ platform_etc="bashrc crypto-policies my.cnf my.cnf.d php.d php.ini pki redhat-re
 has "$(cat "$root/etc/systemd/system/coco-guard.service.d/50-coco-platform.conf")" " nginx " "the guard keeps the web server's group"
 check "the default web server is as shipped" cmp -s deploy/nginx/coco-default.conf "$root/etc/nginx/conf.d/coco-default.conf"
 lacks "$(cat "$calls")" "enable" "no service is turned on that somebody turned off"
+check "the accounts' SSH logins have this platform's PAM service" cmp -s deploy/pam/coco-account-el "$root/etc/pam.d/coco-account"
 has "$(cat "$calls")" "coco-agent new -reconcile" "the accounts' files are written again"
 ;;
 jammy)
 jammy
+echo "# old" > "$root/etc/pam.d/coco-account"
 eq "$(update)" "rc=0" "an update with nginx 1.18"
+check "no PAM service for an OpenSSH that cannot name one" test ! -e "$root/etc/pam.d/coco-account"
 eq "$(grep -cE 'ssl http2 default_server;|return 444;' "$root/etc/nginx/conf.d/coco-default.conf")" 3 "the default web server suits it"
 lacks "$(cat "$root/etc/nginx/conf.d/coco-default.conf")" "ssl_reject_handshake" "without what nginx 1.18 does not know"
 check "the account jail is as shipped" cmp -s deploy/jail/coco-jail "$root/usr/local/lib/coco/coco-jail"
