@@ -5,6 +5,7 @@
 //! or escape them before display.
 
 use crate::net::canonical_ip;
+use crate::proxy::Via;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
@@ -113,6 +114,10 @@ pub struct AuthEvent<'a> {
     pub user: Option<&'a str>,
     /// Website host for web logins.
     pub host: Option<&'a str>,
+    /// Whose address `ip` is. Parsers say `Direct`; `Shared::on_web` finds out.
+    pub via: Via,
+    /// The request's `CF-Connecting-IP`, for web logins.
+    pub forwarded: Option<&'a str>,
     /// Number of attempts the line represents (Dovecot reports several).
     pub weight: u32,
 }
@@ -125,6 +130,8 @@ impl<'a> AuthEvent<'a> {
             ip: canonical_ip(ip),
             user: None,
             host: None,
+            via: Via::Direct,
+            forwarded: None,
             weight: 1,
         }
     }
@@ -366,7 +373,9 @@ pub fn parse_panel(msg: &str) -> Option<AuthEvent<'_>> {
 /// nginx `http` block directives that send every POST to the guard as one
 /// syslog datagram. Fields are tab-separated; nginx escapes control
 /// characters inside values, so a tab always separates fields:
-/// `$remote_addr $host $request_method $uri $args $status`.
+/// `$remote_addr $host $request_method $uri $args $status $coco_forwarded`,
+/// the last being Cloudflare's `CF-Connecting-IP`, or `-` when it does not
+/// look like an address.
 pub fn render_nginx_log_snippet(weblog_socket: &str) -> crate::Result<String> {
     let ok = weblog_socket.starts_with('/')
         && weblog_socket.len() <= 108
@@ -378,7 +387,8 @@ pub fn render_nginx_log_snippet(weblog_socket: &str) -> crate::Result<String> {
     }
     Ok(format!(
         "# Managed by CocoPanel.\n\
-log_format coco_guard escape=default '$remote_addr\t$host\t$request_method\t$uri\t$args\t$status';\n\
+map $http_cf_connecting_ip $coco_forwarded {{ \"~^[0-9A-Fa-f:.]{{2,45}}$\" $http_cf_connecting_ip; default \"-\"; }}\n\
+log_format coco_guard escape=default '$remote_addr\t$host\t$request_method\t$uri\t$args\t$status\t$coco_forwarded';\n\
 map $request_method $coco_guard_log {{ POST 1; default 0; }}\n\
 access_log syslog:server=unix:{weblog_socket},tag={NGINX_LOG_TAG},nohostname coco_guard if=$coco_guard_log;\n"
     ))
@@ -396,15 +406,28 @@ pub fn strip_nginx_syslog(datagram: &str) -> Option<&str> {
     Some(msg.trim_end_matches(['\n', '\0']))
 }
 
-/// Classifies a POST request from the front web server as a CMS login.
+/// The part of a path that names the PHP script the account's web server
+/// runs: `/wp-login.php/x` runs `/wp-login.php`.
+fn script(uri: &str) -> &str {
+    match uri.find(".php/") {
+        Some(i) => &uri[..i + 4],
+        None => uri,
+    }
+}
+
+/// Classifies a POST request from the front web server as a CMS login. The
+/// URLs that name a login by themselves are [`crate::gate::LOGIN_LOCATION`]'s.
+/// What a request says only in its body is not in the log.
 pub fn parse_web_login(line: &str) -> Option<AuthEvent<'_>> {
-    let mut f = line.splitn(6, '\t');
+    let mut f = line.splitn(7, '\t');
     let ip: IpAddr = f.next()?.parse().ok()?;
     let host = f.next()?;
     let method = f.next()?;
     let uri = f.next()?;
     let args = f.next()?;
     let status: u16 = f.next()?.trim_end().parse().ok()?;
+    // Not in the lines of an nginx that still has the older format.
+    let forwarded = f.next().map(str::trim_end).filter(|v| *v != "-");
     if method != "POST" || host.is_empty() || host.len() > 253 {
         return None;
     }
@@ -419,20 +442,29 @@ pub fn parse_web_login(line: &str) -> Option<AuthEvent<'_>> {
         Outcome::Attempt
     };
 
-    let (service, outcome) = if uri.ends_with("/wp-login.php") {
-        if arg_value(args, "action").is_some_and(|a| a != "login") {
-            return None;
-        }
-        (Service::Wordpress, form_outcome)
-    } else if uri.ends_with("/xmlrpc.php") {
+    let php = script(uri);
+    let (service, outcome) = if php.ends_with("/wp-login.php") {
+        // WordPress takes an action it does not know for a login, and one in
+        // the body before the one in the address. So nothing after `action=`
+        // makes a request harmless, but its answer no longer tells a good
+        // password from a bad one (a lost password also redirects).
+        let named = arg_value(args, "action").is_some_and(|a| a != "login");
+        let outcome = if named {
+            Outcome::Attempt
+        } else {
+            form_outcome
+        };
+        (Service::Wordpress, outcome)
+    } else if php.ends_with("/xmlrpc.php") {
         (Service::WordpressXmlrpc, Outcome::Attempt)
-    } else if uri.ends_with("/administrator/index.php") && args.is_empty() {
-        // Joomla posts its admin login form without a query string; other
-        // admin forms carry option=... and are not logins.
+    } else if (php.ends_with("/administrator/index.php") || uri.ends_with("/administrator/"))
+        && arg_value(args, "option").is_none_or(|o| o == "com_login")
+    {
+        // Joomla's other admin forms name their component (option=...).
         (Service::Joomla, Outcome::Attempt)
     } else if arg_value(args, "task") == Some("user.login") {
         (Service::Joomla, Outcome::Attempt)
-    } else if uri == "/user/login" || uri.ends_with("/user/login") {
+    } else if uri.trim_end_matches('/').ends_with("/user/login") {
         (Service::Drupal, form_outcome)
     } else if uri.contains("/customer/account/loginPost") || uri.contains("/admin/index/index") {
         (Service::Magento, Outcome::Attempt)
@@ -450,6 +482,7 @@ pub fn parse_web_login(line: &str) -> Option<AuthEvent<'_>> {
     };
     let mut ev = AuthEvent::new(service, outcome, ip);
     ev.host = Some(host);
+    ev.forwarded = forwarded;
     Some(ev)
 }
 
@@ -644,7 +677,12 @@ mod tests {
     #[test]
     fn nginx_snippet_and_syslog_framing() {
         let n = render_nginx_log_snippet("/run/coco-guard/weblog.sock").unwrap();
-        assert!(n.contains("'$remote_addr\t$host\t$request_method\t$uri\t$args\t$status'"));
+        assert!(n.contains(
+            "'$remote_addr\t$host\t$request_method\t$uri\t$args\t$status\t$coco_forwarded'"
+        ));
+        // The installer copies this file.
+        let shipped = include_str!("../../../deploy/nginx/coco-guard.conf").replace('\r', "");
+        assert_eq!(n, shipped);
         assert!(
             n.contains("syslog:server=unix:/run/coco-guard/weblog.sock,tag=coco_guard,nohostname")
         );
@@ -666,10 +704,34 @@ mod tests {
         let e =
             parse_web_login("203.0.113.5\texample.com\tPOST\t/blog/wp-login.php\t\t302").unwrap();
         assert_eq!(e.outcome, Outcome::Success);
-        assert!(parse_web_login(
-            "203.0.113.5\texample.com\tPOST\t/wp-login.php\taction=lostpassword\t302"
-        )
-        .is_none());
+        // An action in the address proves nothing: WordPress takes one it
+        // does not know, or one the body overrules, for a login.
+        for action in ["zzz", "lostpassword"] {
+            for status in [200, 302] {
+                let line = format!(
+                    "203.0.113.5\texample.com\tPOST\t/wp-login.php\taction={action}\t{status}"
+                );
+                let e = parse_web_login(&line).unwrap();
+                assert_eq!(
+                    (e.service, e.outcome),
+                    (Service::Wordpress, Outcome::Attempt)
+                );
+            }
+        }
+        // The account's web server runs the script whatever follows its name.
+        for (uri, service) in [
+            ("/wp-login.php/x", Service::Wordpress),
+            ("/blog/wp-login.php/", Service::Wordpress),
+            ("/xmlrpc.php/a/b.php/c", Service::WordpressXmlrpc),
+            ("/administrator/index.php/x", Service::Joomla),
+            ("/administrator/", Service::Joomla),
+            ("/user/login/", Service::Drupal),
+            ("/index.php/user/login", Service::Drupal),
+        ] {
+            let line = format!("203.0.113.5\texample.com\tPOST\t{uri}\t\t200");
+            assert_eq!(parse_web_login(&line).unwrap().service, service, "{uri}");
+        }
+        assert!(parse_web_login("1.2.3.4\th\tPOST\t/index.php/wp-login.phpx\t\t200").is_none());
         let e = parse_web_login("203.0.113.5\texample.com\tPOST\t/xmlrpc.php\t\t200").unwrap();
         assert_eq!(
             (e.service, e.outcome),
@@ -685,6 +747,10 @@ mod tests {
             "1.2.3.4\th\tPOST\t/administrator/index.php\toption=com_content\t303"
         )
         .is_none());
+        for args in ["x=1", "option=com_login"] {
+            let line = format!("1.2.3.4\th\tPOST\t/administrator/index.php\t{args}\t303");
+            assert_eq!(parse_web_login(&line).unwrap().service, Service::Joomla);
+        }
         assert_eq!(
             parse_web_login("1.2.3.4\th\tPOST\t/user/login\t\t200")
                 .unwrap()
@@ -711,6 +777,11 @@ mod tests {
             (e.service, e.outcome),
             (Service::Opencart, Outcome::Failure)
         );
+        let line = "172.68.1.2\th\tPOST\t/wp-login.php\t\t200\t203.0.113.5";
+        let e = parse_web_login(line).unwrap();
+        assert_eq!((e.ip, e.forwarded), (ip("172.68.1.2"), Some("203.0.113.5")));
+        let e = parse_web_login("1.2.3.4\th\tPOST\t/wp-login.php\t\t200\t-").unwrap();
+        assert_eq!((e.outcome, e.forwarded), (Outcome::Failure, None));
         assert!(parse_web_login("1.2.3.4\th\tGET\t/wp-login.php\t\t200").is_none());
         assert!(parse_web_login("1.2.3.4\th\tPOST\t/contact\t\t200").is_none());
         assert!(parse_web_login("garbage").is_none());

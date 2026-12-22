@@ -520,7 +520,9 @@ proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/challenge.js;
 }
 location = /__coco/verify {
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/verify;
@@ -531,7 +533,9 @@ proxy_pass_request_body off;
 proxy_set_header Content-Length "";
 proxy_set_header Cookie $http_cookie;
 proxy_set_header X-Coco-Login 1;
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/check;
@@ -540,7 +544,9 @@ location @coco_challenge {
 proxy_method GET;
 proxy_pass_request_body off;
 proxy_set_header Content-Length "";
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 rewrite ^ /challenge? break;
@@ -552,13 +558,15 @@ proxy_pass_request_body off;
 proxy_set_header Content-Length "";
 proxy_set_header X-Coco-Verdict $coco_verdict;
 proxy_set_header X-Coco-Retry $coco_retry;
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 rewrite ^ /denied? break;
 proxy_pass http://unix:/run/coco-guard/gate.sock;
 }
-location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+location ~ (?:^|/)(?:(?:wp-login|xmlrpc)\.php(?:/|$)|administrator/(?:index\.php(?:/|$)|$)|user/login/?$) {
 auth_request /__coco_gate;
 auth_request_set $coco_verdict $upstream_http_x_coco_verdict;
 auth_request_set $coco_retry $upstream_http_retry_after;
@@ -644,7 +652,9 @@ proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/challenge.js;
 }
 location = /__coco/verify {
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/verify;
@@ -655,7 +665,9 @@ proxy_pass_request_body off;
 proxy_set_header Content-Length "";
 proxy_set_header Cookie $http_cookie;
 proxy_set_header X-Coco-Login 1;
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/check;
@@ -664,7 +676,9 @@ location @coco_challenge {
 proxy_method GET;
 proxy_pass_request_body off;
 proxy_set_header Content-Length "";
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 rewrite ^ /challenge? break;
@@ -676,13 +690,15 @@ proxy_pass_request_body off;
 proxy_set_header Content-Length "";
 proxy_set_header X-Coco-Verdict $coco_verdict;
 proxy_set_header X-Coco-Retry $coco_retry;
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 rewrite ^ /denied? break;
 proxy_pass http://unix:/run/coco-guard/gate.sock;
 }
-location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+location ~ (?:^|/)(?:(?:wp-login|xmlrpc)\.php(?:/|$)|administrator/(?:index\.php(?:/|$)|$)|user/login/?$) {
 auth_request /__coco_gate;
 auth_request_set $coco_verdict $upstream_http_x_coco_verdict;
 auth_request_set $coco_retry $upstream_http_retry_after;
@@ -751,7 +767,9 @@ if (!-x /var/lib/coco-web-access/100001) { return 403; }
 proxy_pass http://unix:/run/coco-guard/gate.sock:/challenge.js;
 }
 location = /__coco/verify {
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/verify;
@@ -762,7 +780,9 @@ proxy_pass_request_body off;
 proxy_set_header Content-Length "";
 proxy_set_header Cookie $http_cookie;
 proxy_set_header X-Coco-Login 1;
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/check;
@@ -771,7 +791,9 @@ location @coco_challenge {
 proxy_method GET;
 proxy_pass_request_body off;
 proxy_set_header Content-Length "";
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 rewrite ^ /challenge? break;
@@ -783,13 +805,15 @@ proxy_pass_request_body off;
 proxy_set_header Content-Length "";
 proxy_set_header X-Coco-Verdict $coco_verdict;
 proxy_set_header X-Coco-Retry $coco_retry;
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 rewrite ^ /denied? break;
 proxy_pass http://unix:/run/coco-guard/gate.sock;
 }
-location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+location ~ (?:^|/)(?:(?:wp-login|xmlrpc)\.php(?:/|$)|administrator/(?:index\.php(?:/|$)|$)|user/login/?$) {
 auth_request /__coco_gate;
 auth_request_set $coco_verdict $upstream_http_x_coco_verdict;
 auth_request_set $coco_retry $upstream_http_retry_after;
@@ -875,7 +899,9 @@ proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/challenge.js;
 }
 location = /__coco/verify {
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/verify;
@@ -886,7 +912,9 @@ proxy_pass_request_body off;
 proxy_set_header Content-Length "";
 proxy_set_header Cookie $http_cookie;
 proxy_set_header X-Coco-Login 1;
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/check;
@@ -895,7 +923,9 @@ location @coco_challenge {
 proxy_method GET;
 proxy_pass_request_body off;
 proxy_set_header Content-Length "";
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 rewrite ^ /challenge? break;
@@ -907,13 +937,15 @@ proxy_pass_request_body off;
 proxy_set_header Content-Length "";
 proxy_set_header X-Coco-Verdict $coco_verdict;
 proxy_set_header X-Coco-Retry $coco_retry;
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 rewrite ^ /denied? break;
 proxy_pass http://unix:/run/coco-guard/gate.sock;
 }
-location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+location ~ (?:^|/)(?:(?:wp-login|xmlrpc)\.php(?:/|$)|administrator/(?:index\.php(?:/|$)|$)|user/login/?$) {
 auth_request /__coco_gate;
 auth_request_set $coco_verdict $upstream_http_x_coco_verdict;
 auth_request_set $coco_retry $upstream_http_retry_after;
@@ -999,7 +1031,9 @@ proxy_pass http://unix:/run/coco-accounts/alice/web.sock;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/challenge.js;
 }
 location = /__coco/verify {
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/verify;
@@ -1010,7 +1044,9 @@ proxy_pass_request_body off;
 proxy_set_header Content-Length "";
 proxy_set_header Cookie $http_cookie;
 proxy_set_header X-Coco-Login 1;
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 proxy_pass http://unix:/run/coco-guard/gate.sock:/check;
@@ -1019,7 +1055,9 @@ location @coco_challenge {
 proxy_method GET;
 proxy_pass_request_body off;
 proxy_set_header Content-Length "";
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 rewrite ^ /challenge? break;
@@ -1031,13 +1069,15 @@ proxy_pass_request_body off;
 proxy_set_header Content-Length "";
 proxy_set_header X-Coco-Verdict $coco_verdict;
 proxy_set_header X-Coco-Retry $coco_retry;
-proxy_set_header X-Coco-IP $remote_addr;
+proxy_pass_request_headers off;
+        proxy_set_header X-Coco-IP $remote_addr;
+        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;
         proxy_set_header X-Coco-Host $host;
         proxy_set_header X-Coco-Proto $scheme;
 rewrite ^ /denied? break;
 proxy_pass http://unix:/run/coco-guard/gate.sock;
 }
-location ~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$ {
+location ~ (?:^|/)(?:(?:wp-login|xmlrpc)\.php(?:/|$)|administrator/(?:index\.php(?:/|$)|$)|user/login/?$) {
 auth_request /__coco_gate;
 auth_request_set $coco_verdict $upstream_http_x_coco_verdict;
 auth_request_set $coco_retry $upstream_http_retry_after;

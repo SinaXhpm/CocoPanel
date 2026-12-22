@@ -3,6 +3,7 @@
 use coco_guard_core::engine::Policy;
 use coco_guard_core::net::{IpNet, IpSet};
 use coco_guard_core::nft::GuardTableSpec;
+use coco_guard_core::proxy;
 use serde::Deserialize;
 
 pub type Result<T> = coco_guard_core::Result<T>;
@@ -141,6 +142,9 @@ pub struct Config {
     /// Blocklist files, one address or CIDR per line, also dropped.
     #[serde(default)]
     pub deny_lists: Vec<String>,
+    /// Networks of Cloudflare that this version does not know yet.
+    #[serde(default)]
+    pub cloudflare_networks: Vec<String>,
     /// Panel listeners kept open for sources with a service ban.
     #[serde(default = "default_panel_ports")]
     pub panel_ports: Vec<u16>,
@@ -236,6 +240,19 @@ impl Config {
         if let Some(p) = &self.policy {
             p.validate()?;
         }
+        if self.cloudflare_networks.len() > 256 {
+            return Err("too many cloudflare-networks".into());
+        }
+        for net in Self::nets(&self.cloudflare_networks)? {
+            // Requests from these networks name their visitor themselves.
+            let broad = match net {
+                IpNet::V4 { len, .. } => len < 8,
+                IpNet::V6 { len, .. } => len < 16,
+            };
+            if broad {
+                return Err("a network in cloudflare-networks is too large".into());
+            }
+        }
         self.allow_set()?;
         // Rendering checks the panel ports and every network.
         coco_guard_core::nft::render_table(&self.table_spec(IpSet::new())?)?;
@@ -256,12 +273,19 @@ impl Config {
         Ok(IpSet::from_nets(Self::nets(&self.allow)?))
     }
 
+    /// Cloudflare's networks: see [`proxy`].
+    pub fn proxy_set(&self) -> Result<IpSet> {
+        let more = IpSet::from_nets(Self::nets(&self.cloudflare_networks)?);
+        Ok(proxy::cloudflare().union(&more))
+    }
+
     /// Firewall spec with `lists` (loaded blocklist files) merged into the deny set.
     pub fn table_spec(&self, lists: IpSet) -> Result<GuardTableSpec> {
         let deny = IpSet::from_nets(Self::nets(&self.deny)?).union(&lists);
         Ok(GuardTableSpec {
             allow: self.allow_set()?,
             deny,
+            proxy: self.proxy_set()?,
             panel_ports: self.panel_ports.clone(),
         })
     }
@@ -287,6 +311,18 @@ mod tests {
             .allow_set()
             .unwrap()
             .contains("192.0.2.9".parse().unwrap()));
+        let more = Config::parse(r#"{"cloudflare-networks":["198.51.100.0/24"]}"#).unwrap();
+        for (ip, known, added) in [("172.68.1.2", true, true), ("198.51.100.7", false, true)] {
+            let ip = ip.parse().unwrap();
+            assert_eq!(c.proxy_set().unwrap().contains(ip), known);
+            assert_eq!(more.proxy_set().unwrap().contains(ip), added);
+            assert_eq!(
+                more.table_spec(IpSet::new()).unwrap().proxy.contains(ip),
+                added
+            );
+        }
+        assert!(Config::parse(r#"{"cloudflare-networks":["0.0.0.0/0"]}"#).is_err());
+        assert!(Config::parse(r#"{"cloudflare-networks":["::/0"]}"#).is_err());
         assert!(Config::parse(r#"{"allow":["nope"]}"#).is_err());
         assert!(Config::parse(r#"{"runtime-dir":"run/x"}"#).is_err());
         assert!(Config::parse(r#"{"web-group":"www data"}"#).is_err());

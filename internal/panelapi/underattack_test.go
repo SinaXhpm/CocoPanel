@@ -55,7 +55,7 @@ func TestUnderAttackWireFormat(t *testing.T) {
 
 // The same paths as coco-guard-core gate.rs (exempt_paths_are_checked).
 func TestExemptPathsMatchTheAgent(t *testing.T) {
-	for _, good := range []string{"/api", "/webhooks/stripe", "/feed.xml", "/~user", "/a-b_c/D.1"} {
+	for _, good := range []string{"/api", "/webhooks/stripe", "/feed.xml", "/~user", "/a-b_c/D.1", "/user/login/help", "/wp-login.php5"} {
 		if !validExemptPath(good) {
 			t.Fatalf("%s was refused", good)
 		}
@@ -65,7 +65,8 @@ func TestExemptPathsMatchTheAgent(t *testing.T) {
 		"/a{b", "/a}", "/a$b", "/a'b", "/a\"b", "/a\nb", "/a#b", "/a%2e", "/a?b", "/a*",
 		"/a\\b", "/é", "/.well-known", "/.Well-Known/x", "/__coco/verify",
 		"/__COCO_site_gate", "/wp-login.php", "/blog/WP-Login.php", "/xmlrpc.php",
-		"/user/login", "/site/administrator/index.php", "/" + strings.Repeat("a", 200),
+		"/user/login", "/site/administrator/index.php", "/wp-login.php/api", "/blog/XMLRPC.php/x/y",
+		"/administrator/index.php/x", "/" + strings.Repeat("a", 200),
 	}
 	for _, p := range bad {
 		if validExemptPath(p) {

@@ -10,6 +10,7 @@ use crate::{control, http, journal};
 use coco_guard_core::engine::Engine;
 use coco_guard_core::gate::{Gate, GateLimits, TOKEN_BYTES};
 use coco_guard_core::net::IpSet;
+use coco_guard_core::proxy::Proxied;
 use coco_guard_core::{logparse, nft, phpguard, waf};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -177,8 +178,13 @@ fn gate_worker(l: UnixListener, s: SharedRef, wait: u64) {
     }
 }
 
+/// The longest log line nginx can send: a request line of 8 KiB with every
+/// byte escaped as `\xXX`, and the rest. A shorter buffer would cut the
+/// status off the end, and the login would not count.
+const WEBLOG_MAX: usize = 64 * 1024;
+
 fn weblog_loop(sock: UnixDatagram, s: SharedRef) {
-    let mut buf = [0u8; 8192];
+    let mut buf = vec![0u8; WEBLOG_MAX];
     loop {
         let Ok(n) = sock.recv(&mut buf) else {
             thread::sleep(Duration::from_millis(10));
@@ -191,7 +197,7 @@ fn weblog_loop(sock: UnixDatagram, s: SharedRef) {
             continue;
         };
         if let Some(ev) = logparse::parse_web_login(msg) {
-            lock(&s).on_auth(&ev, now());
+            lock(&s).on_web(ev, now());
         }
     }
 }
@@ -386,7 +392,8 @@ pub fn run(cfg: Config) -> Result<()> {
         min_wait_secs: cfg.challenge_wait_secs,
         ..GateLimits::default()
     });
-    let shared: SharedRef = Arc::new(Mutex::new(Shared::new(engine, gate)));
+    let proxied = Proxied::new(cfg.proxy_set()?);
+    let shared: SharedRef = Arc::new(Mutex::new(Shared::new(engine, gate, proxied)));
 
     let state_path = format!("{}/state.json", cfg.state_dir.trim_end_matches('/'));
     if let Ok(text) = fs::read_to_string(&state_path) {

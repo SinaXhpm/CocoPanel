@@ -14,6 +14,7 @@
 
 use crate::engine::{Engine, WebVerdict};
 use crate::net::{canonical_ip, IpKey};
+use crate::proxy::{Client, Via};
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
@@ -200,9 +201,12 @@ impl Gate {
         })
     }
 
-    /// Ends every pass held by a source (used when it is banned).
-    pub fn revoke(&mut self, key: IpKey) {
-        self.passes.retain(|_, e| e.key != key);
+    /// Ends every pass held by a source, on one site or on all (used when
+    /// it is banned).
+    pub fn revoke(&mut self, key: IpKey, site: Option<&str>) {
+        let host = site.map(|s| self.host_hash(s));
+        self.passes
+            .retain(|_, e| e.key != key || host.is_some_and(|h| h != e.host));
     }
 
     pub fn sweep(&mut self, now: u64) {
@@ -234,12 +238,14 @@ impl Gate {
     /// loopback and the allow list; elsewhere only a login the engine wants
     /// challenged does.
     pub fn answer(&self, engine: &Engine, ask: &Ask<'_>, now: u64) -> Answer {
-        match engine.web_verdict(ask.ip, ask.host, ask.login, now) {
+        let ip = ask.client.ip;
+        let trusted = ask.client.via == Via::Direct && engine.trusted(ip);
+        match engine.web_verdict(ask.client, ask.host, ask.login, now) {
             WebVerdict::Delay(secs) => Answer::Delay(secs),
             WebVerdict::Block => Answer::Block,
             WebVerdict::Allow if !ask.whole_site => Answer::Pass,
-            _ if ask.whole_site && engine.trusted(ask.ip) => Answer::Pass,
-            _ if self.has_pass(ask.cookie, ask.ip, ask.host, now) => Answer::Pass,
+            _ if ask.whole_site && trusted => Answer::Pass,
+            _ if self.has_pass(ask.cookie, ip, ask.host, now) => Answer::Pass,
             _ => Answer::Challenge,
         }
     }
@@ -248,7 +254,7 @@ impl Gate {
 /// One request nginx asks the gate about.
 #[derive(Debug, Clone, Copy)]
 pub struct Ask<'a> {
-    pub ip: IpAddr,
+    pub client: Client,
     pub host: &'a str,
     /// A login URL.
     pub login: bool,
@@ -308,9 +314,11 @@ x.onload=function(){if(x.status===204){location.reload();}else{document.getEleme
 x.send('token='+encodeURIComponent(t));},w*1000+250);})();\n";
 
 /// Login URLs routed through the gate: WordPress (`wp-login.php`, `xmlrpc.php`),
-/// Joomla administrator and Drupal. Subdirectory installs match too.
-pub const LOGIN_LOCATION: &str =
-    r"~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$";
+/// Joomla administrator and Drupal. Subdirectory installs match too, and so
+/// does anything after a script's name: the account's web server runs
+/// `/wp-login.php/x` as `wp-login.php`. `/administrator/` runs its
+/// `index.php`. [`crate::logparse::parse_web_login`] counts the same URLs.
+pub const LOGIN_LOCATION: &str = r"~ (?:^|/)(?:(?:wp-login|xmlrpc)\.php(?:/|$)|administrator/(?:index\.php(?:/|$)|$)|user/login/?$)";
 
 /// A gate socket path nginx can take in `proxy_pass http://unix:...`.
 pub fn check_socket(gate_socket: &str) -> crate::Result<()> {
@@ -325,15 +333,25 @@ pub fn check_socket(gate_socket: &str) -> crate::Result<()> {
     Ok(())
 }
 
-/// nginx refuses a path after the socket in named locations, so those
-/// change the address first (`rewrite ... break`).
-const COMMON_HEADERS: &str = "proxy_set_header X-Coco-IP $remote_addr;\n        proxy_set_header X-Coco-Host $host;\n        proxy_set_header X-Coco-Proto $scheme;";
+/// What every request to the gate carries. The visitor's own headers stay
+/// behind (`proxy_pass_request_headers off`): the gate needs none but the
+/// cookies, and a visitor who sent it more than it takes would get past the
+/// check, which opens when the gate does not answer.
+const COMMON: [&str; 5] = [
+    "proxy_pass_request_headers off;",
+    "proxy_set_header X-Coco-IP $remote_addr;",
+    // Counts only from Cloudflare: see proxy.rs.
+    "proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;",
+    "proxy_set_header X-Coco-Host $host;",
+    "proxy_set_header X-Coco-Proto $scheme;",
+];
 
 /// Server-block locations for the gate. `backend` is the `proxy_pass` block
-/// that serves the site normally.
+/// that serves the site normally. nginx refuses a path after the socket in
+/// named locations, so those change the address first (`rewrite ... break`).
 pub fn render_nginx_locations(gate_socket: &str, backend: &str) -> crate::Result<String> {
     check_socket(gate_socket)?;
-    let common = COMMON_HEADERS;
+    let common = COMMON.join("\n        ");
     Ok(format!(
         "    location = /__coco/challenge.js {{\n\
         proxy_pass http://unix:{gate_socket}:/challenge.js;\n\
@@ -412,14 +430,16 @@ pub fn valid_exempt_path(p: &str) -> bool {
     };
     let lower = p.to_ascii_lowercase();
     let first = lower[1..].split('/').next().unwrap_or("");
+    // As LOGIN_LOCATION has them, also with more path behind the script.
+    let slashed = format!("{lower}/");
     let login = [
-        "wp-login.php",
-        "xmlrpc.php",
-        "administrator/index.php",
-        "user/login",
+        "/wp-login.php/",
+        "/xmlrpc.php/",
+        "/administrator/index.php/",
     ]
     .iter()
-    .any(|l| lower.ends_with(&format!("/{l}")));
+    .any(|l| slashed.contains(l))
+        || slashed.ends_with("/user/login/");
     p.len() <= 200
         && !rest.is_empty()
         && first != ".well-known"
@@ -484,11 +504,7 @@ pub fn render_site_locations(
         return Err("too many exempt paths".into());
     }
     let sock = |path: &str| format!("proxy_pass http://unix:{gate_socket}:{path};");
-    let common = [
-        "proxy_set_header X-Coco-IP $remote_addr;".to_string(),
-        "proxy_set_header X-Coco-Host $host;".into(),
-        "proxy_set_header X-Coco-Proto $scheme;".into(),
-    ];
+    let common = COMMON.map(String::from);
     let without_body = [
         "proxy_pass_request_body off;".to_string(),
         "proxy_set_header Content-Length \"\";".into(),
@@ -607,7 +623,9 @@ mod tests {
         assert!(!g.has_pass(&cookie, ip("203.0.113.5"), "other.example", 300));
         assert!(!g.has_pass(&cookie, ip("203.0.113.5"), "shop.example", 204 + 3600));
         assert!(!g.has_pass("coco_pass=zz", ip("203.0.113.5"), "shop.example", 300));
-        g.revoke(IpKey::of(ip("203.0.113.5")));
+        g.revoke(IpKey::of(ip("203.0.113.5")), Some("other.example"));
+        assert!(g.has_pass(&cookie, ip("203.0.113.5"), "shop.example", 300));
+        g.revoke(IpKey::of(ip("203.0.113.5")), Some("Shop.example"));
         assert!(!g.has_pass(&cookie, ip("203.0.113.5"), "shop.example", 300));
     }
 
@@ -675,7 +693,13 @@ mod tests {
             "        proxy_pass http://unix:/run/a.sock;\n",
         )
         .unwrap();
-        assert!(n.contains("location ~ (?:^|/)(?:wp-login\\.php|xmlrpc\\.php|administrator/index\\.php|user/login)$ {"));
+        assert!(n.contains("location ~ (?:^|/)(?:(?:wp-login|xmlrpc)\\.php(?:/|$)|administrator/(?:index\\.php(?:/|$)|$)|user/login/?$) {"));
+        // Every request to the gate leaves the visitor's headers behind.
+        assert_eq!(
+            n.matches("proxy_pass_request_headers off;").count(),
+            n.matches("proxy_set_header X-Coco-IP $remote_addr;")
+                .count()
+        );
         assert!(n.contains("auth_request /__coco_gate;"));
         assert!(n.contains("        proxy_pass http://unix:/run/a.sock;\n    }\n"));
         assert!(n.contains("error_page 500 502 503 504 = @coco_open;"));
@@ -703,7 +727,7 @@ mod tests {
         let mut engine = Engine::new(Policy::default(), allow).unwrap();
         let mut g = Gate::new(GateLimits::default());
         let ask = |addr: &'static str, host: &'static str, cookie: &'static str| Ask {
-            ip: ip(addr),
+            client: Client::direct(ip(addr)),
             host,
             login: false,
             whole_site: true,
@@ -724,8 +748,10 @@ mod tests {
         );
 
         // The token, then the pass, then the site.
-        let t = g.issue(visitor.ip, visitor.host, 100, rnd(1));
-        let p = g.verify(&t, visitor.ip, visitor.host, 104, rnd(2)).unwrap();
+        let t = g.issue(visitor.client.ip, visitor.host, 100, rnd(1));
+        let p = g
+            .verify(&t, visitor.client.ip, visitor.host, 104, rnd(2))
+            .unwrap();
         let cookie: &'static str = format!("theme=dark; {PASS_COOKIE}={p}").leak();
         let with = ask("203.0.113.5", "shop.example", cookie);
         assert_eq!(g.answer(&engine, &with, 105), Answer::Pass);
@@ -756,7 +782,9 @@ mod tests {
             );
         }
         // A ban wins over a pass.
-        engine.manual_ban(with.ip, 600, BanScope::All, 106).unwrap();
+        engine
+            .manual_ban(with.client.ip, 600, BanScope::All, 106)
+            .unwrap();
         assert_eq!(g.answer(&engine, &with, 107), Answer::Block);
     }
 
@@ -784,7 +812,7 @@ mod tests {
             g.answer(
                 &engine,
                 &Ask {
-                    ip: *addr,
+                    client: Client::direct(*addr),
                     host: "shop.example",
                     login: false,
                     whole_site: true,
@@ -851,7 +879,7 @@ mod tests {
         let n = render_site_locations(SOCK, BACKEND, &["/api".into(), "/hooks/pay".into()], true)
             .unwrap();
         assert!(n.contains(
-            "    location = /__coco_site_gate {\n        internal;\n        proxy_pass_request_body off;\n        proxy_set_header Content-Length \"\";\n        proxy_set_header Cookie $http_cookie;\n        proxy_set_header X-Coco-Site 1;\n        proxy_set_header X-Coco-IP $remote_addr;\n        proxy_set_header X-Coco-Host $host;\n        proxy_set_header X-Coco-Proto $scheme;\n        proxy_connect_timeout 1s;\n        proxy_read_timeout 3s;\n        proxy_pass http://unix:/run/coco-guard/gate.sock:/check;\n    }\n"
+            "    location = /__coco_site_gate {\n        internal;\n        proxy_pass_request_body off;\n        proxy_set_header Content-Length \"\";\n        proxy_set_header Cookie $http_cookie;\n        proxy_set_header X-Coco-Site 1;\n        proxy_pass_request_headers off;\n        proxy_set_header X-Coco-IP $remote_addr;\n        proxy_set_header X-Coco-Forwarded $http_cf_connecting_ip;\n        proxy_set_header X-Coco-Host $host;\n        proxy_set_header X-Coco-Proto $scheme;\n        proxy_connect_timeout 1s;\n        proxy_read_timeout 3s;\n        proxy_pass http://unix:/run/coco-guard/gate.sock:/check;\n    }\n"
         ));
         assert!(n.contains(
             "proxy_set_header X-Coco-Site 1;\n        proxy_set_header X-Coco-Login 1;\n"
@@ -891,6 +919,8 @@ mod tests {
             "/feed.xml",
             "/~user",
             "/a-b_c/D.1",
+            "/user/login/help",
+            "/wp-login.php5",
         ] {
             assert!(valid_exempt_path(good), "{good} was refused");
         }
@@ -928,6 +958,9 @@ mod tests {
             "/xmlrpc.php",
             "/user/login",
             "/site/administrator/index.php",
+            "/wp-login.php/api",
+            "/blog/XMLRPC.php/x/y",
+            "/administrator/index.php/x",
             &long,
         ];
         for p in bad {
@@ -977,11 +1010,7 @@ mod tests {
             let (i, cookie) = &cookies[n as usize % cookies.len()];
             // Every other check comes from a visitor without a pass.
             let ask = Ask {
-                ip: if n % 2 == 0 {
-                    client(*i)
-                } else {
-                    client(*i + 1)
-                },
+                client: Client::direct(client(*i + n % 2)),
                 host: "shop.example",
                 login: false,
                 whole_site: true,

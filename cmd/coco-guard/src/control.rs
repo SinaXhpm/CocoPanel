@@ -4,7 +4,7 @@
 //! address); this socket is reachable only by the panel's group.
 
 use crate::shared::Shared;
-use coco_guard_core::engine::BanScope;
+use coco_guard_core::engine::{Active, BanScope};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::IpAddr;
@@ -18,9 +18,10 @@ pub enum ControlRequest {
     Status,
     /// Every active response (delay, challenge or ban).
     List,
-    /// The response for one address, if any.
+    /// The response for one address, if any: the server's, or else one that
+    /// holds for a single `site`.
     Lookup { ip: String },
-    /// Lift the response for one address.
+    /// Lift every response for one address.
     Lift { ip: String },
     /// Ban an address by hand.
     Ban {
@@ -38,6 +39,28 @@ pub enum ControlRequest {
     },
     /// Logins and websites under a distributed attack.
     Attacked,
+    /// Websites that may be behind Cloudflare: the panel looks their public
+    /// addresses up and sends them with `confirm-proxied`.
+    Proxied,
+    /// Every public address of such a website, or none when it is not one of
+    /// this server's.
+    ConfirmProxied {
+        host: String,
+        #[serde(default)]
+        addresses: Vec<IpAddr>,
+    },
+}
+
+/// Websites asked about at once; the rest wait for the panel's next round.
+const PROXIED_BATCH: usize = 50;
+
+/// Adds the site a response is limited to, and whose address the source is.
+fn with_site(mut row: Value, a: Option<&Active<'_>>) -> Value {
+    if let Some((site, via)) = a.and_then(|a| a.site) {
+        row["site"] = json!(site);
+        row["via"] = json!(via);
+    }
+    row
 }
 
 fn ip_arg(s: &str) -> Result<IpAddr, Value> {
@@ -70,13 +93,23 @@ pub fn handle(s: &mut Shared, raw: &[u8], now: u64) -> Value {
             let mut list: Vec<Value> = s
                 .engine
                 .active(now)
-                .map(|(k, d)| json!({"source": k, "decision": d}))
+                .map(|a| {
+                    let row = json!({"source": a.key, "decision": a.decision});
+                    with_site(row, Some(&a))
+                })
                 .collect();
-            list.sort_by(|a, b| a["source"].as_str().cmp(&b["source"].as_str()));
+            list.sort_by(|a, b| {
+                let by = |v: &Value, k: &str| v[k].as_str().map(str::to_string);
+                (by(a, "source"), by(a, "site")).cmp(&(by(b, "source"), by(b, "site")))
+            });
             json!({"ok": true, "active": list})
         }
         ControlRequest::Lookup { ip } => match ip_arg(&ip) {
-            Ok(ip) => json!({"ok": true, "decision": s.engine.decision(ip, now)}),
+            Ok(ip) => {
+                let a = s.engine.decision(ip, now);
+                let row = json!({"ok": true, "decision": a.map(|a| a.decision)});
+                with_site(row, a.as_ref())
+            }
             Err(e) => e,
         },
         ControlRequest::Lift { ip } => match ip_arg(&ip) {
@@ -114,6 +147,12 @@ pub fn handle(s: &mut Shared, raw: &[u8], now: u64) -> Value {
                 .collect();
             json!({"ok": true, "attacked": list})
         }
+        ControlRequest::Proxied => {
+            json!({"ok": true, "hosts": s.proxied.wanted(now, PROXIED_BATCH)})
+        }
+        ControlRequest::ConfirmProxied { host, addresses } => {
+            json!({"ok": true, "proxied": s.proxied_answer(&host, &addresses, now)})
+        }
     }
 }
 
@@ -121,6 +160,61 @@ pub fn handle(s: &mut Shared, raw: &[u8], now: u64) -> Value {
 mod tests {
     use super::*;
     use crate::shared::tests::shared;
+    use coco_guard_core::logparse::parse_web_login;
+
+    #[test]
+    fn sites_behind_cloudflare() {
+        let mut s = shared();
+        let edge = "172.68.1.2".parse().unwrap();
+        s.proxied
+            .note(edge, Some("203.0.113.5"), "Shop.example", 10);
+        let r = handle(&mut s, br#"{"op":"proxied"}"#, 10);
+        assert_eq!(r["hosts"], json!(["shop.example"]));
+        let confirm = br#"{"op":"confirm-proxied","host":"shop.example","addresses":["104.16.0.1","2606:4700::1"]}"#;
+        assert_eq!(handle(&mut s, confirm, 10)["proxied"], true);
+        assert_eq!(
+            handle(&mut s, br#"{"op":"proxied"}"#, 10)["hosts"],
+            json!([])
+        );
+        assert!(s.dirty);
+
+        for host in ["shop.example", "blog.example"] {
+            let line = format!("172.68.1.2\t{host}\tPOST\t/wp-login.php\t\t200\t203.0.113.5");
+            for _ in 0..8 {
+                s.on_web(parse_web_login(&line).unwrap(), 11);
+            }
+        }
+        // blog.example is not confirmed: held against Cloudflare's address.
+        let r = handle(&mut s, br#"{"op":"list"}"#, 12);
+        let row = |i: usize| {
+            let a = &r["active"][i];
+            [&a["source"], &a["site"], &a["via"]].map(|v| v.as_str().unwrap().to_string())
+        };
+        assert_eq!(row(0), ["172.68.1.2", "blog.example", "edge"]);
+        assert_eq!(row(1), ["203.0.113.5", "shop.example", "visitor"]);
+        let lookup = br#"{"op":"lookup","ip":"203.0.113.5"}"#;
+        let r = handle(&mut s, lookup, 12);
+        assert_eq!(
+            (&r["site"], &r["decision"]["step"]["step"]),
+            (&json!("shop.example"), &json!("delay"))
+        );
+        // A response of the whole server is shown first.
+        handle(&mut s, br#"{"op":"ban","ip":"203.0.113.5","secs":600}"#, 12);
+        let r = handle(&mut s, lookup, 12);
+        assert_eq!(
+            (&r["site"], &r["decision"]["reason"]),
+            (&Value::Null, &json!("manual"))
+        );
+        let r = handle(&mut s, br#"{"op":"lift","ip":"203.0.113.5"}"#, 13);
+        assert_eq!(r["lifted"]["reason"], "manual");
+        assert_eq!(handle(&mut s, lookup, 13)["decision"], Value::Null);
+
+        // The site left Cloudflare.
+        let gone = br#"{"op":"confirm-proxied","host":"shop.example"}"#;
+        assert_eq!(handle(&mut s, gone, 14)["proxied"], false);
+        let bad = br#"{"op":"confirm-proxied","host":"shop.example","addresses":["x"]}"#;
+        assert_eq!(handle(&mut s, bad, 14)["ok"], false);
+    }
 
     #[test]
     fn ban_lookup_lift_and_errors() {

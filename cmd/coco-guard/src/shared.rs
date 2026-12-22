@@ -1,11 +1,12 @@
 //! State shared by the daemon's threads. All logic here is synchronous and
 //! free of I/O; threads lock it briefly and do I/O outside the lock.
 
-use coco_guard_core::engine::{Action, BanScope, Decision, Engine, Incident};
+use coco_guard_core::engine::{Action, Active, BanScope, Decision, Engine, Incident, Step};
 use coco_guard_core::gate::Gate;
 use coco_guard_core::logparse::AuthEvent;
 use coco_guard_core::net::IpKey;
 use coco_guard_core::phpguard::PhpGuardEvent;
+use coco_guard_core::proxy::{Client, Proxied, Via};
 use coco_guard_core::waf::WafEvent;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -55,11 +56,26 @@ pub struct Stats {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Persisted {
     pub decisions: Vec<(IpKey, Decision)>,
+    /// Decisions for one site, about sources behind Cloudflare.
+    #[serde(default)]
+    pub sites: Vec<SiteDecision>,
+    /// Sites behind Cloudflare, and until when they count as such.
+    #[serde(default)]
+    pub proxied: Vec<(String, u64)>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SiteDecision {
+    pub source: IpKey,
+    pub site: String,
+    pub via: Via,
+    pub decision: Decision,
 }
 
 pub struct Shared {
     pub engine: Engine,
     pub gate: Gate,
+    pub proxied: Proxied,
     pub incidents: VecDeque<Record>,
     /// Incident JSON lines waiting to be appended to the log file.
     pub log_queue: Vec<String>,
@@ -84,10 +100,11 @@ pub fn account_from_unit(unit: &str) -> Option<String> {
 }
 
 impl Shared {
-    pub fn new(engine: Engine, gate: Gate) -> Self {
+    pub fn new(engine: Engine, gate: Gate, proxied: Proxied) -> Self {
         Shared {
             engine,
             gate,
+            proxied,
             incidents: VecDeque::with_capacity(INCIDENT_RING),
             log_queue: Vec::new(),
             pending_bans: Vec::new(),
@@ -107,16 +124,47 @@ impl Shared {
         self.incidents.push_back(r);
     }
 
+    /// Who a web request is from: `remote`, or the visitor Cloudflare names
+    /// in `header`. An address the admin trusts is taken as it is.
+    pub fn client(&self, remote: IpAddr, header: Option<&str>, host: &str, now: u64) -> Client {
+        if self.engine.trusted(remote) {
+            return Client::direct(remote);
+        }
+        self.proxied.client(remote, header, host, now)
+    }
+
+    /// A website login, as nginx logs it.
+    pub fn on_web(&mut self, mut ev: AuthEvent<'_>, now: u64) {
+        let c = self.client(ev.ip, ev.forwarded, ev.host.unwrap_or(""), now);
+        (ev.ip, ev.via) = (c.ip, c.via);
+        self.on_auth(&ev, now);
+    }
+
+    /// The panel's answer about a site in [`Proxied::wanted`].
+    pub fn proxied_answer(&mut self, host: &str, addresses: &[IpAddr], now: u64) -> bool {
+        self.dirty = true;
+        self.proxied.answer(host, addresses, now)
+    }
+
     pub fn on_auth(&mut self, ev: &AuthEvent<'_>, now: u64) {
         self.stats.auth_events += 1;
         let mut actions = Vec::new();
         self.engine.observe(ev, now, &mut actions);
         for a in actions {
             match a {
-                Action::Ban { key, scope, secs } => {
+                Action::Ban {
+                    key,
+                    site,
+                    scope,
+                    secs,
+                } => {
                     self.stats.bans += 1;
-                    self.pending_bans.push((key, scope, secs));
-                    self.gate.revoke(key);
+                    // The gate enforces a site's ban; for the firewall the
+                    // source is Cloudflare, or an address nobody proved.
+                    if site.is_none() {
+                        self.pending_bans.push((key, scope, secs));
+                    }
+                    self.gate.revoke(key, site.as_deref());
                     self.dirty = true;
                 }
                 Action::Incident(i) => {
@@ -159,7 +207,7 @@ impl Shared {
     ) -> coco_guard_core::Result<Decision> {
         let (key, d) = self.engine.manual_ban(ip, secs, scope, now)?;
         self.pending_bans.push((key, scope, secs));
-        self.gate.revoke(key);
+        self.gate.revoke(key, None);
         self.dirty = true;
         self.stats.bans += 1;
         Ok(d)
@@ -167,24 +215,45 @@ impl Shared {
 
     /// Restores saved decisions and queues their bans with the remaining time.
     pub fn restore(&mut self, p: Persisted, now: u64) {
-        for (key, d) in p.decisions {
-            if d.until <= now {
-                continue;
-            }
-            self.engine.restore(key, d, now);
-            if self.engine.active(now).any(|(k, _)| k == key) {
-                if let coco_guard_core::engine::Step::Ban { .. } = d.step {
-                    let left = (d.until - now).min(u64::from(u32::MAX)) as u32;
-                    self.pending_bans.push((key, d.scope, left));
-                }
+        for (key, decision) in p.decisions {
+            let a = Active {
+                key,
+                site: None,
+                decision,
+            };
+            if self.engine.restore(a, now) && matches!(decision.step, Step::Ban { .. }) {
+                let left = (decision.until - now).min(u64::from(u32::MAX)) as u32;
+                self.pending_bans.push((key, decision.scope, left));
             }
         }
+        for d in &p.sites {
+            let a = Active {
+                key: d.source,
+                site: Some((&d.site, d.via)),
+                decision: d.decision,
+            };
+            self.engine.restore(a, now);
+        }
+        self.proxied.restore(p.proxied, now);
     }
 
     pub fn snapshot(&self, now: u64) -> Persisted {
-        Persisted {
-            decisions: self.engine.active(now).collect(),
+        let mut p = Persisted {
+            proxied: self.proxied.confirmed(now),
+            ..Persisted::default()
+        };
+        for a in self.engine.active(now) {
+            match a.site {
+                None => p.decisions.push((a.key, a.decision)),
+                Some((site, via)) => p.sites.push(SiteDecision {
+                    source: a.key,
+                    site: site.into(),
+                    via,
+                    decision: a.decision,
+                }),
+            }
         }
+        p
     }
 
     pub fn incidents_since(&self, since: u64, limit: usize) -> Vec<&Record> {
@@ -205,8 +274,9 @@ pub mod tests {
     use super::*;
     use coco_guard_core::engine::Policy;
     use coco_guard_core::gate::GateLimits;
-    use coco_guard_core::logparse::parse_sshd;
+    use coco_guard_core::logparse::{parse_sshd, parse_web_login};
     use coco_guard_core::net::IpSet;
+    use coco_guard_core::proxy::cloudflare;
 
     pub fn shared() -> Shared {
         Shared::new(
@@ -216,6 +286,7 @@ pub mod tests {
             )
             .unwrap(),
             Gate::new(GateLimits::default()),
+            Proxied::new(cloudflare()),
         )
     }
 
@@ -255,6 +326,73 @@ pub mod tests {
         assert!(fresh.engine.decision(ip, 1100).is_some());
         assert!(fresh.lift(ip).is_some());
         assert_eq!(fresh.pending_unbans.len(), 1);
+    }
+
+    /// Failed logins through Cloudflare, before and after the panel says
+    /// that the site is behind it. The firewall hears of neither.
+    #[test]
+    fn logins_through_cloudflare_never_reach_the_firewall() {
+        let mut s = shared();
+        let edge: IpAddr = "172.68.1.2".parse().unwrap();
+        let seen = Some("203.0.113.5");
+        let line = "172.68.1.2\tshop.example\tPOST\t/wp-login.php\t\t200\t203.0.113.5";
+        let fail = |s: &mut Shared, line: &str, now: u64| {
+            for _ in 0..8 {
+                s.on_web(parse_web_login(line).unwrap(), now);
+            }
+        };
+        let steps = |s: &Shared, ip: &str, now| {
+            let d = s.engine.decision(ip.parse().unwrap(), now);
+            d.map(|a| {
+                (
+                    a.site.unwrap().1,
+                    matches!(a.decision.step, Step::Ban { .. }),
+                )
+            })
+        };
+        for now in [1000, 9000, 17_000] {
+            fail(&mut s, line, now);
+        }
+        assert_eq!(steps(&s, "172.68.1.2", 17_000), Some((Via::Edge, true)));
+        assert_eq!(steps(&s, "203.0.113.5", 17_000), None);
+
+        s.proxied.note(edge, seen, "shop.example", 17_000);
+        assert!(s.proxied_answer("shop.example", &["104.16.0.1".parse().unwrap()], 17_000));
+        for now in [18_000, 26_000, 34_000] {
+            fail(&mut s, line, now);
+        }
+        assert_eq!(steps(&s, "203.0.113.5", 34_000), Some((Via::Visitor, true)));
+        assert_eq!(s.stats.bans, 2);
+        assert!(s.pending_bans.is_empty());
+
+        // Both kinds and the site itself survive a restart.
+        let json = serde_json::to_string(&s.snapshot(34_000)).unwrap();
+        let mut fresh = shared();
+        fresh.restore(serde_json::from_str(&json).unwrap(), 34_001);
+        assert_eq!(
+            steps(&fresh, "203.0.113.5", 34_001),
+            Some((Via::Visitor, true))
+        );
+        assert_eq!(
+            fresh.client(edge, seen, "shop.example", 34_001).via,
+            Via::Visitor
+        );
+        assert!(fresh.pending_bans.is_empty());
+
+        // A state file of the version before.
+        let old: Persisted = serde_json::from_str(r#"{"decisions":[]}"#).unwrap();
+        assert!(old.sites.is_empty() && old.proxied.is_empty());
+
+        // The admin trusts Cloudflare's address: as before, nothing counts.
+        s.engine
+            .set_allow(IpSet::parse_list("172.64.0.0/13", 4).unwrap());
+        assert_eq!(
+            s.client(edge, seen, "shop.example", 34_001).via,
+            Via::Direct
+        );
+        let before = s.incidents.len();
+        fail(&mut s, line, 50_000);
+        assert_eq!(s.incidents.len(), before);
     }
 
     #[test]

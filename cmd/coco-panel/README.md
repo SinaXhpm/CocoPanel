@@ -138,9 +138,9 @@ Every login result goes to stderr as `auth-failure ip=… user=…` or `auth-suc
 
 | Endpoint | Who | What |
 |---|---|---|
-| `GET /api/v1/security/my-ip` | anyone signed in | The block on the caller's own address, if any |
+| `GET /api/v1/security/my-ip` | anyone signed in | The block on the caller's own address, if any; with `site` and `via` when it holds for one site [behind Cloudflare](../coco-guard/README.md#sites-behind-cloudflare) only |
 | `POST /api/v1/security/lift` | anyone signed in | Lift an automatic service block on the caller's own address (3 a day). Admins may lift any address. |
-| `GET /api/v1/security/overview` | anyone signed in | Admins: guard counters, every active block, sites and logins under attack. Resellers and users (and admins with `?account=`): only the blocks and targets of their own accounts, each with its `account`, and no counters |
+| `GET /api/v1/security/overview` | anyone signed in | Admins: guard counters, every active block, sites and logins under attack. Resellers and users (and admins with `?account=`): only the blocks and targets of their own accounts, each with its `account`, and no counters. A block with a `site` holds for that site only |
 | `GET /api/v1/security/incidents` | anyone signed in | Login, WAF and PHP protection events, oldest first. `?since=` (Unix seconds) and `?limit=` (1 to 2000, default 200). Admins get every event; resellers and users (and admins with `?account=`) the newest `limit` of those aimed at their own accounts, each with its `account` |
 | `POST /api/v1/security/ban` | admin | Block an address (not the caller's own) |
 | `POST /api/v1/security/waf` | admin | ModSecurity/CRS settings through the agent |

@@ -156,7 +156,8 @@ func (s *Server) handleSecurityIncidents(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "incidents": list})
 }
 
-// handleSecurityMyIP shows any signed-in user the response on their own address.
+// handleSecurityMyIP shows any signed-in user the response on their own
+// address, with "site" and "via" when it holds for one site behind Cloudflare.
 func (s *Server) handleSecurityMyIP(w http.ResponseWriter, r *http.Request, _ panelauth.Session, _ string) {
 	ip := peerIP(r)
 	out, err := s.guard(r.Context(), map[string]any{"op": "lookup", "ip": ip.String()})
@@ -164,7 +165,13 @@ func (s *Server) handleSecurityMyIP(w http.ResponseWriter, r *http.Request, _ pa
 		s.guardErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ip": ip.String(), "decision": out["decision"]})
+	reply := map[string]any{"ok": true, "ip": ip.String(), "decision": out["decision"]}
+	for _, key := range []string{"site", "via"} {
+		if v, ok := out[key]; ok {
+			reply[key] = v
+		}
+	}
+	writeJSON(w, http.StatusOK, reply)
 }
 
 type guardDecision struct {
