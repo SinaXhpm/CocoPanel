@@ -1,4 +1,5 @@
 # Steps that deploy/install.sh, deploy/update.sh and deploy/build.sh share.
+# What differs per distribution is in deploy/platform.sh.
 # Run from the repository's root. shellcheck shell=bash
 
 # Rust programs run as root from /usr/local/sbin, Go programs as users of
@@ -6,12 +7,7 @@
 coco_sbin=(coco-agent coco-quota-agent coco-guard)
 coco_bin=(coco-panel coco-billing coco-account-id coco-web-access coco-fpm-plan coco-backup coco-files)
 
-# What a build needs. Go's own modules and toolchain come from the Internet,
-# checked against go.sum and Go's public checksum database.
-build_pkgs=(cargo rustc gcc libc6-dev pkg-config libsqlite3-dev golang-go ca-certificates)
-
-# PHP, with the extensions WordPress, Laravel and most sites expect.
-php_pkgs=(php8.4-fpm php8.4-mysql php8.4-pgsql php8.4-sqlite3 php8.4-mbstring php8.4-xml php8.4-curl php8.4-zip php8.4-gd php8.4-intl php8.4-bcmath)
+# Packages of the full profile, which only Debian 13 has.
 # What customers' Node.js, Python, Laravel and Rust projects run on and are
 # built with; the last three are for what common crates compile.
 project_pkgs=(nodejs npm gunicorn python3-venv composer unzip cargo rustc g++ make pkg-config libssl-dev)
@@ -21,14 +17,6 @@ project_pkgs=(nodejs npm gunicorn python3-venv composer unzip cargo rustc g++ ma
 container_pkgs=(podman uidmap passt catatonit)
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-
-# missing_pkgs PACKAGE...: those this server does not have, one per line.
-missing_pkgs() {
-  local p
-  for p in "$@"; do
-    [[ "$(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null)" == installed ]] || echo "$p"
-  done
-}
 
 # programs_ready DIR: all programs are in DIR and run on this machine.
 programs_ready() {
@@ -40,7 +28,7 @@ programs_ready() {
     status=0
     "$1/$p" </dev/null >/dev/null 2>&1 || status=$?
     # 126 and 127: made for another kind of computer, or a library is missing.
-    (( status < 126 )) || die "$1/$p does not run here; build the programs on Debian 13 of the same kind (deploy/build.sh), or remove $1 to build them here."
+    (( status < 126 )) || die "$1/$p does not run here; build the programs on ${PRETTY_NAME:-Debian 13}, on a computer of the same kind (deploy/build.sh), or remove $1 to build them here."
   done
 }
 
@@ -119,7 +107,7 @@ install_web_config() {
   # A server without webmail has nothing to lead to there.
   [[ -d /var/lib/roundcube ]] || sed -i '/:2096/d' /etc/nginx/coco-panel-paths.conf
   # The distribution's own changes when deploy/platform.sh is loaded (the
-  # installer loads it): older nginx, the guard's groups, the firewall.
+  # installer and updates load it): older nginx, the guard's groups.
   if declare -F coco_configure_host >/dev/null; then
     coco_configure_host
   fi

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Offline checks of deploy/platform.sh: detection, each platform's settings,
-# the jail and nginx rewrites, kernel package selection, the host checks and
-# the version reading, with the system commands they call replaced by
-# stubs. Writes only to a temporary folder; needs bash and GNU sed (Git
-# Bash on Windows works). Run: bash lab/platform_sh_test.sh
+# installed packages, the jail and nginx rewrites, kernel package selection,
+# the host checks and the version reading, with the system commands they call
+# replaced by stubs. lab/update_sh_test.sh runs a whole update. Writes only to
+# a temporary folder; needs bash and GNU sed (Git Bash on Windows works).
+# Run: bash lab/platform_sh_test.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
 . deploy/platform.sh
@@ -50,6 +51,8 @@ echo "== Debian 13 is the installer as it was"
 coco_platform_load debian-13
 eq "${coco_base_pkgs[*]}" "nginx php8.4-fpm php8.4-mysql php8.4-pgsql php8.4-sqlite3 php8.4-mbstring php8.4-xml php8.4-curl php8.4-zip php8.4-gd php8.4-intl php8.4-bcmath openssl acl quota e2fsprogs libsqlite3-0 nftables openssh-server openssh-sftp-server openssh-client bubblewrap logrotate cron ca-certificates curl restic git bind9-dnsutils" "Debian base packages"
 eq "${coco_full_pkgs[*]}" "mariadb-server postgresql pdns-server pdns-backend-sqlite3 postfix postfix-pcre postsrsd dovecot-imapd dovecot-pop3d pure-ftpd unbound dns-root-data podman uidmap passt catatonit nodejs npm gunicorn python3-venv composer unzip cargo rustc g++ make pkg-config libssl-dev" "Debian full packages"
+eq "${coco_php_pkgs[*]}" "php8.4-fpm php8.4-mysql php8.4-pgsql php8.4-sqlite3 php8.4-mbstring php8.4-xml php8.4-curl php8.4-zip php8.4-gd php8.4-intl php8.4-bcmath" "Debian PHP packages"
+eq "$coco_pkg_cmd ${coco_build_pkgs[*]} [$coco_build_path]" "apt-get install cargo rustc gcc libc6-dev pkg-config libsqlite3-dev golang-go ca-certificates []" "Debian build packages"
 eq "$coco_label $coco_pkg $coco_ntp_unit $coco_logrotate $coco_web_group $coco_sftp_server" \
   "Debian apt systemd-timesyncd coco-web www-data /usr/lib/openssh/sftp-server" "Debian names"
 eq "$coco_upgrade_policy $coco_reboot_marker_pkg $coco_kernel_re" "90coco-upgrades reboot-notifier ^linux-image-[a-z][a-z0-9-]*\$" "Debian maintenance"
@@ -85,11 +88,16 @@ for c in "ubuntu-22.04 8.1 no" "ubuntu-24.04 8.3 no" "ubuntu-26.04 8.5 yes" "el-
       has " ${coco_base_pkgs[*]} " " php$php-fpm php$php-cli " "$p PHP packages"
       eq "$coco_check_apparmor $coco_check_selinux $coco_open_firewalld $coco_warn_ufw" "true false false true" "$p checks"
       eq "$coco_upgrade_policy $coco_reboot_marker_pkg" "90coco-ubuntu update-notifier-common" "$p maintenance"
+      eq "${coco_php_pkgs[*]}" "$(for e in fpm cli mysql pgsql sqlite3 mbstring xml curl zip gd intl bcmath; do echo "php$php-$e"; done | paste -sd ' ')" "$p PHP packages, and no others"
+      # Rust 1.85 is needed; rustc is 1.75 on 22.04 and 24.04, 1.93 on 26.04.
+      if [[ "$p" == ubuntu-26.04 ]]; then want="cargo rustc golang-go "; else want="cargo-1.91 rustc-1.91 golang-1.26-go /usr/lib/rust-1.91/bin:/usr/lib/go-1.26/bin"; fi
+      eq "$(printf '%s\n' "${coco_build_pkgs[@]}" | grep -E '^(cargo|rustc|golang)' | paste -sd ' ') $coco_build_path" "$want" "$p build tools"
       ;;
     el-10)
       eq "$coco_fpm $coco_pkg $coco_web_group $coco_logrotate $coco_ntp_unit" "/usr/sbin/php-fpm dnf nginx coco-web-el chronyd" "EL names"
       eq "$coco_check_apparmor $coco_check_selinux $coco_open_firewalld $coco_warn_ufw" "false true true false" "EL checks"
-      has " ${coco_base_pkgs[*]} " " php-fpm php-cli php-opcache " "EL PHP packages"
+      eq "${coco_php_pkgs[*]}" "php-fpm php-cli php-opcache php-mysqlnd php-pgsql php-pdo php-mbstring php-xml php-gd php-intl php-bcmath php-process php-pecl-zip" "EL PHP packages"
+      eq "$coco_pkg_cmd ${coco_build_pkgs[*]} [$coco_build_path]" "dnf install cargo rust gcc glibc-devel pkgconf-pkg-config sqlite-devel golang ca-certificates []" "EL build packages"
       [[ -f "deploy/logrotate/$coco_logrotate" ]] && pass "EL logrotate file exists" || fail "EL logrotate file exists"
       ;;
   esac
@@ -97,6 +105,18 @@ done
 coco_platform_load ubuntu-26.04
 eq "$coco_ntp_unit" chrony "Ubuntu 26.04 uses chrony"
 if coco_platform_load nonsense 2>/dev/null; then fail "unknown platform is refused"; else pass "unknown platform is refused"; fi
+
+echo "== installed packages"
+coco_platform_load debian-13
+eq "$(DPKG_STATUS=installed coco_pkg_missing nginx curl)" "" "Debian: none is missing"
+eq "$(DPKG_STATUS=config-files coco_pkg_missing nginx curl)" $'nginx\ncurl' "Debian: removed packages are missing"
+coco_platform_load el-10
+rpm() { [[ "$1 $2" == "-q --quiet" && "$3" == nginx ]]; }
+eq "$(coco_pkg_missing nginx php-pecl-zip)" "php-pecl-zip" "EL asks RPM"
+unset -f rpm
+eq "$(coco_use_build_tools; echo "$PATH")" "$PATH" "EL has its build tools in the PATH"
+coco_platform_load ubuntu-24.04
+eq "$(coco_use_build_tools; echo "$PATH")" "/usr/lib/rust-1.91/bin:/usr/lib/go-1.26/bin:$PATH" "Ubuntu 24.04 finds its newer ones first"
 
 echo "== version order"
 for c in "1.18.0 1.19.4 0" "1.19.4 1.19.4 1" "1.24.0 1.19.4 1" "1.9.15 1.19.4 0" "1.19.10 1.19.4 1" "257 257 1" "255 257 0"; do
@@ -257,6 +277,9 @@ coco_fpm="$work/php-fpm"
 : > "$calls"
 eq "$( (set -e; coco_after_packages; echo "$coco_nginx_version $coco_systemd_version") 2>&1)" "1.26.3 257" "EL versions"
 has "$(cat "$calls")" $'systemctl enable --now chronyd.service\nsystemctl enable nginx.service' "EL enables chronyd and nginx"
+: > "$calls"
+eq "$( (set -e; coco_read_versions; echo "$coco_nginx_version $coco_systemd_version") 2>&1)" "1.26.3 257" "an update reads them too"
+lacks "$(cat "$calls")" "enable" "and enables nothing"
 
 echo
 if (( fails )); then echo "$fails FAILED"; exit 1; fi

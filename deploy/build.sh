@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
 # Builds every CocoPanel program into bin/. The installer does it by itself
 # on the server; on a small server it is quicker to run this on another
-# Debian 13 computer and copy the repository over with its bin/ folder.
+# computer with the same distribution (Debian 13, say) and copy the
+# repository over with its bin/ folder.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=deploy/lib.sh
 . deploy/lib.sh
+# shellcheck source=deploy/platform.sh
+. deploy/platform.sh
+# Where this distribution keeps the tools. One that deploy/platform.sh does
+# not know can build too, with tools from elsewhere.
+# shellcheck source=/dev/null
+[[ ! -r /etc/os-release ]] || . /etc/os-release
+coco_platform_load "$(coco_platform "${ID:-}" "${VERSION_ID:-}" || echo debian-13)"
+coco_use_build_tools
 
 out="${1:-bin}"
-missing=()
-command -v cargo >/dev/null || missing+=(cargo)
-command -v go >/dev/null || missing+=(golang-go)
-command -v gcc >/dev/null || missing+=(gcc)
-{ command -v pkg-config >/dev/null && pkg-config --exists sqlite3; } || missing+=(pkg-config libsqlite3-dev)
-if (( ${#missing[@]} > 0 )); then
-  die "building needs more packages: apt-get install ${build_pkgs[*]}"
-fi
+coco_can_build || die "building needs more packages: $coco_pkg_cmd ${coco_build_pkgs[*]}"
 
 install -d -m 0755 "$out"
 echo "==> Building the Rust programs..."

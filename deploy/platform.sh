@@ -1,7 +1,7 @@
 # shellcheck shell=bash
-# Everything the installer and the maintenance setup do differently per
-# distribution: packages, service and file names, host checks and upgrades.
-# Sourced by deploy/install.sh, deploy/configure-upgrades.sh and
+# Everything the installer, updates and the maintenance setup do differently
+# per distribution: packages, service and file names, host checks and upgrades.
+# Sourced by deploy/install.sh, update.sh, build.sh, configure-upgrades.sh and
 # lab/platform_guest.sh; the agent's and the guard's settings per platform
 # are in deploy/platform-policy.json. Debian 13 is the reference: its values
 # are exactly what the installer did before other platforms existed.
@@ -27,6 +27,7 @@ coco_platform_load() {
   # debian, ubuntu or el, and its package manager.
   coco_distro=debian
   coco_pkg=apt
+  coco_pkg_cmd="apt-get install"
   coco_label=Debian
   # Not yet installed and tested end to end (deploy/PLATFORMS.md).
   coco_candidate=true
@@ -38,6 +39,12 @@ coco_platform_load() {
   # Packages for every profile, and the full profile's own.
   coco_base_pkgs=()
   coco_full_pkgs=()
+  # What a build needs, and folders to look for it besides the PATH. Rust has
+  # to be 1.85 or later. Go's own modules, and a newer Go where go.mod asks for
+  # one, come from the Internet, checked against go.sum and Go's public
+  # checksum database.
+  coco_build_pkgs=(cargo rustc gcc libc6-dev pkg-config libsqlite3-dev golang-go ca-certificates)
+  coco_build_path=
   # Why the full profile is not offered; empty where it is.
   coco_full_blocker=
   # Why restic (off-site backups) is not installed; empty where it is.
@@ -85,6 +92,12 @@ coco_platform_load() {
       coco_upgrade_policy=90coco-ubuntu
       coco_reboot_marker_pkg=update-notifier-common
       coco_kernel_re='^linux-image-[a-z][a-z0-9.-]*$'
+      if [[ "$coco_id" != ubuntu-26.04 ]]; then
+        # The Rust of rustc is 1.75 there. Newer ones have packages of their
+        # own, whose programs are outside the PATH.
+        coco_build_pkgs=(cargo-1.91 rustc-1.91 gcc libc6-dev pkg-config libsqlite3-dev golang-1.26-go ca-certificates)
+        coco_build_path=/usr/lib/rust-1.91/bin:/usr/lib/go-1.26/bin
+      fi
       case "$coco_id" in
         ubuntu-22.04)
           coco_php=8.1
@@ -113,13 +126,17 @@ coco_platform_load() {
     el-10)
       coco_distro=el
       coco_pkg=dnf
+      coco_pkg_cmd="dnf install"
       coco_label="Enterprise Linux"
       # AppStream's default PHP, supported for the life of the release; its
       # binaries have no version in their names.
       coco_php=8.3
       coco_fpm=/usr/sbin/php-fpm
       coco_panel_php=8.3
-      coco_base_pkgs=(nginx php-fpm php-cli php-opcache php-mysqlnd php-pgsql php-pdo php-mbstring php-xml php-gd php-intl php-bcmath openssl acl quota e2fsprogs sqlite-libs nftables openssh-server openssh-clients bubblewrap logrotate cronie ca-certificates curl git bind-utils chrony)
+      # curl is in php-common, SQLite in php-pdo. php-process has what
+      # Debian's php8.4-common brings: posix, shmop and System V IPC.
+      coco_base_pkgs=(nginx php-fpm php-cli php-opcache php-mysqlnd php-pgsql php-pdo php-mbstring php-xml php-gd php-intl php-bcmath php-process php-pecl-zip openssl acl quota e2fsprogs sqlite-libs nftables openssh-server openssh-clients bubblewrap logrotate cronie ca-certificates curl git bind-utils chrony)
+      coco_build_pkgs=(cargo rust gcc glibc-devel pkgconf-pkg-config sqlite-devel golang ca-certificates)
       coco_full_blocker="AlmaLinux and Rocky Linux 10 have Dovecot 2.3, while CocoPanel's mail configuration is written for Dovecot 2.4; PowerDNS, Pure-FTPd, Roundcube, PostSRSd and gunicorn come only from EPEL, which CocoPanel does not enable; and their Postfix has no Berkeley DB for the hash: maps CocoPanel writes."
       coco_no_restic="restic comes only from EPEL, which CocoPanel does not enable."
       coco_ntp_unit=chronyd
@@ -136,6 +153,22 @@ coco_platform_load() {
       return 1
       ;;
   esac
+  # PHP and its extensions among them, which an update brings up to date.
+  coco_php_pkgs=()
+  local p
+  for p in "${coco_base_pkgs[@]}"; do
+    [[ "$p" != php* ]] || coco_php_pkgs+=("$p")
+  done
+}
+
+# Makes the build tools of the platform's packages the ones a build finds.
+coco_use_build_tools() {
+  [[ -z "$coco_build_path" ]] || export PATH="$coco_build_path:$PATH"
+}
+
+# Whether this computer has what a build needs.
+coco_can_build() {
+  { command -v cargo && command -v go && command -v gcc && pkg-config --exists sqlite3; } >/dev/null 2>&1
 }
 
 # Refreshes the package lists. DNF refreshes them by itself.
@@ -153,6 +186,18 @@ coco_pkg_install() {
   else
     dnf -y --setopt=install_weak_deps=False install "$@"
   fi
+}
+
+# coco_pkg_missing PACKAGE...: those this server does not have, one per line.
+coco_pkg_missing() {
+  local p
+  for p in "$@"; do
+    if [[ "$coco_pkg" == apt ]]; then
+      [[ "$(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null)" == installed ]] || echo "$p"
+    else
+      rpm -q --quiet "$p" || echo "$p"
+    fi
+  done
 }
 
 # Whether dotted version $1 is older than $2.
@@ -212,10 +257,9 @@ EOF
   fi
 }
 
-# After the base packages: checks the PHP the agent will run and reads the
-# nginx and systemd versions into coco_nginx_version and
-# coco_systemd_version (unset on Debian). Starts what EL leaves off.
-coco_after_packages() {
+# Checks the PHP the agent runs, and reads the nginx and systemd versions into
+# coco_nginx_version and coco_systemd_version (empty on Debian).
+coco_read_versions() {
   local have
   coco_nginx_version=
   coco_systemd_version=
@@ -233,6 +277,12 @@ coco_after_packages() {
       return 1
     fi
   fi
+}
+
+# After the installer's packages: reads the versions, and starts what EL
+# leaves off.
+coco_after_packages() {
+  coco_read_versions || return 1
   if [[ "$coco_distro" == el ]]; then
     # Debian's packages start their services. EL's do not, and its presets
     # leave nginx disabled.
@@ -279,7 +329,8 @@ coco_guard_groups() {
   printf '[Service]\nSupplementaryGroups=\nSupplementaryGroups=systemd-journal adm %s coco-panel\n' "$coco_web_group"
 }
 
-# Opens the web and panel ports in firewalld's default zone, if it runs.
+# Opens the web and panel ports in firewalld's default zone, if it runs. Only
+# the installer does: an update leaves a port closed that somebody closed.
 coco_open_ports() {
   if $coco_open_firewalld && systemctl is-active --quiet firewalld.service; then
     echo "==> Opening the web and panel ports in firewalld..."
@@ -296,7 +347,6 @@ coco_configure_host() {
     install -d -m 0755 /etc/systemd/system/coco-guard.service.d
     coco_guard_groups > /etc/systemd/system/coco-guard.service.d/50-coco-platform.conf
   fi
-  coco_open_ports
 }
 
 # Prints the kernel tracking package for the running kernel $1 on APT
