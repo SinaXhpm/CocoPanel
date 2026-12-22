@@ -39,6 +39,7 @@ type alertEnv struct {
 	mails       []map[string]any
 	hooks       []map[string]any
 	telegrams   []string
+	telegramOff bool // the fake Telegram answers 429
 	rootSecret  string
 	hookSecret  string
 	badSignatre bool
@@ -82,8 +83,13 @@ func newAlertEnv(t *testing.T) *alertEnv {
 			return
 		}
 		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.telegramOff {
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 30"}`))
+			return
+		}
 		e.telegrams = append(e.telegrams, m["text"].(string))
-		e.mu.Unlock()
 		w.Write([]byte(`{"ok":true}`))
 	}))
 	t.Cleanup(tg.Close)
