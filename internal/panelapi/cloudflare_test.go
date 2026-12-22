@@ -354,7 +354,7 @@ func TestCloudflareClientLimits(t *testing.T) {
 		}))
 		_, err := client(echoes.URL).zone(ctx, "alice.example.test")
 		echoes.Close()
-		if !cfRefused(err) || !strings.HasPrefix(err.Error(), "Cloudflare: ") {
+		if !dnsAPIRefused(err) || !strings.HasPrefix(err.Error(), "Cloudflare: ") {
 			t.Fatalf("echo: %v", err)
 		}
 		for i := 0; i+8 <= len(cfTestToken); i++ {
@@ -430,7 +430,7 @@ func TestCloudflareTokenEndpoints(t *testing.T) {
 		t.Fatalf("Cloudflare down: %d %v", code, out)
 	}
 	cf.setDown(false)
-	if _, ok, _ := e.auth.GetCloudflareToken(ctx, "alice"); ok {
+	if _, ok, _ := e.auth.GetDNSToken(ctx, "cloudflare", "alice"); ok {
 		t.Fatal("a refused token was saved")
 	}
 
@@ -474,10 +474,10 @@ func TestCloudflareTokenEndpoints(t *testing.T) {
 	if code != 200 || out["set"] != false {
 		t.Fatalf("remove: %d %v", code, out)
 	}
-	if _, ok, _ := e.auth.GetCloudflareToken(ctx, "alice"); ok {
+	if _, ok, _ := e.auth.GetDNSToken(ctx, "cloudflare", "alice"); ok {
 		t.Fatal("the token is still saved")
 	}
-	if _, ok, _ := e.auth.GetCloudflareToken(ctx, "bob"); !ok {
+	if _, ok, _ := e.auth.GetDNSToken(ctx, "cloudflare", "bob"); !ok {
 		t.Fatal("removing alice's token removed bob's")
 	}
 
@@ -495,13 +495,13 @@ func TestCloudflareTokenChecksLimited(t *testing.T) {
 	cf := newFakeCloudflare(t, testZone("alice.example.test", "active", "full"))
 	e := newCertEnv(t, Config{CloudflareAPI: cf.url()})
 	// Checks Cloudflare refused and checks it did not answer both count.
-	for i := range cloudflareChecksPerHour + 1 {
+	for i := range dnsTokenChecksPerHour + 1 {
 		want := 400
 		cf.setDown(i%2 == 0)
 		if i%2 == 0 {
 			want = 502
 		}
-		if i == cloudflareChecksPerHour {
+		if i == dnsTokenChecksPerHour {
 			want = 429
 		}
 		code, out := e.alice.do("POST", "/api/v1/ssl/cloudflare", map[string]any{"account": "alice", "token": cfWrongToken})
@@ -509,7 +509,7 @@ func TestCloudflareTokenChecksLimited(t *testing.T) {
 			t.Fatalf("check %d: %d %v", i+1, code, out)
 		}
 	}
-	if calls, _ := cf.count(); calls != cloudflareChecksPerHour {
+	if calls, _ := cf.count(); calls != dnsTokenChecksPerHour {
 		t.Fatalf("Cloudflare asked %d times", calls)
 	}
 }
@@ -552,7 +552,7 @@ func TestCloudflareChecksChosen(t *testing.T) {
 	atCloudflare := func(domain string, wildcard bool, zone string, want ...string) {
 		t.Helper()
 		names, dns, err := plan(domain, wildcard)
-		d, ok := dns.(*cfDNS)
+		d, ok := dns.(*apiDNS)
 		if err != nil || !ok || d.zone.Name != zone || !slices.Equal(names, want) {
 			t.Fatalf("%s: %v %T %v", domain, names, dns, err)
 		}
@@ -567,7 +567,7 @@ func TestCloudflareChecksChosen(t *testing.T) {
 		t.Fatalf("Cloudflare was asked without a token: %d", calls)
 	}
 
-	_ = e.auth.SaveCloudflareToken(ctx, "alice", panelauth.CloudflareToken{Token: cfTestToken, Zones: []string{"alice.example.test"},
+	_ = e.auth.SaveDNSToken(ctx, "cloudflare", "alice", panelauth.DNSToken{Token: cfTestToken, Zones: []string{"alice.example.test"},
 		Domains: []string{"alice.example.test", "shop.alice.example.test", "deep.shop.alice.example.test"}})
 	// Behind Cloudflare's proxy: www goes the same way and comes along,
 	// mail points elsewhere and is left out.
@@ -609,11 +609,11 @@ func TestCloudflareRecordsRemoved(t *testing.T) {
 	e := newCertEnv(t, Config{ACMEChallengeDir: t.TempDir(), CloudflareAPI: cf.url(), DoctorDNS: dns, ACMEDNSWait: 500 * time.Millisecond})
 	ctx := context.Background()
 	name := "_acme-challenge.alice.example.test"
-	_ = e.auth.SaveCloudflareToken(ctx, "alice", panelauth.CloudflareToken{Token: cfTestToken, Domains: []string{"alice.example.test"}})
+	_ = e.auth.SaveDNSToken(ctx, "cloudflare", "alice", panelauth.DNSToken{Token: cfTestToken, Domains: []string{"alice.example.test"}})
 	// The owner's own record at the same name is never touched.
 	cf.add(zone.ID, name, `"owner's value"`)
 
-	d, err := e.srv.cloudflareDNS(ctx, "alice", "alice.example.test")
+	d, err := e.srv.outsideDNS(ctx, "alice", "alice.example.test")
 	if err != nil || d == nil || d.zone.ID != zone.ID {
 		t.Fatalf("solver: %+v %v", d, err)
 	}
@@ -640,7 +640,7 @@ func TestCloudflareRecordsRemoved(t *testing.T) {
 	if got := cf.contents(name); !slices.Equal(got, []string{`"owner's value"`}) {
 		t.Fatalf("after clean-up: %v", got)
 	}
-	if notes, _ := e.auth.ListACMEDNSRecords(ctx, ""); len(notes) != 0 || len(e.srv.cloudflare.live) != 0 {
+	if notes, _ := e.auth.ListACMEDNSRecords(ctx, ""); len(notes) != 0 || len(e.srv.dnsHosts.live) != 0 {
 		t.Fatalf("notes after clean-up: %+v", notes)
 	}
 	// Nothing is written outside the zone, and only check values are.
@@ -662,7 +662,7 @@ func TestCloudflareLeftoversRemoved(t *testing.T) {
 	ctx := context.Background()
 	name := "_acme-challenge.alice.example.test"
 	val := func(c string) string { return strings.Repeat(c, 43) }
-	_ = e.auth.SaveCloudflareToken(ctx, "alice", panelauth.CloudflareToken{Token: cfTestToken, Domains: []string{"alice.example.test"}})
+	_ = e.auth.SaveDNSToken(ctx, "cloudflare", "alice", panelauth.DNSToken{Token: cfTestToken, Domains: []string{"alice.example.test"}})
 	cf.add(zone.ID, name, `"owner's value"`)
 	// What a job stopped by a restart noted: a record with its ID, one whose
 	// ID never came back, and one Cloudflare never made.
@@ -693,17 +693,17 @@ func TestCloudflareLeftoversRemoved(t *testing.T) {
 
 	// Records the token can no longer remove are tried again, and
 	// forgotten after a week.
-	_ = e.auth.SaveCloudflareToken(ctx, "alice", panelauth.CloudflareToken{Token: cfZoneToken, Domains: []string{"alice.example.test"}})
+	_ = e.auth.SaveDNSToken(ctx, "cloudflare", "alice", panelauth.DNSToken{Token: cfZoneToken, Domains: []string{"alice.example.test"}})
 	note.Content, note.RecordID = val("e"), cf.add(zone.ID, name, `"`+val("e")+`"`)
 	_, _ = e.auth.AddACMEDNSRecord(ctx, note)
 	note.Content, note.RecordID, note.Created = val("f"), cf.add(zone.ID, name, `"`+val("f")+`"`), time.Now().Add(-8*24*time.Hour).Unix()
 	_, _ = e.auth.AddACMEDNSRecord(ctx, note)
-	left := e.srv.sweepCloudflare(ctx, "alice", e.srv.cloudflareClient(cfZoneToken))
+	left := e.srv.sweepDNSHost(ctx, "alice", dnsProviderByID("cloudflare"), e.srv.cloudflareClient(cfZoneToken))
 	if notes, _ := e.auth.ListACMEDNSRecords(ctx, ""); !slices.Equal(left, []string{name}) || len(notes) != 1 || notes[0].Content != val("e") {
 		t.Fatalf("records that cannot be removed: %v %+v", left, notes)
 	}
 	// Without a token nothing can remove them: the notes are dropped.
-	_ = e.auth.DeleteCloudflareToken(ctx, "alice")
+	_ = e.auth.DeleteDNSToken(ctx, "cloudflare", "alice")
 	e.srv.renewDue(ctx, time.Now())
 	if notes, _ := e.auth.ListACMEDNSRecords(ctx, ""); len(notes) != 0 {
 		t.Fatalf("notes without a token: %+v", notes)
@@ -716,8 +716,8 @@ func TestCloudflareForgottenWithAccount(t *testing.T) {
 	e := newCertEnv(t, Config{CloudflareAPI: cf.url()})
 	ctx := context.Background()
 	name := "_acme-challenge.alice.example.test"
-	_ = e.auth.SaveCloudflareToken(ctx, "alice", panelauth.CloudflareToken{Token: cfTestToken, Domains: []string{"alice.example.test"}})
-	_ = e.auth.SaveCloudflareToken(ctx, "bob", panelauth.CloudflareToken{Token: cfTestToken, Domains: []string{"bob.example.test"}})
+	_ = e.auth.SaveDNSToken(ctx, "cloudflare", "alice", panelauth.DNSToken{Token: cfTestToken, Domains: []string{"alice.example.test"}})
+	_ = e.auth.SaveDNSToken(ctx, "cloudflare", "bob", panelauth.DNSToken{Token: cfTestToken, Domains: []string{"bob.example.test"}})
 	value := strings.Repeat("a", 43)
 	id := cf.add(zone.ID, name, `"`+value+`"`)
 	_, _ = e.auth.AddACMEDNSRecord(ctx, panelauth.ACMEDNSRecord{Account: "alice", Provider: "cloudflare", ZoneID: zone.ID, RecordID: id, Name: name, Content: value})
@@ -725,13 +725,13 @@ func TestCloudflareForgottenWithAccount(t *testing.T) {
 	if code, out := e.root(t).do("POST", "/api/v1/accounts/action", map[string]any{"action": "terminate", "account": "alice"}); code != 200 {
 		t.Fatalf("terminate: %d %v", code, out)
 	}
-	if _, ok, _ := e.auth.GetCloudflareToken(ctx, "alice"); ok {
+	if _, ok, _ := e.auth.GetDNSToken(ctx, "cloudflare", "alice"); ok {
 		t.Fatal("the token outlived its account")
 	}
 	if notes, _ := e.auth.ListACMEDNSRecords(ctx, ""); len(notes) != 0 || len(cf.contents(name)) != 0 {
 		t.Fatalf("left behind: %+v %v", notes, cf.contents(name))
 	}
-	if _, ok, _ := e.auth.GetCloudflareToken(ctx, "bob"); !ok {
+	if _, ok, _ := e.auth.GetDNSToken(ctx, "cloudflare", "bob"); !ok {
 		t.Fatal("another account's token went too")
 	}
 }

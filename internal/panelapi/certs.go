@@ -26,7 +26,7 @@ import (
 // with the same install-tls-certificate action a manual upload uses.
 // Wildcard certificates are checked over DNS instead (DNS-01): the agent
 // puts the answer into the domain's zone on this server's PowerDNS, or the
-// panel adds it at Cloudflare (certs_cloudflare.go).
+// panel adds it at an outside DNS host such as Cloudflare (certs_dnshosts.go).
 
 const (
 	certRetryAfter  = 12 * time.Hour
@@ -179,37 +179,24 @@ func (s *Server) setChallenge(ctx context.Context, account, domain string, value
 // _acme-challenge.<domain>. CAs limit failed checks, so a record nobody can
 // see is reported here instead of at the CA.
 func (s *Server) waitTXT(ctx context.Context, domain string, values []string) error {
-	return s.waitPublicTXT(ctx, domain, values, false, "the domain's name servers must be this server's")
-}
-
-// waitPublicTXT is waitTXT with the hint given when the record does not
-// show. settle waits a little before the first lookup: a record at an
-// outside DNS host takes a few seconds to reach all its servers, and a
-// resolver that asks too early remembers "no such name" for a long time.
-func (s *Server) waitPublicTXT(ctx context.Context, domain string, values []string, settle bool, hint string) error {
 	wait := s.cfg.ACMEDNSWait
 	if wait <= 0 {
-		wait = 2 * time.Minute
+		wait = dnsPublishWait
 	}
 	poll := min(5*time.Second, wait/10)
 	deadline := time.Now().Add(wait)
-	next := time.Duration(0)
-	if settle {
-		next = 2 * poll
-	}
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(next):
-		}
-		next = poll
 		got, _ := s.cfg.DoctorDNS.LookupTXT(ctx, "_acme-challenge."+domain)
-		if !slices.ContainsFunc(values, func(v string) bool { return !slices.Contains(got, v) }) {
+		if hasAll(got, values) {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return errors.New("public DNS does not show the check record yet; " + hint)
+			return errors.New("public DNS does not show the check record yet; the domain's name servers must be this server's")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(poll):
 		}
 	}
 }
@@ -341,7 +328,7 @@ func (s *Server) runIssue(account, domain, actor string) bool {
 		s.certs.mu.Unlock()
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), certJobTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), s.certJobTime(account))
 	defer cancel()
 	prev, _, _ := s.cfg.Auth.GetTLSCert(ctx, domain)
 	mark := prev
