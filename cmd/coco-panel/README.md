@@ -914,7 +914,7 @@ Admins, resellers and account owners can ask an AI assistant (Claude, by Anthrop
 |---|---|---|
 | `GET /api/v1/ai` | any | Whether this login may use the assistant (`enabled`, `access`, `reason` if not), the model, this month's `usage` and `limit`, and a `notice` to show before the first message |
 | `GET /api/v1/ai/settings` | admin | Settings; the key only as `api_key_set` |
-| `POST /api/v1/ai/settings` | admin | `{enabled, api_key, clear_api_key, model, effort, base_url, proxy_url, access: {admin, reseller, user: off/read/change}, monthly_units: {admin, reseller, user}, server_monthly_units, retention_days}`; fields left out stay; an empty `api_key` keeps the saved one, and so does a `proxy_url` with `xxxxx` for its password, as the settings show it |
+| `POST /api/v1/ai/settings` | admin | `{enabled, api_key, clear_api_key, model, effort, base_url, proxy_url, access: {admin, reseller, user: off/read/change}, monthly_units: {admin, reseller, user}, server_monthly_units, retention_days}`; fields left out stay; an empty `api_key` keeps the saved one, but a `base_url` on another server needs it again; a `proxy_url` with `xxxxx` for its password, as the settings show it, keeps the saved password |
 | `POST /api/v1/ai/settings/check` | admin | Asks the provider about the model with the saved key (free); a wrong key or model is explained |
 | `GET /api/v1/ai/usage?month=YYYY-MM` | any | Requests, tokens and units of the month: one's own, or every login's and the total (admin) |
 | `GET /api/v1/ai/conversations` | signed in | This login's conversations, newest first |

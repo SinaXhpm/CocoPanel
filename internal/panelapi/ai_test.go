@@ -481,7 +481,9 @@ func TestAISettingsAndLimits(t *testing.T) {
 		{"access": map[string]any{"guest": "read"}}, {"access": map[string]any{"user": "all"}}, {"monthly_units": map[string]any{"user": -1}},
 		{"clear_api_key": true}, {"api_key": "short"}, {"retention_days": 0}, {"proxy_url": "ftp://x"},
 		// The test's provider speaks plain HTTP on this machine.
-		{"proxy_url": "http://proxy.example.com:3128"}} {
+		{"proxy_url": "http://proxy.example.com:3128"},
+		// The saved key goes to no other server.
+		{"base_url": "https://gateway.example.com"}, {"base_url": ""}} {
 		if code, out := e.admin.do("POST", "/api/v1/ai/settings", bad); code != 400 {
 			t.Errorf("%v: %d %v", bad, code, out)
 		}
@@ -664,7 +666,7 @@ func TestAISettingsReachAWorkingChat(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer slow.Close()
-	set(map[string]any{"base_url": slow.URL, "proxy_url": ""})
+	set(map[string]any{"base_url": slow.URL, "proxy_url": "", "api_key": testAIKey})
 	saved := make(chan bool)
 	go func() {
 		defer close(saved)
@@ -675,6 +677,12 @@ func TestAISettingsReachAWorkingChat(t *testing.T) {
 		t.Errorf("a check while the proxy was set: %d %v", code, out)
 	}
 	<-saved
+	// The same server needs no key, nor does an address without a saved one.
+	set(map[string]any{"base_url": slow.URL + "/gateway"})
+	set(map[string]any{"base_url": "", "clear_api_key": true, "proxy_url": ""})
+	set(map[string]any{"base_url": "https://gateway.example.com"})
+	set(map[string]any{"base_url": "", "api_key": testAIKey})
+	set(map[string]any{"base_url": panelai.DefaultBaseURL})
 }
 
 func TestAIPlanFeatureAndStop(t *testing.T) {

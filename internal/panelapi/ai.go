@@ -102,8 +102,9 @@ func (s *Server) handleGetAISettings(w http.ResponseWriter, r *http.Request, ses
 var aiRoles = []string{panelauth.RoleAdmin, panelauth.RoleReseller, panelauth.RoleUser}
 
 // POST /api/v1/ai/settings (admin): changes the fields given. An empty
-// api_key keeps the saved one; clear_api_key removes it. A proxy_url as the
-// settings show it, with the password hidden, keeps the saved password.
+// api_key keeps the saved one, for the same server only; clear_api_key
+// removes it. A proxy_url as the settings show it, with the password hidden,
+// keeps the saved password.
 func (s *Server) handleSetAISettings(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
 	if sess.Role != panelauth.RoleAdmin {
 		writeErr(w, http.StatusForbidden, "admin role required")
@@ -191,6 +192,10 @@ func (s *Server) handleSetAISettings(w http.ResponseWriter, r *http.Request, ses
 			return
 		}
 		st.APIKey = key
+	case st.APIKey != "" && !panelai.SameServer(st.BaseURL, old.BaseURL):
+		// The saved key was given for one server and goes to no other.
+		bad("base_url: for another server, give the API key again or remove it")
+		return
 	}
 	for role, level := range body.Access {
 		if !slices.Contains(aiRoles, role) {
