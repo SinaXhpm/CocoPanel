@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -471,13 +472,16 @@ func plural(n int, one, many string) string {
 	return fmt.Sprintf("%d %s", n, many)
 }
 
-// alertMessage is the subject and plain text of a report.
+// alertMessage is the subject and plain text of a report, the most serious
+// problems of each section first.
 func alertMessage(server string, rep alertReport, summary bool) (string, string) {
 	var b strings.Builder
 	section := func(title string, list []panelauth.Alert) {
 		if len(list) == 0 {
 			return
 		}
+		list = slices.Clone(list)
+		slices.SortStableFunc(list, func(a, b panelauth.Alert) int { return severityRank[b.Severity] - severityRank[a.Severity] })
 		b.WriteString(title + ":\n")
 		for _, a := range list {
 			fmt.Fprintf(&b, "  [%s] %s\n", strings.ToUpper(a.Severity), a.Title)
@@ -533,9 +537,12 @@ func (s *Server) checkAlerts(ctx context.Context, now time.Time) (alertReport, e
 		return rep, err
 	}
 	server := s.alerts.serverName()
-	if !rep.empty() {
+	telegram := func(text string) error { return s.reportTelegram(ctx, st, text, now) }
+	if rep.empty() {
+		s.retryTelegram(ctx, st, now)
+	} else {
 		subject, text := alertMessage(server, rep, false)
-		s.deliver(ctx, st, subject, text, alertPayload(server, "alerts", rep))
+		s.deliver(ctx, st, subject, text, alertPayload(server, "alerts", rep), telegram)
 	}
 	s.sendAccountAlerts(ctx, st, now)
 	s.sendGuardNotices(ctx, now)
@@ -546,7 +553,7 @@ func (s *Server) checkAlerts(ctx context.Context, now time.Time) (alertReport, e
 			sum := alertReport{Open: rep.Open}
 			sum.Resolved, _ = s.cfg.Auth.ResolvedAlertsSince(ctx, now.Add(-24*time.Hour).Unix())
 			subject, text := alertMessage(server, sum, true)
-			s.deliver(ctx, st, subject, text, alertPayload(server, "summary", sum))
+			s.deliver(ctx, st, subject, text, alertPayload(server, "summary", sum), telegram)
 		}
 	}
 	return rep, nil

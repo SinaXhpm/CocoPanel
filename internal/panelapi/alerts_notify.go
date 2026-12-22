@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/coco-panel/cocopanel/internal/agentclient"
 	"github.com/coco-panel/cocopanel/internal/panelauth"
@@ -60,13 +59,14 @@ func errText(err error) string {
 }
 
 // deliver sends a report everywhere it should go and records the result.
-func (s *Server) deliver(ctx context.Context, st panelauth.AlertSettings, subject, text string, payload map[string]any) map[string]string {
+// telegram sends it there.
+func (s *Server) deliver(ctx context.Context, st panelauth.AlertSettings, subject, text string, payload map[string]any, telegram func(text string) error) map[string]string {
 	results := map[string]string{}
 	if len(st.Emails) > 0 {
 		results["email"] = errText(s.sendAlertEmail(ctx, st, subject, text))
 	}
-	if st.TelegramToken != "" && st.TelegramChat != "" {
-		results["telegram"] = errText(s.sendTelegram(ctx, st, subject+"\n\n"+text))
+	if telegramOn(st) {
+		results["telegram"] = errText(telegram(subject + "\n\n" + text))
 	}
 	if st.WebhookURL != "" {
 		payload["subject"], payload["text"] = subject, text
@@ -203,14 +203,8 @@ func (s *Server) telegramAPI() string {
 	return "https://api.telegram.org"
 }
 
+// sendTelegram sends one message, which telegramParts keeps short enough.
 func (s *Server) sendTelegram(ctx context.Context, st panelauth.AlertSettings, text string) error {
-	if len(text) > 4000 {
-		cut := 4000
-		for !utf8.RuneStart(text[cut]) {
-			cut--
-		}
-		text = text[:cut] + "…"
-	}
 	body, _ := json.Marshal(map[string]any{"chat_id": st.TelegramChat, "text": text, "disable_web_page_preview": true})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.telegramAPI()+"/bot"+st.TelegramToken+"/sendMessage", bytes.NewReader(body))
 	if err != nil {
@@ -430,7 +424,8 @@ func (s *Server) handleTestAlerts(w http.ResponseWriter, r *http.Request, sess p
 	defer cancel()
 	results := s.deliver(ctx, st, "CocoPanel "+server+": test alert",
 		"This is a test from CocoPanel. Alerts about this server will arrive here.\n",
-		map[string]any{"server": server, "kind": "test"})
+		map[string]any{"server": server, "kind": "test"},
+		func(text string) error { return s.sendTelegram(ctx, st, text) })
 	if len(results) == 0 {
 		writeErr(w, http.StatusBadRequest, "no channel is set up: add an email address, Telegram or a webhook first")
 		return
