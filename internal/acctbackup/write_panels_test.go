@@ -376,6 +376,8 @@ func TestHestiaRefusesNamesNotInNormalForm(t *testing.T) {
 
 func TestCyberPanelRoundTrip(t *testing.T) {
 	b, home, dumps := sampleAccount(t)
+	// Windows may not allow links.
+	linked := os.Symlink("todo.txt", filepath.Join(home, "notes", "latest")) == nil
 	now := time.Unix(1765000000, 0)
 	if got := ArchiveName(ProductCyberPanel, b, now); got != "backup-example.com-12.06.2025_05-46-40.tar.gz" {
 		t.Fatalf("archive name %s", got)
@@ -422,10 +424,15 @@ func TestCyberPanelRoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(src, dst) {
 		t.Fatalf("files differ:\n got %v\nwant %v", dst, src)
 	}
-	if runtime.GOOS != "windows" {
-		if target, err := os.Readlink(filepath.Join(home2, "public_html", "home.php")); err != nil || target != "index.php" {
+	if linked {
+		if target, err := os.Readlink(filepath.Join(home2, "notes", "latest")); err != nil || target != "todo.txt" {
 			t.Fatalf("symlink not kept: %q %v", target, err)
 		}
+	}
+	// CyberPanel's permission repair stops at a link right inside a site's
+	// folder, such as the one sampleAccount makes, so the writer leaves it out.
+	if _, err := os.Lstat(filepath.Join(home2, "public_html", "home.php")); err == nil {
+		t.Fatal("a link right inside public_html was packed")
 	}
 }
 
