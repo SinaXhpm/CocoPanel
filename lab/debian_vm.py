@@ -4,10 +4,25 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
+
+
+def note(reason, serial):
+    """The reason and the last lines of the guest, for the page of a GitHub run.
+
+    The log of a run is only for people who are signed in, its notes are not.
+    """
+    lines = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[^\n -~]", "", serial).splitlines()
+    ends = [number for number, line in enumerate(lines) if line.startswith("COCO_LAB_EXIT=")]
+    if ends:
+        lines = lines[:ends[-1] + 1]  # what follows is the shutdown
+    text = "\n".join([reason, *lines[-60:]])
+    return "::error title=Guest checks::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def main():
@@ -78,20 +93,30 @@ def main():
         try:
             # Emulated where there is no KVM. That is many times slower, and the
             # agent can run into its own time limits.
-            subprocess.run([
+            qemu = subprocess.run([
                 "qemu-system-x86_64", "-machine", "pc", "-accel", "kvm", "-accel", "tcg", "-cpu", "max",
                 "-smp", "2", "-m", "1024", "-display", "none", "-monitor", "none",
                 "-serial", "file:serial.log", "-no-reboot", "-nic", "user,model=virtio-net-pci",
                 "-drive", "file=base.qcow2,format=qcow2,if=virtio,snapshot=on",
                 "-drive", "file=seed.iso,format=raw,media=cdrom,readonly=on",
-            ] + drives, cwd=work, check=True, timeout=1800)
+            ] + drives, cwd=work, timeout=1800, stderr=subprocess.PIPE)
+            said, failure = qemu.stderr, f"QEMU ended with {qemu.returncode}." if qemu.returncode else ""
+        except subprocess.TimeoutExpired as late:
+            said, failure = late.stderr, "The guest was not done after 30 minutes."
         finally:
             log = work / "serial.log"
             if log.exists():
                 with log.open("rb") as source, open("web-lab-serial.log", "wb") as target:
                     shutil.copyfileobj(source, target)
-        if "COCO_LAB_EXIT=0" not in log.read_text(errors="replace").splitlines():
-            raise SystemExit("Guest checks failed. See web-lab-serial.log")
+        said = (said or b"").decode(errors="replace").strip()
+        print(said, flush=True)
+        serial = log.read_text(errors="replace") if log.exists() else ""
+        if not failure and "COCO_LAB_EXIT=0" not in serial.splitlines():
+            failure = "Guest checks failed."
+        if failure:
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(note(f"{failure} {said[-2000:]}", serial), flush=True)
+            raise SystemExit(f"{failure} See web-lab-serial.log")
 
 
 if __name__ == "__main__":
