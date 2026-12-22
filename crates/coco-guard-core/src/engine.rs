@@ -13,9 +13,13 @@
 //!
 //! Each detection is an offence. Offences escalate through the family's
 //! ladder (delay, challenge, short ban, long ban) and decay after a quiet day.
+//!
+//! A web login that came through Cloudflare counts for the site it was for,
+//! and so does the answer: see [`crate::proxy`].
 
 use crate::logparse::{AuthEvent, Family, Outcome};
 use crate::net::{canonical_ip, IpKey, IpSet};
+use crate::proxy::{site_name, Client, Via};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
@@ -331,9 +335,11 @@ pub struct Decision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "kind")]
 pub enum Action {
-    /// Add the source to the firewall ban set.
+    /// Add the source to the firewall ban set. With a site, the ban is that
+    /// site's only, and the gate's: the firewall must not have it.
     Ban {
         key: IpKey,
+        site: Option<String>,
         scope: BanScope,
         secs: u32,
     },
@@ -353,6 +359,40 @@ pub struct Incident {
     pub response: Option<Step>,
     /// Failures counted for the decision.
     pub count: u32,
+    /// Set when the source came through Cloudflare. The response is then the
+    /// target site's only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Via>,
+}
+
+/// Where a source is counted and answered: on the whole server, or on one
+/// site when it came through Cloudflare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Who {
+    key: IpKey,
+    /// Hash of the site's name; 0 is the whole server.
+    site: u64,
+}
+
+impl Who {
+    fn server(key: IpKey) -> Self {
+        Who { key, site: 0 }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Held {
+    decision: Decision,
+    site: Option<(Box<str>, Via)>,
+}
+
+/// An active response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Active<'a> {
+    pub key: IpKey,
+    /// The one site it holds for, and whose address `key` is.
+    pub site: Option<(&'a str, Via)>,
+    pub decision: Decision,
 }
 
 /// How the browser gate should answer a web request.
@@ -370,9 +410,9 @@ pub struct Engine {
     policy: Policy,
     allow: IpSet,
     hasher: RandomState,
-    sources: HashMap<IpKey, SourceState>,
+    sources: HashMap<Who, SourceState>,
     targets: HashMap<(Family, u64), TargetState>,
-    decisions: HashMap<IpKey, Decision>,
+    decisions: HashMap<Who, Held>,
     dropped: u64,
 }
 
@@ -405,7 +445,8 @@ impl Engine {
     }
 
     pub fn set_allow(&mut self, allow: IpSet) {
-        self.decisions.retain(|k, _| !allow.contains(key_addr(*k)));
+        self.decisions
+            .retain(|w, _| w.site != 0 || !allow.contains(key_addr(w.key)));
         self.allow = allow;
     }
 
@@ -435,21 +476,35 @@ impl Engine {
         self.tracked() < self.policy.max_tracked
     }
 
+    fn on_site(&self, key: IpKey, host: &str) -> Who {
+        Who {
+            key,
+            site: self.hasher.hash_one(site_name(host)).max(1),
+        }
+    }
+
     /// Feeds one event. Actions are appended to `out`.
     pub fn observe(&mut self, ev: &AuthEvent<'_>, now: u64, out: &mut Vec<Action>) {
         let ip = canonical_ip(ev.ip);
-        if ip.is_loopback() || self.allow.contains(ip) {
+        // The site an event through Cloudflare is held to. The allow list
+        // is for addresses that are certain, which such a one is not.
+        let site = ev.host.filter(|_| ev.via != Via::Direct);
+        if site.is_none() && (ip.is_loopback() || self.allow.contains(ip)) {
             return;
         }
         let key = IpKey::of(ip);
+        let who = match site {
+            Some(host) => self.on_site(key, host),
+            None => Who::server(key),
+        };
         let fam = ev.service.family();
 
         if ev.outcome == Outcome::Success {
-            if let Some(s) = self.sources.get_mut(&key) {
+            if let Some(s) = self.sources.get_mut(&who) {
                 s.trusted_until = now + u64::from(self.policy.trusted_secs);
                 s.last_seen = now;
             } else if self.room_for_one(now) {
-                let s = self.sources.entry(key).or_default();
+                let s = self.sources.entry(who).or_default();
                 s.trusted_until = now + u64::from(self.policy.trusted_secs);
                 s.last_seen = now;
             }
@@ -457,7 +512,7 @@ impl Engine {
         }
 
         // An active ban or challenge already answers this source.
-        if let Some(d) = self.decisions.get(&key) {
+        if let Some(d) = self.decisions.get(&who).map(|h| h.decision) {
             if d.until > now && matches!(d.step, Step::Ban { .. }) {
                 return;
             }
@@ -504,6 +559,7 @@ impl Engine {
                             target: Some(t.label.clone()),
                             response: None,
                             count: fails,
+                            via: None,
                         }));
                     }
                 }
@@ -512,12 +568,12 @@ impl Engine {
         }
 
         // Single-source counters.
-        if !self.sources.contains_key(&key) && !self.room_for_one(now) {
+        if !self.sources.contains_key(&who) && !self.room_for_one(now) {
             self.dropped += 1;
             return;
         }
         let user_hash = ev.user.map(|u| self.hasher.hash_one(u));
-        let s = self.sources.entry(key).or_default();
+        let s = self.sources.entry(who).or_default();
         s.last_seen = now;
         if s.offences > 0
             && now.saturating_sub(s.last_offence) > u64::from(self.policy.offence_decay_secs)
@@ -568,25 +624,29 @@ impl Engine {
         };
         let until = now + u64::from(step.secs());
         // Keep the stronger of an existing decision and the new one.
-        let replace = match self.decisions.get(&key) {
+        let replace = match self.decisions.get(&who).map(|h| h.decision) {
             Some(old) if old.until > now => step_rank(step) >= step_rank(old.step),
             _ => true,
         };
         if replace {
-            self.decisions.insert(
-                key,
-                Decision {
-                    step,
-                    scope,
-                    family: fam,
-                    reason,
-                    until,
-                    offence,
-                },
-            );
+            let decision = Decision {
+                step,
+                scope,
+                family: fam,
+                reason,
+                until,
+                offence,
+            };
+            let site = site.map(|h| (site_name(h).into(), ev.via));
+            self.decisions.insert(who, Held { decision, site });
         }
         if let Step::Ban { secs } = step {
-            out.push(Action::Ban { key, scope, secs });
+            out.push(Action::Ban {
+                key,
+                site: site.map(site_name),
+                scope,
+                secs,
+            });
         }
         out.push(Action::Incident(Incident {
             at: now,
@@ -596,26 +656,36 @@ impl Engine {
             target: target_label.as_deref().map(display_safe),
             response: Some(step),
             count,
+            via: site.map(|_| ev.via),
         }));
     }
 
     /// Answer for a web login (`login = true`) or an ordinary request on `host`.
-    pub fn web_verdict(&self, ip: IpAddr, host: &str, login: bool, now: u64) -> WebVerdict {
-        let ip = canonical_ip(ip);
-        if self.allow.contains(ip) {
+    pub fn web_verdict(&self, client: Client, host: &str, login: bool, now: u64) -> WebVerdict {
+        let ip = canonical_ip(client.ip);
+        let key = IpKey::of(ip);
+        if client.via == Via::Direct && self.allow.contains(ip) {
             return WebVerdict::Allow;
         }
-        if let Some(d) = self.decisions.get(&IpKey::of(ip)) {
-            if d.until > now {
-                match d.step {
-                    Step::Ban { .. } => return WebVerdict::Block,
-                    Step::Challenge { .. } if login => return WebVerdict::Challenge,
-                    Step::Delay { .. } if login => {
-                        return WebVerdict::Delay((d.until - now).min(u64::from(u32::MAX)) as u32)
-                    }
-                    _ => {}
+        // What a visitor did to the server itself holds on every site. An
+        // address of Cloudflare's stands for too many others for that.
+        let server = (client.via != Via::Edge).then(|| Who::server(key));
+        let site = (client.via != Via::Direct).then(|| self.on_site(key, host));
+        let strongest = [server, site]
+            .into_iter()
+            .flatten()
+            .filter_map(|who| self.decisions.get(&who))
+            .map(|h| h.decision)
+            .filter(|d| d.until > now && (login || matches!(d.step, Step::Ban { .. })))
+            .max_by_key(|d| step_rank(d.step));
+        if let Some(d) = strongest {
+            return match d.step {
+                Step::Ban { .. } => WebVerdict::Block,
+                Step::Challenge { .. } => WebVerdict::Challenge,
+                Step::Delay { .. } => {
+                    WebVerdict::Delay((d.until - now).min(u64::from(u32::MAX)) as u32)
                 }
-            }
+            };
         }
         if login && self.host_under_attack(host, now) {
             return WebVerdict::Challenge;
@@ -624,7 +694,8 @@ impl Engine {
     }
 
     /// Loopback and the allow list: never challenged, also not by a site
-    /// in under-attack mode (the server's own requests, monitoring).
+    /// in under-attack mode (the server's own requests, monitoring). For the
+    /// address a connection came from, never for one named in a header.
     pub fn trusted(&self, ip: IpAddr) -> bool {
         let ip = canonical_ip(ip);
         ip.is_loopback() || self.allow.contains(ip)
@@ -641,18 +712,27 @@ impl Engine {
         })
     }
 
-    /// Lifts any response for the source. Returns the decision that was removed.
+    /// Lifts every response for the source, on the server and on single
+    /// sites. Returns the decision that was removed, the server's first.
     /// The offence count is lowered by one so a lifted ban does not escalate
     /// straight to the next rung.
     pub fn lift(&mut self, ip: IpAddr) -> Option<Decision> {
         let key = IpKey::of(canonical_ip(ip));
-        if let Some(s) = self.sources.get_mut(&key) {
+        for (_, s) in self.sources.iter_mut().filter(|(w, _)| w.key == key) {
             s.windows = Default::default();
             s.attempts = Default::default();
             s.users = HashSetN::default();
             s.offences = s.offences.saturating_sub(1);
         }
-        self.decisions.remove(&key)
+        let mut lifted = self.decisions.remove(&Who::server(key)).map(|h| h.decision);
+        self.decisions.retain(|w, h| {
+            if w.key != key {
+                return true;
+            }
+            lifted.get_or_insert(h.decision);
+            false
+        });
+        lifted
     }
 
     /// Bans a source on an administrator's request. Allow-listed sources are refused.
@@ -679,29 +759,50 @@ impl Engine {
             until: now + u64::from(secs),
             offence: 0,
         };
-        self.decisions.insert(key, d);
+        self.decisions.insert(
+            Who::server(key),
+            Held {
+                decision: d,
+                site: None,
+            },
+        );
         Ok((key, d))
     }
 
     /// Restores a decision saved before a restart.
-    pub fn restore(&mut self, key: IpKey, d: Decision, now: u64) {
-        if d.until > now && !self.allow.contains(key_addr(key)) {
-            self.decisions.insert(key, d);
+    /// Returns whether it is in force.
+    pub fn restore(&mut self, a: Active<'_>, now: u64) -> bool {
+        let who = match a.site {
+            Some((host, _)) => self.on_site(a.key, host),
+            None => Who::server(a.key),
+        };
+        let allowed = a.site.is_none() && self.allow.contains(key_addr(a.key));
+        if a.decision.until <= now || allowed {
+            return false;
         }
+        let site = a.site.map(|(host, via)| (host.into(), via));
+        let decision = a.decision;
+        self.decisions.insert(who, Held { decision, site });
+        true
     }
 
-    pub fn decision(&self, ip: IpAddr, now: u64) -> Option<Decision> {
-        self.decisions
-            .get(&IpKey::of(canonical_ip(ip)))
-            .filter(|d| d.until > now)
-            .copied()
+    /// The response for an address: the server's, or else one of a site.
+    pub fn decision(&self, ip: IpAddr, now: u64) -> Option<Active<'_>> {
+        let key = IpKey::of(canonical_ip(ip));
+        self.active(now)
+            .filter(|a| a.key == key)
+            .min_by_key(|a| a.site.map(|(host, _)| host))
     }
 
-    pub fn active(&self, now: u64) -> impl Iterator<Item = (IpKey, Decision)> + '_ {
+    pub fn active(&self, now: u64) -> impl Iterator<Item = Active<'_>> + '_ {
         self.decisions
             .iter()
-            .filter(move |(_, d)| d.until > now)
-            .map(|(k, d)| (*k, *d))
+            .filter(move |(_, h)| h.decision.until > now)
+            .map(|(w, h)| Active {
+                key: w.key,
+                site: h.site.as_ref().map(|(host, via)| (host.as_ref(), *via)),
+                decision: h.decision,
+            })
     }
 
     /// Targets currently under a distributed attack.
@@ -727,7 +828,7 @@ impl Engine {
             .unwrap_or(HOUR);
         let idle = u64::from(max_window) * 2;
         let decay = u64::from(self.policy.offence_decay_secs);
-        self.decisions.retain(|_, d| d.until > now);
+        self.decisions.retain(|_, h| h.decision.until > now);
         let decisions = &self.decisions;
         self.sources.retain(|k, s| {
             let quiet = now.saturating_sub(s.last_seen);
@@ -778,6 +879,8 @@ mod tests {
             ip: ip.parse().unwrap(),
             user,
             host,
+            via: Via::Direct,
+            forwarded: None,
             weight: 1,
         }
     }
@@ -793,7 +896,12 @@ mod tests {
     fn bans(out: &[Action]) -> Vec<(IpKey, BanScope, u32)> {
         out.iter()
             .filter_map(|a| match a {
-                Action::Ban { key, scope, secs } => Some((*key, *scope, *secs)),
+                Action::Ban {
+                    key,
+                    site: None,
+                    scope,
+                    secs,
+                } => Some((*key, *scope, *secs)),
                 _ => None,
             })
             .collect()
@@ -840,7 +948,7 @@ mod tests {
         assert_eq!(b[0].2, 15 * MIN);
         let ip: IpAddr = "203.0.113.5".parse().unwrap();
         assert_eq!(
-            e.web_verdict(ip, "example.com", false, now),
+            e.web_verdict(Client::direct(ip), "example.com", false, now),
             WebVerdict::Block
         );
 
@@ -1030,9 +1138,9 @@ mod tests {
                     &mut out,
                 );
             }
-            verdicts.push(e.web_verdict(ip, "blog.example", true, now));
+            verdicts.push(e.web_verdict(Client::direct(ip), "blog.example", true, now));
             // Ordinary pages stay reachable during a delay or challenge.
-            verdicts.push(e.web_verdict(ip, "blog.example", false, now));
+            verdicts.push(e.web_verdict(Client::direct(ip), "blog.example", false, now));
             now += 3 * u64::from(HOUR);
         }
         assert_eq!(
@@ -1070,15 +1178,15 @@ mod tests {
         }
         let fresh: IpAddr = "203.0.113.99".parse().unwrap();
         assert_eq!(
-            e.web_verdict(fresh, "SHOP.example", true, 306),
+            e.web_verdict(Client::direct(fresh), "SHOP.example", true, 306),
             WebVerdict::Challenge
         );
         assert_eq!(
-            e.web_verdict(fresh, "shop.example", false, 306),
+            e.web_verdict(Client::direct(fresh), "shop.example", false, 306),
             WebVerdict::Allow
         );
         assert_eq!(
-            e.web_verdict(fresh, "other.example", true, 306),
+            e.web_verdict(Client::direct(fresh), "other.example", true, 306),
             WebVerdict::Allow
         );
     }
@@ -1164,13 +1272,135 @@ mod tests {
         assert_eq!(k.to_string(), "203.0.113.1");
         assert_eq!(d.reason, Reason::Manual);
         assert_eq!(
-            e.web_verdict("203.0.113.1".parse().unwrap(), "x.example", false, 30),
+            e.web_verdict(
+                Client::direct("203.0.113.1".parse().unwrap()),
+                "x.example",
+                false,
+                30
+            ),
             WebVerdict::Block
         );
         assert_eq!(
-            e.web_verdict("203.0.113.1".parse().unwrap(), "x.example", false, 61),
+            e.web_verdict(
+                Client::direct("203.0.113.1".parse().unwrap()),
+                "x.example",
+                false,
+                61
+            ),
             WebVerdict::Allow
         );
+    }
+
+    /// A login through Cloudflare counts for its site only: the firewall
+    /// never hears of it, and other sites and services do not either.
+    #[test]
+    fn logins_through_cloudflare_stay_on_their_site() {
+        let mut e = engine();
+        let mut out = Vec::new();
+        let via = |ip: &str, via| Client {
+            ip: ip.parse().unwrap(),
+            via,
+        };
+        let fail = |e: &mut Engine, out: &mut Vec<Action>, c: Client, host, n, now| {
+            for _ in 0..n {
+                let mut one = ev(
+                    Service::Wordpress,
+                    Outcome::Failure,
+                    "::1",
+                    None,
+                    Some(host),
+                );
+                (one.ip, one.via) = (c.ip, c.via);
+                e.observe(&one, now, out);
+            }
+        };
+        // Cloudflare's own address, the visitor unknown: up the whole ladder.
+        let edge = via("172.68.1.2", Via::Edge);
+        let mut now = 1000;
+        let mut steps = Vec::new();
+        for _ in 0..4 {
+            fail(&mut e, &mut out, edge, "Shop.example", 8, now);
+            steps.push(e.web_verdict(edge, "shop.example.", true, now));
+            now += 2 * u64::from(HOUR);
+        }
+        assert_eq!(steps[0], WebVerdict::Delay(60));
+        assert_eq!(
+            steps[1..],
+            [WebVerdict::Challenge, WebVerdict::Block, WebVerdict::Block]
+        );
+        assert!(bans(&out).is_empty(), "a ban of Cloudflare's address");
+        assert!(out
+            .iter()
+            .any(|a| matches!(a, Action::Ban { site: Some(s), .. } if s == "shop.example")));
+        assert!(out.iter().any(|a| matches!(a, Action::Incident(i)
+            if i.via == Some(Via::Edge) && i.target.as_deref() == Some("shop.example"))));
+        now -= u64::from(HOUR);
+        assert_eq!(
+            e.web_verdict(edge, "other.example", true, now),
+            WebVerdict::Allow
+        );
+        // The same address without the proxy is another source.
+        let bare = Client::direct(edge.ip);
+        assert_eq!(
+            e.web_verdict(bare, "shop.example", true, now),
+            WebVerdict::Allow
+        );
+
+        // A visitor: also on that site only, and also from the allow list
+        // or loopback, which anyone can name in the header.
+        for ip in ["203.0.113.40", "192.0.2.77", "127.0.0.1"] {
+            let visitor = via(ip, Via::Visitor);
+            fail(&mut e, &mut out, visitor, "blog.example", 8, now);
+            assert!(matches!(
+                e.web_verdict(visitor, "blog.example", true, now),
+                WebVerdict::Delay(_)
+            ));
+            assert_eq!(
+                e.web_verdict(visitor, "shop.example", true, now),
+                WebVerdict::Allow
+            );
+            let bare = Client::direct(visitor.ip);
+            assert_eq!(
+                e.web_verdict(bare, "blog.example", true, now),
+                WebVerdict::Allow
+            );
+        }
+        assert!(bans(&out).is_empty());
+
+        // What a visitor did to the server itself holds on every site, but
+        // not what one did from an address of Cloudflare's.
+        for ip in ["203.0.113.41", "172.68.1.3"] {
+            e.manual_ban(ip.parse().unwrap(), 600, BanScope::Services, now)
+                .unwrap();
+        }
+        let banned = via("203.0.113.41", Via::Visitor);
+        assert_eq!(
+            e.web_verdict(banned, "x.example", false, now),
+            WebVerdict::Block
+        );
+        let edge = via("172.68.1.3", Via::Edge);
+        assert_eq!(
+            e.web_verdict(edge, "x.example", true, now),
+            WebVerdict::Allow
+        );
+
+        // Lifting an address lifts it everywhere; a restart keeps both kinds.
+        let kept: Vec<_> = e.active(now).collect();
+        assert!(kept
+            .iter()
+            .any(|a| a.site == Some(("blog.example", Via::Visitor))));
+        let mut fresh = engine();
+        for a in &kept {
+            assert!(fresh.restore(*a, now));
+        }
+        assert_eq!(fresh.active(now).count(), kept.len());
+        let visitor: IpAddr = "203.0.113.40".parse().unwrap();
+        assert_eq!(
+            e.decision(visitor, now).unwrap().site,
+            Some(("blog.example", Via::Visitor))
+        );
+        assert!(e.lift(visitor).is_some());
+        assert!(e.decision(visitor, now).is_none() && e.lift(visitor).is_none());
     }
 
     #[test]

@@ -36,6 +36,10 @@ type guardIncident struct {
 	Response *guardStep `json:"response"`
 	Host     string     `json:"host"`
 	Account  string     `json:"account"`
+	// Via is set when Source came through Cloudflare: "visitor", or "edge"
+	// when Source is Cloudflare's own address. The response is then the
+	// target site's only.
+	Via string `json:"via"`
 }
 
 type guardStep struct {
@@ -248,12 +252,13 @@ func (sc *secScope) incidents(raw json.RawMessage) ([]map[string]json.RawMessage
 	return out, nil
 }
 
-func blockKey(source, family, reason, step string, secs, until int64) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%d|%d", source, family, reason, step, secs, until)
+func blockKey(source, site, family, reason, step string, secs, until int64) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%d|%d", source, site, family, reason, step, secs, until)
 }
 
 // active keeps the blocks that incidents aimed at the scope's accounts set:
-// same address, service, reason and step, ending when that response ends.
+// same address, service, reason and step, ending when that response ends,
+// and the same site for one that holds for a single site.
 func (sc *secScope) active(rawActive, rawIncidents json.RawMessage) ([]map[string]json.RawMessage, error) {
 	recs, err := decodeList(rawIncidents)
 	if err != nil {
@@ -266,7 +271,11 @@ func (sc *secScope) active(rawActive, rawIncidents json.RawMessage) ([]map[strin
 			continue
 		}
 		if acct := sc.ix.accountFor(in); sc.sees(acct) {
-			cause[blockKey(in.Source, in.Family, in.Reason, in.Response.Step, in.Response.Secs, in.At+in.Response.Secs)] = acct
+			site := ""
+			if in.Via != "" {
+				site = in.Target
+			}
+			cause[blockKey(in.Source, site, in.Family, in.Reason, in.Response.Step, in.Response.Secs, in.At+in.Response.Secs)] = acct
 		}
 	}
 	list, err := decodeList(rawActive)
@@ -277,6 +286,7 @@ func (sc *secScope) active(rawActive, rawIncidents json.RawMessage) ([]map[strin
 	for _, one := range list {
 		var a struct {
 			Source   string `json:"source"`
+			Site     string `json:"site"`
 			Decision *struct {
 				Step   guardStep `json:"step"`
 				Family string    `json:"family"`
@@ -288,7 +298,7 @@ func (sc *secScope) active(rawActive, rawIncidents json.RawMessage) ([]map[strin
 			continue
 		}
 		d := a.Decision
-		if acct, ok := cause[blockKey(a.Source, d.Family, d.Reason, d.Step.Step, d.Step.Secs, d.Until)]; ok {
+		if acct, ok := cause[blockKey(a.Source, a.Site, d.Family, d.Reason, d.Step.Step, d.Step.Secs, d.Until)]; ok {
 			if m, ok := withAccount(one, acct); ok {
 				out = append(out, m)
 			}

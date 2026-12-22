@@ -3,6 +3,7 @@
 
 use crate::shared::Shared;
 use coco_guard_core::gate::{self, Answer, VerifyError, TOKEN_BYTES};
+use coco_guard_core::proxy::FORWARDED_HEADER;
 use std::net::IpAddr;
 
 /// Room for every header a visitor can get past nginx (four buffers of
@@ -163,6 +164,8 @@ pub fn route<R: FnMut() -> Option<[u8; TOKEN_BYTES]>>(
     let Some(ip) = ip.filter(|_| !host.is_empty() && host.len() <= 253) else {
         return Response::new(400);
     };
+    let forwarded = req.header(FORWARDED_HEADER);
+    let client = s.client(ip, forwarded, host, now);
     let secure = req.header("X-Coco-Proto") == Some("https");
 
     let verdict = |v: &str| {
@@ -172,8 +175,9 @@ pub fn route<R: FnMut() -> Option<[u8; TOKEN_BYTES]>>(
     };
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/check") => {
+            s.proxied.note(ip, forwarded, host, now);
             let ask = gate::Ask {
-                ip,
+                client,
                 host,
                 login: req.header("X-Coco-Login") == Some("1"),
                 whole_site: req.header(gate::SITE_HEADER) == Some("1"),
@@ -198,7 +202,7 @@ pub fn route<R: FnMut() -> Option<[u8; TOKEN_BYTES]>>(
                 return Response::new(503);
             };
             s.stats.challenges += 1;
-            let token = s.gate.issue(ip, host, now, rnd);
+            let token = s.gate.issue(client.ip, host, now, rnd);
             Response::html(403, gate::challenge_page(&token, wait_secs, false))
         }
         ("POST", "/verify") => {
@@ -210,7 +214,7 @@ pub fn route<R: FnMut() -> Option<[u8; TOKEN_BYTES]>>(
             let Some(rnd) = random() else {
                 return Response::new(503);
             };
-            match s.gate.verify(token, ip, host, now, rnd) {
+            match s.gate.verify(token, client.ip, host, now, rnd) {
                 Ok(pass) => {
                     s.stats.passes += 1;
                     let mut r = Response::new(204);
@@ -247,7 +251,7 @@ pub fn route<R: FnMut() -> Option<[u8; TOKEN_BYTES]>>(
                     return Response::new(503);
                 };
                 s.stats.challenges += 1;
-                let token = s.gate.issue(ip, host, now, rnd);
+                let token = s.gate.issue(client.ip, host, now, rnd);
                 let mut r = Response::html(503, gate::challenge_page(&token, wait_secs, true));
                 r.headers
                     .push(("Retry-After", gate::SITE_RETRY_SECS.to_string()));

@@ -236,8 +236,12 @@ func (w *guardWatch) queueNotice(account string, in guardIncident, shown string,
 		w.Pending[key] = p
 	}
 	// Five of each are shown; one more means "and others".
-	if in.Source != "" && len(p.Sources) < 6 && !slices.Contains(p.Sources, in.Source) {
-		p.Sources = append(p.Sources, in.Source)
+	source := in.Source
+	if in.Via == "edge" {
+		source += " (Cloudflare)"
+	}
+	if source != "" && len(p.Sources) < 6 && !slices.Contains(p.Sources, source) {
+		p.Sources = append(p.Sources, source)
 	}
 	if shown != "" && len(p.Targets) < 6 && !slices.Contains(p.Targets, shown) {
 		p.Targets = append(p.Targets, shown)

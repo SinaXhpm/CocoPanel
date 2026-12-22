@@ -5,6 +5,7 @@
 //! or escape them before display.
 
 use crate::net::canonical_ip;
+use crate::proxy::Via;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
@@ -113,6 +114,10 @@ pub struct AuthEvent<'a> {
     pub user: Option<&'a str>,
     /// Website host for web logins.
     pub host: Option<&'a str>,
+    /// Whose address `ip` is. Parsers say `Direct`; `Shared::on_web` finds out.
+    pub via: Via,
+    /// The request's `CF-Connecting-IP`, for web logins.
+    pub forwarded: Option<&'a str>,
     /// Number of attempts the line represents (Dovecot reports several).
     pub weight: u32,
 }
@@ -125,6 +130,8 @@ impl<'a> AuthEvent<'a> {
             ip: canonical_ip(ip),
             user: None,
             host: None,
+            via: Via::Direct,
+            forwarded: None,
             weight: 1,
         }
     }
@@ -366,7 +373,9 @@ pub fn parse_panel(msg: &str) -> Option<AuthEvent<'_>> {
 /// nginx `http` block directives that send every POST to the guard as one
 /// syslog datagram. Fields are tab-separated; nginx escapes control
 /// characters inside values, so a tab always separates fields:
-/// `$remote_addr $host $request_method $uri $args $status`.
+/// `$remote_addr $host $request_method $uri $args $status $coco_forwarded`,
+/// the last being Cloudflare's `CF-Connecting-IP`, or `-` when it does not
+/// look like an address.
 pub fn render_nginx_log_snippet(weblog_socket: &str) -> crate::Result<String> {
     let ok = weblog_socket.starts_with('/')
         && weblog_socket.len() <= 108
@@ -378,7 +387,8 @@ pub fn render_nginx_log_snippet(weblog_socket: &str) -> crate::Result<String> {
     }
     Ok(format!(
         "# Managed by CocoPanel.\n\
-log_format coco_guard escape=default '$remote_addr\t$host\t$request_method\t$uri\t$args\t$status';\n\
+map $http_cf_connecting_ip $coco_forwarded {{ \"~^[0-9A-Fa-f:.]{{2,45}}$\" $http_cf_connecting_ip; default \"-\"; }}\n\
+log_format coco_guard escape=default '$remote_addr\t$host\t$request_method\t$uri\t$args\t$status\t$coco_forwarded';\n\
 map $request_method $coco_guard_log {{ POST 1; default 0; }}\n\
 access_log syslog:server=unix:{weblog_socket},tag={NGINX_LOG_TAG},nohostname coco_guard if=$coco_guard_log;\n"
     ))
@@ -409,13 +419,15 @@ fn script(uri: &str) -> &str {
 /// URLs that name a login by themselves are [`crate::gate::LOGIN_LOCATION`]'s.
 /// What a request says only in its body is not in the log.
 pub fn parse_web_login(line: &str) -> Option<AuthEvent<'_>> {
-    let mut f = line.splitn(6, '\t');
+    let mut f = line.splitn(7, '\t');
     let ip: IpAddr = f.next()?.parse().ok()?;
     let host = f.next()?;
     let method = f.next()?;
     let uri = f.next()?;
     let args = f.next()?;
     let status: u16 = f.next()?.trim_end().parse().ok()?;
+    // Not in the lines of an nginx that still has the older format.
+    let forwarded = f.next().map(str::trim_end).filter(|v| *v != "-");
     if method != "POST" || host.is_empty() || host.len() > 253 {
         return None;
     }
@@ -470,6 +482,7 @@ pub fn parse_web_login(line: &str) -> Option<AuthEvent<'_>> {
     };
     let mut ev = AuthEvent::new(service, outcome, ip);
     ev.host = Some(host);
+    ev.forwarded = forwarded;
     Some(ev)
 }
 
@@ -664,7 +677,12 @@ mod tests {
     #[test]
     fn nginx_snippet_and_syslog_framing() {
         let n = render_nginx_log_snippet("/run/coco-guard/weblog.sock").unwrap();
-        assert!(n.contains("'$remote_addr\t$host\t$request_method\t$uri\t$args\t$status'"));
+        assert!(n.contains(
+            "'$remote_addr\t$host\t$request_method\t$uri\t$args\t$status\t$coco_forwarded'"
+        ));
+        // The installer copies this file.
+        let shipped = include_str!("../../../deploy/nginx/coco-guard.conf").replace('\r', "");
+        assert_eq!(n, shipped);
         assert!(
             n.contains("syslog:server=unix:/run/coco-guard/weblog.sock,tag=coco_guard,nohostname")
         );
@@ -759,6 +777,11 @@ mod tests {
             (e.service, e.outcome),
             (Service::Opencart, Outcome::Failure)
         );
+        let line = "172.68.1.2\th\tPOST\t/wp-login.php\t\t200\t203.0.113.5";
+        let e = parse_web_login(line).unwrap();
+        assert_eq!((e.ip, e.forwarded), (ip("172.68.1.2"), Some("203.0.113.5")));
+        let e = parse_web_login("1.2.3.4\th\tPOST\t/wp-login.php\t\t200\t-").unwrap();
+        assert_eq!((e.outcome, e.forwarded), (Outcome::Failure, None));
         assert!(parse_web_login("1.2.3.4\th\tGET\t/wp-login.php\t\t200").is_none());
         assert!(parse_web_login("1.2.3.4\th\tPOST\t/contact\t\t200").is_none());
         assert!(parse_web_login("garbage").is_none());

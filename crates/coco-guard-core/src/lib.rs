@@ -12,6 +12,7 @@ pub mod net;
 pub mod nft;
 pub mod pattern;
 pub mod phpguard;
+pub mod proxy;
 pub mod waf;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

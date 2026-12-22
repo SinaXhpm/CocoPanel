@@ -154,6 +154,25 @@ try:
     st, _, js = gate("GET", "/challenge.js", {})
     check("challenge script served", st == 200 and "XMLHttpRequest" in js, st)
 
+    # A site behind Cloudflare: the visitor counts, Cloudflare's server does not.
+    cfmsg = "<190>Dec 14 10:00:01 coco_guard: 172.68.1.2\tshop.example\tPOST\t/wp-login.php\t\t200\t203.0.113.120"
+    cf = {"X-Coco-IP": "172.68.1.2", "X-Coco-Forwarded": "203.0.113.120", "X-Coco-Host": "shop.example", "X-Coco-Login": "1", "X-Coco-Proto": "https"}
+    st, _, _ = gate("GET", "/check", cf)
+    asked = control({"op": "proxied"})
+    check("guard asks whether the site is behind Cloudflare", st == 204 and asked["hosts"] == ["shop.example"], asked)
+    ok = control({"op": "confirm-proxied", "host": "shop.example", "addresses": ["104.16.0.1", "2606:4700::1"]})
+    check("the panel's answer is taken", ok["proxied"] is True, ok)
+    for _ in range(8):
+        d.sendto(cfmsg.encode(), f"{RUN}/weblog.sock")
+    time.sleep(0.3)
+    st, hd, _ = gate("GET", "/check", {**cf, "X-Coco-IP": "104.16.0.9"})
+    check("8 failures of a visitor behind Cloudflare -> delay on every server of it", st == 403 and hd.get("X-Coco-Verdict") == "delay", (st, hd))
+    st, _, _ = gate("GET", "/check", {**cf, "X-Coco-Forwarded": "203.0.113.121"})
+    check("another visitor of the same server passes", st == 204, st)
+    rules = subprocess.run(["nft", "list", "chain", "inet", "coco_guard", "input"], capture_output=True, text=True).stdout
+    check("bans do not cover Cloudflare's networks on the web ports", "ip saddr @proxy_v4 tcp dport { 80, 443 } accept" in rules, rules)
+    check("the web sets hold Cloudflare's networks", "172.64.0.0/13" in nft_set("proxy_v4") and "2606:4700::/32" in nft_set("proxy_v6"))
+
     status = control({"op": "status"})
     check("status counters", status["stats"]["bans"] >= 3 and status["stats"]["passes"] == 1, status)
 

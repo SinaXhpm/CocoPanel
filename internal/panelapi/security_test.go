@@ -59,6 +59,10 @@ type fakeGuard struct {
 	active, attacked string
 	// records is the incident ring, oldest first, with "at" as int64.
 	records []map[string]any
+	// proxied are the batches of sites the guard asks about, and answers
+	// what it was told of each.
+	proxied [][]string
+	answers map[string][]any
 	// err fails every call; a reply for more than maxLimit incidents is
 	// too large for the client.
 	err      error
@@ -90,6 +94,19 @@ func (f *fakeGuard) call(_ context.Context, _ string, req any) (json.RawMessage,
 			return json.RawMessage(`{"ok":true,"attacked":` + f.attacked + `}`), nil
 		}
 		return json.RawMessage(`{"ok":true,"attacked":[]}`), nil
+	case "proxied":
+		hosts := []string{}
+		if len(f.proxied) > 0 {
+			hosts, f.proxied = f.proxied[0], f.proxied[1:]
+		}
+		raw, _ := json.Marshal(map[string]any{"ok": true, "hosts": hosts})
+		return raw, nil
+	case "confirm-proxied":
+		if f.answers == nil {
+			f.answers = map[string][]any{}
+		}
+		f.answers[m["host"].(string)] = m["addresses"].([]any)
+		return json.RawMessage(`{"ok":true,"proxied":true}`), nil
 	case "ban":
 		return json.RawMessage(`{"ok":true,"decision":{"reason":"manual"}}`), nil
 	case "incidents":

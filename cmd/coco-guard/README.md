@@ -21,6 +21,18 @@ Log lines are accepted only from their real systemd unit (`trusted-units`). jour
 
 CMS logins are recognised by their address, as the account's web server would run it: `/wp-login.php/x` runs `wp-login.php` and `/administrator/` its `index.php`, so both count. A `?action=` that WordPress may take for a login counts as an attempt. What a request says only in its body is not in nginx's log, so a Joomla login sent to an address that names another component (`?option=com_content`), or a PrestaShop login that names its controller only in the body, is not counted. Nor are logins of other software, or of a plugin that moves the login page.
 
+### Sites behind Cloudflare
+
+nginx sees Cloudflare's servers instead of the visitors of such a site, and each of these servers stands for many visitors of many sites. So a failed login from [Cloudflare's networks](https://www.cloudflare.com/ips/) counts, and is answered, for the one site it was for:
+
+- The firewall never blocks these networks on ports 80 and 443 for a ban. `deny` and the blocklists still do. The gate refuses the login instead, so while the guard is down nothing holds such a visitor back.
+- The visitor is taken from `CF-Connecting-IP`, but only in requests from Cloudflare's networks and only for a site whose public addresses are all Cloudflare's. The guard has no network, so it asks the panel, which looks these sites up in DNS every minute. The answer holds for a day and is renewed before it ends. Until then, or without a usable header, Cloudflare's own address counts, for that site only.
+- The header [is not proof](https://developers.cloudflare.com/fundamentals/reference/http-headers/): a Cloudflare Worker can send any address to a server it knows. So a visitor known from the header is never banned in the firewall or on another site, and never treated as an address on the `allow` list. Someone who knows the site's real address can still get others checked or blocked on that site; to prevent it, let only Cloudflare reach the site.
+- What an address did to the server itself, such as an SSH ban, also holds when it comes back through Cloudflare.
+- A network in both `allow` and Cloudflare's list is trusted as a whole, and none of its visitors is checked.
+
+Webmail, calendars and the panel behind Cloudflare still see Cloudflare's address, and so do the sites' own scripts (`REMOTE_ADDR`).
+
 Calendar and contact logins (Radicale on port 2080) are the mailbox's own, so they count with IMAP, POP3 and submission: one ban covers all of them. Radicale sits behind the management web server and sees every request as coming from loopback, so the client's address is read from the address that server forwarded, and only from a request that really arrived over loopback. Nothing is ever counted against the server itself. A successful calendar login is logged without an address, so it cannot grant the larger allowance a success gives; the same client's IMAP success does.
 
 ## Commands
@@ -52,6 +64,7 @@ Quarantine moves files to `~/.coco-quarantine/` with no permissions. Per-account
 |---|---|---|
 | `allow` | `[]` | Networks never blocked: admin offices, monitoring |
 | `deny`, `deny-lists` | `[]` | Networks or blocklist files (one address or CIDR per line) always dropped |
+| `cloudflare-networks` | `[]` | Networks of Cloudflare that this version does not know yet |
 | `panel-ports` | `[2083, 2087, 2096]` | Kept open during a service ban |
 | `policy` | built in | Thresholds and response steps per service family |
 | `trusted-units` | Debian unit names | Which units may report each login type |
@@ -64,7 +77,7 @@ Quarantine moves files to `~/.coco-quarantine/` with no permissions. Per-account
 |---|---|---|
 | `/run/coco-guard/gate.sock` | `www-data` | nginx `auth_request` for login URLs |
 | `/run/coco-guard/weblog.sock` | `www-data` | nginx syslog datagrams for every POST ([snippet](../../deploy/nginx/coco-guard.conf)) |
-| `/run/coco-guard/control.sock` | `coco-panel` | Panel: `status`, `list`, `lookup`, `lift`, `ban`, `incidents`, `attacked` (one JSON line each way) |
+| `/run/coco-guard/control.sock` | `coco-panel` | Panel: `status`, `list`, `lookup`, `lift`, `ban`, `incidents`, `attacked`, `proxied`, `confirm-proxied` (one JSON line each way). A `list` row or `lookup` with a `site` holds for that site only, and its `via` says whether the address is the `visitor`'s or Cloudflare's (`edge`) |
 
 The nginx sockets belong to `web-group`. On AlmaLinux and Rocky Linux the installer sets it to `nginx`, `trusted-units` `ssh` to `sshd.service`, and gives the service the `nginx` group with a drop-in ([platforms](../../deploy/PLATFORMS.md)).
 

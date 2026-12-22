@@ -34,6 +34,10 @@ pub struct GuardTableSpec {
     pub allow: IpSet,
     /// Sources always dropped (admin deny list and enabled blocklists).
     pub deny: IpSet,
+    /// Cloudflare's networks, which no ban keeps off the websites: one of
+    /// their addresses stands for many visitors of many sites. The gate
+    /// answers logins from there.
+    pub proxy: IpSet,
     /// Panel listeners that stay reachable for sources with a `Services` ban.
     pub panel_ports: Vec<u16>,
 }
@@ -70,6 +74,8 @@ pub fn render_table(spec: &GuardTableSpec) -> Result<String> {
         ("allow_v6", "ipv6_addr", spec.allow.nft_elements_v6()),
         ("deny_v4", "ipv4_addr", spec.deny.nft_elements_v4()),
         ("deny_v6", "ipv6_addr", spec.deny.nft_elements_v6()),
+        ("proxy_v4", "ipv4_addr", spec.proxy.nft_elements_v4()),
+        ("proxy_v6", "ipv6_addr", spec.proxy.nft_elements_v6()),
     ] {
         let _ = writeln!(
             out,
@@ -96,6 +102,8 @@ pub fn render_table(spec: &GuardTableSpec) -> Result<String> {
         ip6 saddr @allow_v6 accept\n\
         ip saddr @deny_v4 drop\n\
         ip6 saddr @deny_v6 drop\n\
+        ip saddr @proxy_v4 tcp dport {{ 80, 443 }} accept\n\
+        ip6 saddr @proxy_v6 tcp dport {{ 80, 443 }} accept\n\
         ip saddr @panel_ban_v4 drop\n\
         ip6 saddr & {V6_MASK} @panel_ban_v6 drop\n\
         tcp dport {{ {ports} }} accept\n\
@@ -172,6 +180,7 @@ mod tests {
         GuardTableSpec {
             allow: IpSet::parse_list("192.0.2.0/24\n2001:db8:aa::/48", 10).unwrap(),
             deny: IpSet::parse_list("198.51.100.7", 10).unwrap(),
+            proxy: IpSet::parse_list("172.64.0.0/13\n2606:4700::/32", 10).unwrap(),
             panel_ports: vec![2087, 2083, 2096, 2083],
         }
     }
@@ -186,8 +195,14 @@ mod tests {
         // Allow beats deny; panel bans apply before the panel-port exception.
         let pos = |s: &str| t.find(s).unwrap();
         assert!(pos("@allow_v4 accept") < pos("@deny_v4 drop"));
-        assert!(pos("@panel_ban_v4 drop") < pos("tcp dport"));
-        assert!(pos("tcp dport") < pos("@ban_v4 drop"));
+        assert!(pos("@panel_ban_v4 drop") < pos("tcp dport { 2083"));
+        assert!(pos("tcp dport { 2083") < pos("@ban_v4 drop"));
+        // The admin's deny list beats Cloudflare's exception, no ban does.
+        assert!(t.contains("set proxy_v4 { type ipv4_addr; flags interval; auto-merge; elements = { 172.64.0.0/13 }; }"));
+        for v in ["ip saddr @proxy_v4", "ip6 saddr @proxy_v6"] {
+            let web = pos(&format!("{v} tcp dport {{ 80, 443 }} accept\n"));
+            assert!(pos("@deny_v6 drop") < web && web < pos("@panel_ban_v4 drop"));
+        }
         assert!(t.contains("set ban_v6 { type ipv6_addr; flags timeout; }"));
         assert!(t.contains("ip6 saddr & ffff:ffff:ffff:ffff:: @ban_v6 drop"));
     }
