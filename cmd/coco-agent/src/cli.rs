@@ -52,6 +52,9 @@ pub enum CliMode {
     UpdateCountries {
         forced: bool,
     },
+    /// Calendar and contact files of mailboxes, as Radicale's user: one
+    /// request on stdin, from the agent (`-dav-store`). It refuses root.
+    DavStore,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +173,7 @@ where
             "-offsite-run" | "--offsite-run" => cfg.mode = CliMode::OffsiteRun,
             "-rotate-logs" | "--rotate-logs" => cfg.mode = CliMode::RotateLogs,
             "-restore-firewall" | "--restore-firewall" => cfg.mode = CliMode::RestoreFirewall,
+            "-dav-store" | "--dav-store" => cfg.mode = CliMode::DavStore,
             "-update-countries" | "--update-countries" => {
                 cfg.mode = CliMode::UpdateCountries { forced: true }
             }
@@ -237,6 +241,8 @@ mod tests {
             parse_args(["-offsite-run"]).unwrap().mode,
             CliMode::OffsiteRun
         );
+        assert_eq!(parse_args(["-dav-store"]).unwrap().mode, CliMode::DavStore);
+        assert!(parse_args(["-dav-store=1"]).is_err());
 
         assert_eq!(
             parse_args(["-apply-plan=gold"]).unwrap().mode,

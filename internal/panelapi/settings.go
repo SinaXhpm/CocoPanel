@@ -471,6 +471,7 @@ var moreSettings = []furtherSettings{
 	{"Where mail goes", "/api/v1/email/routing", ""},
 	{"Blocked and allowed senders", "/api/v1/email/senders", ""},
 	{"Mail filters and autoreply", "/api/v1/email/filters", "email"},
+	{"Calendars and address books", "/api/v1/email/calendars", "email"},
 	{"Backups", "/api/v1/backups", ""},
 	{"Git repositories", "/api/v1/git", ""},
 	{"Apps", "/api/v1/apps", ""},

@@ -447,6 +447,27 @@ pub enum AgentRequest {
         hours: u32,
         generation: i64,
     },
+    /// A mailbox's calendars and address books, in Radicale's storage:
+    /// lists them, or makes, changes or removes one. It changes no account
+    /// record, so it spends no generation.
+    #[serde(rename_all = "PascalCase")]
+    ManageDav {
+        account: String,
+        owner: String,
+        email: String,
+        op: crate::dav::DavAction,
+        #[serde(default)]
+        kind: Option<crate::dav::DavKind>,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+        generation: i64,
+    },
     /// Server-wide spam filter: public blocklists and the admin's lists.
     #[serde(rename_all = "PascalCase")]
     ConfigureSpamFilter {
@@ -984,6 +1005,7 @@ impl AgentRequest {
             | AgentRequest::DnssecKey { account, .. }
             | AgentRequest::ImportDnssecKeys { account, .. }
             | AgentRequest::TraceMail { account, .. }
+            | AgentRequest::ManageDav { account, .. }
             | AgentRequest::ConfigureMailFilters { account, .. } => account,
             AgentRequest::ApplyFirewall { .. }
             | AgentRequest::ConfirmFirewall { .. }
@@ -1105,6 +1127,7 @@ impl AgentRequest {
             | AgentRequest::DnssecKey { owner, .. }
             | AgentRequest::ImportDnssecKeys { owner, .. }
             | AgentRequest::TraceMail { owner, .. }
+            | AgentRequest::ManageDav { owner, .. }
             | AgentRequest::ConfigureMailFilters { owner, .. } => owner,
         }
     }
@@ -1195,6 +1218,7 @@ impl AgentRequest {
             | AgentRequest::DnssecKey { generation, .. }
             | AgentRequest::ImportDnssecKeys { generation, .. }
             | AgentRequest::TraceMail { generation, .. }
+            | AgentRequest::ManageDav { generation, .. }
             | AgentRequest::ConfigureMailFilters { generation, .. } => *generation,
         }
     }
@@ -1285,6 +1309,7 @@ impl AgentRequest {
             AgentRequest::DnssecKey { .. } => "dnssec-key",
             AgentRequest::ImportDnssecKeys { .. } => "import-dnssec-keys",
             AgentRequest::TraceMail { .. } => "trace-mail",
+            AgentRequest::ManageDav { .. } => "manage-dav",
             AgentRequest::ConfigureMailFilters { .. } => "configure-mail-filters",
         }
     }
@@ -1563,6 +1588,44 @@ mod tests {
         let key =
             r#"{"Action":"git-op","Account":"alice","Owner":"seller1","Op":"key","Generation":4}"#;
         assert!(AgentRequest::parse(key.as_bytes()).is_ok());
+    }
+
+    /// The exact JSON the Go panel sends (internal/panelapi/calendars.go).
+    #[test]
+    fn parses_go_client_dav_requests() {
+        let list = r#"{"Action":"manage-dav","Account":"alice","Owner":"seller1","Email":"info@alice.test","Op":"list","Generation":7}"#;
+        let req = AgentRequest::parse(list.as_bytes()).unwrap();
+        assert_eq!(
+            (req.op_name(), req.account(), req.owner(), req.generation()),
+            ("manage-dav", "alice", "seller1", 7)
+        );
+        let create = r##"{"Action":"manage-dav","Account":"alice","Owner":"seller1","Email":"info@alice.test","Op":"create","Kind":"addressbook","Id":"6f1c0b2e-8d4a-4c3e-9b7f-2a5d1e0c9b8a","Name":"Team","Description":"","Color":"#3a87ad","Generation":7}"##;
+        match AgentRequest::parse(create.as_bytes()).unwrap() {
+            AgentRequest::ManageDav {
+                op,
+                kind,
+                id,
+                name,
+                color,
+                ..
+            } => {
+                assert_eq!(op, crate::dav::DavAction::Create);
+                assert_eq!(kind, Some(crate::dav::DavKind::Addressbook));
+                assert_eq!(id.as_deref(), Some("6f1c0b2e-8d4a-4c3e-9b7f-2a5d1e0c9b8a"));
+                assert_eq!(
+                    (name.as_deref(), color.as_deref()),
+                    (Some("Team"), Some("#3a87ad"))
+                );
+            }
+            _ => panic!("wrong variant"),
+        }
+        for bad in [
+            r#"{"Action":"manage-dav","Account":"alice","Owner":"seller1","Email":"info@alice.test","Op":"rename","Generation":7}"#,
+            r#"{"Action":"manage-dav","Account":"alice","Owner":"seller1","Email":"info@alice.test","Op":"list","Kind":"todo","Generation":7}"#,
+            r#"{"Action":"manage-dav","Account":"alice","Owner":"seller1","Email":"info@alice.test","Op":"list","Path":"/etc","Generation":7}"#,
+        ] {
+            assert!(AgentRequest::parse(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 
     /// The exact JSON the Go panel sends (internal/panelapi/senders_test.go).

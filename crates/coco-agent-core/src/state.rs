@@ -1004,6 +1004,10 @@ pub fn plan_mutation(
         // Read-only: the agent answers it without a mutation.
         return Err("trace-mail is answered without planning".into());
     }
+    if let AgentRequest::ManageDav { .. } = req {
+        // Radicale's files only: the agent answers it without a mutation.
+        return Err("manage-dav is answered without planning".into());
+    }
 
     if let AgentRequest::ConfigureSpamFilter { owner, spec, .. } = req {
         let rendered = render_spam_filter(spec)?;
@@ -2778,6 +2782,7 @@ pub fn plan_mutation(
         | AgentRequest::RegistryLogin { .. }
         | AgentRequest::TerminalKey { .. }
         | AgentRequest::TraceMail { .. }
+        | AgentRequest::ManageDav { .. }
         | AgentRequest::MailImportStatus { .. }
         | AgentRequest::CreateSnapshot { .. } => unreachable!(),
         AgentRequest::ConfigureFtp {

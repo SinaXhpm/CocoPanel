@@ -147,10 +147,28 @@ pub fn run_capped(
     stdin_bytes: Option<Vec<u8>>,
     max_out: usize,
 ) -> Result<(Option<i32>, Vec<u8>)> {
+    run_capped_as(deadline, program, args, stdin_bytes, max_out, None)
+}
+
+/// Like `run_capped`, but as another user and group (`ids`), starting in
+/// "/". Started by root, std also drops every supplementary group.
+pub fn run_capped_as(
+    deadline: Instant,
+    program: &str,
+    args: &[&str],
+    stdin_bytes: Option<Vec<u8>>,
+    max_out: usize,
+    ids: Option<(u32, u32)>,
+) -> Result<(Option<i32>, Vec<u8>)> {
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .ok_or_else(|| too_slow(program))?;
-    let mut child = Command::new("/usr/bin/timeout")
+    let mut cmd = Command::new("/usr/bin/timeout");
+    if let Some((uid, gid)) = ids {
+        use std::os::unix::process::CommandExt;
+        cmd.uid(uid).gid(gid).current_dir("/");
+    }
+    let mut child = cmd
         .arg("--signal=KILL")
         .arg(format!("{:.6}", remaining.as_secs_f64().max(0.000001)))
         .arg(program)
