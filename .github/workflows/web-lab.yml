@@ -25,6 +25,8 @@ jobs:
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/coco-billing" ./cmd/coco-billing
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/coco-panel" ./cmd/coco-panel
           python3 lab/billing_live.py "$RUNNER_TEMP/coco-billing"
+      - name: Let the guest use the hardware virtualization of the runner
+        run: if test -e /dev/kvm; then sudo chmod 0666 /dev/kvm; else echo "No /dev/kvm, the guest is emulated"; fi
       - name: Test customer and management services in Debian 13
         run: |
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/coco-web-access" ./cmd/coco-web-access
@@ -40,6 +42,8 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 seabios cloud-image-utils genisoimage
+      - name: Let the guest use the hardware virtualization of the runner
+        run: if test -e /dev/kvm; then sudo chmod 0666 /dev/kvm; else echo "No /dev/kvm, the guest is emulated"; fi
       - name: Test local mail delivery and management access during a customer outage
         run: |
           for name in coco-panel coco-billing coco-account-id; do

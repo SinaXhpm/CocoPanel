@@ -76,8 +76,10 @@ def main():
                             "agent.iso", str(payload)], cwd=work, check=True)
             drives = ["-drive", "file=agent.iso,format=raw,media=cdrom,readonly=on"]
         try:
+            # Emulated where there is no KVM. That is many times slower, and the
+            # agent can run into its own time limits.
             subprocess.run([
-                "qemu-system-x86_64", "-machine", "pc", "-accel", "tcg", "-cpu", "max",
+                "qemu-system-x86_64", "-machine", "pc", "-accel", "kvm", "-accel", "tcg", "-cpu", "max",
                 "-smp", "2", "-m", "1024", "-display", "none", "-monitor", "none",
                 "-serial", "file:serial.log", "-no-reboot", "-nic", "user,model=virtio-net-pci",
                 "-drive", "file=base.qcow2,format=qcow2,if=virtio,snapshot=on",
