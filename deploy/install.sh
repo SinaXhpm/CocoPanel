@@ -183,7 +183,7 @@ fi
 
 # Ready-made programs: from --bin-dir, or from bin/ when deploy/build.sh put
 # them there. Otherwise they are built here: on Debian 13 with Debian's
-# packages, installed below; elsewhere with a toolchain that is already here.
+# packages, installed below; elsewhere with tools that are already here.
 build=false
 if [[ -n "$binary_dir" ]]; then
   programs_ready "$binary_dir" || die "--bin-dir ${binary_dir} needs every one of: ${coco_sbin[*]} ${coco_bin[*]}"
@@ -192,10 +192,9 @@ elif programs_ready bin; then
 else
   build=true
   binary_dir="$repo_root/bin"
+  coco_use_build_tools
   if [[ "$platform" != debian-13 ]]; then
-    for tool in go cargo rustc cc; do
-      command -v "$tool" >/dev/null || die "Missing build tool: $tool. Install the project toolchain or use --bin-dir."
-    done
+    coco_can_build || die "To build the programs here, install what that needs first: $coco_pkg_cmd ${coco_build_pkgs[*]}. Or use --bin-dir."
   fi
 fi
 
@@ -222,7 +221,7 @@ if [[ "$COCO_PROFILE" == "full" ]]; then
   base_pkgs+=("${coco_full_pkgs[@]}")
 fi
 # Only Debian 13 gets here with programs still to build (see above).
-if $build; then base_pkgs+=("${build_pkgs[@]}"); fi
+if $build; then base_pkgs+=("${coco_build_pkgs[@]}"); fi
 coco_pkg_install "${base_pkgs[@]}"
 coco_after_packages
 
@@ -343,6 +342,8 @@ if sys.argv[4] == "web-only":
     # What is not installed is refused with a clear answer.
     for service in ("Databases", "Ftp", "Mail", "Dns", "Containers"):
         pol["Manage" + service] = False
+    # No webmail, so no PHP service of its own to show either.
+    pol["WebmailPhpUnit"] = ""
 # This distribution's PHP, names and versions; Debian 13 has none.
 with open("deploy/platform-policy.json", "r", encoding="utf-8") as f:
     pol.update(json.load(f)[sys.argv[5]]["agent"])
@@ -473,8 +474,9 @@ fi
 echo "==> Installing hardened systemd slices, sockets, and management proxy..."
 install_units
 # install_web_config also runs coco_configure_host before it checks nginx:
-# older nginx, the guard's groups and the firewall (nothing on Debian 13).
+# older nginx and the guard's groups (nothing on Debian 13).
 install_web_config
+coco_open_ports
 own_postgres_tuning
 # The drop-ins coco_configure_host may have written.
 systemctl daemon-reload

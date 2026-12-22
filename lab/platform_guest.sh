@@ -16,18 +16,24 @@ platform="$(coco_platform "${ID:-}" "${VERSION_ID:-}")" || { echo "FAIL: deploy/
 coco_platform_load "$platform"
 echo "Testing $PRETTY_NAME as $platform"
 
-# The web-only packages resolve from the host's repositories.
-if [[ "$coco_pkg" == apt ]]; then
-  apt-get --simulate install --no-install-recommends "${coco_base_pkgs[@]}" >/dev/null
-else
-  out="$(LC_ALL=C dnf --assumeno --setopt=install_weak_deps=False install "${coco_base_pkgs[@]}" 2>&1 || true)"
-  if ! grep -qE '^(Operation aborted\.|Nothing to do\.)' <<<"$out"; then
-    printf '%s\n' "$out" >&2
-    echo "FAIL: DNF cannot resolve the web-only packages" >&2
-    exit 1
+# The web-only packages, and what a build needs, resolve from the host's
+# repositories.
+resolves() {
+  local out
+  if [[ "$coco_pkg" == apt ]]; then
+    apt-get --simulate install --no-install-recommends "$@" >/dev/null
+  else
+    out="$(LC_ALL=C dnf --assumeno --setopt=install_weak_deps=False install "$@" 2>&1 || true)"
+    if ! grep -qE '^(Operation aborted\.|Nothing to do\.)' <<<"$out"; then
+      printf '%s\n' "$out" >&2
+      return 1
+    fi
   fi
-fi
+}
+resolves "${coco_base_pkgs[@]}" || { echo "FAIL: the web-only packages do not resolve" >&2; exit 1; }
 echo "PASS package resolution: ${coco_base_pkgs[*]}"
+resolves "${coco_build_pkgs[@]}" || { echo "FAIL: the build packages do not resolve" >&2; exit 1; }
+echo "PASS build package resolution: ${coco_build_pkgs[*]}"
 
 # The host checks; an FQDN and an ext4 home volume with prjquota are the
 # VM's business, so a failure here is reported, not fatal.

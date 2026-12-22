@@ -72,7 +72,9 @@ git pull
 sudo bash deploy/update.sh
 ```
 
-It installs the Debian packages a newer version needs, replaces the programs and the panel's own configuration, and leaves accounts, files, mail and settings alone. At the end it writes each account's web server files as the new version has them; what stays the same is not restarted. If the panel does not answer afterwards, the old version comes back by itself. Debian's own updates come every night ([upgrades](upgrades/README.md)).
+It installs the packages a newer version needs, replaces the programs and the panel's own configuration, and leaves accounts, files, mail and settings alone. At the end it writes each account's web server files as the new version has them; what stays the same is not restarted. If a step fails, the connection drops or the panel does not answer afterwards, the old version comes back by itself. The system's own updates come every night ([upgrades](upgrades/README.md)).
+
+The programs are built on the server, unless `bin/` has those of this version already. On a small server, build them on another computer with the same distribution (`bash deploy/build.sh`), copy them over and name their folder: `sudo bash deploy/update.sh --bin-dir /root/coco-bin`. The [candidate platforms](PLATFORMS.md) update the same way.
 
 The WordPress manager needs WP-CLI from GitHub. Where the server cannot get it, the installer says so and goes on. Download the release named in [wp-cli.sh](wordpress/wp-cli.sh) elsewhere, copy it to the server and run `sudo bash deploy/wordpress/wp-cli.sh FILE`; its checksum is compared all the same.
 

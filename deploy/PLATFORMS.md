@@ -18,7 +18,7 @@ The source server of a migration can run any distribution. cPanel and DirectAdmi
 
 Two files hold everything that differs per distribution:
 
-- [platform.sh](platform.sh) is sourced by the installer, the maintenance setup and the lab scripts. One `case` per platform sets its packages, service and file names, host checks and maintenance files. A few functions do the work that differs: `coco_preflight`, `coco_after_packages`, `coco_configure_jail`, `coco_configure_host` and `coco_kernel_package`. Debian 13's values are what the installer used before the other platforms existed.
+- [platform.sh](platform.sh) is sourced by the installer, the update, the build, the maintenance setup and the lab scripts. One `case` per platform sets its packages, service and file names, host checks and maintenance files. A few functions do the work that differs, such as `coco_preflight`, `coco_after_packages`, `coco_configure_jail`, `coco_configure_host` and `coco_kernel_package`. Debian 13's values are what the installer used before the other platforms existed.
 - [platform-policy.json](platform-policy.json) holds the settings the installer adds to `/etc/coco/agent.json` and `/etc/coco/guard.json`. Debian 13 has none.
 
 The agent does not look at the distribution. Policy fields describe the host instead:
@@ -37,6 +37,19 @@ The agent does not look at the distribution. Policy fields describe the host ins
 The installer writes `NginxVersion` and `SystemdVersion` on every candidate after installing the packages, and never on Debian 13. With these fields unset, the agent renders what it rendered before. The test `debian_render_matches_golden_file` compares every per-account file the agent writes, for one account that uses them all, with [debian13-account.txt](../crates/coco-agent-core/testdata/debian13-account.txt), which was captured before the change. The tests for the candidates check that their files differ from it only where intended.
 
 On Debian 13 the installer and the maintenance setup run the same commands as before. One Python step is new: it reads platform-policy.json and writes nothing when the platform has no guard settings, as Debian has none. The step that writes agent.json also reads that file, and adds nothing for Debian. [platform_sh_test.sh](../lab/platform_sh_test.sh) runs platform.sh with stubbed system commands and checks every platform's settings, including Debian's package lists.
+
+[update.sh](update.sh) works on every platform. It adds the PHP packages a new version wants with the platform's package manager, reads the nginx and systemd versions again, and puts this platform's changes back into the files it replaces: the jail's SFTP server and `/etc` names, the default server for older nginx, and the guard's groups. It opens no ports, so one that an administrator closed in firewalld stays closed. `agent.json` keeps the PHP version, `NginxVersion` and `SystemdVersion` it had, so moving a server to a newer release of its distribution, such as with `do-release-upgrade`, is not supported. [update_sh_test.sh](../lab/update_sh_test.sh) runs the whole script on a pretend server of Debian 13, Ubuntu 22.04 and AlmaLinux 10, also with updates that fail and have to be taken back. On Debian 13 it ran the same commands and wrote the same files as the script before this change.
+
+To build the programs, a server needs Rust 1.85 or later and Go 1.21 or later, which fetches the version `go.mod` asks for. Every platform has them in its own packages:
+
+| Platform | Rust | Go |
+|---|---|---|
+| Debian 13 | `cargo` 1.85 | `golang-go` 1.24 |
+| Ubuntu 22.04, 24.04 | `cargo-1.91`, since `cargo` is 1.75 | `golang-1.26-go` |
+| Ubuntu 26.04 | `cargo` 1.93 | `golang-go` 1.26 |
+| AlmaLinux 10, Rocky Linux 10 | `cargo` 1.97 in 10.3 (10.0 had 1.84) | `golang` 1.27 in 10.3 |
+
+The update installs them when it has to build, as on Debian. The installer builds on the candidates only with tools that are there already, and names the packages when they are not. Programs built elsewhere need a C library at least as new as the one of the computer that built them. Build them on the same distribution and release and pass them with `--bin-dir`; the installer and the update both take it.
 
 The panel's forms suggest the server's PHP instead of 8.4: the installer sets `COCO_DEFAULT_PHP` for the panel in `/etc/systemd/system/coco-panel.service.d/50-coco-platform.conf`, and restores use it too. `coco-panel migrate` still assumes 8.4 when the old server names no version, so pass `-php` with the server's version.
 
@@ -60,7 +73,7 @@ Only Debian 13 offers `--profile full`. On the candidates the installer stops an
 | bubblewrap | 0.6.1 | 0.9.0 | 0.11.1 |
 | Dovecot | 2.3.16 | 2.3.21 | 2.4.2 |
 
-- **PHP.** The installer installs `phpX.Y-fpm` and `phpX.Y-cli` for the release's own PHP. Other versions would need Ondřej Surý's Launchpad PPA, which is not packages.sury.org, the PHP repository PROMPT.md §4 allows for Debian.
+- **PHP.** The installer installs `phpX.Y-fpm`, `phpX.Y-cli` and the extensions Debian gets for the release's own PHP. Other versions would need Ondřej Surý's Launchpad PPA, which is not packages.sury.org, the PHP repository PROMPT.md §4 allows for Debian.
 - **nginx and systemd.** 22.04's nginx 1.18 predates `ssl_reject_handshake` (1.19.4), the `-e` switch (1.19.5) and the `http2` directive (1.25.1); 24.04's 1.24 predates `http2`. Before 1.25.1 the installer also puts `http2` on the listen lines of the default server, the one for names no site claims, because nginx 1.24 warns when the servers of a port disagree on it. On nginx 1.18 that server presents the server's own certificate and closes the connection, instead of rejecting the handshake. 22.04 and 24.04 have systemd before 257, so account units get a private tmpfs on `/tmp` and `/var/tmp` instead of `PrivateTmp=disconnected`, which older systemd ignores. Every other unit setting CocoPanel uses already exists in systemd 249.
 - **AppArmor.** 24.04 lets a program create user namespaces only with an AppArmor profile that allows it (`kernel.apparmor_restrict_unprivileged_userns=1`). Without one, bubblewrap, the SSH/SFTP account jail, fails with `setting up uid map: Permission denied`. Ubuntu's profile for bubblewrap, `bwrap-userns-restrict`, is an opt-in extra in `apparmor-profiles` on 24.04; an update that turned it on was reverted (LP #2072811). 26.04 loads it by default, and 22.04 has no restriction. The installer refuses a host with the restriction and no profile for bubblewrap, and prints the commands that load Ubuntu's profile. Setting `kernel.apparmor_restrict_unprivileged_userns=0` instead turns the protection off for every program, which is the administrator's decision. Remove a self-made profile for `/usr/bin/bwrap` before upgrading to 26.04, because it conflicts with Ubuntu's (LP #2169201).
 - **ufw** is installed but inactive by default. If it is active, the installer warns: allow 80, 443, 2083, 2087 and 2222/tcp in it, because ufw's rules and CocoPanel's both apply.
@@ -87,6 +100,7 @@ The packages come from BaseOS and AppStream only. These are AlmaLinux 10.3's ver
 | pdns, pure-ftpd, roundcubemail, postsrsd, python3-gunicorn, restic | 5.0.7, 1.0.52, 1.6.22, 2.1.0, 23.0.0, 0.19.1 | EPEL 10 only |
 
 - **PHP 8.3** is AppStream's default and is supported for the life of RHEL 10; PHP 8.4, added in 10.2, retires in May 2029. PHP 8.3's binaries have no version in their names (`/usr/sbin/php-fpm`, `/usr/bin/php`), so the agent gets `SystemPhpVersion`. The `php8.4` packages conflict with it and are not used. The distribution's own pool, `php-fpm.service`, starts with nginx (php-fpm adds a `Wants=` to `nginx.service`) and is left as it is; CocoPanel's account pools run separately.
+- **PHP extensions.** AppStream has all of Debian's list: MySQL is `php-mysqlnd`, zip is `php-pecl-zip`, curl is part of `php-common` and SQLite of `php-pdo`. `php-process` adds posix, shmop and System V IPC, which Debian has in `php8.4-common`. Debian's PHP also has sodium, which AppStream lacks (WordPress brings a replacement written in PHP), and ffi, which is left out here (`php-ffi`).
 - **Names.** nginx's workers run as `nginx`. Sites and the guard's sockets ([guard](../cmd/coco-guard/README.md)) use that group, and the rotated traffic log ([coco-web-el](logrotate/coco-web-el)) belongs to that user. SSH is `sshd.service`, cron is `crond.service` (cronie), time is `chronyd.service`, and SFTP is `/usr/libexec/openssh/sftp-server`. The account jail also shows the `/etc` names where EL keeps shell, TLS, PHP and MySQL client settings: `bashrc`, `crypto-policies`, `pki`, `php.ini`, `php.d`, `my.cnf`, `my.cnf.d`, `redhat-release` and `system-release`.
 - **Services.** Installing a package on EL does not start its service, and nginx is not enabled by default, so the installer starts `chronyd` and enables `nginx`. The `server` in EL's nginx.conf is not a `default_server`, and conf.d comes before it, so CocoPanel's default server answers; `nginx -t` warns about the conflicting server name `_`.
 - **SELinux** is enforcing by default. nginx and PHP-FPM run as `httpd_t`, which may not bind 2087 and 2222 (`unreserved_port_t`) or 2083 (`radsec_port_t`), connect to the panel's socket, or read sites under `/home` (`httpd_enable_homedirs` is off, and the files need web content labels). CocoPanel has no SELinux policy module yet, so the installer refuses an enforcing host and never changes the mode itself. Running permissive or disabled is the administrator's decision. Permissive keeps the file labels and logs what enforcing would deny, so it is easier to return from, and it is the mode in which a policy can be collected.
@@ -100,7 +114,7 @@ The packages come from BaseOS and AppStream only. These are AlmaLinux 10.3's ver
 
 On a fresh host, `sudo bash deploy/install.sh --check --profile web-only` runs every host check, including the platform's, and changes nothing. Add `--bin-dir` with prebuilt Linux binaries when the host has no build tools. `bash deploy/configure-upgrades.sh --check` checks the maintenance packages without installing them; on EL, DNF may refresh its metadata cache.
 
-In a disposable virtual machine of the platform, run `COCO_BIN_DIR=/path/to/linux/binaries bash lab/platform_guest.sh` as root from the checkout. It resolves the platform's packages without installing them, runs both checks, confirms that the full profile is refused, and inspects synthetic cPanel and DirectAdmin backups. Then install and run the live checks in [TASKS.md](../TASKS.md) §1.
+In a disposable virtual machine of the platform, run `COCO_BIN_DIR=/path/to/linux/binaries bash lab/platform_guest.sh` as root from the checkout. It resolves the platform's packages, and those a build needs, without installing them, runs both checks, confirms that the full profile is refused, and inspects synthetic cPanel and DirectAdmin backups. Then install and run the live checks in [TASKS.md](../TASKS.md) §1.
 
 ## Sources
 
@@ -127,8 +141,13 @@ Checked on December 18, 2026.
 - https://launchpad.net/ubuntu/+source/linux-meta and https://packages.ubuntu.com/jammy-updates/linux-image-generic-hwe-22.04: kernel tracking packages and their dependency on the versioned kernel.
 - https://rspamd.com/apt-stable/dists/: Rspamd's repository has jammy, noble, resolute and trixie.
 
+- http://archive.ubuntu.com/ubuntu/dists/: the package indexes of jammy, noble and resolute with their `-updates` (December 21, 2026). They have every name in platform.sh, and the versions of Rust and Go above.
+- https://packages.ubuntu.com/jammy-updates/amd64/cargo-1.91/filelist and https://packages.ubuntu.com/jammy-updates/amd64/golang-1.26-go/filelist: `/usr/lib/rust-1.91/bin/cargo` and `/usr/lib/go-1.26/bin/go`.
+
 ### AlmaLinux and Rocky Linux 10: packages
 
+- https://repo.almalinux.org/almalinux/10/AppStream/x86_64/os/repodata/repomd.xml, https://download.rockylinux.org/pub/rocky/10/AppStream/x86_64/os/repodata/repomd.xml and the same for BaseOS: the package indexes of both 10.3 (December 21, 2026). They have every name in platform.sh, list the extensions each PHP package provides, and `php-pecl-zip` 1.22.3 is built for PHP 8.3 (`zend-abi` 20230831).
+- https://vault.almalinux.org/10.0/AppStream/x86_64/os/repodata/repomd.xml, and 10.1 and 10.2: `php-pecl-zip` and `php-process` were there from 10.0 on; Rust was 1.84.1, 1.88.0 and 1.92.0.
 - https://repo.almalinux.org/almalinux/10.3/BaseOS/x86_64/os/Packages/ and https://repo.almalinux.org/almalinux/10.3/AppStream/x86_64/os/Packages/: AlmaLinux 10.3's packages and versions, including dnf and dnf-automatic 4.20.0, dnf-plugins-core 4.7.0, grubby and the kernel packages (`kernel`, `kernel-core`, `kernel-modules`). No redis, rspamd, python3-gunicorn or libdb.
 - https://download.rockylinux.org/pub/rocky/10.3/AppStream/x86_64/os/Packages/p/, https://download.rockylinux.org/pub/rocky/10.3/AppStream/x86_64/os/Packages/n/ and https://download.rockylinux.org/pub/rocky/10.3/BaseOS/x86_64/os/Packages/b/: Rocky Linux 10.3's PHP, Postfix, nginx and bubblewrap.
 - https://dl.fedoraproject.org/pub/epel/10.3/Everything/x86_64/Packages/p/ and https://dl.fedoraproject.org/pub/epel/10.3/Everything/x86_64/Packages/r/: PowerDNS, PostSRSd, Pure-FTPd, gunicorn, restic and Roundcube are in EPEL 10.3; rspamd is not.
