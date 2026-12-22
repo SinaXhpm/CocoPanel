@@ -262,6 +262,12 @@ func Open(dir string) (*Store, error) {
 	  zone_id TEXT NOT NULL, record_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL,
 	  content TEXT NOT NULL, created_at INTEGER NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS upstream_blocks (
+	  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, account TEXT NOT NULL,
+	  zone_id TEXT NOT NULL, source TEXT NOT NULL, site TEXT NOT NULL, mode TEXT NOT NULL,
+	  note TEXT NOT NULL, remote_id TEXT NOT NULL DEFAULT '', until INTEGER NOT NULL,
+	  created_at INTEGER NOT NULL, UNIQUE(kind, account, zone_id, source)
+	);
 	CREATE TABLE IF NOT EXISTS login_networks (
 	  username TEXT NOT NULL, network TEXT NOT NULL, last_seen INTEGER NOT NULL,
 	  noticed_at INTEGER NOT NULL DEFAULT 0,

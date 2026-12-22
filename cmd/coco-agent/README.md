@@ -98,6 +98,7 @@ The pdnsutil commands and output these use are the same in PowerDNS 4.5, 4.8, 4.
 - `create-snapshot`: creates atomic pre-migration snapshots (`VACUUM INTO` SQLite state plus optional database and DNS zone captures).
 - `apply-firewall`: puts a firewall spec in force on trial: the default-drop `inet coco` table (open ports, the admin panel's allow list, outgoing port 25 for root and Postfix only) and, for country blocks, an `inet coco_geo` table (priority `filter - 5`: loopback, established connections and the allowed networks pass first, then new connections from the blocked countries' IPv4 and IPv6 ranges are dropped, or only those to other ports than 25, 53, 80 and 443 with `CountryScope` `logins`; outgoing traffic is never touched; a second chain drops new TCP connections of these countries before connection tracking, at `prerouting` priority `raw - 5`). Both tables change in one `nft -f` transaction; the guard's `inet coco_guard` is left alone. Before the rules change, the agent records the trial and starts a transient systemd timer (`coco-firewall-undo-<id>`, 120 s) that runs `coco-agent -firewall-undo=<id>`, so the change is undone unless it is confirmed, whatever happens to the panel or the browser. With `ClientIp` and `ClientPort` (the admin's address and panel port) a change that would stop that address from opening a new connection to the panel is refused unless `AcceptLockout`; `DryRun` only checks. Answers `refused` (with `lockout`, `warnings`, `pending`) for anything the admin can fix: a bad spec, no country data, more than 250,000 ranges, another change on trial. Outgoing port 25 stays open for root and Postfix (`PostfixUID`, or the user `postfix`), and hosting accounts are refused the loopback-only ports of Radicale and webmail. The panel opens the ports of the server's services when a request names none.
 - `confirm-firewall` / `undo-firewall`: keeps the trial when its rules let `ClientIp` open a new connection to `ClientPort` (the agent applies them once more and writes a copy to `FirewallPath`), or takes it back now. `firewall-status` is the record: the confirmed rules, a trial and its deadline, the last undo and why, the country data's release and range counts, the last update. A trial still pending 30 seconds after its deadline (its timer did not run) is undone by the next firewall request. The record is the agent's state database (`host_config` `firewall-state`); rules saved by an older release stay in force until a spec replaces them. Apply, confirm and undo are in the agent's audit table (`__host_firewall__`).
+- `null-route`: runs the administrator's [null-route script](#the-null-route-script) for up to 20 addresses (`Remove`, then `Add`), or only checks that it can run (no addresses). Answers `{script, reason, done, failed}`; an address in neither list was not begun for lack of time. It writes no state: the panel notes which addresses it asked for
 - `update-countries`: starts a download of the country data (`-update-countries` in the background). The data is DB-IP's IP to Country Lite ([CC BY 4.0](https://db-ip.com/db/download/ip-to-country-lite); the panel credits DB-IP where it shows country blocks): this month's file, or last month's while this month's is not out, fetched by `curl` over HTTPS only (TLS 1.2 or later, at most 64 MiB and 2 minutes) and unpacked by `gzip`, whose length and CRC checks refuse a damaged or cut file. DB-IP publishes no checksum, so the file must also parse in full: contiguous ranges covering every IPv4 and then every IPv6 address once, two capital letters per country, lines of at most 100 bytes, at least 200 countries and 100,000 ranges, and at least 60% of the ranges of the data it replaces. Only then is it swapped in (`CountryDataDir/dbip-country-lite.csv`, root's, mode 0644, written beside the old file and renamed); otherwise the kept data stays and the panel raises an alert. New data reloads the confirmed rules, unless a change is on trial.
 - `apply-host-tuning`: applies deterministic §13 hardware-profile tuning transactionally across system-slice `MemoryMin`, a memory cap for all accounts together (`coco-acct.slice.d`), `MemoryLow` and CPU weight for core services (`system.slice.d`), MariaDB (`mariadb_tuning_path`), PostgreSQL (`postgres_tuning_path`), `sysctl` (`sysctl_tuning_path`) and a BFQ udev rule for rotational disks (`io_scheduler_rule_path`). Database `max_connections` never drops below twice the largest plan budget plus 10.
 - `terminate-account`: stops and disables slice/services/timers, removes configs/TLS/databases/SSH drop-in and the web-access marker, ends remaining SSH/SFTP/FTP sessions so `userdel` succeeds, removes OS user/group and verified tenant home, lifts the project quota only after the home is gone, and permanently retires `(uid, project)`.
@@ -109,6 +110,40 @@ Additional read-only / inspection modes:
 - `coco-agent -usage`: reports per-account ext4 project quota usage (`repquota -P -O csv`), warning/exceeded thresholds, this month's web traffic, cgroup v2 CPU/RAM/IO/PID telemetry, database byte sizes, and bounded container overlay storage usage. Traffic comes from the front server's log (`WebLogDir/traffic.log`, see `deploy/nginx/coco-customer-routes.conf`), which accounts cannot touch; each run reads only new lines. `coco-usage.timer` runs it every 15 minutes so log rotation never drops uncounted traffic.
 - `coco-agent -db-watchdog`: stops MariaDB and PostgreSQL statements of account users that ran longer than the plan's `MaxDbStatementSecs`. Both engines let a session raise its own time limit, so `coco-db-watchdog.timer` runs this every 15 seconds.
 - `coco-agent -restore-firewall`: puts the confirmed firewall rules back in force and undoes a change still on trial; `coco-firewall.service` runs it at boot, before the network, after nftables.service or firewalld.service (which empty every table when they start), and again whenever nftables.service restarts. Without usable country data the rules go back without their country blocks, and the record says why. `-firewall-undo=<id>` is a trial's timer. `-update-countries=if-used` is `coco-countries.timer` (weekly): it does nothing while no country is blocked.
+
+## The null-route script
+
+A flood larger than the server's link can only be stopped by the provider, and each takes such requests its own way. `/etc/coco/hooks/null-route` is the administrator's own program for that, in any language; there is none by default. The panel passes long bans on to it once an admin turns that on ([which ones](../coco-panel/README.md#blocks-outside-the-server)). The agent runs it once per address:
+
+```text
+/etc/coco/hooks/null-route add 203.0.113.5
+/etc/coco/hooks/null-route remove 2001:db8:1:2::/64
+```
+
+- The address is an IPv4 address or an IPv6 /64. The agent checks it again: never a private or reserved one, and never one of Cloudflare's.
+- Exit status 0 means done. Anything else is a failure: the panel shows the last words of the error output to admins and tries again later. So adding an address twice, and removing one that is not there, must both succeed.
+- It has 10 seconds per address.
+- It runs as root in a unit of its own that can change the network (`CAP_NET_ADMIN`) and nothing else: the file system is read-only except `/var/lib/coco-null-route`, homes are hidden, and there are no other capabilities.
+- The agent runs it only when the file and the folders `/etc`, `/etc/coco` and `/etc/coco/hooks` belong to root, nobody else can write to them, and none is a link.
+
+An example for a provider with an HTTP API; the address, the paths and the answers are your provider's. The file with the header (`Authorization: Bearer …`) keeps the key off the command line, where other users could read it:
+
+```sh
+#!/bin/sh
+set -eu
+api=https://api.provider.example/v1/blackhole
+key=@/etc/coco/hooks/null-route.header
+case "$1" in
+  add)    curl -fsS -m 8 -H "$key" --data-urlencode "address=$2" "$api" ;;
+  remove) curl -fsS -m 8 -H "$key" -X DELETE -G --data-urlencode "address=$2" "$api" ;;
+  *)      echo "unknown action $1" >&2; exit 2 ;;
+esac
+```
+
+```sh
+install -m 0700 -o root -g root null-route /etc/coco/hooks/null-route
+install -m 0600 -o root -g root null-route.header /etc/coco/hooks/null-route.header
+```
 
 ## Lab verification
 

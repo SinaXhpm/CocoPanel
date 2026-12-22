@@ -284,6 +284,8 @@ install -d -m 0700 -o coco-billing -g coco-billing /var/lib/coco-billing
 # Account backups (root-only) and the panel's incoming folder for migrations.
 # Both must be on the same filesystem: the agent moves files, never copies.
 install -d -m 0700 -o root -g root /var/backups/coco
+# Where the administrator puts the null-route script (cmd/coco-agent/README.md).
+install -d -m 0700 -o root -g root /etc/coco/hooks
 # Off-server backups: settings, repository password and SSH key; restic's cache.
 install -d -m 0700 -o root -g root /etc/coco/backup /etc/coco/backup/ssh /var/cache/coco-restic
 install -d -m 0700 -o coco-panel -g coco-panel /var/backups/coco-incoming

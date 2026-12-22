@@ -1197,6 +1197,11 @@ pub fn plan_mutation(
         return Err("host health and alert mail are answered without planning".into());
     }
 
+    if let AgentRequest::NullRoute { .. } = req {
+        // The administrator's own script; the agent keeps nothing about it.
+        return Err("null-route is answered without planning".into());
+    }
+
     if let AgentRequest::OffsiteStatus { .. } | AgentRequest::ListOffsiteSnapshots { .. } = req {
         // Read-only: the agent answers them without a mutation.
         return Err("off-server backup status and lists are answered without planning".into());
@@ -2719,6 +2724,7 @@ pub fn plan_mutation(
         | AgentRequest::ListOffsiteSnapshots { .. }
         | AgentRequest::HostHealth { .. }
         | AgentRequest::SendAlertMail { .. }
+        | AgentRequest::NullRoute { .. }
         | AgentRequest::SetAcmeChallenge { .. }
         | AgentRequest::InstallHostCertificate { .. }
         | AgentRequest::ListPlans { .. }

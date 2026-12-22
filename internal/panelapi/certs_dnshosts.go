@@ -313,6 +313,9 @@ func (s *Server) forgetDNSToken(ctx context.Context, account string, p *dnsProvi
 	if tok, ok, err := s.cfg.Auth.GetDNSToken(ctx, p.id, account); err == nil && ok {
 		left = s.sweepDNSHost(ctx, account, p, p.host(s, tok.Token))
 	}
+	if p.id == "cloudflare" {
+		left = append(left, s.forgetCloudflareBlocks(ctx, account)...)
+	}
 	if err := s.cfg.Auth.DeleteDNSToken(ctx, p.id, account); err != nil {
 		return left, err
 	}
@@ -479,6 +482,10 @@ func (s *Server) handleSetDNSToken(p *dnsProvider) authedHandler {
 		if err := s.cfg.Auth.SaveDNSToken(ctx, p.id, acct.Account, tok); err != nil {
 			writeErr(w, http.StatusInternalServerError, "could not save the "+p.name+" token")
 			return
+		}
+		if p.id == "cloudflare" {
+			// The new token may reach other zones.
+			s.noteCloudflareBlocks(ctx, acct.Account, func(st *cfBlockState) { st.ZonesAt = 0 })
 		}
 		_ = s.cfg.Auth.AppendAudit(ctx, sess.Username, sess.Role, action, acct.Account, ip, "ok")
 		left := []string{}

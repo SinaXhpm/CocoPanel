@@ -52,6 +52,11 @@ type fakeCloudflare struct {
 	calls     int
 	created   int
 	down      bool
+	// rules are the IP Access rules by ID; noRules lists the tokens that may
+	// not change them. writes counts the rules added and removed.
+	rules   map[string]fakeRule
+	noRules map[string]bool
+	writes  int
 	// publish, when set, gets a name's TXT values after every change.
 	publish func(name string, values []string)
 }
@@ -119,6 +124,10 @@ func (f *fakeCloudflare) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) >= 5 && strings.Contains(path, "/firewall/access_rules/rules") {
+		f.serveRules(w, r, token, parts, body)
+		return
+	}
 	if len(parts) < 3 || parts[0] != "zones" || parts[2] != "dns_records" {
 		cfReply(w, http.StatusNotFound, nil, "No route for that URI")
 		return

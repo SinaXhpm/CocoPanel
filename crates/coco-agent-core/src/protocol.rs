@@ -564,6 +564,18 @@ pub enum AgentRequest {
         body: String,
         generation: i64,
     },
+    /// Runs the administrator's null-route script ([`crate::nullroute`]) for
+    /// blocked addresses that came and went. Without any it only looks at
+    /// the script. The panel keeps the list, so this bypasses generations.
+    #[serde(rename_all = "PascalCase")]
+    NullRoute {
+        owner: String,
+        #[serde(default)]
+        add: Vec<String>,
+        #[serde(default)]
+        remove: Vec<String>,
+        generation: i64,
+    },
     /// Publishes the DNS-01 answers of a domain whose DNS zone this server
     /// hosts, as `_acme-challenge` TXT; no values remove them. The record
     /// goes only into PowerDNS, never into the zone file, and nothing else
@@ -992,6 +1004,7 @@ impl AgentRequest {
             | AgentRequest::UpdateCountries { .. } => "__host_firewall__",
             AgentRequest::ConfigureWaf { .. } => "__host_waf__",
             AgentRequest::SetUnderAttackAll { .. } => "__host_under_attack__",
+            AgentRequest::NullRoute { .. } => "__host_null_route__",
             AgentRequest::ConfigureSpamFilter { .. } => "__host_spam__",
             AgentRequest::ConfigureOffsiteBackup { .. }
             | AgentRequest::RunOffsiteBackup { .. }
@@ -1069,6 +1082,7 @@ impl AgentRequest {
             | AgentRequest::OffsiteStatus { owner, .. }
             | AgentRequest::HostHealth { owner, .. }
             | AgentRequest::SendAlertMail { owner, .. }
+            | AgentRequest::NullRoute { owner, .. }
             | AgentRequest::ListOffsiteSnapshots { owner, .. }
             | AgentRequest::FetchOffsiteSnapshot { owner, .. }
             | AgentRequest::SetAcmeChallenge { owner, .. }
@@ -1159,6 +1173,7 @@ impl AgentRequest {
             | AgentRequest::OffsiteStatus { generation, .. }
             | AgentRequest::HostHealth { generation, .. }
             | AgentRequest::SendAlertMail { generation, .. }
+            | AgentRequest::NullRoute { generation, .. }
             | AgentRequest::ListOffsiteSnapshots { generation, .. }
             | AgentRequest::FetchOffsiteSnapshot { generation, .. }
             | AgentRequest::SetAcmeChallenge { generation, .. }
@@ -1249,6 +1264,7 @@ impl AgentRequest {
             AgentRequest::OffsiteStatus { .. } => "offsite-status",
             AgentRequest::HostHealth { .. } => "host-health",
             AgentRequest::SendAlertMail { .. } => "send-alert-mail",
+            AgentRequest::NullRoute { .. } => "null-route",
             AgentRequest::ListOffsiteSnapshots { .. } => "list-offsite-snapshots",
             AgentRequest::FetchOffsiteSnapshot { .. } => "fetch-offsite-snapshot",
             AgentRequest::SetAcmeChallenge { .. } => "set-acme-challenge",
@@ -1445,6 +1461,17 @@ mod tests {
     /// (internal/panelapi/underattack_test.go).
     #[test]
     fn parses_go_client_under_attack_requests() {
+        // internal/panelapi/upstream_test.go.
+        let hook = AgentRequest::parse(
+            br#"{"Action":"null-route","Owner":"root","Add":["203.0.113.5"],"Remove":["2001:db8:1:2::/64"],"Generation":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (hook.op_name(), hook.account(), hook.owner()),
+            ("null-route", "__host_null_route__", "root")
+        );
+        assert!(matches!(&hook, AgentRequest::NullRoute { add, remove, .. }
+            if add.len() == 1 && remove.len() == 1));
         let all = AgentRequest::parse(
             br#"{"Action":"set-under-attack-all","Owner":"root","On":true,"Generation":7}"#,
         )

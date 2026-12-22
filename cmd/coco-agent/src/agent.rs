@@ -3948,6 +3948,19 @@ pub fn run() -> Result<RunOutput> {
                 json: serde_json::to_string(&resp)?,
             });
         }
+        // The administrator's script may wait for a provider's API for most
+        // of a minute, and touches no agent state.
+        if let AgentRequest::NullRoute { add, remove, .. } = &req {
+            drop(snapshot);
+            drop(db);
+            drop(_lock);
+            let details = crate::nullroute::run(&policy, add, remove)?;
+            let resp = AgentResponse::ok_with_details(None, details);
+            return Ok(RunOutput {
+                exit_code: 0,
+                json: serde_json::to_string(&resp)?,
+            });
+        }
         // The service manager and process list act on the running system,
         // not on account records, so they bypass generations too; the panel
         // records who did what.

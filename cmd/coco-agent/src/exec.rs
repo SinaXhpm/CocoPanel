@@ -112,7 +112,7 @@ fn too_slow(program: &str) -> Box<dyn std::error::Error + Send + Sync> {
 }
 
 /// The last lines a program wrote about its failure, on one line.
-fn last_words(stderr: &[u8]) -> String {
+pub(crate) fn last_words(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let mut lines: Vec<&str> = text
         .lines()

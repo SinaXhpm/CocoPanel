@@ -314,6 +314,7 @@ func run(args []string, out io.Writer) error {
 		}
 		go apiSrv.RunAlerts(ctx)
 		go apiSrv.RunProxiedSites(ctx)
+		go apiSrv.RunUpstreamBlocks(ctx)
 		go apiSrv.RunDNSSECRollovers(ctx)
 		srv := http.Server{
 			Addr:              listen,

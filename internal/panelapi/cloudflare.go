@@ -8,13 +8,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
-// A small client for the parts of Cloudflare's API that DNS-01 checks need
-// (see dnshosts.go). The token goes only in the Authorization header.
+// A small client for the parts of Cloudflare's API that DNS-01 checks
+// (dnshosts.go) and blocks at Cloudflare (cloudflareblocks.go) need. The token goes only in the Authorization header.
 
 const cloudflareAPI = "https://api.cloudflare.com/client/v4"
 
@@ -162,6 +164,75 @@ func (c *cfClient) txtRecords(ctx context.Context, zoneID, name string) ([]hostT
 		}
 	}
 	return out, nil
+}
+
+// cfRule is an IP Access rule of a zone.
+type cfRule struct {
+	ID            string `json:"id"`
+	Mode          string `json:"mode"`
+	Notes         string `json:"notes"`
+	Configuration struct {
+		Target string `json:"target"`
+		Value  string `json:"value"`
+	} `json:"configuration"`
+}
+
+const cfRulesPath = "/firewall/access_rules/rules"
+
+// cfTarget is how Cloudflare names a source: an IPv4 address, or an IPv6
+// /64 as a range.
+func cfTarget(source netip.Prefix) (target, value string) {
+	if source.Addr().Is4() {
+		return "ip", source.Addr().String()
+	}
+	return "ip_range", source.String()
+}
+
+// addRule adds an IP Access rule for source to a zone and returns its ID.
+func (c *cfClient) addRule(ctx context.Context, zoneID, mode string, source netip.Prefix, note string) (string, error) {
+	if !cfIDRe.MatchString(zoneID) {
+		return "", errors.New("invalid Cloudflare zone ID")
+	}
+	target, value := cfTarget(source)
+	var rule cfRule
+	if err := c.call(ctx, http.MethodPost, "/zones/"+zoneID+cfRulesPath, nil, map[string]any{
+		"mode": mode, "configuration": map[string]string{"target": target, "value": value}, "notes": note,
+	}, &rule); err != nil {
+		return "", err
+	}
+	if !cfIDRe.MatchString(rule.ID) {
+		return "", errors.New("Cloudflare sent an invalid rule ID")
+	}
+	return rule.ID, nil
+}
+
+// findRules lists a zone's IP Access rules for exactly this source.
+func (c *cfClient) findRules(ctx context.Context, zoneID string, source netip.Prefix) ([]cfRule, error) {
+	if !cfIDRe.MatchString(zoneID) {
+		return nil, errors.New("invalid Cloudflare zone ID")
+	}
+	target, value := cfTarget(source)
+	var rules []cfRule
+	if err := c.call(ctx, http.MethodGet, "/zones/"+zoneID+cfRulesPath,
+		url.Values{"configuration.target": {target}, "configuration.value": {value}}, nil, &rules); err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(rules, func(r cfRule) bool {
+		got, ok := parseSource(r.Configuration.Value)
+		return !ok || got != source || !cfIDRe.MatchString(r.ID)
+	}), nil
+}
+
+// deleteRule removes one IP Access rule; one already gone counts as removed.
+func (c *cfClient) deleteRule(ctx context.Context, zoneID, ruleID string) error {
+	if !cfIDRe.MatchString(zoneID) || !cfIDRe.MatchString(ruleID) {
+		return errors.New("invalid Cloudflare rule ID")
+	}
+	err := c.call(ctx, http.MethodDelete, "/zones/"+zoneID+cfRulesPath+"/"+ruleID, nil, nil, nil)
+	if dnsAPINotFound(err) {
+		return nil
+	}
+	return err
 }
 
 func (c *cfClient) deleteRecord(ctx context.Context, zoneID, recordID string) error {
