@@ -34,7 +34,7 @@ Processes in different units of an account no longer see each other in `/proc`, 
 
 ## Policy (`/etc/coco/agent.json`)
 
-Keep `/etc/coco/agent.json` owned by `root:root` and writable only by root (`0600`). The agent verifies `SO_PEERCRED` against `PanelUID`, restricts UIDs and project IDs to configured inclusive ranges, checks `/etc/nsswitch.conf`, `/etc/passwd`, `/etc/group`, and `/usr/bin/getent` at creation time, verifies `HomeBase` lives on the `prjquota`-enabled ext4 `VolumeUUID`, assigns `chattr -p <project> +P` before populating tenant directories, enforces per-account cgroup v2 systemd slices and sandboxed per-account nginx/PHP-FPM services, and retires UIDs/project IDs permanently on termination.
+Keep `/etc/coco/agent.json` owned by `root:root` and writable only by root (`0600`). The agent verifies `SO_PEERCRED` against `PanelUID`, restricts UIDs and project IDs to configured inclusive ranges, checks `/etc/nsswitch.conf`, `/etc/passwd`, `/etc/group`, and `/usr/bin/getent` at creation time, verifies `HomeBase` lives on the `prjquota`-enabled ext4 or XFS `VolumeUUID`, assigns `chattr -p <project> +P` before populating tenant directories, enforces per-account cgroup v2 systemd slices and sandboxed per-account nginx/PHP-FPM services, and retires UIDs/project IDs permanently on termination.
 
 ```json
 {
@@ -127,7 +127,7 @@ Run `/usr/local/sbin/coco-agent -reconcile` as root after mounting the tenant vo
 
 Additional read-only / inspection modes:
 - `coco-agent scan /absolute/document/root`: descriptor-pinned (`O_PATH | O_NOFOLLOW` + `/proc/self/fdinfo` mount check) document-root inventory for `.htaccess`, symlinks, and migration holds (usable without root).
-- `coco-agent -usage`: reports per-account ext4 project quota usage (`repquota -P -O csv`), warning/exceeded thresholds, this month's web traffic, cgroup v2 CPU/RAM/IO/PID telemetry, database byte sizes, and bounded container overlay storage usage. Traffic comes from the front server's log (`WebLogDir/traffic.log`, see `deploy/nginx/coco-customer-routes.conf`), which accounts cannot touch; each run reads only new lines. `coco-usage.timer` runs it every 15 minutes so log rotation never drops uncounted traffic.
+- `coco-agent -usage`: reports per-account project quota usage (`repquota -P -O csv`), warning/exceeded thresholds, this month's web traffic, cgroup v2 CPU/RAM/IO/PID telemetry, database byte sizes, and bounded container overlay storage usage. Traffic comes from the front server's log (`WebLogDir/traffic.log`, see `deploy/nginx/coco-customer-routes.conf`), which accounts cannot touch; each run reads only new lines. `coco-usage.timer` runs it every 15 minutes so log rotation never drops uncounted traffic.
 - `coco-agent -db-watchdog`: stops MariaDB and PostgreSQL statements of account users that ran longer than the plan's `MaxDbStatementSecs`. Both engines let a session raise its own time limit, so `coco-db-watchdog.timer` runs this every 15 seconds.
 - `coco-agent -restore-firewall`: puts the confirmed firewall rules back in force and undoes a change still on trial; `coco-firewall.service` runs it at boot, before the network, after nftables.service or firewalld.service (which empty every table when they start), and again whenever nftables.service restarts. Without usable country data the rules go back without their country blocks, and the record says why. `-firewall-undo=<id>` is a trial's timer. `-update-countries=if-used` is `coco-countries.timer` (weekly): it does nothing while no country is blocked.
 

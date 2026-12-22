@@ -4,6 +4,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+/// File systems whose project quotas can hold the accounts. New home volumes
+/// are ext4 (`deploy/home-volume.sh`); XFS is for a server that has it.
+pub const FILE_SYSTEMS: [&str; 2] = ["ext4", "xfs"];
+
+/// The home volume's file system, from what `blkid` says of its device.
+pub fn file_system(blkid_type: &str) -> Result<&'static str> {
+    FILE_SYSTEMS
+        .into_iter()
+        .find(|fs| *fs == blkid_type)
+        .ok_or_else(|| "configured ext4 or XFS block device unavailable".into())
+}
+
+/// Whether a mounted volume holds projects to their limits, from its mount
+/// options. XFS shows `pqnoenforce` instead while it only counts.
+pub fn enforced(mount_options: &str) -> bool {
+    mount_options.split(',').any(|opt| opt == "prjquota")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct Limits {
@@ -148,6 +166,25 @@ mod tests {
         let desired: Desired = serde_json::from_str(binding).unwrap();
         assert_eq!(serde_json::to_string(&desired).unwrap(), binding);
         assert_eq!(desired.request.billing.unwrap().owner, "seller");
+    }
+
+    #[test]
+    fn knows_the_volumes_that_can_hold_accounts() {
+        assert_eq!(file_system("ext4").unwrap(), "ext4");
+        assert_eq!(file_system("xfs").unwrap(), "xfs");
+        for other in ["", "btrfs", "ext3", "XFS", "ext4\nxfs"] {
+            assert!(file_system(other).is_err(), "{other}");
+        }
+        assert!(enforced("rw,noatime,nodev,nosuid,prjquota"));
+        assert!(enforced("rw,attr2,inode64,logbufs=8,prjquota"));
+        for off in [
+            "",
+            "rw,relatime,attr2,inode64,noquota",
+            "rw,usrquota,pqnoenforce",
+            "rw,usrquota,grpquota",
+        ] {
+            assert!(!enforced(off), "{off}");
+        }
     }
 
     #[test]

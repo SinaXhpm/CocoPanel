@@ -1,6 +1,6 @@
-"""Root-only integration test for a disposable Debian guest."""
+"""Root-only integration test for a disposable Debian guest. COCO_LAB_FS=xfs
+runs it on XFS."""
 
-import errno
 import json
 import os
 from pathlib import Path
@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from quota_smoke import as_user, command
+from quota_smoke import FS, QUOTA_ERROR, as_user, command, format_volume
 
 
 def client(path, payload):
@@ -31,8 +31,8 @@ def check(executable, panel_client=None):
         mount.mkdir()
         image = work / "disk"
         with image.open("xb") as disk:
-            disk.truncate(128 << 20)
-        command("mkfs.ext4", "-q", "-O", "quota,project", "-E", "quotatype=prjquota", image)
+            disk.truncate(512 << 20)
+        format_volume(image)
         command("mount", "-o", "loop,prjquota", image, mount)
         try:
             volume = subprocess.check_output(["findmnt", "-n", "-o", "UUID", "--target", mount],
@@ -89,8 +89,8 @@ def check(executable, panel_client=None):
                     command(*args, "-reconcile")
                 submit("small", 1)
                 as_user(10001, "inode", home / "site")
-                as_user(10001, "space", home / "site", expected=errno.EDQUOT)
-                as_user(10001, "inode", home / "extra", expected=errno.EDQUOT)
+                as_user(10001, "space", home / "site", expected=QUOTA_ERROR[FS])
+                as_user(10001, "inode", home / "extra", expected=QUOTA_ERROR[FS])
                 as_user(10002, "inode", other / "site")
                 as_user(10002, "space", other / "site")
                 submit("large", 2)
@@ -106,7 +106,7 @@ def check(executable, panel_client=None):
                 assert db.execute("SELECT generation FROM desired WHERE account='alice'").fetchone() == (2,)
                 expected = 5 if "COCO_PRE_UPGRADE_AGENT" in os.environ else 4
                 assert db.execute("SELECT COUNT(*) FROM audit WHERE event='applied'").fetchone() == (expected,)
-            print("PASS: real quotas, peer identity, isolation, retries, ordering, replay and audit")
+            print(f"PASS: real quotas on {FS}, peer identity, isolation, retries, ordering, replay and audit")
             if panel_client:
                 address = str(work / "billing.sock")
                 with socket.socket(socket.AF_UNIX) as listener:

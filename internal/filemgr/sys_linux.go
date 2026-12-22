@@ -11,8 +11,8 @@ import (
 // pipe after it was looked at. Ordinary files ignore it.
 const openNonblock = unix.O_NONBLOCK
 
-// Space reads the account's quota. On ext4 with project quotas, statfs in
-// the home answers with the project's limits, not the disk's.
+// Space reads the account's quota. On ext4 and XFS with project quotas,
+// statfs in the home answers with the project's limits, not the disk's.
 func (m *Manager) Space() (Space, bool) {
 	f, err := m.root.Open(".")
 	if err != nil {

@@ -51,8 +51,8 @@ coco_platform_load() {
   coco_no_restic=
   # Started when the clock is not synchronised.
   coco_ntp_unit=systemd-timesyncd
-  # Printed when the home base is not on ext4 with project quotas.
-  coco_fs_hint=
+  # How a kernel option (%s) is added.
+  coco_kernel_option="add %s to GRUB_CMDLINE_LINUX in /etc/default/grub, run update-grub"
   # Front web server's group, its traffic log rotation (deploy/logrotate).
   coco_web_group=www-data
   coco_logrotate=coco-web
@@ -142,7 +142,7 @@ coco_platform_load() {
       coco_full_blocker="AlmaLinux and Rocky Linux 10 have Dovecot 2.3, while CocoPanel's mail configuration is written for Dovecot 2.4; PowerDNS, Pure-FTPd, Roundcube, PostSRSd and gunicorn come only from EPEL, which CocoPanel does not enable; and their Postfix has no Berkeley DB for the hash: maps CocoPanel writes."
       coco_no_restic="restic comes only from EPEL, which CocoPanel does not enable."
       coco_ntp_unit=chronyd
-      coco_fs_hint="AlmaLinux and Rocky Linux put /home on XFS by default. Give the home base its own ext4 volume mounted with prjquota (see deploy/PLATFORMS.md)."
+      coco_kernel_option="run grubby --update-kernel=ALL --args=%s"
       coco_web_group=nginx
       coco_logrotate=coco-web-el
       coco_sftp_server=/usr/libexec/openssh/sftp-server
@@ -206,6 +206,29 @@ coco_pkg_missing() {
 # Whether dotted version $1 is older than $2.
 coco_version_lt() {
   [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | sed -n 1p)" == "$1" ]]
+}
+
+# Whether a file system of type $1, mounted with the options $2, limits the
+# disk space of accounts. XFS says pqnoenforce while it only counts.
+coco_quota_volume() {
+  [[ "$1" == ext4 || "$1" == xfs ]] && [[ ",$2," == *,prjquota,* ]]
+}
+
+# What to do about home base $1, which cannot limit accounts: it is on a file
+# system of type $2 that is mounted at $3.
+coco_quota_volume_help() {
+  echo "ERROR: $1 cannot limit the disk space of accounts: that takes ext4 or XFS with the mount option prjquota (found $2)."
+  if [[ "$2" == xfs && "$3" == "$1" ]]; then
+    echo "This turns it on for the XFS file system there, and keeps its files; run it and start again:"
+    echo "  bash deploy/home-volume.sh xfs"
+    return
+  fi
+  echo "This sets it up, if $1 is empty; run one of them and start again:"
+  echo "  bash deploy/home-volume.sh disk /dev/NAME     with an empty disk or partition"
+  echo "  bash deploy/home-volume.sh image 50           with 50 GiB of the system disk"
+  if [[ "$2" == xfs && "$3" == / ]]; then
+    echo "Or let the accounts share the system disk, which they can then fill together: ${coco_kernel_option/\%s/rootflags=prjquota} and restart the server. After that, 'findmnt -no OPTIONS /' must show prjquota."
+  fi
 }
 
 # This platform's host checks, after the common ones. Reads the host and

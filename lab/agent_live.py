@@ -1,6 +1,5 @@
 """Root-only integration test for the unified Rust provisioning agent on a disposable Debian guest."""
 
-import errno
 import grp
 import json
 import os
@@ -13,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from quota_smoke import as_user, command
+from quota_smoke import FS, QUOTA_ERROR, as_user, command, format_volume
 
 
 def client(path, payload):
@@ -34,8 +33,8 @@ def check(executable):
         mount.mkdir()
         image = work / "disk.img"
         with image.open("xb") as disk:
-            disk.truncate(256 << 20)
-        command("mkfs.ext4", "-q", "-O", "quota,project", "-E", "quotatype=prjquota", image)
+            disk.truncate(512 << 20)
+        format_volume(image)
         command("mount", "-o", "loop,prjquota", image, mount)
 
         created_accounts = set()
@@ -181,7 +180,7 @@ def check(executable):
 
                 # Project inheritance must propagate from alice's home to public_html files and enforce 4 MiB quota.
                 as_user(44000, "inode", alice_home / "public_html" / "ok")
-                as_user(44000, "space", alice_home / "public_html" / "ok", expected=errno.EDQUOT)
+                as_user(44000, "space", alice_home / "public_html" / "ok", expected=QUOTA_ERROR[FS])
 
                 # Rendered PHP-FPM and account nginx configs must pass native service checkers.
                 (run_base / "alice").mkdir(parents=True, exist_ok=True)
@@ -424,20 +423,33 @@ def check(executable):
                 assert not (tls_dir / "shop.example.test").exists()
 
                 # Configure SSH/SFTP drop-in and restricted authorized_keys.
-                submit(
-                    {
-                        "Action": "configure-ssh",
-                        "Account": "alice",
-                        "Owner": "seller",
-                        "Shell": "sftp",
-                        "SSHKeys": [ssh_key],
-                        "KeysOnly": True,
-                        "Generation": 12,
-                    },
-                    expect_ok=True,
-                )
+                former_key = ssh_key.replace("Mock", "Gone").replace("test@", "former@")
+                configure_ssh = {
+                    "Action": "configure-ssh",
+                    "Account": "alice",
+                    "Owner": "seller",
+                    "Shell": "sftp",
+                    "SSHKeys": [ssh_key, former_key],
+                    "KeysOnly": True,
+                    "Generation": 12,
+                }
+                submit(configure_ssh, expect_ok=True)
+                keys_file = alice_home / ".ssh" / "authorized_keys"
                 assert "ForceCommand /usr/local/bin/coco-sftp-shell" in (sshd_dropin_dir / "50-coco-alice.conf").read_text()
-                assert "no-port-forwarding" in (alice_home / ".ssh" / "authorized_keys").read_text()
+                assert "no-port-forwarding" in keys_file.read_text()
+                assert "former@lab" in keys_file.read_text()
+
+                # A key can be taken away from an account that has filled its
+                # disk, and a reconcile goes through, although XFS holds root
+                # to the quota too.
+                full = alice_home / "public_html" / "full"
+                as_user(44000, "fill", full, expected=QUOTA_ERROR[FS])
+                submit({**configure_ssh, "SSHKeys": [ssh_key], "Generation": 13}, expect_ok=True)
+                assert "test@lab" in keys_file.read_text() and "former@lab" not in keys_file.read_text()
+                assert (keys_file.stat().st_uid, keys_file.stat().st_mode & 0o777) == (44000, 0o600)
+                assert [p.name for p in keys_file.parent.iterdir()] == ["authorized_keys"]
+                command(*agent_args, "-reconcile")
+                full.unlink()
 
                 # Verify Rust document-root security scanner on clean vs symlinked docroots.
                 scan_ok = subprocess.run(
@@ -497,7 +509,7 @@ def check(executable):
                         "Account": "alice",
                         "Owner": "seller",
                         "KeepDNS": True,
-                        "Generation": 13,
+                        "Generation": 14,
                     },
                     expect_ok=True,
                 )
@@ -527,7 +539,7 @@ def check(executable):
                     expect_ok=True,
                 )
                 created_accounts.discard("bob")
-                print("PASS: unified Rust agent provisioning, isolation, lifecycle, reconcile and retirement")
+                print(f"PASS: unified Rust agent provisioning on {FS}, isolation, lifecycle, reconcile and retirement")
         finally:
             for acct in list(created_accounts):
                 subprocess.run(["userdel", acct], check=False)

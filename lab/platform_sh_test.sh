@@ -58,7 +58,7 @@ eq "$coco_pkg_cmd ${coco_build_pkgs[*]} [$coco_build_path]" "apt-get install car
 eq "$coco_label $coco_pkg $coco_ntp_unit $coco_logrotate $coco_web_group $coco_sftp_server" \
   "Debian apt systemd-timesyncd coco-web www-data /usr/lib/openssh/sftp-server" "Debian names"
 eq "$coco_upgrade_policy $coco_reboot_marker_pkg $coco_kernel_re" "90coco-upgrades reboot-notifier ^linux-image-[a-z][a-z0-9-]*\$" "Debian maintenance"
-eq "[$coco_full_blocker$coco_no_restic$coco_fs_hint$coco_jail_etc$coco_panel_php]" "[]" "Debian has no blockers or extras"
+eq "[$coco_full_blocker$coco_no_restic$coco_jail_etc$coco_panel_php]" "[]" "Debian has no blockers or extras"
 eq "$coco_candidate $coco_detect_versions $coco_check_apparmor $coco_check_selinux $coco_open_firewalld $coco_warn_ufw" \
   "false false false false false false" "Debian runs no extra checks"
 
@@ -119,6 +119,28 @@ unset -f rpm
 eq "$(coco_use_build_tools; echo "$PATH")" "$PATH" "EL has its build tools in the PATH"
 coco_platform_load ubuntu-24.04
 eq "$(coco_use_build_tools; echo "$PATH")" "/usr/lib/rust-1.91/bin:/usr/lib/go-1.26/bin:$PATH" "Ubuntu 24.04 finds its newer ones first"
+
+
+echo "== home volume"
+for c in "ext4 rw,noatime,nodev,nosuid,prjquota" "xfs rw,relatime,attr2,inode64,logbufs=8,logbsize=32k,prjquota"; do
+  read -r type opts <<<"$c"
+  if coco_quota_volume "$type" "$opts"; then pass "$type with prjquota"; else fail "$type with prjquota"; fi
+done
+for c in "ext4 rw,relatime" "xfs rw,relatime,inode64,noquota" "xfs rw,inode64,usrquota,pqnoenforce" "btrfs rw,prjquota" "xfs"; do
+  read -r type opts <<<"$c"
+  if coco_quota_volume "$type" "$opts"; then fail "$c is refused"; else pass "$c is refused"; fi
+done
+coco_platform_load el-10
+help="$(coco_quota_volume_help /home xfs /home)"
+has "$help" "home-volume.sh xfs" "an XFS /home keeps its files"
+lacks "$help" "is empty" "an XFS /home need not be empty"
+help="$(coco_quota_volume_help /home xfs /)"
+has "$help" "home-volume.sh disk" "an XFS system disk: a volume of its own first"
+has "$help" "run grubby --update-kernel=ALL --args=rootflags=prjquota and restart" "or EL's kernel option"
+coco_platform_load debian-13
+has "$(coco_quota_volume_help /home xfs /)" "add rootflags=prjquota to GRUB_CMDLINE_LINUX" "Debian's kernel option"
+lacks "$(coco_quota_volume_help /home ext4 /)" rootflags "ext4 needs a volume of its own"
+lacks "$(coco_quota_volume_help /srv/home xfs /srv)" rootflags "neither is it for another disk"
 
 echo "== version order"
 for c in "1.18.0 1.19.4 0" "1.19.4 1.19.4 1" "1.24.0 1.19.4 1" "1.9.15 1.19.4 0" "1.19.10 1.19.4 1" "257 257 1" "255 257 0"; do

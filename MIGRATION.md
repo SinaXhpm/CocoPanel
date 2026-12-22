@@ -4,7 +4,7 @@ CocoPanel can move accounts from a live cPanel or DirectAdmin server, import bac
 
 ## Prepare the destination
 
-On a clean Debian 13 host, set a fully qualified hostname and enable `prjquota` on the ext4 volume containing `/home`. Run these commands from the repository root with your own server IPs.
+On a clean Debian 13 host, set a fully qualified hostname and enable `prjquota` on the ext4 or XFS volume containing `/home` ([how](deploy/README.md#2-prepare-home)). Run these commands from the repository root with your own server IPs.
 
 ```sh
 sudo bash deploy/install.sh --check --public-ip 203.0.113.8,2001:db8::8

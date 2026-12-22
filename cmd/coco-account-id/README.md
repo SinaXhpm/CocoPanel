@@ -1,6 +1,6 @@
 # Tenant identity reservations
 
-`coco-account-id` reserves a Linux UID and ext4 project ID together for an account on one host. The reseller and account names are case-sensitive. Each account name, UID and project ID is unique across resellers within the registry. The command records reservations only. OS user creation, filesystem project assignment and quota policy publication are later provisioning steps.
+`coco-account-id` reserves a Linux UID and quota project ID together for an account on one host. The reseller and account names are case-sensitive. Each account name, UID and project ID is unique across resellers within the registry. The command records reservations only. OS user creation, filesystem project assignment and quota policy publication are later provisioning steps.
 
 Build for Linux with `CGO_ENABLED=0 go build -o coco-account-id ./cmd/coco-account-id`. Use a single persistent registry per host, owned by the account provisioning operator. Its directory has mode 0700 and belongs under an administrator-controlled parent. Back up the registry along with tenant data and restore the matching registry before allocating further IDs.
 

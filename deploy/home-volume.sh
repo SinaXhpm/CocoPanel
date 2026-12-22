@@ -1,32 +1,99 @@
 #!/usr/bin/env bash
 # Gives the customers' homes a file system that can limit each account's disk
-# space (ext4 with project quotas), which the panel requires. Once, before
+# space (project quotas), which the panel requires. Once, before
 # deploy/install.sh, on a server whose /home cannot do it yet:
 #
 #   home-volume.sh image SIZE_GIB   a file on the system disk holds /home;
 #                                   for a server with one disk
 #   home-volume.sh disk /dev/NAME   an empty disk or partition of its own;
 #                                   faster, and the better choice
+#   home-volume.sh xfs              /home is an XFS file system of its own
+#                                   already, as AlmaLinux and Rocky Linux make
+#                                   it: turns its quotas on
 #
-# It touches nothing that holds data: /home must be empty and the disk must
-# be blank. HOME_BASE=/srv/home ... puts the homes elsewhere.
+# It touches nothing that holds data. For the first two, /home must be empty
+# and the disk must be blank; they make an ext4 file system. The third keeps
+# all files. HOME_BASE=/srv/home ... puts the homes elsewhere.
 set -euo pipefail
 
 home="${HOME_BASE:-/home}"
 image=/var/lib/coco-home.img
 die() { echo "ERROR: $*" >&2; exit 1; }
 [[ "$(id -u)" -eq 0 ]] || die "run this as root."
-[[ $# -eq 2 ]] || { sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 2; }
+[[ $# -eq 2 || "$*" == xfs ]] || { sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 2; }
 [[ "$home" == /?* && "$home" != / ]] || die "HOME_BASE must be a folder such as /home."
 
+# Whether $home is mounted with project quotas that are enforced.
+has_quotas() { [[ ",$(findmnt -no OPTIONS "$home")," == *,prjquota,* ]]; }
+reload_units() {
+  if command -v systemctl >/dev/null && [[ -d /run/systemd/system ]]; then systemctl daemon-reload; fi
+}
+
+# XFS turns quotas on only while it is being mounted, not later. So the option
+# goes into /etc/fstab, and the file system is mounted anew.
+enable_xfs_quotas() {
+  local opts config
+  opts="$(findmnt -no OPTIONS "$home")"
+  [[ ",$opts," == *,noquota,* ]] || die "$home has other quotas already ($opts). Add prjquota to its options in /etc/fstab yourself and restart the server."
+  for config in "/boot/config-$(uname -r)" "/lib/modules/$(uname -r)/config"; do
+    [[ ! -r "$config" ]] || grep -qx CONFIG_XFS_QUOTA=y "$config" || die "this kernel has no quotas for XFS."
+  done
+  cp -p /etc/fstab /etc/fstab.new-coco
+  if ! awk -v home="$home" '
+      $1 !~ /^#/ && $2 == home && $3 == "xfs" {
+        n = split("nodev nosuid prjquota", want, " ")
+        for (i = 1; i <= n; i++)
+          if (index("," $4 ",", "," want[i] ",") == 0) $4 = $4 "," want[i]
+        found++
+      }
+      { print }
+      END { exit found != 1 }' /etc/fstab > /etc/fstab.new-coco; then
+    rm -f /etc/fstab.new-coco
+    die "/etc/fstab has no single xfs line for $home. Add prjquota to the options it is mounted with yourself, and restart the server."
+  fi
+  if cmp -s /etc/fstab /etc/fstab.new-coco; then
+    rm -f /etc/fstab.new-coco # an earlier run's change, which waits for a restart
+  else
+    cp -p /etc/fstab /etc/fstab.before-xfs-quotas
+    mv -f /etc/fstab.new-coco /etc/fstab
+    reload_units
+  fi
+  cd /
+  if ! umount "$home" 2>/dev/null; then
+    echo "$home is in use, so its quotas start with the next restart: its line in /etc/fstab has them now."
+    echo "Restart the server, then run deploy/install.sh, which checks them. The restart counts every file once, which can take minutes."
+    echo "Should $home be missing after it, put /etc/fstab.before-xfs-quotas back as /etc/fstab."
+    return
+  fi
+  if ! mount "$home" || ! has_quotas; then
+    umount "$home" 2>/dev/null || true
+    [[ ! -e /etc/fstab.before-xfs-quotas ]] || mv -f /etc/fstab.before-xfs-quotas /etc/fstab
+    reload_units
+    mount "$home" || die "$home could not be mounted again; /etc/fstab is as it was before."
+    die "$home could not be mounted with project quotas; everything is as it was before."
+  fi
+  echo "$home is ready, with all its files. Now run deploy/install.sh."
+}
+
 if mountpoint -q "$home"; then
-  opts="$(findmnt -no FSTYPE,OPTIONS "$home")"
-  if [[ "$opts" == ext4*prjquota* ]]; then
+  fstype="$(findmnt -no FSTYPE "$home")"
+  if [[ "$fstype" == ext4 || "$fstype" == xfs ]] && has_quotas; then
     echo "$home is ready already."
     exit 0
   fi
-  die "$home is a file system of its own ($opts). To change it: save its files, unmount it, run 'tune2fs -O project,quota -Q prjquota $(findmnt -no SOURCE "$home")', add prjquota to its options in /etc/fstab and mount it again."
+  case "$fstype" in
+    xfs)
+      [[ "$1" == xfs ]] || die "$home is an XFS file system of its own. Turn its quotas on instead, which keeps its files: home-volume.sh xfs"
+      enable_xfs_quotas
+      exit 0
+      ;;
+    ext4)
+      die "$home is an ext4 file system of its own without project quotas. To change it: save its files, unmount it, run 'tune2fs -O project,quota -Q prjquota $(findmnt -no SOURCE "$home")', add prjquota to its options in /etc/fstab and mount it again."
+      ;;
+    *) die "$home is a file system of its own ($fstype), which cannot limit accounts. It takes ext4 or XFS." ;;
+  esac
 fi
+[[ "$1" != xfs ]] || die "$home is not a file system of its own. See 'Prepare /home' in deploy/README.md."
 if [[ -d "$home" ]] && find "$home" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit | grep -q .; then
   die "$home is not empty; move what is in it away first, for example: mv $home $home.old"
 fi
@@ -68,8 +135,8 @@ fi
 install -d -m 0755 "$home"
 cp -p /etc/fstab /etc/fstab.before-coco
 printf '%s %s ext4 %s 0 %s\n' "$source" "$home" "$options" "$check" >> /etc/fstab
-if command -v systemctl >/dev/null && [[ -d /run/systemd/system ]]; then systemctl daemon-reload; fi
-if ! mount "$home" || [[ "$(findmnt -no OPTIONS "$home")" != *prjquota* ]]; then
+reload_units
+if ! mount "$home" || ! has_quotas; then
   umount "$home" 2>/dev/null || true
   mv -f /etc/fstab.before-coco /etc/fstab
   [[ "$1" != image ]] || rm -f "$image" # made a moment ago, and empty

@@ -9,6 +9,7 @@ use coco_agent_core::Result;
 mod unix_agent {
     use crate::policy::{load_policy, Desired, Policy, Request};
     use crate::Result;
+    use coco_agent_core::quota::{enforced, file_system};
     use nix::fcntl::{Flock, FlockArg};
     use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
     use nix::unistd::Uid;
@@ -94,15 +95,14 @@ mod unix_agent {
     fn apply(d: &Desired) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let dev = format!("/dev/disk/by-uuid/{}", d.volume);
-        if !fs::metadata(&dev)?.file_type().is_block_device()
-            || helper(
-                deadline,
-                "/usr/sbin/blkid",
-                &["-p", "-s", "TYPE", "-o", "value", &dev],
-            )? != "ext4"
-        {
-            return Err("configured ext4 block device unavailable".into());
+        if !fs::metadata(&dev)?.file_type().is_block_device() {
+            return Err("configured block device unavailable".into());
         }
+        let fs_type = file_system(&helper(
+            deadline,
+            "/usr/sbin/blkid",
+            &["-p", "-s", "TYPE", "-o", "value", &dev],
+        )?)?;
         let options = helper(
             deadline,
             "/usr/bin/findmnt",
@@ -114,12 +114,12 @@ mod unix_agent {
                 "--source",
                 &format!("UUID={}", d.volume),
                 "--types",
-                "ext4",
+                fs_type,
                 "--output",
                 "OPTIONS",
             ],
         )?;
-        if !options.split(',').any(|s| s == "prjquota") {
+        if !enforced(&options) {
             return Err("project quotas unavailable".into());
         }
         helper(

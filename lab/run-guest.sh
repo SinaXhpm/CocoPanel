@@ -41,9 +41,13 @@ python3 quota_smoke.py
 if [[ -x ./coco-quota-agent ]]; then
     panel=()
     if [[ -x ./coco-billing ]]; then panel=(./coco-billing); fi
-    python3 quota_agent_live.py ./coco-quota-agent "${panel[@]}"
+    for fs in ext4 xfs; do
+        COCO_LAB_FS=$fs python3 quota_agent_live.py ./coco-quota-agent "${panel[@]}"
+    done
 fi
 if [[ -x ./coco-agent ]]; then
-    python3 agent_live.py ./coco-agent
+    for fs in ext4 xfs; do
+        COCO_LAB_FS=$fs python3 agent_live.py ./coco-agent
+    done
     python3 agent_systemd_live.py ./coco-agent
 fi

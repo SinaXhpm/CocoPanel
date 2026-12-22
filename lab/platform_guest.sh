@@ -35,7 +35,7 @@ echo "PASS package resolution: ${coco_base_pkgs[*]}"
 resolves "${coco_build_pkgs[@]}" || { echo "FAIL: the build packages do not resolve" >&2; exit 1; }
 echo "PASS build package resolution: ${coco_build_pkgs[*]}"
 
-# The host checks; an FQDN and an ext4 home volume with prjquota are the
+# The host checks; an FQDN and a home volume with prjquota are the
 # VM's business, so a failure here is reported, not fatal.
 if bash deploy/install.sh --check --profile web-only --bin-dir "$bin_dir"; then
   echo "PASS installer preflight"

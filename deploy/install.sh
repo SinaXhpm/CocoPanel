@@ -16,7 +16,7 @@ usage() {
   cat <<'EOF'
 Usage: sudo bash deploy/install.sh [--check] [--bin-dir PATH] [--profile full|web-only] [--home-base /home] [--public-ip IP[,IP]] [--admin-user admin] [--scheduled-reboots|--fast-reboots]
 --check runs preflight checks without changing the host. --bin-dir uses trusted prebuilt Linux binaries.
-Requires a clean Debian 13 (trixie) host with ext4 + prjquota support on home storage;
+Requires a clean Debian 13 (trixie) host with ext4 or XFS + prjquota on home storage;
 deploy/home-volume.sh sets that up. Programs are taken from --bin-dir, or from bin/ when
 deploy/build.sh has put them there, and are built here otherwise. Ubuntu 22.04,
 24.04 and 26.04 LTS, AlmaLinux 10 and Rocky Linux 10 are untested candidates for --profile web-only
@@ -159,14 +159,8 @@ fi
 fstype="$(findmnt -no FSTYPE -T "$COCO_HOME_BASE")"
 vol_uuid="$(findmnt -no UUID -T "$COCO_HOME_BASE")"
 mount_opts="$(findmnt -no OPTIONS -T "$COCO_HOME_BASE")"
-if [[ "$fstype" != "ext4" || -z "$vol_uuid" || "$mount_opts" != *prjquota* ]]; then
-  cat >&2 <<EOF
-ERROR: ${COCO_HOME_BASE} cannot limit the disk space of accounts: that takes ext4 with the mount option prjquota (found ${fstype}).
-This sets it up, if ${COCO_HOME_BASE} is empty; run one of them and start again:
-  bash deploy/home-volume.sh disk /dev/NAME     with an empty disk or partition
-  bash deploy/home-volume.sh image 50           with 50 GiB of the system disk
-EOF
-  [[ -z "$coco_fs_hint" ]] || echo "$coco_fs_hint" >&2
+if [[ -z "$vol_uuid" ]] || ! coco_quota_volume "$fstype" "$mount_opts"; then
+  coco_quota_volume_help "$COCO_HOME_BASE" "$fstype" "$(findmnt -no TARGET -T "$COCO_HOME_BASE")" >&2
   exit 1
 fi
 

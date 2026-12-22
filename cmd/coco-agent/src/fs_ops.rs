@@ -1,4 +1,5 @@
-use crate::exec::run_timeout;
+use crate::exec::{run_timeout, shown};
+use coco_agent_core::quota::{enforced, file_system};
 use coco_agent_core::render::AccountPaths;
 use coco_agent_core::ssh::render_authorized_keys;
 use coco_agent_core::validate::validate_rel_clean_path;
@@ -59,24 +60,29 @@ pub fn open_root_dir_locked(path: &Path, mode: u32) -> Result<Flock<File>> {
     Ok(lock)
 }
 
-/// Verifies the configured ext4 block device has `prjquota` enabled AND that `home_base`
+/// The volume the homes are on, checked by [`verify_quota_volume`].
+pub struct QuotaVolume {
+    pub dev: String,
+    pub fs_type: &'static str,
+}
+
+/// Verifies the configured ext4 or XFS block device has `prjquota` enabled AND that `home_base`
 /// resides on that exact volume UUID so tenant files cannot bypass disk quotas.
-pub fn verify_ext4_prjquota(
+pub fn verify_quota_volume(
     deadline: Instant,
     volume_uuid: &str,
     home_base: &str,
-) -> Result<String> {
+) -> Result<QuotaVolume> {
     let dev = format!("/dev/disk/by-uuid/{volume_uuid}");
-    if !fs::metadata(&dev)?.file_type().is_block_device()
-        || run_timeout(
-            deadline,
-            "/usr/sbin/blkid",
-            &["-p", "-s", "TYPE", "-o", "value", &dev],
-            None,
-        )? != "ext4"
-    {
-        return Err("configured ext4 block device unavailable".into());
+    if !fs::metadata(&dev)?.file_type().is_block_device() {
+        return Err("configured block device unavailable".into());
     }
+    let fs_type = file_system(&run_timeout(
+        deadline,
+        "/usr/sbin/blkid",
+        &["-p", "-s", "TYPE", "-o", "value", &dev],
+        None,
+    )?)?;
     let options = run_timeout(
         deadline,
         "/usr/bin/findmnt",
@@ -88,13 +94,13 @@ pub fn verify_ext4_prjquota(
             "--source",
             &format!("UUID={volume_uuid}"),
             "--types",
-            "ext4",
+            fs_type,
             "--output",
             "OPTIONS",
         ],
         None,
     )?;
-    if !options.split(',').any(|opt| opt == "prjquota") {
+    if !enforced(&options) {
         return Err("project quotas unavailable on volume".into());
     }
     let home_uuid = run_timeout(
@@ -114,7 +120,29 @@ pub fn verify_ext4_prjquota(
     if home_uuid != volume_uuid {
         return Err("HomeBase is not mounted on configured prjquota volume".into());
     }
-    Ok(dev)
+    Ok(QuotaVolume { dev, fs_type })
+}
+
+/// Whether something could not be written because the account's disk space or
+/// number of files is used up. ext4 answers `EDQUOT` and lets root write on;
+/// XFS answers `ENOSPC`, as for a full disk, and holds root to the limits too.
+pub fn is_full(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error)
+        .is_some_and(|c| c == nix::libc::EDQUOT || c == nix::libc::ENOSPC)
+}
+
+/// For writes into a home: says so when there was no room for them.
+pub fn explain_full(
+    e: Box<dyn std::error::Error + Send + Sync>,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    if !is_full(e.as_ref()) {
+        return e;
+    }
+    shown(
+        "there is no room for this in the account: its disk space or number of files is used up, or the server's disk is full. Make room, then do this again"
+            .into(),
+    )
 }
 
 /// Creates `path` and hands it to `uid:gid`, for directories under
@@ -236,7 +264,7 @@ fn open_account_home(home_dir: &str, uid: u32) -> Result<File> {
     Ok(home)
 }
 
-/// Prepares the tenant home tree, applying ext4 project inheritance (`chattr -p <proj> +P`)
+/// Prepares the tenant home tree, applying project inheritance (`chattr -p <proj> +P`)
 /// to the root directory BEFORE creating subdirectories or SSH keys.
 pub fn prepare_account_storage(
     deadline: Instant,
@@ -355,35 +383,83 @@ pub fn write_sieve_script(
         return Ok(());
     };
     let dir = ensure_child_dir(&sieve, email, uid, uid, 0o700)?;
-    let tmp = at(&dir, &format!(".coco.sieve.tmp.{}", std::process::id()))?;
-    let _ = fs::remove_file(&tmp);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    std::os::unix::fs::fchown(&f, Some(uid), Some(uid))?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, at(&dir, "coco.sieve")?)?;
+    write_account_file(&dir, "coco.sieve", uid, text)?;
+    let target = format!("{email}/coco.sieve");
+    if fs::read_link(&link).is_ok_and(|t| t == Path::new(&target)) {
+        return Ok(());
+    }
     // The link is replaced, never followed: a new link renamed over it.
     let tmp_link = at(
         &sieve,
         &format!(".{email}.sieve.tmp.{}", std::process::id()),
     )?;
     let _ = fs::remove_file(&tmp_link);
-    std::os::unix::fs::symlink(format!("{email}/coco.sieve"), &tmp_link)?;
+    std::os::unix::fs::symlink(&target, &tmp_link)?;
     std::os::unix::fs::lchown(&tmp_link, Some(uid), Some(uid))?;
     fs::rename(&tmp_link, &link)?;
     sieve.sync_all()?;
     Ok(())
 }
 
-/// Writes `authorized_keys` through an open handle on `.ssh`: the temporary
-/// file is created with `O_EXCL` and renamed within that directory, so a
-/// symlink the account placed there is replaced, never followed.
+/// Writes the account's file `name` in the open directory `dir`: a temporary
+/// file, created with `O_EXCL`, is renamed over it, so a symlink the account
+/// placed there is replaced, never followed.
+///
+/// A home at its limit has no room for a second file where root is held to
+/// the quota as well (XFS). The old file is then written over: whoever must
+/// lose their SSH key could fill the disk to keep it. If even that fails, the
+/// file is empty.
+fn write_account_file(dir: &File, name: &str, uid: u32, content: &str) -> Result<()> {
+    let tmp = at(dir, &format!(".{name}.tmp.{}", std::process::id()))?;
+    let _ = fs::remove_file(&tmp);
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(Into::into)
+        .and_then(|f| fill_account_file(&f, uid, content))
+        .and_then(|()| Ok(fs::rename(&tmp, at(dir, name)?)?));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        let old = is_full(e.as_ref())
+            .then(|| open_account_file(dir, name, uid))
+            .flatten();
+        let Some(f) = old else {
+            return Err(e);
+        };
+        if let Err(e) = fill_account_file(&f, uid, content) {
+            f.set_len(0)?;
+            return Err(e);
+        }
+    }
+    dir.sync_all()?;
+    Ok(())
+}
+
+fn fill_account_file(mut f: &File, uid: u32, content: &str) -> Result<()> {
+    f.set_len(0)?;
+    std::os::unix::fs::fchown(f, Some(uid), Some(uid))?;
+    f.set_permissions(Permissions::from_mode(0o600))?;
+    f.write_all(content.as_bytes())?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Opens the account's own file for writing, if it is a plain file with this
+/// one name: a second name could be a file the account wants to keep.
+fn open_account_file(dir: &File, name: &str, uid: u32) -> Option<File> {
+    let f = OpenOptions::new()
+        .write(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(at(dir, name).ok()?)
+        .ok()?;
+    let meta = f.metadata().ok()?;
+    (meta.is_file() && meta.uid() == uid && meta.nlink() == 1).then_some(f)
+}
+
+/// Writes `authorized_keys` through an open handle on `.ssh`.
 fn write_keys_in_home(home: &File, uid: u32, content: &str) -> Result<()> {
     let ssh = ensure_child_dir(home, ".ssh", uid, uid, 0o700)?;
     let keys = at(&ssh, "authorized_keys")?;
@@ -394,24 +470,7 @@ fn write_keys_in_home(home: &File, uid: u32, content: &str) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    let tmp_keys = at(
-        &ssh,
-        &format!(".authorized_keys.tmp.{}", std::process::id()),
-    )?;
-    let _ = fs::remove_file(&tmp_keys);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(&tmp_keys)?;
-    f.write_all(content.as_bytes())?;
-    std::os::unix::fs::fchown(&f, Some(uid), Some(uid))?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp_keys, &keys)?;
-    ssh.sync_all()?;
-    Ok(())
+    write_account_file(&ssh, "authorized_keys", uid, content)
 }
 
 /// Reads an optional regular file without following symlinks, capped at `max_bytes`.
@@ -685,6 +744,37 @@ mod tests {
             fs::read_to_string(&keys).unwrap(),
             "ssh-ed25519 AAAA test\n"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_full_home_keeps_the_old_file_only_as_a_place_to_write() {
+        let full = |c| is_full(&std::io::Error::from_raw_os_error(c));
+        assert!(full(nix::libc::EDQUOT) && full(nix::libc::ENOSPC));
+        assert!(!full(nix::libc::EACCES));
+        let told = explain_full(std::io::Error::from_raw_os_error(nix::libc::ENOSPC).into());
+        assert!(told.to_string().contains("no room"), "{told}");
+        assert_eq!(explain_full("other".into()).to_string(), "other");
+
+        let root = scratch("full");
+        let uid = fs::metadata(&root).unwrap().uid();
+        let dir = open_dir_nofollow(&root).unwrap();
+        let keys = root.join("keys");
+        fs::write(&keys, "one\ntwo\n").unwrap();
+        let old = open_account_file(&dir, "keys", uid).unwrap();
+        fill_account_file(&old, uid, "two\n").unwrap();
+        assert_eq!(fs::read_to_string(&keys).unwrap(), "two\n");
+        assert_eq!(fs::metadata(&keys).unwrap().mode() & 0o777, 0o600);
+
+        // Nothing but the account's own plain file with one name is opened.
+        assert!(open_account_file(&dir, "keys", uid + 1).is_none());
+        assert!(open_account_file(&dir, "missing", uid).is_none());
+        symlink(&keys, root.join("link")).unwrap();
+        assert!(open_account_file(&dir, "link", uid).is_none());
+        fs::create_dir(root.join("folder")).unwrap();
+        assert!(open_account_file(&dir, "folder", uid).is_none());
+        fs::hard_link(&keys, root.join("second")).unwrap();
+        assert!(open_account_file(&dir, "keys", uid).is_none());
         fs::remove_dir_all(&root).unwrap();
     }
 
