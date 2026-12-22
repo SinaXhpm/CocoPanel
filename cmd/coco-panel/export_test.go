@@ -204,7 +204,9 @@ func TestExportMetadataRoundTrips(t *testing.T) {
 // A second run of the installer gives the admin login it made a new
 // password, until somebody has signed in with it.
 func TestBootstrapAgain(t *testing.T) {
-	dir := t.TempDir()
+	// The panel makes the folder itself: on Linux it refuses one others can read,
+	// as t.TempDir() is.
+	dir := filepath.Join(t.TempDir(), "state")
 	var out bytes.Buffer
 	boot := func(password string, args ...string) error {
 		t.Setenv("COCO_PANEL_PASSWORD", password)
@@ -264,7 +266,7 @@ func TestBootstrapAgain(t *testing.T) {
 	}
 	// Without a login yet, -again makes it.
 	t.Setenv("COCO_PANEL_PASSWORD", "fourth-password-4")
-	if err := run([]string{"bootstrap", "-state", t.TempDir(), "-username", "admin", "-again"}, &bytes.Buffer{}); err != nil {
+	if err := run([]string{"bootstrap", "-state", filepath.Join(t.TempDir(), "state"), "-username", "admin", "-again"}, &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
 }
