@@ -855,10 +855,7 @@ fn step_rank(s: Step) -> u8 {
 }
 
 fn key_addr(k: IpKey) -> IpAddr {
-    match k {
-        IpKey::V4(a) => IpAddr::V4(a.into()),
-        IpKey::V6Prefix(p) => IpAddr::V6((u128::from(p) << 64).into()),
-    }
+    k.addr()
 }
 
 #[cfg(test)]

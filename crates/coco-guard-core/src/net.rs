@@ -30,6 +30,14 @@ pub enum IpKey {
 }
 
 impl IpKey {
+    /// The address, or the first one of the /64.
+    pub fn addr(self) -> IpAddr {
+        match self {
+            IpKey::V4(a) => IpAddr::V4(a.into()),
+            IpKey::V6Prefix(p) => IpAddr::V6((u128::from(p) << 64).into()),
+        }
+    }
+
     pub fn of(ip: IpAddr) -> Self {
         match canonical_ip(ip) {
             IpAddr::V4(v4) => IpKey::V4(u32::from(v4)),

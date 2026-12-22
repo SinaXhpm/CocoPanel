@@ -145,6 +145,10 @@ Every login result goes to stderr as `auth-failure ip=… user=…` or `auth-suc
 | `GET /api/v1/security/overview` | anyone signed in | Admins: guard counters, every active block, sites and logins under attack. Resellers and users (and admins with `?account=`): only the blocks and targets of their own accounts, each with its `account`, and no counters. A block with a `site` holds for that site only |
 | `GET /api/v1/security/incidents` | anyone signed in | Login, WAF and PHP protection events, oldest first. `?since=` (Unix seconds) and `?limit=` (1 to 2000, default 200). Admins get every event; resellers and users (and admins with `?account=`) the newest `limit` of those aimed at their own accounts, each with its `account` |
 | `POST /api/v1/security/ban` | admin | Block an address (not the caller's own) |
+| `GET /api/v1/security/cloudflare?account=` | account in scope | [Blocks at Cloudflare](#blocks-outside-the-server): `{on, token_set, zones, blocks: [{source, zone, mode, until}], error, synced_at}` |
+| `POST /api/v1/security/cloudflare` | account in scope | `{account, on}`. Turning it on needs the account's saved Cloudflare token (`POST /api/v1/ssl/cloudflare`) and tries it on every zone, at most 10 times an hour per user; turning it off removes the panel's rules and answers `left_behind`, those it could not remove |
+| `GET /api/v1/security/null-route` | admin | [The null-route script](#blocks-outside-the-server): `{on, min_secs, max, blocks: [{source, until, done}], error, synced_at}` |
+| `POST /api/v1/security/null-route` | admin | `{on, min_secs, max}`: which bans the script gets (at least 900 to 604800 seconds long; 1 to 1000 addresses at once). Refused while the agent finds no script it may run |
 | `POST /api/v1/security/waf` | admin | ModSecurity/CRS settings through the agent |
 | `POST /api/v1/security/php-guard` | admin, reseller | Snuffleupagus policy for an account in scope |
 | `POST /api/v1/security/malware/scan` | account in scope | Scan the account's files |
@@ -161,6 +165,21 @@ The guard knows addresses, login names and site names, not accounts, so the pane
 - for PHP events, the account the guard names.
 
 Events with no target, with a name the guard cut at 64 characters, or matching no account or two accounts stay admin-only. A block is shown when an event in the guard's newest 2000 set it (same address, service, reason and step, ending at the same time). The guard forgets its events when it restarts, so blocks from before then stay admin-only. Resellers and users read only the guard's newest 2000 events (fewer when WAF records are large), so a quiet account's older events may be missing on a busy server. `?account=` must be a valid account name (else 400) that exists (404) and that the caller manages (403). A bad `since` or `limit` is a 400 for every role. The Security tab shows these views to resellers and users, read-only: only admins lift blocks on other addresses.
+
+### Blocks outside the server
+
+A flood larger than the server's link, and visitors that come through Cloudflare, cannot be stopped by the server's own firewall. So the panel can pass the guard's bans on, and takes them back when they end or are lifted. Both ways are off until someone turns them on. Every minute the panel compares the guard's list with what it has asked for. Each block is noted before it is asked for, so nothing is left behind by a crash or a restart of the panel. Never passed on: private and reserved addresses, this server's own, those on the guard's allow list, Cloudflare's own, and bans with less than 10 minutes left. While the guard does not answer, nothing new is passed on and only what has ended is taken back.
+
+**At Cloudflare**, per account. The token saved for certificates needs one more right for this, Zone > Firewall Services > Edit (the name comes from Cloudflare's dashboard; whether a token has it shows only when the panel adds a rule and removes it again, for an address no visitor can have). The rules are IP Access rules, which every Cloudflare plan has.
+
+- Only bans set by an attack on that account go to its zones: the ones its owner sees under Security. Bans an admin set by hand, and those for attacks on other customers or on the server, do not, so nobody learns from Cloudflare whom somebody else blocked.
+- An address that attacked the server directly gets a `block` rule in all the account's zones. One known only from [Cloudflare's header](../coco-guard/README.md#sites-behind-cloudflare) is not proven, so it gets `managed_challenge` (a browser check), and only in the zone of the site it attacked.
+- At most 20 zones and 500 rules per account, and 60 changes a minute. Cloudflare takes 1,200 requests in 5 minutes from one login and 50,000 rules per Cloudflare account.
+- A rule the owner made for the same address stays as it is. The panel removes only rules it added, known by their ID or by a mark in their note.
+- After an error the account's zones are left alone for 5 minutes and `error` tells what Cloudflare said. A rule that cannot be removed for 7 days, for example because a new token does not reach its zone, is forgotten and stays at Cloudflare until the owner removes it.
+- Turning it off, removing the token and terminating the account remove the rules first.
+
+**At the provider**, for the whole server. The administrator writes `/etc/coco/hooks/null-route`, which asks the provider to drop an address ([what the script gets](../coco-agent/README.md#the-null-route-script)). It gets every whole-server ban of at least `min_secs` (default a day), by hand or automatic, but none that holds for one site only; at most `max` addresses at once (default 100), the longest bans first. After a restart of the server every address is given to it again. When the script fails for 15 minutes, admins get an alert.
 
 ## Host firewall
 
@@ -670,7 +689,7 @@ The password goes to the agent for that one request. It is not stored, not logge
 | `GET /api/v1/ssl?account=` | account in scope | Each domain's certificate: `state` (`none`, `issuing`, `ok`, `failed`), CA, names, expiry, next renewal, last error |
 | `POST /api/v1/ssl/issue` | account in scope | `{account, domain, wildcard}` gets a certificate in the background (202); at most 10 requests an hour per user, not again within a day of a successful one. `wildcard` adds `*.<domain>`, checked over DNS: the domain's zone must be hosted here and its name servers must be this server's, or the zone must be at Cloudflare, DigitalOcean, Linode or Hetzner and reached by the account's token there (below). Renewals keep the choice |
 | `GET /api/v1/ssl/cloudflare?account=` | account in scope | `{set, zones, domains, updated_at}`: whether the account has a Cloudflare API token, and the Cloudflare zones and account domains it reached when saved. The token is never returned |
-| `POST /api/v1/ssl/cloudflare` | account in scope | `{account, token}` checks the token with Cloudflare and saves it, sealed; refused when it reaches none of the account's domains, and for the Global API Key. At most 10 checks an hour per user. `{account, remove: true}` removes it. Both answer `left_behind`: check records that could not be removed |
+| `POST /api/v1/ssl/cloudflare` | account in scope | `{account, token}` checks the token with Cloudflare and saves it, sealed; refused when it reaches none of the account's domains, and for the Global API Key. At most 10 checks an hour per user. `{account, remove: true}` removes it. Both answer `left_behind`: check records, and [blocks](#blocks-outside-the-server), that could not be removed |
 | `GET /api/v1/ssl/digitalocean?account=` | account in scope | The same for a DigitalOcean API token |
 | `POST /api/v1/ssl/digitalocean` | account in scope | The same for a DigitalOcean API token: `{account, token}` checks it with DigitalOcean and saves it, sealed, or `{account, remove: true}` removes it. Its checks count apart from Cloudflare's, 10 an hour per user |
 | `GET /api/v1/ssl/linode?account=`, `POST /api/v1/ssl/linode` | account in scope | The same for a Linode API token, with its own count of checks |

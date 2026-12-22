@@ -141,6 +141,7 @@ func (s *Server) collectAlerts(ctx context.Context, st panelauth.AlertSettings, 
 	if s.cfg.GuardSocket == "" || !s.guardAlerts(ctx, now, add) {
 		unknown = append(unknown, "guard", "guard:")
 	}
+	s.nullRouteAlert(ctx, now, add)
 	if raw, err := s.cfg.ReadUsage(ctx); err == nil {
 		if ixErr == nil {
 			s.usageAlerts(raw, ix, put)

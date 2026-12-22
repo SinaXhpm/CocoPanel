@@ -141,6 +141,11 @@ impl Proxied {
         }
     }
 
+    /// Whether an address is Cloudflare's own.
+    pub fn covers(&self, ip: IpAddr) -> bool {
+        self.networks.contains(canonical_ip(ip))
+    }
+
     /// Who a request from `remote` to `host` is from. `header` is its
     /// `CF-Connecting-IP`.
     pub fn client(&self, remote: IpAddr, header: Option<&str>, host: &str, now: u64) -> Client {

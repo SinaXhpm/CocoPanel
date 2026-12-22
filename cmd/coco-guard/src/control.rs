@@ -16,7 +16,9 @@ pub const MAX_REQUEST: usize = 4096;
 pub enum ControlRequest {
     /// Counters and table sizes.
     Status,
-    /// Every active response (delay, challenge or ban).
+    /// Every active response (delay, challenge or ban). `trusted` and
+    /// `cloudflare` mark sources on the allow list and in Cloudflare's
+    /// networks: nothing outside this server may be told to block them.
     List,
     /// The response for one address, if any: the server's, or else one that
     /// holds for a single `site`.
@@ -94,7 +96,13 @@ pub fn handle(s: &mut Shared, raw: &[u8], now: u64) -> Value {
                 .engine
                 .active(now)
                 .map(|a| {
-                    let row = json!({"source": a.key, "decision": a.decision});
+                    let mut row = json!({"source": a.key, "decision": a.decision});
+                    if s.engine.trusted(a.key.addr()) {
+                        row["trusted"] = json!(true);
+                    }
+                    if s.proxied.covers(a.key.addr()) {
+                        row["cloudflare"] = json!(true);
+                    }
                     with_site(row, Some(&a))
                 })
                 .collect();
@@ -192,6 +200,27 @@ mod tests {
         };
         assert_eq!(row(0), ["172.68.1.2", "blog.example", "edge"]);
         assert_eq!(row(1), ["203.0.113.5", "shop.example", "visitor"]);
+        assert_eq!(r["active"][0]["cloudflare"], true);
+        assert_eq!(r["active"][1]["cloudflare"], Value::Null);
+        // An address of the allow list, named in the header.
+        let line = "172.68.1.2\tshop.example\tPOST\t/wp-login.php\t\t200\t192.0.2.7";
+        for _ in 0..8 {
+            s.on_web(parse_web_login(line).unwrap(), 11);
+        }
+        let l = handle(&mut s, br#"{"op":"list"}"#, 12);
+        let of = |ip: &str| {
+            l["active"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["source"] == ip)
+                .unwrap()["trusted"]
+                .clone()
+        };
+        assert_eq!(
+            (of("192.0.2.7"), of("203.0.113.5")),
+            (json!(true), Value::Null)
+        );
         let lookup = br#"{"op":"lookup","ip":"203.0.113.5"}"#;
         let r = handle(&mut s, lookup, 12);
         assert_eq!(

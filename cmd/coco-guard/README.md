@@ -77,7 +77,7 @@ Quarantine moves files to `~/.coco-quarantine/` with no permissions. Per-account
 |---|---|---|
 | `/run/coco-guard/gate.sock` | `www-data` | nginx `auth_request` for login URLs |
 | `/run/coco-guard/weblog.sock` | `www-data` | nginx syslog datagrams for every POST ([snippet](../../deploy/nginx/coco-guard.conf)) |
-| `/run/coco-guard/control.sock` | `coco-panel` | Panel: `status`, `list`, `lookup`, `lift`, `ban`, `incidents`, `attacked`, `proxied`, `confirm-proxied` (one JSON line each way). A `list` row or `lookup` with a `site` holds for that site only, and its `via` says whether the address is the `visitor`'s or Cloudflare's (`edge`) |
+| `/run/coco-guard/control.sock` | `coco-panel` | Panel: `status`, `list`, `lookup`, `lift`, `ban`, `incidents`, `attacked`, `proxied`, `confirm-proxied` (one JSON line each way). A `list` row or `lookup` with a `site` holds for that site only, and its `via` says whether the address is the `visitor`'s or Cloudflare's (`edge`). A `list` row has `trusted` when the address is on the allow list and `cloudflare` when it is Cloudflare's: these are never passed on to others |
 
 The nginx sockets belong to `web-group`. On AlmaLinux and Rocky Linux the installer sets it to `nginx`, `trusted-units` `ssh` to `sshd.service`, and gives the service the `nginx` group with a drop-in ([platforms](../../deploy/PLATFORMS.md)).
 
@@ -98,4 +98,4 @@ On Debian 13 (WSL2, 8 threads):
 ## Not done yet
 
 - nginx with the gate, ModSecurity with CRS v4 and Snuffleupagus have not been loaded on a test VM. The CRS v4 release and the Snuffleupagus packages need their own source decision.
-- Upstream hooks (Cloudflare, null-route) are not built. There is no XDP program: bans are dropped by nftables before connection tracking. Country blocks are in the agent's firewall (`apply-firewall`).
+- The guard has no network, so the panel passes its bans on to Cloudflare or to the provider ([blocks outside the server](../coco-panel/README.md#blocks-outside-the-server)). There is no XDP program: bans are dropped by nftables before connection tracking. Country blocks are in the agent's firewall (`apply-firewall`).

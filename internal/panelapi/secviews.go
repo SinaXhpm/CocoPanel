@@ -252,14 +252,38 @@ func (sc *secScope) incidents(raw json.RawMessage) ([]map[string]json.RawMessage
 	return out, nil
 }
 
+// guardBlock is a row of the guard's list of active responses.
+type guardBlock struct {
+	Source string `json:"source"`
+	// Site is set when it holds for one site behind Cloudflare; Via is as
+	// in guardIncident.
+	Site string `json:"site"`
+	Via  string `json:"via"`
+	// The source is on the guard's allow list, or Cloudflare's own.
+	Trusted    bool `json:"trusted"`
+	Cloudflare bool `json:"cloudflare"`
+	Decision   *struct {
+		Step   guardStep `json:"step"`
+		Family string    `json:"family"`
+		Reason string    `json:"reason"`
+		Until  int64     `json:"until"`
+	} `json:"decision"`
+}
+
+func (b guardBlock) key() string {
+	d := b.Decision
+	return blockKey(b.Source, b.Site, d.Family, d.Reason, d.Step.Step, d.Step.Secs, d.Until)
+}
+
 func blockKey(source, site, family, reason, step string, secs, until int64) string {
 	return fmt.Sprintf("%s|%s|%s|%s|%s|%d|%d", source, site, family, reason, step, secs, until)
 }
 
-// active keeps the blocks that incidents aimed at the scope's accounts set:
-// same address, service, reason and step, ending when that response ends,
-// and the same site for one that holds for a single site.
-func (sc *secScope) active(rawActive, rawIncidents json.RawMessage) ([]map[string]json.RawMessage, error) {
+// causes maps the block each login incident set, as guardBlock.key names
+// it, to the account the incident was aimed at, for the accounts sees
+// accepts: same address, service, reason and step, ending when that
+// response ends, and the same site for one that holds for a single site.
+func (ix accountIndex) causes(rawIncidents json.RawMessage, sees func(string) bool) (map[string]string, error) {
 	recs, err := decodeList(rawIncidents)
 	if err != nil {
 		return nil, err
@@ -270,7 +294,7 @@ func (sc *secScope) active(rawActive, rawIncidents json.RawMessage) ([]map[strin
 		if json.Unmarshal(one, &in) != nil || in.Kind != "auth" || in.Source == "" || in.Response == nil {
 			continue
 		}
-		if acct := sc.ix.accountFor(in); sc.sees(acct) {
+		if acct := ix.accountFor(in); sees(acct) {
 			site := ""
 			if in.Via != "" {
 				site = in.Target
@@ -278,27 +302,26 @@ func (sc *secScope) active(rawActive, rawIncidents json.RawMessage) ([]map[strin
 			cause[blockKey(in.Source, site, in.Family, in.Reason, in.Response.Step, in.Response.Secs, in.At+in.Response.Secs)] = acct
 		}
 	}
+	return cause, nil
+}
+
+// active keeps the blocks that incidents aimed at the scope's accounts set.
+func (sc *secScope) active(rawActive, rawIncidents json.RawMessage) ([]map[string]json.RawMessage, error) {
+	cause, err := sc.ix.causes(rawIncidents, sc.sees)
+	if err != nil {
+		return nil, err
+	}
 	list, err := decodeList(rawActive)
 	if err != nil {
 		return nil, err
 	}
 	out := []map[string]json.RawMessage{}
 	for _, one := range list {
-		var a struct {
-			Source   string `json:"source"`
-			Site     string `json:"site"`
-			Decision *struct {
-				Step   guardStep `json:"step"`
-				Family string    `json:"family"`
-				Reason string    `json:"reason"`
-				Until  int64     `json:"until"`
-			} `json:"decision"`
-		}
-		if json.Unmarshal(one, &a) != nil || a.Decision == nil {
+		var b guardBlock
+		if json.Unmarshal(one, &b) != nil || b.Decision == nil {
 			continue
 		}
-		d := a.Decision
-		if acct, ok := cause[blockKey(a.Source, a.Site, d.Family, d.Reason, d.Step.Step, d.Step.Secs, d.Until)]; ok {
+		if acct, ok := cause[b.key()]; ok {
 			if m, ok := withAccount(one, acct); ok {
 				out = append(out, m)
 			}

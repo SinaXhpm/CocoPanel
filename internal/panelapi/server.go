@@ -123,6 +123,10 @@ type Server struct {
 	ai       aiState
 	// dnsHosts tracks DNS-01 records added at outside DNS hosts.
 	dnsHosts dnsHostState
+	// upstream passes the guard's bans on to Cloudflare and the
+	// null-route script.
+	upstream upstreamState
+	bootID   func() string
 	// firewallNotes serialises copying the agent's own firewall undos
 	// into the audit log.
 	firewallNotes sync.Mutex
@@ -160,7 +164,7 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.LocalIPs == nil {
 		cfg.LocalIPs = publicIPs
 	}
-	s := &Server{cfg: cfg, mux: http.NewServeMux(), files: fileclient.New(cfg.FilesDir, cfg.FilesDial)}
+	s := &Server{cfg: cfg, mux: http.NewServeMux(), files: fileclient.New(cfg.FilesDir, cfg.FilesDial), bootID: bootID}
 	s.cfg.ApplyAgent = s.numbered(cfg.ApplyAgent)
 	if s.cfg.ReadUsage == nil {
 		s.cfg.ReadUsage = s.agentUsage
@@ -384,6 +388,10 @@ func (s *Server) registerRoutes() {
 	s.route("GET /api/v1/security/my-ip", s.withSession(false, s.handleSecurityMyIP))
 	s.route("POST /api/v1/security/lift", s.withSession(true, s.handleSecurityLift))
 	s.route("POST /api/v1/security/ban", s.withSession(true, s.handleSecurityBan))
+	s.route("GET /api/v1/security/cloudflare", s.withSession(false, s.handleGetCloudflareBlocks))
+	s.route("POST /api/v1/security/cloudflare", s.withSession(true, s.handleSetCloudflareBlocks))
+	s.route("GET /api/v1/security/null-route", s.withSession(false, s.handleGetNullRoute))
+	s.route("POST /api/v1/security/null-route", s.withSession(true, s.handleSetNullRoute))
 	s.route("POST /api/v1/security/waf", s.withSession(true, s.handleSecurityWaf))
 	s.route("POST /api/v1/security/php-guard", s.withSession(true, s.handleSecurityPhpGuard))
 	s.route("POST /api/v1/security/malware/scan", s.withSession(true, s.handleMalwareScan))

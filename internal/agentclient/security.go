@@ -189,3 +189,23 @@ type ConfigureMailFiltersRequest struct {
 	Filters    MailFilters `json:"Filters"`
 	Generation int64       `json:"Generation"`
 }
+
+// NullRouteRequest runs the administrator's null-route script for blocked
+// addresses that came and went; without any it only looks at the script.
+type NullRouteRequest struct {
+	Action     string   `json:"Action"` // null-route
+	Owner      string   `json:"Owner"`
+	Add        []string `json:"Add,omitempty"`
+	Remove     []string `json:"Remove,omitempty"`
+	Generation int64    `json:"Generation"`
+}
+
+// NullRouteResult is the agent's answer. Script tells whether the script can
+// run and Reason why not. An address in neither Done nor Failed was not
+// begun, for lack of time.
+type NullRouteResult struct {
+	Script bool              `json:"script"`
+	Reason string            `json:"reason"`
+	Done   []string          `json:"done"`
+	Failed map[string]string `json:"failed"`
+}
