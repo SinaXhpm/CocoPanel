@@ -28,7 +28,8 @@ if (( $# )); then
     fi
     umount /run/coco-agent-media
 fi
-apt-get install -y --no-install-recommends nginx php8.4-fpm openssl acl quota xfsprogs e2fsprogs libsqlite3-0
+# The agent keeps accounts off the server's own services with nft.
+apt-get install -y --no-install-recommends nginx php8.4-fpm openssl acl quota xfsprogs e2fsprogs libsqlite3-0 nftables
 dpkg-query -W nginx php8.4-fpm
 if [[ -x ./coco-web-access ]]; then
     export COCO_WEB_ACCESS="$PWD/coco-web-access"
