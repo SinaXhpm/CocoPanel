@@ -94,6 +94,22 @@ func CheckRoute(base, proxy string) error {
 	return nil
 }
 
+// SameServer says whether two base URLs name the same server; "" is
+// Anthropic's.
+func SameServer(a, b string) bool {
+	server := func(raw string) string {
+		if raw == "" {
+			raw = DefaultBaseURL
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return raw
+		}
+		return u.Scheme + "://" + strings.ToLower(u.Host)
+	}
+	return server(a) == server(b)
+}
+
 func onThisMachine(host string) bool {
 	ip := net.ParseIP(host)
 	return host == "localhost" || ip != nil && ip.IsLoopback()
