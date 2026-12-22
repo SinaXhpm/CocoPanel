@@ -76,7 +76,7 @@ func (s *Server) detectRoute(ctx context.Context, domain string) (effective, not
 	if len(mxs) == 0 {
 		return "local", "no MX record: mail goes to the domain's own address", true
 	}
-	local := s.cfg.LocalIPs()
+	local := s.serverIPs(ctx)
 	if len(local) == 0 {
 		return "", "", false
 	}

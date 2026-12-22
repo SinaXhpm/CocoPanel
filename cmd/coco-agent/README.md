@@ -90,6 +90,7 @@ Actions:
 - `configure-ftp`: renders chrooted per-account Pure-FTPd virtual user entries and syncs account FTP state without persisting plaintext credentials. The account's own login (its name, with its system password, for its home) is made with the account, follows `set-password` and is not part of the list. A suspended account's logins are kept but refuse every password.
 - `manage-ftp`: adds, changes or deletes one FTP login; the others keep their passwords, which only the FTP server's file knows.
 - `configure-site`: changes what an owner can set for one domain: folder, PHP version and settings, HTTPS and `www` redirects, rewriting, start pages, listings, upload size, run time, browser cache and compression. What is left out stays as it is (`crates/coco-agent-core/src/sitesettings.rs`).
+- `configure-addresses`: IP addresses of the account's own (`Addresses`: `Ipv4`, `Ipv6`, `MailDomains`, `Helo`; empty takes them away), as the server's interfaces have them. The account's front server blocks also listen there, its main site as the default, with what `coco-default.conf` answers on the shared address beside them; no other account may have the same address. Mail of `MailDomains` leaves through a Postfix service of the account's own in `master.cf` (`coco-out-<account>`, Postfix's SMTP client with `smtp_bind_address` and `smtp_helo_name`), which `/etc/postfix/coco/_all.transports` names in `sender_dependent_default_transport_maps`, ahead of tables that were there. Neither is touched on a server where no account sends from its own address; `-reconcile` puts them back after edits by hand. The panel decides which domains are ready.
 - `account-details`: everything the owner can see and set, in one answer: domains with their settings, databases, cron jobs, FTP logins and the plan's limits. Read-only, without passwords, hashes or keys.
 - `cron-action`: `status` (when each job last ran, how it ended, when it runs next), `run` (one now) and `log` (what it printed). Changes no settings.
 - `dns-zone-records`: the records of one of the account's zones, as PowerDNS has them now. Read-only.
@@ -181,6 +182,13 @@ just set up, every service used once:
 python3 lab/sites_files_live.py /path/to/coco-agent /path/to/coco-files
 python3 lab/owner_panel_live.py /path/to/coco-agent /path/to/coco-files /path/to/coco-panel /path/to/coco-account-id
 python3 lab/installed_smoke.py ADMIN_PASSWORD
+```
+
+Mail that leaves from an account's own IP address, with a Postfix and a mail server of the test's own:
+
+```sh
+cargo run --locked -q -p coco-agent-core --example mail-fixture > maps.json
+python3 lab/mail_source_live.py maps.json
 ```
 
 Apps: Node.js, static sites, Rust and Laravel, then containers (offline, with a small registry of

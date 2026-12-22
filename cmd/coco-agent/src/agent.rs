@@ -2894,6 +2894,24 @@ fn execute_mutation(
         // The mail maps are rebuilt from the records after every mutation.
         MutationKind::ConfigureMailRouting => {}
 
+        MutationKind::ConfigureAddresses => {
+            let configs = planned
+                .configs
+                .as_ref()
+                .ok_or("missing rendered configs for the account's addresses")?;
+            apply_configs_tx(
+                deadline,
+                policy,
+                rec,
+                configs,
+                rec.status == AccountStatus::Active,
+                None,
+                &[],
+            )?;
+            // Here and not only after the mutation, so that a failure is told.
+            crate::mailsource::refresh(policy, snapshot, Some(rec), false)?;
+        }
+
         MutationKind::ConfigureApps => {
             let configs = planned
                 .configs
@@ -4467,6 +4485,14 @@ pub fn run() -> Result<RunOutput> {
                 if let Err(e) = refresh_postfix_maps(&policy, &remote) {
                     eprintln!("postfix maps: {e}");
                 }
+                if let Err(e) = crate::mailsource::refresh(
+                    &policy,
+                    &snapshot,
+                    Some(&planned.next_record),
+                    false,
+                ) {
+                    eprintln!("mail sources: {e}");
+                }
                 if let Err(e) =
                     crate::mailhost::refresh(&policy, &snapshot, Some(&planned.next_record))
                 {
@@ -4511,6 +4537,10 @@ pub fn run() -> Result<RunOutput> {
     }
     if let Err(e) = refresh_postfix_maps(&policy, &remote_mail_domains(&snapshot, None)) {
         eprintln!("postfix maps: {e}");
+        failed = true;
+    }
+    if let Err(e) = crate::mailsource::refresh(&policy, &snapshot, None, true) {
+        eprintln!("mail sources: {e}");
         failed = true;
     }
     if let Err(e) = crate::mailhost::refresh(&policy, &snapshot, None) {

@@ -1,6 +1,7 @@
 use crate::account_backup::{
     validate_backup_id, validate_incoming_name, BackupFormat, RestoreMode,
 };
+use crate::addresses::{check_addresses_free, AccountAddresses};
 use crate::cron::{validate_cron_jobs, CronJobSpec};
 use crate::db::{
     connection_share, render_connection_limit_sql, render_db_write_lock_sql,
@@ -146,6 +147,9 @@ pub struct AccountRecord {
     /// this server follows their MX.
     #[serde(default)]
     pub remote_mail_domains: Vec<String>,
+    /// IP addresses of the account's own.
+    #[serde(default, skip_serializing_if = "AccountAddresses::is_empty")]
+    pub addresses: AccountAddresses,
     /// Hosted zones signed with DNSSEC.
     #[serde(default)]
     pub dnssec_zones: Vec<String>,
@@ -461,6 +465,7 @@ pub enum MutationKind {
     InstallHostTls,
     /// Only the record changes; the mail maps follow after the mutation.
     ConfigureMailRouting,
+    ConfigureAddresses,
     SavePlan {
         name: String,
         plan: crate::policy::PlanPolicy,
@@ -779,6 +784,7 @@ fn dummy_host_record(key: &str, owner: &str, generation: i64) -> AccountRecord {
         owner: owner.to_string(),
         uid: 0,
         project: 0,
+        addresses: Default::default(),
         domain: String::new(),
         docroot_rel: String::new(),
         plan: String::new(),
@@ -1414,6 +1420,7 @@ pub fn plan_mutation(
                 mailbox_addresses: Vec::new(),
                 dns_zones: Vec::new(),
                 remote_mail_domains: Vec::new(),
+                addresses: Default::default(),
                 dnssec_zones: Vec::new(),
                 web_settings: Default::default(),
                 site_settings: Default::default(),
@@ -2243,6 +2250,48 @@ pub fn plan_mutation(
                 web_enabled: existing.status == AccountStatus::Active,
                 next_record,
                 configs: None,
+            })
+        }
+
+        AgentRequest::ConfigureAddresses {
+            account,
+            owner,
+            addresses,
+            ..
+        } => {
+            let existing = active_account(store, account, owner)?;
+            let plan_policy = policy
+                .plans
+                .get(&existing.plan)
+                .ok_or("account plan missing from policy")?;
+            let addresses = addresses.checked(
+                &existing
+                    .all_domains()
+                    .into_iter()
+                    .map(|d| d.domain)
+                    .collect::<Vec<_>>(),
+                policy.customer_ipv6,
+            )?;
+            if !addresses.mail_domains.is_empty() && !policy.manage_mail {
+                return Err("this server does not handle mail".into());
+            }
+            check_addresses_free(store.accounts.values(), account, &addresses)?;
+            let fp = build_fingerprint(&[owner, &serde_json::to_string(&addresses)?]);
+            let completed = check_generation(store, account, generation, op_name, &fp)?;
+            let mut next_record = existing.clone();
+            next_record.addresses = addresses;
+            next_record.generation = generation;
+            let configs = render_configs(policy, &next_record, plan_policy)?;
+            Ok(PlannedMutation {
+                kind: MutationKind::ConfigureAddresses,
+                op_name,
+                fingerprint: fp,
+                is_idempotent_noop: completed,
+                disk_mib: plan_policy.disk_mib,
+                inodes: plan_policy.inodes,
+                web_enabled: existing.status == AccountStatus::Active,
+                next_record,
+                configs: Some(configs),
             })
         }
 
@@ -3475,6 +3524,85 @@ mod tests {
         store.by_uid.insert(rec.uid, retired.clone());
         store.by_project.insert(rec.project, retired);
         store.accounts.insert(rec.account.clone(), rec);
+    }
+
+    /// The exact JSON the Go panel sends (internal/panelapi/addresses_test.go).
+    #[test]
+    fn plans_addresses_of_an_accounts_own() {
+        let mut policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+        for (name, uid) in [("alice", 40000), ("bob", 40001)] {
+            let create = AgentRequest::parse(
+                format!(
+                    r#"{{"Action":"create-account","Account":"{name}","Owner":"seller","UID":{uid},"Project":{},"Domain":"{name}.example.test","Plan":"starter","PhpVersion":"8.4","Generation":1}}"#,
+                    uid + 60000
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let planned = plan_mutation(&policy, &store, &create).unwrap();
+            apply_to_snapshot(&mut store, &planned);
+        }
+        let set = |account: &str, addresses: &str, gen: i64| {
+            AgentRequest::parse(
+                format!(
+                    r#"{{"Action":"configure-addresses","Account":"{account}","Owner":"seller","Addresses":{addresses},"Generation":{gen}}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        let sources =
+            |store: &StoreSnapshot| crate::addresses::mail_sources(store.accounts.values());
+
+        let own = r#"{"Ipv4":"203.0.113.5","Ipv6":"2001:db8::5","MailDomains":["alice.example.test"],"Helo":"mail.alice.example.test"}"#;
+        let e = plan_mutation(&policy, &store, &set("alice", own, 2)).unwrap_err();
+        assert_eq!(e.to_string(), "this server does not handle mail");
+        policy.manage_mail = true;
+        let planned = plan_mutation(&policy, &store, &set("alice", own, 2)).unwrap();
+        assert!(matches!(planned.kind, MutationKind::ConfigureAddresses));
+        let vhost = &planned.configs.as_ref().unwrap().customer_vhost;
+        assert!(vhost.contains("listen 203.0.113.5:80 default_server;"));
+        apply_to_snapshot(&mut store, &planned);
+        let retry = plan_mutation(&policy, &store, &set("alice", own, 2)).unwrap();
+        assert!(retry.is_idempotent_noop);
+        let out = sources(&store);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].domains, ["alice.example.test"]);
+        // The record survives being stored, and older ones have no field.
+        let json = serde_json::to_string(&store.accounts["alice"]).unwrap();
+        let back: AccountRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.addresses, store.accounts["alice"].addresses);
+        assert!(!serde_json::to_string(&store.accounts["bob"])
+            .unwrap()
+            .contains("\"addresses\":"));
+
+        // One account per address, and only its own domains.
+        for taken in [
+            r#"{"Ipv4":"203.0.113.5"}"#,
+            r#"{"Ipv4":"203.0.113.6","Ipv6":"2001:db8::5"}"#,
+        ] {
+            let e = plan_mutation(&policy, &store, &set("bob", taken, 2)).unwrap_err();
+            assert_eq!(e.to_string(), "another account has this address");
+        }
+        let foreign = r#"{"Ipv4":"203.0.113.6","MailDomains":["alice.example.test"]}"#;
+        assert!(plan_mutation(&policy, &store, &set("bob", foreign, 2)).is_err());
+
+        // Given back, it is free for the next account.
+        let planned = plan_mutation(&policy, &store, &set("alice", "{}", 3)).unwrap();
+        assert!(!planned
+            .configs
+            .as_ref()
+            .unwrap()
+            .customer_vhost
+            .contains("203.0.113.5"));
+        apply_to_snapshot(&mut store, &planned);
+        assert!(sources(&store).is_empty());
+        let planned =
+            plan_mutation(&policy, &store, &set("bob", r#"{"Ipv4":"203.0.113.5"}"#, 2)).unwrap();
+        apply_to_snapshot(&mut store, &planned);
+        // An address without mail domains sends nothing.
+        assert!(sources(&store).is_empty());
     }
 
     /// The exact JSON the Go panel sends (internal/panelapi/apps.go).

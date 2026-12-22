@@ -109,7 +109,7 @@ func (s *Server) acmeOn(ctx context.Context) bool {
 // DNS belongs to this server. The CA checks names over HTTP, so a name that
 // points elsewhere would fail the whole order.
 func (s *Server) pointsHere(ctx context.Context, name string) error {
-	local := s.cfg.LocalIPs()
+	local := s.serverIPs(ctx)
 	addrs, err := s.cfg.DoctorDNS.LookupHost(ctx, name)
 	here, elsewhere := 0, ""
 	for _, a := range addrs {
@@ -389,6 +389,7 @@ func (s *Server) RunCertRenewals(ctx context.Context) {
 		}
 		s.renewDue(ctx, time.Now())
 		s.refreshMailRoutes(ctx, time.Now())
+		s.refreshAddressMail(ctx, time.Now())
 		t.Reset(certCheckPeriod)
 	}
 }

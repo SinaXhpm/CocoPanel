@@ -30,6 +30,7 @@ type listsDNS struct {
 func (d *listsDNS) LookupMX(_ context.Context, n string) ([]*net.MX, error) { return nil, notFound(n) }
 func (d *listsDNS) LookupTXT(_ context.Context, n string) ([]string, error) { return nil, notFound(n) }
 func (d *listsDNS) LookupNS(_ context.Context, n string) ([]*net.NS, error) { return nil, notFound(n) }
+func (d *listsDNS) LookupAddr(context.Context, string) ([]string, error)    { return nil, nil }
 func (d *listsDNS) LookupHost(_ context.Context, n string) ([]string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -165,7 +166,7 @@ func TestBlocklistAnswers(t *testing.T) {
 			name = psbl
 		}
 		dns.set(name, tc.answer, tc.err)
-		s, _ := NewServer(Config{Auth: &panelauth.Store{}, BlocklistDNS: dns})
+		s, _ := NewServer(Config{Auth: emptyStore(t), BlocklistDNS: dns})
 		r := blocklistResult{Address: "46.4.10.20", List: tc.list}
 		l, _ := blocklistByID(tc.list)
 		s.askBlocklist(context.Background(), l, &r)
@@ -183,7 +184,7 @@ func TestBlocklistAnswers(t *testing.T) {
 	// Several datasets: each one's meaning, in order, and each code once.
 	dns := &listsDNS{}
 	dns.set(zen, []string{"127.0.0.10", "127.0.0.4", "127.0.0.2", "127.0.0.4"}, nil)
-	s, _ := NewServer(Config{Auth: &panelauth.Store{}, BlocklistDNS: dns})
+	s, _ := NewServer(Config{Auth: emptyStore(t), BlocklistDNS: dns})
 	r := blocklistResult{Address: "46.4.10.20", List: "spamhaus-zen"}
 	l, _ := blocklistByID("spamhaus-zen")
 	s.askBlocklist(context.Background(), l, &r)
@@ -333,7 +334,7 @@ func TestBlocklistDQSAnswers(t *testing.T) {
 		dns := &listsDNS{}
 		dns.set(cop, []string{"127.0.0.2"}, nil)
 		set(dns)
-		s, _ := NewServer(Config{Auth: &panelauth.Store{}, BlocklistDNS: dns,
+		s, _ := NewServer(Config{Auth: emptyStore(t), BlocklistDNS: dns,
 			LocalIPs: func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("46.4.10.20")} }})
 		st := s.checkBlocklists(context.Background(), time.Now(), filter, filterErr)
 		if len(st.Results) != 3 || st.Results[0].List != "spamhaus-zen" || st.Results[1].List != "spamcop" || st.Results[2].List != "psbl" || st.Results[2].State != "not_listed" {

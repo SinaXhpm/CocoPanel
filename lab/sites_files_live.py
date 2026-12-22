@@ -1,8 +1,9 @@
 """Live test of what an account's owner gets: a site that works without being
-set up, the settings of a site, and the file manager's service.
+set up, the settings of a site, the file manager's service, and an IP address
+of the account's own.
 
 Run as root in a disposable Debian 13 system with systemd, nginx, php8.4-fpm,
-openssl, acl, quota and e2fsprogs:
+openssl, acl, quota, iproute2 and e2fsprogs:
 
     python3 sites_files_live.py COCO_AGENT COCO_FILES
 
@@ -29,6 +30,7 @@ WORK = Path("/run/coco-lab-sites")
 UNITS = Path("/etc/systemd/system")
 PANEL = "coco-labpanel"
 A, B, C = "lab_alice", "lab_bob", "lab_carol"
+OWN_IP = "198.51.100.7"  # for documentation (RFC 5737), so nobody's
 passed = []
 
 
@@ -388,7 +390,53 @@ def file_service(agent):
     ok("killed by the account, it starts again", files(C, {"op": "list"})[0] == 200)
 
 
+def own_address(agent):
+    """An address of the account's own: only its sites answer there."""
+    sh("ip", "address", "add", f"{OWN_IP}/32", "dev", "lo")
+    put(B, "public_html/index.html", "bob")
+    put(C, "public_html/index.html", "carol")
+
+    def at(address, host):
+        c = http.client.HTTPConnection(address, HTTP, timeout=20)
+        c.request("GET", "/", headers={"Host": host})
+        r = c.getresponse()
+        return r.status, r.read().decode(errors="replace")
+
+    def shows(address, host, want):  # nginx's old workers may take a request or two more
+        for _ in range(50):
+            got = at(address, host)
+            if got == want:
+                break
+            time.sleep(0.1)
+        return got
+
+    agent("configure-addresses", B, Addresses={"Ipv4": OWN_IP})
+    for what, address, host, want in (
+        ("the account's own address shows its main site", OWN_IP, OWN_IP, (200, "bob")),
+        ("also under its name", OWN_IP, "bob.example", (200, "bob")),
+        ("another account's site does not answer there", OWN_IP, "carol.example", (200, "bob")),
+        ("the shared address still has the site", "127.0.0.1", "bob.example", (200, "bob")),
+        ("and the other account's", "127.0.0.1", "carol.example", (200, "carol")),
+    ):
+        got = shows(address, host, want)
+        ok(what, got == want, got)
+    for name in ("bob.example", "alice.example"):
+        try:
+            with socket.create_connection((OWN_IP, HTTPS), 10) as s:
+                cert = ssl._create_unverified_context().wrap_socket(s, server_hostname=name).getpeercert(True)
+        except (ssl.SSLError, ConnectionError) as e:
+            cert = None
+            print("     ", e)
+        ok(f"without a certificate for the main site, https for {name} is refused there", cert is None)
+    agent("configure-addresses", C, expect=False, Addresses={"Ipv4": OWN_IP})
+    ok("an address belongs to one account", True)
+    agent("configure-addresses", B, Addresses={})
+    got = shows(OWN_IP, "carol.example", (200, "carol"))
+    ok("taken away, the address is like the shared one again", got == (200, "carol") and at(OWN_IP, OWN_IP)[0] == 404, got)
+
+
 def cleanup():
+    sh("ip", "address", "del", f"{OWN_IP}/32", "dev", "lo", check=False)
     for a in (A, B, C):
         for u in UNITS.glob(f"coco-*{a}*"):
             if u.is_file():
@@ -442,6 +490,7 @@ def main():
             t.join()
         if failed:
             raise SystemExit("\n".join(failed))
+        own_address(agent)
         agent("terminate-account", A)
         ok("a terminated account leaves no units", not list(UNITS.glob(f"coco-*{A}*")) and not Path(f"/run/coco-files/{A}.sock").exists(),
            list(UNITS.glob(f"coco-*{A}*")))

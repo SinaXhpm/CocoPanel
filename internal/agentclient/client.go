@@ -628,6 +628,26 @@ type ConfigureMailRoutingRequest struct {
 	Generation int64  `json:"Generation"`
 }
 
+// AccountAddresses are the IP addresses an account has of its own, as this
+// server's interfaces have them. MailDomains send from Ipv4, greeting other
+// servers as Helo.
+type AccountAddresses struct {
+	Ipv4        string   `json:"Ipv4,omitempty"`
+	Ipv6        string   `json:"Ipv6,omitempty"`
+	MailDomains []string `json:"MailDomains,omitempty"`
+	Helo        string   `json:"Helo,omitempty"`
+}
+
+// ConfigureAddressesRequest replaces an account's own addresses; none takes
+// them away.
+type ConfigureAddressesRequest struct {
+	Action     string           `json:"Action"` // configure-addresses
+	Account    string           `json:"Account"`
+	Owner      string           `json:"Owner"`
+	Addresses  AccountAddresses `json:"Addresses"`
+	Generation int64            `json:"Generation"`
+}
+
 // ZoneTemplate is what a new DNS zone is made from.
 type ZoneTemplate struct {
 	Nameservers []string `json:"Nameservers"`

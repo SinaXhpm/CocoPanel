@@ -416,6 +416,7 @@ mod tests {
             mailbox_addresses: vec![],
             dns_zones: vec!["alice.example.test".to_string()],
             remote_mail_domains: vec![],
+            addresses: Default::default(),
             dnssec_zones: vec![],
             web_settings: Default::default(),
             site_settings: Default::default(),

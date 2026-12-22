@@ -719,6 +719,26 @@ Someone changing the keys by hand (with pdnsutil) stops a rollover, leaving the 
 
 Checked with two PowerDNS 4.9 servers: zones added and dropped through the catalog, changes copied within seconds, TSIG transfers from an address outside the list.
 
+## IP addresses of an account's own
+
+An account can have an IPv4 and an IPv6 address to itself (cPanel's "dedicated IP"): its sites answer there, its zones on this server lead there, and its mail can leave from the IPv4 address.
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/addresses` | admin | The addresses on this server: `use` is `server` (shared by all accounts), `account`, `free` or `gone` (an account has it, but the server's network settings no longer do) |
+| `GET /api/v1/addresses?account=` | account in scope | `{address, own, shared}`: what the account has, how far DNS and mail followed, and the server's shared addresses |
+| `POST /api/v1/addresses` | admin | `{account, ipv4, public_ipv4, ipv6, mail}` replaces what the account had; without addresses it goes back to the shared ones |
+
+The panel does not change the server's network settings. Add the address there first; it then shows up as `free`. Behind NAT, `ipv4` is the server's private address and `public_ipv4` the one that leads to it. The server's own addresses cannot be given away, and an address belongs to one account at a time.
+
+- **Sites.** The account's sites go on answering on the shared address, so nothing breaks while DNS caches expire. On its own address only its sites answer: other names, and the address itself, show the main site. Over HTTPS, other names are refused while the main site has no certificate, so visitors never see another site's.
+- **DNS.** In zones on this server, A and AAAA records with one of the server's shared addresses, or the account's previous one, get the new one. Name servers and the server's own name keep theirs, and records that lead elsewhere are not touched. New zones start with the account's own address. `state.dns` tells for each domain whether its zone was `updated`, is `unchanged`, is `elsewhere` (with what to set there) or `failed`; sending the request again repeats what failed.
+- **Mail** (`mail: true`, IPv4 only) moves domain by domain, once other servers will accept it: the address has reverse DNS, that name leads back to it, and the domain's SPF record in public DNS lists it. The provider of the address sets reverse DNS; the panel cannot. The name becomes the one Postfix greets other servers with. In zones on this server the SPF record gets the address beside the shared one, if it already allowed this server. `state.mail_domains` are the domains that send from the address, `state.mail_waiting` the others with the reason, and `state.mail_note` says what keeps all of them. The panel checks again every six hours, and at once when the request is sent again; a domain whose DNS stops allowing the address goes back to the shared one, and nothing changes while DNS does not answer.
+
+The answer comes once the sites have the address. DNS and mail follow; if they take longer than 45 seconds the answer is 202 with `working: true`, and `GET` shows the outcome.
+
+What leaves from the shared address all the same: mail with a sender of the server's own name (PHP's `mail()` without a sender) and bounces. The other way round, a script of any account that names the domain as its envelope sender (`sendmail -f`) sends from the address too; the mail log shows whose it was. An address given to another account right after it was freed can still get visitors of the old one until DNS caches expire. There is no shared address per reseller, and the WHM API's `setsiteip`, `listips` and `ip=y` of `createacct` are not there.
+
 ## Email routing
 
 `GET /api/v1/email/routing?account=` lists each domain's route; `POST /api/v1/email/routing {account, domain, mode}` sets it. `mode` is `auto` (the default: follow the domain's MX, checked every 6 hours), `local` or `remote`. A remote domain (for example on Google Workspace) is not a local mail domain, so mail sent from this server follows its MX instead of landing in an unused local mailbox. `auto` picks local when the domain's best MX points to this server or it has no MX, remote when it points elsewhere or is a null MX, and changes nothing while DNS cannot answer.

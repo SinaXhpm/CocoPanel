@@ -28,6 +28,7 @@ type DNSResolver interface {
 	LookupHost(ctx context.Context, host string) ([]string, error)
 	// LookupNS is used by DNS-01 checks at outside DNS hosts.
 	LookupNS(ctx context.Context, name string) ([]*net.NS, error)
+	LookupAddr(ctx context.Context, addr string) ([]string, error)
 }
 
 // SpamResolverAddr is the spam filter's own Unbound resolver, which public
@@ -223,7 +224,7 @@ func (s *Server) handleMailDoctor(w http.ResponseWriter, r *http.Request, sess p
 	dnsCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	res := s.cfg.DoctorDNS
-	myIPs := s.cfg.LocalIPs()
+	myIPs := s.serverIPs(ctx)
 	// The server's own name often points at its public address, which a
 	// server behind NAT cannot see on its interfaces.
 	if host, err := os.Hostname(); err == nil && strings.Contains(host, ".") {
@@ -317,7 +318,7 @@ func (s *Server) handleMailDoctor(w http.ResponseWriter, r *http.Request, sess p
 		// concerns the server's settings, so only admins are told.
 		var v4 []netip.Addr
 		for _, ip := range myIPs {
-			if ip.Is4() {
+			if ip.Is4() && s.sendsFrom(ctx, acct.Account, domain, ip) {
 				v4 = append(v4, ip)
 			}
 		}

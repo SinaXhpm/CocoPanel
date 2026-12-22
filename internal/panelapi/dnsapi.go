@@ -3,6 +3,7 @@ package panelapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -57,7 +58,7 @@ func (s *Server) zoneTemplate(ctx context.Context, owner string) (agentclient.Zo
 	if len(t.Nameservers) == 0 {
 		return t, false
 	}
-	for _, ip := range s.cfg.LocalIPs() {
+	for _, ip := range s.sharedIPs(ctx) {
 		switch {
 		case ip.Is4() && t.Ipv4 == "":
 			t.Ipv4 = ip.String()
@@ -95,10 +96,19 @@ func (s *Server) ensureZone(ctx context.Context, account, domain string) (bool, 
 			Domain: domain, Template: tpl, Generation: gen,
 		}
 	})
-	if err != nil && strings.Contains(err.Error(), "already has a DNS zone") {
-		return false, nil
+	if err != nil {
+		if strings.Contains(err.Error(), "already has a DNS zone") {
+			return false, nil
+		}
+		return false, err
 	}
-	return err == nil, err
+	// The zone of an account with an address of its own leads there.
+	if a, ok, err := s.cfg.Auth.GetAccountAddress(ctx, account); err == nil && ok {
+		if _, err := s.moveZone(ctx, account, domain, s.moveFor(ctx, panelauth.AccountAddress{}, a)); err != nil {
+			return true, fmt.Errorf("the zone is there, but does not lead to the account's own address yet: %w", err)
+		}
+	}
+	return true, nil
 }
 
 // GET /api/v1/dns/settings: admins see the server's name servers,

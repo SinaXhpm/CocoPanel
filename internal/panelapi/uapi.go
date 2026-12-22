@@ -277,7 +277,7 @@ func (c *uapiCall) domainData(d *accountDetails, dom *siteDetails) map[string]an
 	out := map[string]any{
 		"domain": dom.Domain, "servername": dom.Domain, "user": c.acct.Account, "owner": c.acct.Owner,
 		"homedir": home, "documentroot": path.Join(home, dom.Docroot), "type": uapiKinds[dom.Kind],
-		"ip": c.s.primaryIP(), "has_ssl": yes(dom.HasTLS), "ssl_redirect": yes(dom.ForceHTTPS),
+		"ip": c.s.accountIP(c.r.Context(), c.acct.Account), "has_ssl": yes(dom.HasTLS), "ssl_redirect": yes(dom.ForceHTTPS),
 	}
 	if dom.PHPVersion != nil {
 		out["phpversion"] = cpanelPHP(*dom.PHPVersion)
@@ -919,7 +919,7 @@ func uapiUserInformation(c *uapiCall) (any, error) {
 		return nil, err
 	}
 	all := map[string]any{"user": c.acct.Account, "domain": c.acct.Domain, "domains": accountDomainList(c.acct), "home": d.home(c.acct.Account),
-		"plan": c.acct.Plan, "owner": c.acct.Owner, "ip": c.s.primaryIP(), "shell": d.Shell}
+		"plan": c.acct.Plan, "owner": c.acct.Owner, "ip": c.s.accountIP(c.r.Context(), c.acct.Account), "shell": d.Shell}
 	out := map[string]any{}
 	for k, v := range c.args {
 		if k != "name" && !strings.HasPrefix(k, "name-") {

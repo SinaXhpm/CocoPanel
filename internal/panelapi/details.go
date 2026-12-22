@@ -23,6 +23,7 @@ type siteDetails struct {
 	ForceHTTPS     bool    `json:"force_https"`
 	RedirectTarget *string `json:"redirect_target"`
 	RedirectStatus int     `json:"redirect_status"`
+	DNSHere        bool    `json:"dns_here"` // its DNS zone is on this server
 	Settings       struct {
 		Www              string
 		Rewrite          string

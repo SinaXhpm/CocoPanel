@@ -1,3 +1,4 @@
+use crate::addresses::AccountAddresses;
 use crate::cron::render_cron_units;
 use crate::htaccess::plan_htaccess;
 use crate::policy::{AgentPolicy, PlanPolicy};
@@ -133,8 +134,21 @@ pub struct AccountPaths {
     pub tenant_users: TenantUsers,
     /// nginx before 1.25.1: `listen ... ssl http2` instead of `http2 on;`.
     pub nginx_http2_on_listen: bool,
+    /// What a front HTTPS server for unknown names does with them.
+    pub refuse_tls: String,
     /// nginx 1.19.5 and later: account web servers start with `-e stderr`.
     pub nginx_stderr_flag: bool,
+}
+
+/// Where a front server block answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenOn {
+    Everywhere,
+    /// Also for every name on the account's own addresses that no other
+    /// block has, the address itself above all.
+    EverywhereAndOwnDefault,
+    /// Only that.
+    OwnDefault,
 }
 
 impl AccountPaths {
@@ -234,6 +248,14 @@ impl AccountPaths {
             },
             nginx_http2_on_listen: policy.nginx_http2_on_listen(),
             nginx_stderr_flag: policy.nginx_stderr_flag(),
+            refuse_tls: if policy.nginx_rejects_handshakes() {
+                "    ssl_reject_handshake on;\n".to_string()
+            } else {
+                format!(
+                    "    ssl_certificate {};\n    ssl_certificate_key {};\n    return 444;\n",
+                    policy.host_cert_file, policy.host_key_file
+                )
+            },
             docroot_dir: format!("{home_dir}/{}", rec.docroot_rel),
             logs_dir: format!("{home_dir}/logs"),
             tmp_dir: format!("{home_dir}/tmp"),
@@ -309,19 +331,44 @@ impl AccountPaths {
         }
     }
 
+    /// The listen lines of a front server block: IPv4 and, when the server
+    /// has it, IPv6 (an AAAA record would otherwise reach no site), and the
+    /// addresses of the account's own.
+    fn listen(&self, on: ListenOn, own: &AccountAddresses, port: u16, extra: &str) -> String {
+        let mut l = String::new();
+        if on != ListenOn::OwnDefault {
+            l.push_str(&format!("listen {port}{extra};\n"));
+            if self.customer_ipv6 {
+                l.push_str(&format!("listen [::]:{port}{extra};\n"));
+            }
+        }
+        // nginx asks only the servers that name an address when a request
+        // comes in there. The first of them is not left to chance.
+        let default = if on == ListenOn::Everywhere {
+            ""
+        } else {
+            " default_server"
+        };
+        for host in own.listen_hosts(self.customer_ipv6) {
+            l.push_str(&format!("listen {host}:{port}{extra}{default};\n"));
+        }
+        l
+    }
+
+    /// The listen lines of a customer HTTP server.
+    fn http_listen(&self, on: ListenOn, own: &AccountAddresses) -> String {
+        self.listen(on, own, self.customer_http_port, "")
+    }
+
     /// The listen lines of a customer HTTPS server, with HTTP/2 as this
     /// nginx takes it: `http2 on;` from 1.25.1, `listen ... ssl http2` before.
-    pub fn https_listen(&self) -> String {
+    fn https_listen(&self, on: ListenOn, own: &AccountAddresses) -> String {
         let extra = if self.nginx_http2_on_listen {
             " ssl http2"
         } else {
             " ssl"
         };
-        let port = self.customer_https_port;
-        let mut l = format!("listen {port}{extra};\n");
-        if self.customer_ipv6 {
-            l.push_str(&format!("listen [::]:{port}{extra};\n"));
-        }
+        let mut l = self.listen(on, own, self.customer_https_port, extra);
         if !self.nginx_http2_on_listen {
             l.push_str("http2 on;\n");
         }
@@ -1115,6 +1162,7 @@ pub fn render_customer_vhost(
     entry_processes: u32,
 ) -> String {
     let a = &rec.account;
+    let own = &rec.addresses;
     let limits = format!(
         "    limit_conn coco_fe_{a} {cap};\n    limit_conn_status 508;\n",
         cap = frontend_connection_cap(entry_processes),
@@ -1184,14 +1232,10 @@ limit_conn_zone $coco_fe_{a} zone=coco_fe_{a}:32k;\n"
             format!("{acme}{site}")
         };
 
-        // IPv4 and, when the server has it, IPv6 (an AAAA record would
-        // otherwise reach no site).
-        let listen = |port: u16, extra: &str| {
-            let mut l = format!("listen {port}{extra};\n");
-            if paths.customer_ipv6 {
-                l.push_str(&format!("listen [::]:{port}{extra};\n"));
-            }
-            l
+        let on = if dom.kind == DomainKind::Main {
+            ListenOn::EverywhereAndOwnDefault
+        } else {
+            ListenOn::Everywhere
         };
         out.push_str(&format!(
             "server {{\n\
@@ -1203,7 +1247,7 @@ limit_conn_zone $coco_fe_{a} zone=coco_fe_{a}:32k;\n"
 {guard_lines}\
     if (!-x {web_access}) {{ return 403; }}\n\
 {http_body}}}\n",
-            listen_http = listen(paths.customer_http_port, ""),
+            listen_http = paths.http_listen(on, own),
             web_access = paths.web_access_file,
         ));
 
@@ -1228,7 +1272,7 @@ limit_conn_zone $coco_fe_{a} zone=coco_fe_{a}:32k;\n"
 {guard_lines}\
     if (!-x {web_access}) {{ return 403; }}\n\
 {https_body}}}\n",
-                listen_https = paths.https_listen(),
+                listen_https = paths.https_listen(on, own),
                 web_access = paths.web_access_file,
             ));
         }
@@ -1247,7 +1291,7 @@ limit_conn_zone $coco_fe_{a} zone=coco_fe_{a}:32k;\n"
 {limits}\
 {acme}    location / {{ return 301 {scheme}://{to}$request_uri; }}\n\
 }}\n",
-                listen_http = listen(paths.customer_http_port, ""),
+                listen_http = paths.http_listen(ListenOn::Everywhere, own),
             ));
             if dom.has_tls {
                 let (cert, key) = paths.tls_cert_and_key(&dom.domain);
@@ -1261,12 +1305,52 @@ limit_conn_zone $coco_fe_{a} zone=coco_fe_{a}:32k;\n"
 {limits}\
     return 301 https://{to}$request_uri;\n\
 }}\n",
-                    listen_https = paths.https_listen(),
+                    listen_https = paths.https_listen(ListenOn::Everywhere, own),
                 ));
             }
         }
     }
     out.push_str(&render_webmail_vhosts(paths, rec));
+    out.push_str(&render_own_address_vhosts(paths, rec));
+    out
+}
+
+/// What `coco-default.conf` answers on the shared address, for the account's
+/// own: its servers are not asked there. Names nobody has lead to the main
+/// site, as the address itself does; over HTTPS they are refused while that
+/// site has no certificate, or visitors would be shown another site's.
+fn render_own_address_vhosts(paths: &AccountPaths, rec: &AccountRecord) -> String {
+    let own = &rec.addresses;
+    let hosts = own.listen_hosts(paths.customer_ipv6);
+    if hosts.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("server {\n");
+    for host in hosts {
+        out.push_str(&format!("listen {host}:{};\n", paths.customer_http_port));
+    }
+    out.push_str(&format!(
+        "    server_name cpanel.* whm.*;\n\
+    location ^~ /.well-known/acme-challenge/ {{\n\
+        root {root};\n\
+        default_type text/plain;\n\
+        disable_symlinks on;\n\
+        try_files $uri =404;\n\
+    }}\n\
+    location / {{\n\
+        include {PANEL_NAMES};\n\
+        return 404;\n\
+    }}\n\
+}}\n",
+        root = paths.acme_webroot,
+    ));
+    if !rec.has_tls {
+        out.push_str(&format!(
+            "server {{\n{}    server_name _;\n{}}}\n",
+            paths.https_listen(ListenOn::OwnDefault, own),
+            paths.refuse_tls,
+        ));
+    }
     out
 }
 
@@ -1281,13 +1365,8 @@ limit_conn_zone $coco_fe_{a} zone=coco_fe_{a}:32k;\n"
 /// nothing answers its HTTPS, so it leads to webmail under the server's name.
 fn render_webmail_vhosts(paths: &AccountPaths, rec: &AccountRecord) -> String {
     let mut out = String::new();
-    let listen = |port: u16, extra: &str| {
-        let mut l = format!("listen {port}{extra};\n");
-        if paths.customer_ipv6 {
-            l.push_str(&format!("listen [::]:{port}{extra};\n"));
-        }
-        l
-    };
+    let on = ListenOn::Everywhere;
+    let own = &rec.addresses;
     for dom in rec.all_domains() {
         if dom.kind == DomainKind::Redirect {
             continue;
@@ -1305,7 +1384,7 @@ fn render_webmail_vhosts(paths: &AccountPaths, rec: &AccountRecord) -> String {
     server_name {name};\n\
 {acme}    location / {{ {to_server}return 301 https://$host$request_uri; }}\n\
 }}\n",
-            listen_http = listen(paths.customer_http_port, ""),
+            listen_http = paths.http_listen(on, own),
             acme = render_acme_location(paths, &directives),
         ));
         if !dom.has_tls {
@@ -1329,7 +1408,7 @@ fn render_webmail_vhosts(paths: &AccountPaths, rec: &AccountRecord) -> String {
         proxy_pass http://127.0.0.1:{webmail_http};\n\
     }}\n\
 }}\n",
-            listen_https = paths.https_listen(),
+            listen_https = paths.https_listen(on, own),
             webmail_http = paths.webmail_http_port,
         ));
         // A site of the account's own with such a name stays what it is.
@@ -1351,7 +1430,7 @@ fn render_webmail_vhosts(paths: &AccountPaths, rec: &AccountRecord) -> String {
     ssl_protocols TLSv1.2 TLSv1.3;\n\
     include {PANEL_NAMES};\n\
 }}\n",
-            listen_https = paths.https_listen(),
+            listen_https = paths.https_listen(on, own),
             names = names.join(" "),
         ));
     }
@@ -1468,6 +1547,7 @@ mod tests {
             mailbox_addresses: vec![],
             dns_zones: vec![],
             remote_mail_domains: vec![],
+            addresses: Default::default(),
             dnssec_zones: vec![],
             web_settings: Default::default(),
             site_settings: Default::default(),
@@ -1940,6 +2020,71 @@ mod tests {
         assert!(!render_customer_vhost(&no_gate, &rec, 8).contains("auth_request"));
     }
 
+    /// nginx asks only the servers that name an address about requests that
+    /// come in there, so an account's own address needs everything the
+    /// shared one has from `coco-default.conf`.
+    #[test]
+    fn answers_on_the_accounts_own_addresses() {
+        let (policy, rec) = (debian_policy(), platform_record("8.4", "8.3"));
+        let mut own = rec.clone();
+        own.addresses = serde_json::from_value(json!({
+            "Ipv4": "203.0.113.5", "Ipv6": "2001:db8::5"
+        }))
+        .unwrap();
+        let paths = AccountPaths::for_account(&policy, &own);
+        let shared = render_customer_vhost(&paths, &rec, 8);
+        assert!(!shared.contains("default_server") && !shared.contains("203.0.113.5"));
+
+        let vhost = render_customer_vhost(&paths, &own, 8);
+        // Every block that answers on the shared address answers there too.
+        for (port, end) in [(80, ";"), (443, " ssl;")] {
+            let all = vhost.matches(&format!("listen {port}{end}\n")).count();
+            assert_eq!(
+                all,
+                shared.matches(&format!("listen {port}{end}\n")).count()
+            );
+            for host in ["203.0.113.5", "[2001:db8::5]"] {
+                let ssl = end.trim_end_matches(';');
+                let plain = format!("listen {host}:{port}{ssl};\n");
+                let default = format!("listen {host}:{port}{ssl} default_server;\n");
+                // The main site is what the bare address shows.
+                assert_eq!(vhost.matches(&default).count(), 1, "{default}");
+                let service_names = usize::from(port == 80);
+                assert_eq!(vhost.matches(&plain).count(), all - 1 + service_names);
+            }
+        }
+        let first = vhost.find("server {").unwrap();
+        assert!(vhost[first..].starts_with(
+            "server {\nlisten 80;\nlisten [::]:80;\nlisten 203.0.113.5:80 default_server;\nlisten [2001:db8::5]:80 default_server;\nserver_name "
+        ));
+        assert_eq!(vhost.matches("server_name cpanel.* whm.*;").count(), 1);
+        assert!(!vhost.contains("ssl_reject_handshake"));
+
+        // Without a certificate for the main site, HTTPS for unknown names
+        // is refused rather than answered with another site's certificate.
+        let mut no_tls = own.clone();
+        no_tls.has_tls = false;
+        let vhost = render_customer_vhost(&paths, &no_tls, 8);
+        assert!(vhost.contains(
+            "server {\nlisten 203.0.113.5:443 ssl default_server;\nlisten [2001:db8::5]:443 ssl default_server;\nhttp2 on;\n    server_name _;\n    ssl_reject_handshake on;\n}\n"
+        ), "{vhost}");
+
+        // nginx 1.18, and a server without IPv6.
+        let mut old = policy.clone();
+        old.nginx_version = Some("1.18.0".into());
+        old.customer_ipv6 = false;
+        let paths = AccountPaths::for_account(&old, &no_tls);
+        let vhost = render_customer_vhost(&paths, &no_tls, 8);
+        assert!(vhost.contains(
+            "listen 203.0.113.5:443 ssl http2 default_server;\n    server_name _;\n    ssl_certificate /etc/coco/management-chain.pem;\n    ssl_certificate_key /etc/coco/management-key.pem;\n    return 444;\n}\n"
+        ), "{vhost}");
+        assert!(!vhost.contains("2001:db8"));
+        // An address nginx has no line for leaves no server block behind: it
+        // would answer everywhere.
+        no_tls.addresses.ipv4 = None;
+        assert_eq!(render_own_address_vhosts(&paths, &no_tls), "");
+    }
+
     #[test]
     fn leaves_out_disabled_disk_limits() {
         let mut policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
@@ -2133,6 +2278,7 @@ mod tests {
             app_ports: Default::default(),
             site_settings: Default::default(),
             remote_mail_domains: vec![],
+            addresses: Default::default(),
             dnssec_zones: vec![],
             web_settings,
             db_read_only: false,
