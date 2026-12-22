@@ -323,6 +323,7 @@ fn start_job(
         ));
     } else {
         args.push("--property=NoNewPrivileges=yes".into());
+        args.push(paths.tenant_users.run_property().into());
     }
     // Podman has a file of its own for them.
     if app.kind != AppKind::Laravel && !job.podman {

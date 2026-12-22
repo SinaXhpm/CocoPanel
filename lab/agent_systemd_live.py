@@ -5,6 +5,7 @@ import json
 import os
 import pwd
 from pathlib import Path
+import shutil
 import ssl
 import subprocess
 import sys
@@ -271,6 +272,42 @@ def check(executable):
             assert info["bob_read"] is False
             assert info["proc_pids"] < 15
 
+            # A site's own code cannot take its files out of the account's quota.
+            public = mount / "alice" / "public_html"
+            (public / "quota.php").write_text(
+                "<?php\n"
+                "$own = __DIR__ . '/own'; @mkdir($own); file_put_contents(\"$own/f\", 'x');\n"
+                "$try = function ($args) { exec(\"/usr/bin/chattr $args 2>&1\", $out, $rc); return $rc; };\n"
+                "echo json_encode(['out' => $try(\"-p 0 $own/f\"), 'other' => $try(\"-p 105001 $own/f\"),\n"
+                "  'inherit' => $try(\"-P $own\"), 'same' => $try(\"-p 105000 $own/f\"),\n"
+                "  'ns' => readlink('/proc/self/ns/user')]);\n"
+            )
+            os.chown(public / "quota.php", 45000, 45000)
+            status, body = http_get("alice.example.test", 18080, "/quota.php")
+            assert status == 200, (status, body)
+            info = json.loads(body)
+            assert info["ns"].startswith("user:[") and info["ns"] != os.readlink("/proc/self/ns/user"), info
+            # "same" changes nothing, so it shows that chattr itself works there.
+            assert info["out"] and info["other"] and info["inherit"] and info["same"] == 0, info
+            for path in (public / "own", public / "own" / "f"):
+                attrs = subprocess.check_output(["lsattr", "-d", "-p", path], text=True).split()
+                assert attrs[0] == "105000" and ("P" in attrs[1] or path.is_file()), attrs
+            print("PASS: PHP runs in a user namespace of its own and cannot change a file's project", flush=True)
+
+            # The account's own systemd never starts, not even when logind is asked to.
+            manager = "user@45000.service"
+            def state(prop):
+                return subprocess.check_output(["systemctl", "show", "-p", prop, "--value", manager], text=True).strip()
+            assert state("LoadState") == "masked", state("LoadState")
+            if shutil.which("loginctl"):
+                command("loginctl", "enable-linger", "alice")
+                try:
+                    time.sleep(2)
+                    assert state("ActiveState") == "inactive", state("ActiveState")
+                finally:
+                    command("loginctl", "disable-linger", "alice")
+            print("PASS: the account's own systemd is masked", flush=True)
+
             # Place the neighboring nginx workers and CPU-bound process on the same core.
             cpu = min(os.sched_getaffinity(0))
             nginx_cg = subprocess.check_output(["systemctl", "show", "-p", "ControlGroup", "--value",
@@ -341,6 +378,7 @@ def check(executable):
             for name in ("alice", "bob"):
                 submit({"Action": "terminate-account", "Account": name, "Owner": "seller", "Generation": 4})
                 created.discard(name)
+            assert not list(Path("/etc/systemd/system").glob("user@4500[01].service"))
             print("PASS: live systemd slice, cgroup, ProtectHome/ProtectProc isolation, suspend/resume and cleanup")
         finally:
             subprocess.run(

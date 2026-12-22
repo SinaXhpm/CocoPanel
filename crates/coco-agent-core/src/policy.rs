@@ -866,6 +866,12 @@ impl AgentPolicy {
         self.systemd_version.is_none_or(|v| v >= 257)
     }
 
+    /// `PrivateUsers=identity` arrived in systemd 257 too. Older versions
+    /// ignore the value, which would leave out the namespace.
+    pub fn systemd_identity_users(&self) -> bool {
+        self.systemd_version.is_none_or(|v| v >= 257)
+    }
+
     /// Replaces the plans with those of the panel's plans file.
     pub fn apply_plans_file(&mut self, data: &[u8]) -> Result<()> {
         let plans: HashMap<String, PlanPolicy> = serde_json::from_slice(data)?;
@@ -1292,6 +1298,7 @@ pub(crate) mod tests {
         ] {
             let p = with("SystemdVersion", serde_json::json!(version)).unwrap();
             assert_eq!(p.systemd_disconnected_tmp(), disconnected, "{version}");
+            assert_eq!(p.systemd_identity_users(), disconnected, "{version}");
         }
         for bad in [0, 199, 10000] {
             assert!(

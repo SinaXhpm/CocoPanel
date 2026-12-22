@@ -335,7 +335,8 @@ if here "$IMAGE"; then
 elif [ "$how" != build ]; then
   $podman pull "$IMAGE" || exit
 elif [ -f coco-build.sh ]; then
-  /bin/sh ./coco-build.sh || exit
+  # Of the account, so it runs in the account's namespace (`TenantUsers`).
+  $podman unshare /usr/bin/env "PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH" /bin/sh ./coco-build.sh || exit
 else
   file=
   for f in Containerfile Dockerfile; do
@@ -412,13 +413,18 @@ fn job(paths: &AccountPaths, app: &AppSpec, log: &str, cmd: Vec<String>, max_sec
     let dir = format!("{home}/{}", app.root);
     let mut command = shell(JOB, "coco-job", &[&dir, log]);
     command.extend(cmd);
+    // What Podman needs around it runs outside a namespace of the account
+    // (`TenantUsers`), so there no program from its home may stand in for
+    // one of the system's.
+    let own = if app.uses_podman() {
+        String::new()
+    } else {
+        format!("{home}/.cargo/bin:{home}/.local/bin:")
+    };
     let env = [
         ("HOME", home.clone()),
         ("LANG", "C.UTF-8".into()),
-        (
-            "PATH",
-            format!("{home}/.cargo/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin"),
-        ),
+        ("PATH", format!("{own}/usr/local/bin:/usr/bin:/bin")),
         // Temporary files count against the account's disk quota.
         ("TMPDIR", paths.tmp_dir.clone()),
     ];
@@ -826,6 +832,16 @@ mod tests {
             c[at + 1..].to_vec()
         };
         assert_eq!(tail(0), ["localhost/coco/shop:latest", "build", "2048"]);
+        // Around Podman nothing of the account runs: its folders of programs
+        // are left out, and its own build steps are in its namespace.
+        let build = install(&p, &rec, &rec.apps[0]);
+        let path = |j: &AppJob| j.env.iter().find(|(k, _)| k == "PATH").unwrap().1.clone();
+        assert_eq!(path(&build), "/usr/local/bin:/usr/bin:/bin");
+        let script = build.command.iter().find(|c| c.contains("coco-build.sh"));
+        let runs = script.unwrap().lines().filter(|l| l.contains("/bin/sh "));
+        assert!(runs
+            .map(str::trim)
+            .all(|l| l.starts_with("$podman unshare /usr/bin/env \"PATH=$HOME/.cargo/bin:")));
         assert_eq!(
             tail(1),
             [

@@ -183,13 +183,14 @@ pub fn validate_cron_jobs(jobs: &[CronJobSpec], max_jobs: u32) -> Result<()> {
     Ok(())
 }
 
-/// `private_tmp` is the account's `/tmp` sandbox block
-/// ([`crate::render::TenantTmp::unit_lines`]).
+/// `sandbox` is what a unit of the account needs for its own `/tmp`
+/// ([`crate::render::TenantTmp::unit_lines`]) and user namespace
+/// ([`crate::render::TenantUsers::unit_line`]).
 pub fn render_cron_units(
     account: &str,
     home_dir: &str,
     slice_name: &str,
-    private_tmp: &str,
+    sandbox: &str,
     job: &CronJobSpec,
 ) -> Result<(String, String)> {
     validate_account_name(account)?;
@@ -218,7 +219,7 @@ Slice={slice_name}\n\
 User={account}\n\
 Group={account}\n\
 WorkingDirectory={home_dir}\n\
-{private_tmp}\
+{sandbox}\
 ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
 BindPaths={home_dir}\n\

@@ -17,6 +17,21 @@ cargo build --workspace --release --locked
 install -m 0755 target/release/coco-agent /usr/local/sbin/coco-agent
 ```
 
+## Account code and the server's user namespace
+
+Everything that runs an account's own code does so in a user namespace of its own: PHP-FPM, the account's web server, cron jobs, apps, the file service and the agent's jobs in the home (git, builds, malware scans, PostgreSQL restores). The units say `PrivateUsers=identity`, or `PrivateUsers=yes` with systemd before 257, where the account's web server goes without it: it runs no account code and has to name the front server's group. SSH and SFTP logins get theirs from bubblewrap.
+
+The reason is the disk quota. The owner of a file may change the project its blocks are charged to (`chattr -p`), but only in the server's first user namespace. There, a site's code could charge its files to nobody or to another account.
+
+Two things follow for changes to the agent:
+
+- **A new unit or job that runs account code needs the namespace** (`TenantUsers` in [render.rs](../../crates/coco-agent-core/src/render.rs)). A test checks every unit the agent writes.
+- **Units that call Podman cannot have it,** because they enter the account's container namespace, and backup jobs cannot either. So they must run nothing from the home before that. Their `PATH` has only the system's folders.
+
+The account's own systemd is switched off: an empty `/etc/systemd/system/user@<uid>.service` masks it. logind would otherwise start it with every login, and any program of the account can ask logind to keep it running. It would run whatever units lie in `~/.config/systemd/user`, outside the jail and the account's slice.
+
+Processes in different units of an account no longer see each other in `/proc`, so `pgrep` in a cron job does not find a site's PHP. Signals still reach them.
+
 ## Policy (`/etc/coco/agent.json`)
 
 Keep `/etc/coco/agent.json` owned by `root:root` and writable only by root (`0600`). The agent verifies `SO_PEERCRED` against `PanelUID`, restricts UIDs and project IDs to configured inclusive ranges, checks `/etc/nsswitch.conf`, `/etc/passwd`, `/etc/group`, and `/usr/bin/getent` at creation time, verifies `HomeBase` lives on the `prjquota`-enabled ext4 `VolumeUUID`, assigns `chattr -p <project> +P` before populating tenant directories, enforces per-account cgroup v2 systemd slices and sandboxed per-account nginx/PHP-FPM services, and retires UIDs/project IDs permanently on termination.
@@ -68,7 +83,7 @@ Actions:
 - `configure-cron`: renders and manages sandboxed per-account systemd `.service` and `.timer` units inside `coco-acct-<account>.slice` (`MaxCronJobs`).
 - `configure-apps`: replaces an account's apps: Node.js, Python, Rust, Laravel, static sites and containers. Each part of an app (web service, workers, scheduler, WebSocket server, services beside a container) is a sandboxed systemd unit in the app's own slice (`coco-acct-<account>-<app>.slice`), which holds its memory, CPU and process limits inside the account's. Apps that listen on TCP get a port of their own from `AppPortRange` (12000 to 14999), kept to the account by nftables (`coco-app-ports.service`); before it starts, an app ends a process of another account that occupies its port. `app-action` starts and stops them, and runs `install`, single commands and `fix-ownership` as background jobs of the account's user.
 - The same nftables table (`coco_apps`, loaded with the first account) keeps hosting accounts off services of the server that trust `127.0.0.1`: Redis, Rspamd, Radicale and webmail's own port.
-- Containers run with rootless Podman. `coco-containers-<account>.service` makes the account's user namespace with `newuidmap` and holds it; it is the only unit of an account without `NoNewPrivileges`, and runs one fixed command. All other units join it. Podman's settings are in `ContainersDir` (`/etc/coco/containers`) and replace what an account has in `~/.config/containers`; `RegistryMirrors` names other places to get images from. Images are in the home (`~/.local/share/containers`), inside the disk quota. Backups and restores work inside that namespace, so they reach the files of a container's own users.
+- Containers run with rootless Podman. `coco-containers-<account>.service` makes the account's user namespace with `newuidmap` and holds it; it is the only unit of an account without `NoNewPrivileges`, and runs one fixed command. All other units join it. Podman's settings are in `ContainersDir` (`/etc/coco/containers`) and replace what an account has in `~/.config/containers`; `RegistryMirrors` names other places to get images from. Images are in the home (`~/.local/share/containers`), inside the disk quota. An app's own `coco-build.sh` runs inside the namespace too (`podman unshare`). Backups and restores work inside that namespace, so they reach the files of a container's own users.
 - `registry-login`: lists, keeps or forgets the account's logins to image registries (`~/.config/coco/registries.json`, written as the account's user).
 - `configure-ssh`: manages per-account `/etc/ssh/sshd_config.d/50-coco-<account>.conf` drop-ins (`sshd -t`), shell mode (`none`, `sftp`, `jailed`), key-only authentication, and restricted `authorized_keys`. `sftp` and `jailed` sessions run in the bubblewrap account jail ([deploy/jail](../../deploy/jail/coco-jail)): only the account's own home, processes and name are visible.
 - `configure-ftp`: renders chrooted per-account Pure-FTPd virtual user entries and syncs account FTP state without persisting plaintext credentials. The account's own login (its name, with its system password, for its home) is made with the account, follows `set-password` and is not part of the list. A suspended account's logins are kept but refuse every password.

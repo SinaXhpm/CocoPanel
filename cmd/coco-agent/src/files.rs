@@ -104,6 +104,8 @@ pub fn run_in_slice(
         format!("--working-directory={}", paths.home_dir),
         format!("--setenv=HOME={}", paths.home_dir),
         "--property=NoNewPrivileges=yes".into(),
+        // git runs what the account's repositories tell it to.
+        paths.tenant_users.run_property().into(),
         format!(
             "--property=PrivateNetwork={}",
             if network { "no" } else { "yes" }

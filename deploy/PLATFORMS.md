@@ -31,6 +31,7 @@ The agent does not look at the distribution. Policy fields describe the host ins
 | `CustomerNginxGroup` | `www-data` | EL: `nginx` |
 | `NginxVersion` | Current nginx syntax | Before 1.25.1, `listen ... ssl http2` instead of `http2 on`. Before 1.19.5, account web servers start without `-e stderr` |
 | `SystemdVersion` | `PrivateTmp=disconnected` | Before 257, `TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev /var/tmp:mode=1777,nosuid,nodev` |
+| `SystemdVersion` | `PrivateUsers=identity` | Before 257, `PrivateUsers=yes`, and none for the accounts' web servers ([why](../cmd/coco-agent/README.md#account-code-and-the-servers-user-namespace)) |
 
 The installer writes `NginxVersion` and `SystemdVersion` on every candidate after installing the packages, and never on Debian 13. With these fields unset, the agent renders what it rendered before. The test `debian_render_matches_golden_file` compares every per-account file the agent writes, for one account that uses them all, with [debian13-account.txt](../crates/coco-agent-core/testdata/debian13-account.txt), which was captured before the change. The tests for the candidates check that their files differ from it only where intended.
 
@@ -187,4 +188,6 @@ Checked on December 18, 2026.
 - https://nginx.org/en/docs/switches.html: the `-e` switch appeared in 1.19.5.
 - https://raw.githubusercontent.com/systemd/systemd/main/NEWS: `PrivateTmp=disconnected` arrived in systemd 257.
 - https://raw.githubusercontent.com/systemd/systemd/v255/src/core/load-fragment-gperf.gperf.in and https://raw.githubusercontent.com/systemd/systemd/v255/src/shared/conf-parser.c: systemd 255 reads `PrivateTmp=` as a boolean and ignores a value it cannot parse.
+- https://raw.githubusercontent.com/systemd/systemd/v257/man/systemd.exec.xml and the same file of v249, v255 and v259: `PrivateUsers=identity` keeps the first 65536 user and group IDs and is new in 257; `yes` keeps only root and the unit's own.
+- `src/login/logind-user.c` and `src/login/org.freedesktop.login1.policy` in v249, v255, v257 and v259 of the same repository: logind goes on without a masked `user@<uid>.service`, and lets every user keep theirs running.
 - https://github.com/restic/restic/blob/master/CHANGELOG.md: `backup --stdin-from-command` arrived in restic 0.17.0.

@@ -1463,6 +1463,7 @@ RuntimeDirectory=coco-accounts/{account}\n\
 RuntimeDirectoryPreserve=yes\n\
 RuntimeDirectoryMode=0710\n\
 {private_tmp}\
+{private_users}\
 ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
 BindPaths={home_dir}\n\
@@ -1496,6 +1497,7 @@ Environment=HOME={home_dir}\n\
         home_dir = paths.home_dir,
         run_dir = paths.run_dir,
         private_tmp = paths.tenant_tmp.unit_lines(),
+        private_users = paths.tenant_users.unit_line(),
     ))
 }
 

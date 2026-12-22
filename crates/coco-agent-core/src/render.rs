@@ -89,6 +89,10 @@ pub struct AccountPaths {
     pub sandbox_manifest_path: String,
     pub sshd_dropin_path: String,
     pub user_slice_dropin_path: String,
+    /// `user@<uid>.service`, the account's own systemd, which an empty unit
+    /// file of that name switches off.
+    pub user_manager_name: String,
+    pub user_manager_path: String,
     /// The units of the account's apps, in the record's order, and the
     /// slices around them.
     pub app_units: Vec<AppUnitPaths>,
@@ -125,6 +129,8 @@ pub struct AccountPaths {
     pub io_limit_path: String,
     /// How units that run account code get their own `/tmp`.
     pub tenant_tmp: TenantTmp,
+    /// How they get a user namespace of their own.
+    pub tenant_users: TenantUsers,
     /// nginx before 1.25.1: `listen ... ssl http2` instead of `http2 on;`.
     pub nginx_http2_on_listen: bool,
     /// nginx 1.19.5 and later: account web servers start with `-e stderr`.
@@ -221,6 +227,11 @@ impl AccountPaths {
             } else {
                 TenantTmp::Tmpfs
             },
+            tenant_users: if policy.systemd_identity_users() {
+                TenantUsers::Identity
+            } else {
+                TenantUsers::OwnOnly
+            },
             nginx_http2_on_listen: policy.nginx_http2_on_listen(),
             nginx_stderr_flag: policy.nginx_stderr_flag(),
             docroot_dir: format!("{home_dir}/{}", rec.docroot_rel),
@@ -245,6 +256,8 @@ impl AccountPaths {
                 "{}/user-{}.slice.d/50-coco.conf",
                 policy.systemd_unit_dir, rec.uid
             ),
+            user_manager_name: format!("user@{}.service", rec.uid),
+            user_manager_path: format!("{}/user@{}.service", policy.systemd_unit_dir, rec.uid),
             app_units,
             app_slices,
             app_envs,
@@ -535,6 +548,65 @@ impl TenantTmp {
     }
 }
 
+/// The user namespace of units and jobs that run account code.
+///
+/// The owner of a file may change which project its blocks count for
+/// (`chattr -p`). In the server's own user namespace, account code could so
+/// leave its disk quota, or use up another account's. The kernel refuses it
+/// everywhere else (`fileattr_set_prepare` in `fs/ioctl.c`), and there a
+/// process also has no way to privileges on the server.
+///
+/// Podman's units go without: they enter the account's container namespace,
+/// which the kernel allows only from the server's own. So they may run
+/// nothing of the account before that. The same goes for jobs that read
+/// containers' files (`tenant_cmd` in the agent's `backupjob`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenantUsers {
+    /// `PrivateUsers=identity`, systemd 257 and later: every user and group
+    /// below 65536 keeps its number.
+    Identity,
+    /// `PrivateUsers=yes` on older systemd: only root and the account do,
+    /// all others show as `nobody`.
+    OwnOnly,
+}
+
+impl TenantUsers {
+    /// The line of a unit file.
+    pub fn unit_line(self) -> &'static str {
+        match self {
+            TenantUsers::Identity => "PrivateUsers=identity\n",
+            TenantUsers::OwnOnly => "PrivateUsers=yes\n",
+        }
+    }
+
+    /// The line of the account's web server. It gives the front server's
+    /// group access to its socket, which it cannot name where only the
+    /// account's own group has a number. nginx runs no account code, so
+    /// there it does without.
+    fn web_unit_line(self) -> &'static str {
+        match self {
+            TenantUsers::Identity => self.unit_line(),
+            TenantUsers::OwnOnly => "",
+        }
+    }
+
+    /// The same for `systemd-run`, whose name for a value that is not yes or
+    /// no is another.
+    pub fn run_property(self) -> &'static str {
+        match self {
+            TenantUsers::Identity => "--property=PrivateUsersEx=identity",
+            TenantUsers::OwnOnly => "--property=PrivateUsers=yes",
+        }
+    }
+
+    fn manifest_name(self) -> &'static str {
+        match self {
+            TenantUsers::Identity => "identity",
+            TenantUsers::OwnOnly => "own-only",
+        }
+    }
+}
+
 pub fn render_php_fpm_service(
     paths: &AccountPaths,
     pool: &PhpPoolPaths,
@@ -556,6 +628,7 @@ RuntimeDirectory=coco-accounts/{account}\n\
 RuntimeDirectoryPreserve=yes\n\
 RuntimeDirectoryMode=0710\n\
 {private_tmp}\
+{private_users}\
 ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
 BindPaths={home_dir}\n\
@@ -587,6 +660,7 @@ WantedBy=multi-user.target\n",
         conf = pool.conf_path,
         guard = php_guard_flag(paths, rec),
         private_tmp = paths.tenant_tmp.unit_lines(),
+        private_users = paths.tenant_users.unit_line(),
     )
 }
 
@@ -815,6 +889,7 @@ RuntimeDirectory=coco-accounts/{account}\n\
 RuntimeDirectoryPreserve=yes\n\
 RuntimeDirectoryMode=0710\n\
 {private_tmp}\
+{private_users}\
 ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
 BindPaths={home_dir}\n\
@@ -846,6 +921,7 @@ WantedBy=multi-user.target\n",
         conf = paths.account_nginx_conf_path,
         frontend_group = paths.customer_nginx_group,
         private_tmp = paths.tenant_tmp.unit_lines(),
+        private_users = paths.tenant_users.web_unit_line(),
         stderr = if paths.nginx_stderr_flag {
             "-e stderr "
         } else {
@@ -1291,6 +1367,7 @@ pub fn render_sandbox_manifest(paths: &AccountPaths, rec: &AccountRecord) -> Str
         "home": paths.home_dir,
         "domains": rec.all_domains().into_iter().map(|d| d.domain).collect::<Vec<_>>(),
         "private_tmp": paths.tenant_tmp.manifest_name(),
+        "private_users": paths.tenant_users.manifest_name(),
         "private_ipc": true,
         "private_dev_shm": true,
         "protect_home": "tmpfs",
@@ -1304,6 +1381,11 @@ pub fn render_account_cron_units(
     paths: &AccountPaths,
     rec: &AccountRecord,
 ) -> Result<Vec<(CronUnitPaths, String, String)>> {
+    let sandbox = format!(
+        "{}{}",
+        paths.tenant_tmp.unit_lines(),
+        paths.tenant_users.unit_line()
+    );
     let mut rendered = Vec::with_capacity(rec.cron_jobs.len());
     for (unit_paths, job) in paths.cron_units.iter().zip(rec.cron_jobs.iter()) {
         // Jobs name a versioned PHP (from the panel or a migration); the
@@ -1320,7 +1402,7 @@ pub fn render_account_cron_units(
             &rec.account,
             &paths.home_dir,
             &paths.slice_name,
-            paths.tenant_tmp.unit_lines(),
+            &sandbox,
             &job,
         )?;
         rendered.push((unit_paths.clone(), svc, tmr));
@@ -2130,6 +2212,37 @@ mod tests {
         assert!(got == want, "Debian render changed; compare with {path}");
     }
 
+    /// Account code in the server's own user namespace can leave its disk
+    /// quota (see [`TenantUsers`]). Podman's units have to start there, and
+    /// so must not find programs of the account.
+    #[test]
+    fn account_code_gets_a_user_namespace_in_every_unit() {
+        for (systemd, line) in [(257, "PrivateUsers=identity"), (255, "PrivateUsers=yes")] {
+            let policy = platform_policy("debian-13", json!({"SystemdVersion": systemd}));
+            let text = render_account(&policy, "8.4", "8.3");
+            let (mut own, mut podman) = (0, 0);
+            for file in text.split("=== ") {
+                if !file.contains("\nUser=alice\n") {
+                    continue;
+                }
+                let name = file.lines().next().unwrap_or_default();
+                if file.contains("\nExecStart=/usr/bin/podman ")
+                    || file.contains("/usr/bin/podman run ")
+                {
+                    podman += 1;
+                    assert!(!file.contains("\nPrivateUsers="), "{name}");
+                    assert!(!file.contains("/home/alice/.local/bin"), "{name}");
+                } else if systemd < 257 && file.contains("\nExecStart=/usr/sbin/nginx ") {
+                    assert!(!file.contains("\nPrivateUsers="), "{name}");
+                } else {
+                    own += 1;
+                    assert!(file.contains(&format!("\n{line}\n")), "{name}");
+                }
+            }
+            assert!(own >= 8 && podman >= 2, "{own} {podman}");
+        }
+    }
+
     /// Asserts that `platform` renders exactly the Debian 13 files with
     /// `changes` applied, each of which must occur.
     fn assert_render_differs_by(
@@ -2168,15 +2281,40 @@ mod tests {
     const PRIVATE_TMP_TMPFS: &str =
         "TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev /var/tmp:mode=1777,nosuid,nodev\n";
 
+    /// Of the account's web server, up to the first line only it has.
+    const WEB_SERVER_SANDBOX: &str = "PrivateUsers=identity\n\
+ProtectSystem=strict\n\
+ProtectHome=tmpfs\n\
+BindPaths=/home/alice\n\
+ReadWritePaths=/home/alice /run/coco-accounts/alice\n\
+ProtectProc=invisible\n\
+ProcSubset=pid\n\
+PrivateDevices=yes\n\
+NoNewPrivileges=yes\n\
+CapabilityBoundingSet=\n\
+LockPersonality=yes\n\
+ProtectKernelTunables=yes\n\
+ProtectControlGroups=yes\n\
+ProtectKernelModules=yes\n\
+RestrictSUIDSGID=yes\n\
+UMask=0000\n";
+
     // Versions are the ones each release ships (Launchpad and the AlmaLinux
     // repositories, December 2026); the installer reads them from the host.
     #[test]
     fn ubuntu_2204_renders_for_nginx_118_and_systemd_249() {
+        let web_server_sandbox = WEB_SERVER_SANDBOX.replace("PrivateUsers=identity\n", "");
         assert_render_differs_by(
             "ubuntu-22.04",
             json!({"NginxVersion": "1.18.0", "SystemdVersion": 249}),
             &[
                 ("PrivateTmp=disconnected\n", PRIVATE_TMP_TMPFS),
+                (WEB_SERVER_SANDBOX, &web_server_sandbox),
+                ("PrivateUsers=identity\n", "PrivateUsers=yes\n"),
+                (
+                    "\"private_users\": \"identity\"",
+                    "\"private_users\": \"own-only\"",
+                ),
                 (
                     "\"private_tmp\": \"disconnected\"",
                     "\"private_tmp\": \"tmpfs\"",
@@ -2192,11 +2330,18 @@ mod tests {
 
     #[test]
     fn ubuntu_2404_renders_for_nginx_124_and_systemd_255() {
+        let web_server_sandbox = WEB_SERVER_SANDBOX.replace("PrivateUsers=identity\n", "");
         assert_render_differs_by(
             "ubuntu-24.04",
             json!({"NginxVersion": "1.24.0", "SystemdVersion": 255}),
             &[
                 ("PrivateTmp=disconnected\n", PRIVATE_TMP_TMPFS),
+                (WEB_SERVER_SANDBOX, &web_server_sandbox),
+                ("PrivateUsers=identity\n", "PrivateUsers=yes\n"),
+                (
+                    "\"private_users\": \"identity\"",
+                    "\"private_users\": \"own-only\"",
+                ),
                 (
                     "\"private_tmp\": \"disconnected\"",
                     "\"private_tmp\": \"tmpfs\"",
@@ -2256,6 +2401,33 @@ mod tests {
             want = want.replace(from, to);
         }
         assert_eq!(el, want);
+    }
+
+    /// systemd-run knows `PrivateUsers=` as a yes or no only.
+    #[test]
+    fn jobs_get_the_namespace_by_the_name_systemd_run_takes() {
+        for (users, line, property) in [
+            (
+                TenantUsers::Identity,
+                "PrivateUsers=identity\n",
+                "--property=PrivateUsersEx=identity",
+            ),
+            (
+                TenantUsers::OwnOnly,
+                "PrivateUsers=yes\n",
+                "--property=PrivateUsers=yes",
+            ),
+        ] {
+            assert_eq!((users.unit_line(), users.run_property()), (line, property));
+        }
+        let paths = AccountPaths::for_account(&debian_policy(), &platform_record("8.4", "8.3"));
+        assert_eq!(
+            (&*paths.user_manager_name, &*paths.user_manager_path),
+            (
+                "user@40001.service",
+                "/etc/systemd/system/user@40001.service"
+            )
+        );
     }
 
     #[test]
