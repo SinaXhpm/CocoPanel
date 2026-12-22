@@ -2,11 +2,13 @@
 //! ports, the admin panel's allow list, outgoing SMTP), country blocks in
 //! their own `inet coco_geo` table, and the trial every change runs on.
 //!
-//! Tables on the input hook run in priority order and only a drop is final:
-//! the guard's `inet coco_guard` (bans, priority filter - 10), then
-//! `inet coco_geo` (country blocks, filter - 5), then `inet coco`
-//! (filter). Applying rules replaces these two tables in one nftables
-//! transaction and never touches the guard's.
+//! Chains run in hook and priority order and only a drop is final. Before
+//! connection tracking, where a dropped packet costs least: the guard's
+//! `inet coco_guard` (bans, prerouting raw - 10), then `inet coco_geo`'s
+//! early chain (new TCP connections from blocked countries, raw - 5). On
+//! the input hook: `inet coco_geo` again (the rest of the country blocks,
+//! filter - 5), then `inet coco` (filter). Applying rules replaces these
+//! two tables in one nftables transaction and never touches the guard's.
 
 use crate::validate::validate_cidr;
 use crate::Result;
@@ -342,6 +344,12 @@ pub fn country_allow(spec: &FirewallSpec) -> Result<IpSet> {
 /// The `inet coco_geo` table for a spec, given the ranges of its blocked
 /// countries. Without blocked countries the table is removed. The sets are
 /// filled after the table is defined, in lines of at most 2048 elements.
+///
+/// The early chain knows no connections yet, so it drops only what surely
+/// opens one: a TCP packet with SYN and no ACK. An answer from a blocked
+/// country to a connection this server opened has both. Everything else,
+/// UDP included, waits for the input chain, where connection tracking tells
+/// an answer from a new flow.
 pub fn render_geo(spec: &FirewallSpec, blocked: &IpSet) -> Result<String> {
     validate_countries(spec)?;
     let mut out = REMOVE_GEO.to_string();
@@ -356,19 +364,21 @@ pub fn render_geo(spec: &FirewallSpec, blocked: &IpSet) -> Result<String> {
         .into());
     }
     let allow = country_allow(spec)?;
-    let drops = match spec.country_scope {
-        CountryScope::All => {
-            "        ip saddr @block_v4 drop\n        ip6 saddr @block_v6 drop\n".to_string()
-        }
+    let everything = "        ip saddr @block_v4 drop\n        ip6 saddr @block_v6 drop\n";
+    let (early, drops) = match spec.country_scope {
+        CountryScope::All => (everything.to_string(), everything.to_string()),
         CountryScope::Logins => {
             let tcp = port_list(LOGINS_OPEN_TCP.iter());
             let udp = port_list(LOGINS_OPEN_UDP.iter());
-            format!(
+            let tcp = format!(
                 "        ip saddr @block_v4 tcp dport != {{ {tcp} }} drop\n\
-        ip saddr @block_v4 udp dport != {{ {udp} }} drop\n\
-        ip6 saddr @block_v6 tcp dport != {{ {tcp} }} drop\n\
+        ip6 saddr @block_v6 tcp dport != {{ {tcp} }} drop\n"
+            );
+            let udp = format!(
+                "        ip saddr @block_v4 udp dport != {{ {udp} }} drop\n\
         ip6 saddr @block_v6 udp dport != {{ {udp} }} drop\n"
-            )
+            );
+            (tcp.clone(), tcp + &udp)
         }
     };
     let _ = write!(
@@ -378,6 +388,14 @@ pub fn render_geo(spec: &FirewallSpec, blocked: &IpSet) -> Result<String> {
     set allow_v6 {{ type ipv6_addr; flags interval; }}\n\
     set block_v4 {{ type ipv4_addr; flags interval; }}\n\
     set block_v6 {{ type ipv6_addr; flags interval; }}\n\
+    chain early {{\n\
+        type filter hook prerouting priority raw - 5; policy accept;\n\
+        meta l4proto != tcp accept\n\
+        tcp flags & (fin | syn | rst | ack) != syn accept\n\
+        iifname \"lo\" accept\n\
+        ip saddr @allow_v4 accept\n\
+        ip6 saddr @allow_v6 accept\n\
+{early}    }}\n\
     chain input {{\n\
         type filter hook input priority filter - 5; policy accept;\n\
         iifname \"lo\" accept\n\
@@ -842,13 +860,31 @@ mod tests {
             "table inet coco_geo\ndelete table inet coco_geo\ntable inet coco_geo {\n"
         ));
         assert!(t.contains("type filter hook input priority filter - 5; policy accept;"));
-        let pos = |x: &str| t.find(x).unwrap_or_else(|| panic!("{x} missing:\n{t}"));
         // Loopback, established connections and allowed networks pass
-        // before any country rule.
-        assert!(pos("iifname \"lo\" accept") < pos("@block_v4 drop"));
-        assert!(pos("ct state established,related accept") < pos("@block_v4 drop"));
-        assert!(pos("ip saddr @allow_v4 accept") < pos("ip saddr @block_v4 drop"));
-        assert!(pos("ip6 saddr @allow_v6 accept") < pos("ip6 saddr @block_v6 drop"));
+        // before any country rule, in both chains. The early one leaves
+        // everything but the start of a TCP connection alone.
+        let (early, input) = t.split_once("chain input {\n").unwrap();
+        let (_, early) = early.split_once("chain early {\n").unwrap();
+        assert!(early.starts_with(
+            "type filter hook prerouting priority raw - 5; policy accept;\n\
+             meta l4proto != tcp accept\n\
+             tcp flags & (fin | syn | rst | ack) != syn accept\n"
+        ));
+        assert!(!early.contains("ct state"));
+        for (chain, answers) in [
+            (early, "!= syn accept"),
+            (input, "ct state established,related accept"),
+        ] {
+            let pos = |x: &str| {
+                chain
+                    .find(x)
+                    .unwrap_or_else(|| panic!("{x} missing:\n{chain}"))
+            };
+            assert!(pos("iifname \"lo\" accept") < pos("@block_v4 drop"));
+            assert!(pos(answers) < pos("@block_v4 drop"));
+            assert!(pos("ip saddr @allow_v4 accept") < pos("ip saddr @block_v4 drop"));
+            assert!(pos("ip6 saddr @allow_v6 accept") < pos("ip6 saddr @block_v6 drop"));
+        }
         assert!(t.contains("add element inet coco_geo allow_v4 { 203.0.113.7 }\n"));
         assert!(t.contains("add element inet coco_geo allow_v6 { 2001:db8:1::/48 }\n"));
         assert!(t.contains("add element inet coco_geo block_v4 { 10.0.0.0/24, 203.0.113.0/24 }\n"));
@@ -858,8 +894,21 @@ mod tests {
 
         s.country_scope = CountryScope::Logins;
         let t = render_geo(&s, &blocked()).unwrap();
-        assert!(t.contains("ip saddr @block_v4 tcp dport != { 25, 53, 80, 443 } drop\n"));
-        assert!(t.contains("ip6 saddr @block_v6 udp dport != { 53, 443 } drop\n"));
+        for (rule, chains) in [
+            (
+                "ip saddr @block_v4 tcp dport != { 25, 53, 80, 443 } drop\n",
+                2,
+            ),
+            (
+                "ip6 saddr @block_v6 tcp dport != { 25, 53, 80, 443 } drop\n",
+                2,
+            ),
+            // An early chain cannot tell a new UDP flow from an answer.
+            ("ip saddr @block_v4 udp dport != { 53, 443 } drop\n", 1),
+            ("ip6 saddr @block_v6 udp dport != { 53, 443 } drop\n", 1),
+        ] {
+            assert_eq!(t.matches(rule).count(), chains, "{rule}");
+        }
         assert!(!t.contains("ip saddr @block_v4 drop"));
 
         // Both tables in one script, the main one first; neither names

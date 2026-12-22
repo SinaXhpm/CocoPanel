@@ -11,7 +11,7 @@ The daemon runs as the unprivileged `coco-guard` user. It holds `CAP_NET_ADMIN` 
 | Brute-force protection | Login results from SSH, Dovecot (IMAP, POP3, submission), Postfix SASL, Pure-FTPd, Roundcube, Radicale (calendars and contacts), the panel and CMS logins (WordPress, `xmlrpc.php`, Joomla, Drupal, Magento, PrestaShop, OpenCart) |
 | Detection | Failures per IPv4 address or IPv6 /64 in a sliding window, credential stuffing (many login names from one source), distributed attacks (many sources against one login or site) |
 | Response steps | Web logins: delay (429), browser challenge, short ban, long ban. Other services: 15 min, 1 h, 1 day, 7 days. Offences reset after a quiet day. A source that logged in successfully gets twice the allowance. |
-| Bans | `inet coco_guard` table with kernel timeouts, hooked before the main firewall. Bans expire even if the daemon stops. Service bans leave the panel ports open so users can lift a ban on their own address. Attacks on the panel itself block all ports. |
+| Bans | `inet coco_guard` table with kernel timeouts, hooked before connection tracking and the main firewall, so a flood from a banned address costs the server as little as nftables allows. Bans expire even if the daemon stops. Service bans leave the panel ports open so users can lift a ban on their own address. Attacks on the panel itself block all ports. |
 | Browser challenge | One-time token, a minimum wait in JavaScript, then a pass cookie bound to the address and site. No cryptography; tokens are random values held in memory. |
 | Under-attack mode | The browser challenge for every request to a site, switched on per site or for all sites in the panel. |
 | Events | ModSecurity audit log and Snuffleupagus messages become incidents in the same feed |
@@ -98,4 +98,4 @@ On Debian 13 (WSL2, 8 threads):
 ## Not done yet
 
 - nginx with the gate, ModSecurity with CRS v4 and Snuffleupagus have not been loaded on a test VM. The CRS v4 release and the Snuffleupagus packages need their own source decision.
-- XDP and upstream hooks (Cloudflare, null-route) are not built. Country blocks are in the agent's firewall (`apply-firewall`).
+- Upstream hooks (Cloudflare, null-route) are not built. There is no XDP program: bans are dropped by nftables before connection tracking. Country blocks are in the agent's firewall (`apply-firewall`).

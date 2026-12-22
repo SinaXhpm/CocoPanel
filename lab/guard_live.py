@@ -169,7 +169,8 @@ try:
     check("8 failures of a visitor behind Cloudflare -> delay on every server of it", st == 403 and hd.get("X-Coco-Verdict") == "delay", (st, hd))
     st, _, _ = gate("GET", "/check", {**cf, "X-Coco-Forwarded": "203.0.113.121"})
     check("another visitor of the same server passes", st == 204, st)
-    rules = subprocess.run(["nft", "list", "chain", "inet", "coco_guard", "input"], capture_output=True, text=True).stdout
+    rules = subprocess.run(["nft", "list", "chain", "inet", "coco_guard", "early"], capture_output=True, text=True).stdout
+    check("bans apply before connection tracking", re.search(r"hook prerouting priority (raw - 10|-310)", rules) is not None, rules)
     check("bans do not cover Cloudflare's networks on the web ports", "ip saddr @proxy_v4 tcp dport { 80, 443 } accept" in rules, rules)
     check("the web sets hold Cloudflare's networks", "172.64.0.0/13" in nft_set("proxy_v4") and "2606:4700::/32" in nft_set("proxy_v6"))
 

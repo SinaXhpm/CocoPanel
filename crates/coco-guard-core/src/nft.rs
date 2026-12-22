@@ -5,6 +5,10 @@
 //! active bans, and the guard never opens a port: `accept` in this chain only
 //! ends the guard's checks, and the main firewall still decides.
 //!
+//! The chain is on the prerouting hook, before connection tracking (priority
+//! raw, but after fragments are put together), so a flood from a banned or
+//! listed address costs neither a tracking entry nor a routing lookup.
+//!
 //! Ban sets use kernel timeouts, so bans expire even if the daemon stops.
 //! IPv6 bans cover a /64: the set stores the network address and the rule
 //! masks the source before a hash lookup. Hash sets also let `destroy` ignore
@@ -95,8 +99,8 @@ pub fn render_table(spec: &GuardTableSpec) -> Result<String> {
     }
     let _ = write!(
         out,
-        "    chain input {{\n\
-        type filter hook input priority filter - 10; policy accept;\n\
+        "    chain early {{\n\
+        type filter hook prerouting priority raw - 10; policy accept;\n\
         iifname \"lo\" accept\n\
         ip saddr @allow_v4 accept\n\
         ip6 saddr @allow_v6 accept\n\
@@ -191,6 +195,8 @@ mod tests {
         assert!(t.starts_with("table inet coco_guard\ndelete table inet coco_guard\n"));
         assert!(t.contains("set allow_v4 { type ipv4_addr; flags interval; auto-merge; elements = { 192.0.2.0/24 }; }"));
         assert!(t.contains("set deny_v6 { type ipv6_addr; flags interval; auto-merge; }"));
+        assert!(t.contains("type filter hook prerouting priority raw - 10; policy accept;"));
+        assert!(!t.contains("hook input") && !t.contains("ct state"));
         assert!(t.contains("tcp dport { 2083, 2087, 2096 } accept"));
         // Allow beats deny; panel bans apply before the panel-port exception.
         let pos = |s: &str| t.find(s).unwrap();
