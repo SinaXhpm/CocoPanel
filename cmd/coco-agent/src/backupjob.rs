@@ -599,7 +599,9 @@ pub(crate) fn random_hex(n: usize) -> Result<String> {
 }
 
 /// `systemd-run` arguments that run coco-backup as the account's user, with
-/// the files of its containers' users in reach.
+/// the files of its containers' users in reach. It has no user namespace of
+/// its own (`TenantUsers`): it could not enter the containers' from there,
+/// and coco-backup runs no program of the account.
 pub(crate) fn tenant_cmd(
     policy: &AgentPolicy,
     rec: &AccountRecord,
@@ -1283,6 +1285,8 @@ fn pg_client_cmd(
         format!("--gid={}", rec.uid),
         format!("--slice={}", paths.slice_name),
         "--property=NoNewPrivileges=yes".into(),
+        // A dump can tell psql to run programs.
+        paths.tenant_users.run_property().into(),
         "--property=PrivateTmp=yes".into(),
         "--property=PrivateDevices=yes".into(),
         "--property=ProtectSystem=strict".into(),

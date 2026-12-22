@@ -57,6 +57,7 @@ RuntimeDirectoryMode=0710
 PrivateTmp=disconnected
 PrivateIPC=yes
 TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+PrivateUsers=identity
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindPaths=/home/alice
@@ -120,6 +121,7 @@ RuntimeDirectoryMode=0710
 PrivateTmp=disconnected
 PrivateIPC=yes
 TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+PrivateUsers=identity
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindPaths=/home/alice
@@ -403,6 +405,7 @@ RuntimeDirectoryMode=0710
 PrivateTmp=disconnected
 PrivateIPC=yes
 TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+PrivateUsers=identity
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindPaths=/home/alice
@@ -1297,6 +1300,7 @@ WorkingDirectory=/home/alice
 PrivateTmp=disconnected
 PrivateIPC=yes
 TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+PrivateUsers=identity
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindPaths=/home/alice
@@ -1339,6 +1343,7 @@ WorkingDirectory=/home/alice
 PrivateTmp=disconnected
 PrivateIPC=yes
 TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+PrivateUsers=identity
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindPaths=/home/alice
@@ -1381,6 +1386,7 @@ WorkingDirectory=/home/alice
 PrivateTmp=disconnected
 PrivateIPC=yes
 TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+PrivateUsers=identity
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindPaths=/home/alice
@@ -1441,6 +1447,7 @@ Environment=GOMAXPROCS=2
 PrivateTmp=disconnected
 PrivateIPC=yes
 TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+PrivateUsers=identity
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindPaths=/home/alice
@@ -1496,6 +1503,7 @@ RuntimeDirectoryMode=0710
 PrivateTmp=disconnected
 PrivateIPC=yes
 TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+PrivateUsers=identity
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindPaths=/home/alice
@@ -1561,6 +1569,7 @@ RuntimeDirectoryMode=0710
 PrivateTmp=disconnected
 PrivateIPC=yes
 TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+PrivateUsers=identity
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindPaths=/home/alice
@@ -1726,6 +1735,7 @@ RestartSec=5s
   "private_dev_shm": true,
   "private_ipc": true,
   "private_tmp": "disconnected",
+  "private_users": "identity",
   "project": 100001,
   "protect_home": "tmpfs",
   "protect_proc": "invisible",

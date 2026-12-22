@@ -372,6 +372,7 @@ fn run_tenant_guard(
         &gid,
         &slice,
         "--property=NoNewPrivileges=yes",
+        paths.tenant_users.run_property(),
         "--property=PrivateNetwork=yes",
         "--property=PrivateTmp=yes",
         "--property=ProtectSystem=strict",
@@ -645,6 +646,12 @@ fn apply_configs_tx(
             cfg.user_slice_dropin.as_bytes(),
             0o644,
         )?;
+        // The account's own systemd (`user@<uid>.service`) starts with every
+        // login, or when a program of the account asks logind for it
+        // ("linger"). It would run whatever units the home holds, outside
+        // the jail, the account's slice and its namespace. An empty file
+        // masks it, and logind then does without.
+        tx.write_atomic(&cfg.paths.user_manager_path, b"", 0o644)?;
         tx.write_atomic(
             &cfg.paths.sandbox_manifest_path,
             cfg.sandbox_manifest.as_bytes(),
@@ -785,6 +792,7 @@ fn apply_configs_tx(
                 None,
             )?;
             run_timeout(deadline, "/usr/bin/systemctl", &["daemon-reload"], None)?;
+            stop_user_manager(deadline, &cfg.paths.user_manager_name);
             if policy.manage_ssh {
                 let _ = run_timeout(
                     deadline,
@@ -869,6 +877,17 @@ fn apply_configs_tx(
         return Err(err);
     }
     Ok(())
+}
+
+/// Stops an account's own systemd that ran before it was masked, as
+/// `systemctl mask --now` does. It may take its time to end.
+fn stop_user_manager(deadline: Instant, unit: &str) {
+    let systemctl = |args: &[&str]| run_timeout(deadline, "/usr/bin/systemctl", args, None);
+    if systemctl(&["is-active", "--quiet", "--", unit]).is_ok() {
+        if let Err(e) = systemctl(&["stop", "--no-block", "--", unit]) {
+            eprintln!("{unit} runs on: {e}");
+        }
+    }
 }
 
 /// Starts an account's slice unless it is there already. All services of the
@@ -1141,6 +1160,7 @@ fn cleanup_terminated_account(
             tx.remove_if_exists(&cron.service_path)?;
         }
         tx.remove_if_exists(&paths.user_slice_dropin_path)?;
+        tx.remove_if_exists(&paths.user_manager_path)?;
         tx.remove_if_exists(&paths.slice_unit_path)?;
         if policy.manage_services {
             run_timeout(
