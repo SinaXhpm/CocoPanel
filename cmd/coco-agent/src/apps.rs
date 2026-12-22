@@ -14,12 +14,14 @@ use coco_agent_core::apps::{
     RenderedApp, PORTS_TABLE, PORTS_UNIT, PRIVATE_PORTS,
 };
 use coco_agent_core::containers::NOT_INSTALLED;
+use coco_agent_core::octane::{CADDYFILE, FRANKENPHP};
 use coco_agent_core::policy::{AgentPolicy, PlanPolicy};
 use coco_agent_core::render::{AccountPaths, AppUnitPaths};
 use coco_agent_core::state::{AccountRecord, AccountStatus, StoreSnapshot};
 use coco_agent_core::Result;
 use serde_json::{json, Value};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,26 @@ fn systemctl(args: &[&str]) -> Result<String> {
 fn queue(verb: &[&str], units: &[&str]) -> Result<()> {
     if !units.is_empty() {
         systemctl(&[&["--no-block"], verb, units].concat())?;
+    }
+    Ok(())
+}
+
+/// Whether FrankenPHP is on this server, and nobody but root can have changed
+/// it or the settings it starts with.
+fn has_octane() -> bool {
+    [FRANKENPHP, CADDYFILE].iter().all(|file| {
+        fs::symlink_metadata(file)
+            .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0)
+    })
+}
+
+/// Laravel Octane can only be turned on where FrankenPHP is. An app that has
+/// it already does not hold up a change to another one.
+pub fn check_octane(rec: Option<&AccountRecord>, apps: &[AppSpec]) -> Result<()> {
+    let had =
+        |a: &AppSpec| rec.is_some_and(|r| r.apps.iter().any(|b| b.name == a.name && b.octane));
+    if apps.iter().any(|a| a.octane && !had(a)) && !has_octane() {
+        return Err("this server has no FrankenPHP, which Laravel Octane needs; its administrator can install it with deploy/frankenphp/frankenphp.sh".into());
     }
     Ok(())
 }
@@ -150,9 +172,9 @@ fn states(units: &[String]) -> Vec<Value> {
 
 /// The app's own state and, under `Units`, that of each of its parts; under
 /// `Usage`, what all of them use and may use, and under `Reason`, why it does
-/// not run. A Laravel project's pages run in the account's PHP-FPM and plain
-/// files come from its web server, so the state of those apps is the one of
-/// that service.
+/// not run. A Laravel project's pages run in the account's PHP-FPM, unless it
+/// has Octane, and plain files come from its web server, so the state of
+/// those apps is the one of that service.
 fn status(
     plan: &PlanPolicy,
     rec: &AccountRecord,
@@ -161,7 +183,7 @@ fn status(
     units: &[&AppUnitPaths],
 ) -> Value {
     let main = match app.kind {
-        AppKind::Laravel => app.php_version(rec).and_then(|v| {
+        AppKind::Laravel if !app.octane => app.php_version(rec).and_then(|v| {
             paths
                 .php_pools
                 .iter()

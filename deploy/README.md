@@ -78,6 +78,16 @@ The programs are built on the server, unless `bin/` has those of this version al
 
 The WordPress manager needs WP-CLI from GitHub. Where the server cannot get it, the installer says so and goes on. Download the release named in [wp-cli.sh](wordpress/wp-cli.sh) elsewhere, copy it to the server and run `sudo bash deploy/wordpress/wp-cli.sh FILE`; its checksum is compared all the same.
 
+## Laravel Octane
+
+Accounts can run Laravel projects with Octane once FrankenPHP is on the server. It is not installed by itself: it takes 190 MB, and it brings a PHP of its own (8.6.1 now) that Debian's updates do not reach.
+
+```sh
+sudo bash deploy/frankenphp/frankenphp.sh
+```
+
+This downloads the one release named in [frankenphp.sh](frankenphp/frankenphp.sh) from GitHub and compares its checksum. For a server that cannot reach GitHub, download the file elsewhere and give its path to the script. After that, `update.sh` keeps it at the release this version of CocoPanel was made with, and restarts the projects that use it when it changes.
+
 ## Checking an installation
 
 On a server without customers yet, this makes an account, uses every service with it, and deletes it again:

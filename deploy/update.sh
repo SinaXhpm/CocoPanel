@@ -141,6 +141,11 @@ if [[ -x /usr/sbin/pure-ftpd ]]; then
   setup_ftp "${COCO_PUBLIC_IPS:-}"
 fi
 install_wp_cli
+# Laravel Octane's program, on servers whose administrator installed it.
+if [[ -e /usr/local/lib/coco/frankenphp ]]; then
+  bash deploy/frankenphp/frankenphp.sh ||
+    echo "WARN: FrankenPHP is not the version this one was made with; Laravel projects with Octane run on the old one. To try again: bash deploy/frankenphp/frankenphp.sh" >&2
+fi
 # An earlier version gave containers units of their own; now they are apps.
 for unit in /etc/systemd/system/coco-ctr-*.service; do
   [[ -e "$unit" ]] || continue

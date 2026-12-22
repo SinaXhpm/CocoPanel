@@ -251,6 +251,9 @@ fn app_value(a: &AppSpec) -> Value {
         "listen": a.listen, "args": a.args, "workers": workers, "php": a.php,
         "scheduler": a.scheduler, "websockets": a.websockets, "migrate": a.migrate,
     });
+    if a.octane {
+        app["octane"] = json!(true);
+    }
     if a.version.is_some() {
         app["version"] = json!(a.version);
     }
@@ -870,7 +873,7 @@ mod tests {
     fn bundle_has_the_apps_in_the_panels_form() {
         let mut r = rec();
         r.apps = serde_json::from_str(
-            r#"[{"Name":"site","Kind":"laravel","Root":"apps/site","Startup":"","Domain":"alice.example.test","Path":"/","Env":{},"Enabled":true,"Workers":[{"Name":"queue","Run":["queue:work","--tries=3"],"Processes":2}],"Php":"8.4","Scheduler":true,"Websockets":true,"Migrate":true},
+            r#"[{"Name":"site","Kind":"laravel","Root":"apps/site","Startup":"","Domain":"alice.example.test","Path":"/","Env":{},"Enabled":true,"Workers":[{"Name":"queue","Run":["queue:work","--tries=3"],"Processes":2}],"Php":"8.4","Scheduler":true,"Websockets":true,"Migrate":true,"Octane":true},
             {"Name":"api","Kind":"rust","Root":"apps/api","Startup":"shop-api","Domain":"alice.example.test","Path":"/api","Env":{"KEY":"k-123"},"Enabled":false,"Listen":"socket","Args":["start"]},
             {"Name":"next","Kind":"node","Root":"apps/next","Startup":"","Domain":"alice.example.test","Path":"/next","Env":{},"Enabled":true,"Version":"24"},
             {"Name":"blog","Kind":"container","Root":"apps/blog","Startup":"","Domain":"alice.example.test","Path":"/blog","Env":{"url":"https://alice.example.test/blog"},"Enabled":true,"Args":["node","index.js"],"Image":"ghost:5","Port":2368,"Entrypoint":["docker-entrypoint.sh"],"User":"node","Workdir":"/var/lib/ghost","Volumes":[{"From":"content","To":"/var/lib/ghost/content"},{"From":"~/shared","To":"/shared","ReadOnly":true}],"Services":[{"Name":"db","Image":"mysql:8.4","Env":{"MYSQL_ROOT_PASSWORD":"s3cret"},"Volumes":[{"From":"db","To":"/var/lib/mysql"}],"Limits":{"MemoryMiB":256,"CPUPercent":0,"Processes":0}}],"Limits":{"MemoryMiB":512,"CPUPercent":50,"Processes":100}}]"#,
@@ -878,7 +881,7 @@ mod tests {
         .unwrap();
         let b = render_bundle(&r, &BackupInputs::default(), 1).unwrap();
         let want: Value = serde_json::from_str(
-            r#"[{"name":"site","kind":"laravel","root":"apps/site","startup":"","domain":"alice.example.test","path":"/","env":{},"enabled":true,"listen":null,"args":[],"workers":[{"name":"queue","run":["queue:work","--tries=3"],"processes":2}],"php":"8.4","scheduler":true,"websockets":true,"migrate":true},
+            r#"[{"name":"site","kind":"laravel","root":"apps/site","startup":"","domain":"alice.example.test","path":"/","env":{},"enabled":true,"listen":null,"args":[],"workers":[{"name":"queue","run":["queue:work","--tries=3"],"processes":2}],"php":"8.4","scheduler":true,"websockets":true,"migrate":true,"octane":true},
             {"name":"api","kind":"rust","root":"apps/api","startup":"shop-api","domain":"alice.example.test","path":"/api","env":{"KEY":"k-123"},"enabled":false,"listen":"socket","args":["start"],"workers":[],"php":null,"scheduler":false,"websockets":false,"migrate":false},
             {"name":"next","kind":"node","root":"apps/next","startup":"","domain":"alice.example.test","path":"/next","env":{},"enabled":true,"listen":null,"args":[],"workers":[],"php":null,"scheduler":false,"websockets":false,"migrate":false,"version":"24"},
             {"name":"blog","kind":"container","root":"apps/blog","startup":"","domain":"alice.example.test","path":"/blog","env":{"url":"https://alice.example.test/blog"},"enabled":true,"listen":null,"args":["node","index.js"],"workers":[],"php":null,"scheduler":false,"websockets":false,"migrate":false,"image":"ghost:5","port":2368,"entrypoint":["docker-entrypoint.sh"],"user":"node","workdir":"/var/lib/ghost","volumes":[{"from":"content","to":"/var/lib/ghost/content","read_only":false},{"from":"~/shared","to":"/shared","read_only":true}],"services":[{"name":"db","image":"mysql:8.4","args":[],"entrypoint":[],"env":{"MYSQL_ROOT_PASSWORD":"s3cret"},"user":"","workdir":"","volumes":[{"from":"db","to":"/var/lib/mysql","read_only":false}],"limits":{"memory_mib":256,"cpu_percent":0,"processes":0}}],"limits":{"memory_mib":512,"cpu_percent":50,"processes":100}}]"#,

@@ -174,11 +174,12 @@ impl AccountPaths {
                 }
             }
         }
-        // A Laravel project may use another version than its domain.
+        // A Laravel project may use another version than its domain. With
+        // Octane its pages have a PHP of their own.
         versions.extend(
             rec.apps
                 .iter()
-                .filter(|app| app.enabled)
+                .filter(|app| app.enabled && !app.octane)
                 .filter_map(|app| app.php_version(rec)),
         );
         let php_pools = versions
@@ -765,6 +766,7 @@ pub fn render_account_nginx_conf_with_cap(
         // public folder, with its own PHP version. The domain's folder and
         // .htaccess wait until it is gone.
         let laravel = crate::apps::laravel_site(rec, &dom.domain);
+        let octane = laravel.filter(|a| a.octane);
         let dom = match laravel {
             Some(app) => DomainEntry {
                 docroot_rel: format!("{}/public", app.root),
@@ -810,6 +812,7 @@ pub fn render_account_nginx_conf_with_cap(
             _ => None,
         };
         let (front, controller) = match page {
+            _ if octane.is_some() => ("@coco_front", String::new()),
             Some(page) => (
                 "@coco_front",
                 format!(
@@ -835,7 +838,12 @@ pub fn render_account_nginx_conf_with_cap(
                 "        location ~ ^/(?!index\\.php(?:/|$)).*\\.php(?:/|$) { return 404; }\n",
             );
         }
-        if let Some(ref ver) = dom.php_version {
+        if let Some(app) = octane {
+            php_block.push_str(&crate::octane::render_locations(
+                &app.socket(paths),
+                site.max_seconds + 10,
+            ));
+        } else if let Some(ref ver) = dom.php_version {
             let sock = paths
                 .php_socket_for(ver)
                 .ok_or("missing PHP-FPM socket for domain")?;

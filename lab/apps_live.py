@@ -6,6 +6,7 @@ Needs nginx, php8.4-fpm, nodejs, npm, cargo, nftables and quota, and works
 offline. With --backup=PATH_TO_COCO_BACKUP it also takes the apps through an
 account backup and back. With --laravel it installs a real Laravel project
 from Packagist instead. Real Next.js and others are in containers_live.py.
+Laravel Octane is tried where deploy/frankenphp/frankenphp.sh has run.
 
 WSL does not do for the port checks: in mirrored mode it routes 127.0.0.1 past
 the loopback interface. A systemd-nspawn container with --private-network does.
@@ -99,6 +100,22 @@ switch ($cmd) {
 INDEX = r"""<?php
 echo json_encode(['app' => 'laravel', 'uri' => $_SERVER['REQUEST_URI'], 'q' => $_GET,
     'script' => $_SERVER['SCRIPT_NAME'], 'uid' => posix_getuid(), 'php' => PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION]);
+"""
+
+
+FRANKENPHP = Path("/usr/local/lib/coco/frankenphp")
+
+# Takes requests as Laravel Octane's worker does, without Laravel.
+OCTANE_WORKER = r"""<?php
+$n = 0;
+$answer = function () use (&$n) {
+    if ($_SERVER['REQUEST_URI'] === '/exit') { exit(3); }
+    if ($_SERVER['REQUEST_URI'] === '/error') { throw new Exception('secret detail'); }
+    echo json_encode(['n' => ++$n, 'uri' => $_SERVER['REQUEST_URI'], 'ip' => $_SERVER['REMOTE_ADDR'],
+        'https' => $_SERVER['HTTPS'], 'uid' => posix_getuid(), 'octane' => getenv('LARAVEL_OCTANE'),
+        'upload' => ini_get('upload_max_filesize'), 'tmp' => sys_get_temp_dir(), 'homes' => count(scandir(dirname(getenv('HOME')))) - 2]);
+};
+while (frankenphp_handle_request($answer)) {}
 """
 
 
@@ -568,6 +585,56 @@ def check_laravel(lab, rust):
     print("PASS: deleting the apps leaves no unit, setting or port behind", flush=True)
 
 
+def check_octane(lab):
+    """A project that stays in memory, served by FrankenPHP."""
+    site = {"Name": "fast", "Kind": "laravel", "Root": "apps/fast", "Domain": "alice.example.test", "Octane": True}
+    if not FRANKENPHP.exists():
+        bad = lab.apps("alice", [site], expect=False)
+        assert "no FrankenPHP" in bad["error"], bad
+        print("PASS: Octane is refused without FrankenPHP\n"
+              "SKIP: Octane itself: run deploy/frankenphp/frankenphp.sh first", flush=True)
+        return
+    unit = "coco-app-alice-fast.service"
+    for rel, text in {"public/index.php": "<?php echo 'FPM';", "public/robots.txt": "robots",
+                      "public/extra.php": "<?php echo 'extra ran';", ".env": "APP_KEY=secret\n"}.items():
+        lab.put(ALICE, f"apps/fast/{rel}", text)
+    lab.apps("alice", [site])
+    wait_for("the reason why it does not run", lambda: "run install" in (lab.act("alice", "fast", "status")["Reason"] or ""))
+    # Octane's file for "public" is copied there at the start.
+    for rel, text in {"src/Commands/stubs/frankenphp-worker.php": OCTANE_WORKER, "bin/frankenphp-worker.php": "<?php\n"}.items():
+        lab.put(ALICE, f"apps/fast/vendor/laravel/octane/{rel}", text)
+    lab.act("alice", "fast", "start")
+    shown = json.loads(wait_for("the page", lambda: page("/a%20b?q=1"))[1])
+    assert shown["uri"] == "/a%20b?q=1" and shown["ip"] == "127.0.0.1" and shown["https"] == "", shown
+    assert shown["uid"] == ALICE and shown["homes"] == 1 and shown["octane"] == "1", shown
+    assert shown["upload"] == "64M" and shown["tmp"] == f"{lab.mount}/alice/tmp", shown
+    assert json.loads(page("/")[1])["uri"] == "/" and json.loads(page("/index.php/x")[1])["uri"] == "/x"
+    assert max(json.loads(page("/")[1])["n"] for _ in range(10)) > 1, "the project does not stay in memory"
+    assert get("/robots.txt") == (200, "robots")
+    for hidden in ("/extra.php", "/frankenphp-worker.php", "/.env"):
+        status, body = get(hidden)
+        assert status == 404 and "ran" not in body and "secret" not in body, (hidden, status, body)
+    # One request that ends badly does not end the others, and tells nothing.
+    pid = subprocess.check_output(["systemctl", "show", "-p", "MainPID", "--value", unit], text=True)
+    assert "secret detail" not in get("/error")[1]
+    get("/exit")
+    wait_for("the page after it", lambda: page("/"))
+    assert subprocess.check_output(["systemctl", "show", "-p", "MainPID", "--value", unit], text=True) == pid
+    socket = "/run/coco-accounts/alice/app-fast.sock"
+    assert (os.stat(socket).st_mode & 0o777, os.stat(socket).st_uid) == (0o600, ALICE)
+    listening = subprocess.check_output(["ss", "-Hltnp"], text=True)
+    assert "frankenphp" not in listening, listening
+    assert lab.act("alice", "fast", "status")["ActiveState"] == "active"
+    lab.act("alice", "fast", "restart")
+    wait_for("the page after a restart", lambda: page("/"))
+    # Turned off, the same project's pages come from PHP-FPM.
+    lab.apps("alice", [{**site, "Octane": False}])
+    wait_for("PHP-FPM", lambda: page("/")[1] == "FPM")
+    assert unit_state(unit) == "inactive" and not Path(f"/etc/systemd/system/{unit}").exists()
+    lab.apps("alice", [])
+    print("PASS: Octane: pages from memory, files, hidden files, errors, socket, restart, and back to PHP-FPM", flush=True)
+
+
 # From the panel's form of an app, which backups have, to the agent's.
 def for_agent(app):
     out = {k.capitalize(): v for k, v in app.items() if v not in (None, [], False) and k != "workers"}
@@ -674,6 +741,20 @@ def check_real_laravel(lab):
     assert unit_state("coco-app-alice-new_queue-1.service") == "active"
     print(f"PASS: a real Laravel project, installed in {time.monotonic() - started:.0f}s, "
           f"{json.loads((lab.mount / 'alice/apps/new/composer.json').read_text())['require']['laravel/framework']}", flush=True)
+    if not FRANKENPHP.exists():
+        print("SKIP: Laravel Octane: run deploy/frankenphp/frankenphp.sh first", flush=True)
+        return
+    fast = {"Name": "fast", "Kind": "laravel", "Root": "apps/fast", "Domain": "bob.example.test", "Octane": True}
+    lab.apps("bob", [fast])
+    code, log = lab.job("bob", "fast", "install", seconds=600)
+    assert code == 0 and "Laravel Framework" in log, log[-3000:]
+    status, body = wait_for("the new site with Octane", lambda: page("/", "bob.example.test"))
+    assert "Laravel" in body and unit_state("coco-app-bob-fast.service") == "active", body[:400]
+    # A project without Octane is told so, and its site stays as it was.
+    lab.apps("alice", [{"Name": "new", "Kind": "laravel", "Root": "apps/new", "Domain": "alice.example.test", "Octane": True}])
+    code, log = lab.job("alice", "new", "install", seconds=600)
+    assert code == 1 and "does not have Laravel Octane" in log, log[-3000:]
+    print("PASS: a real Laravel project with Octane", flush=True)
 
 
 def main(executable, real, backup_bin):
@@ -692,6 +773,7 @@ def main(executable, real, backup_bin):
                 check_node(lab)
                 rust = check_rust(lab)
                 check_laravel(lab, rust)
+                check_octane(lab)
                 if backup_bin:
                     check_backup(lab, rust)
         except BaseException:

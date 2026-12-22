@@ -57,6 +57,7 @@ type agentApp struct {
 	Scheduler  bool              `json:"Scheduler,omitempty"`
 	Websockets bool              `json:"Websockets,omitempty"`
 	Migrate    bool              `json:"Migrate,omitempty"`
+	Octane     bool              `json:"Octane,omitempty"`
 	Version    string            `json:"Version,omitempty"`
 	Image      string            `json:"Image,omitempty"`
 	Port       int               `json:"Port,omitempty"`
@@ -108,7 +109,7 @@ func agentVolumes(list []acctbackup.AppVolume) (out []agentVolume) {
 func (a appSettings) forAgent() agentApp {
 	out := agentApp{Name: a.Name, Kind: a.Kind, Root: a.Root, Startup: a.Startup, Domain: a.Domain, Path: a.Path,
 		Env: a.Env, Enabled: a.Enabled, Listen: a.Listen, Args: a.Args, PHP: a.PHP,
-		Scheduler: a.Scheduler, Websockets: a.Websockets, Migrate: a.Migrate,
+		Scheduler: a.Scheduler, Websockets: a.Websockets, Migrate: a.Migrate, Octane: a.Octane,
 		Version: a.Version, Image: a.Image, Port: a.Port, Entrypoint: a.Entrypoint, User: a.User, Workdir: a.Workdir,
 		Volumes: agentVolumes(a.Volumes), Limits: (*agentLimits)(a.Limits)}
 	for _, w := range a.Workers {

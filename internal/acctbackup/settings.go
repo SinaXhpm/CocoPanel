@@ -132,11 +132,12 @@ type App struct {
 	// a container runs.
 	Args    []string    `json:"args,omitempty"`
 	Workers []AppWorker `json:"workers,omitempty"`
-	// PHP, Scheduler, Websockets and Migrate are for Laravel projects.
+	// PHP, Scheduler, Websockets, Migrate and Octane are for Laravel projects.
 	PHP        string `json:"php,omitempty"`
 	Scheduler  bool   `json:"scheduler,omitempty"`
 	Websockets bool   `json:"websockets,omitempty"`
 	Migrate    bool   `json:"migrate,omitempty"`
+	Octane     bool   `json:"octane,omitempty"`
 	// Version is a Node.js or Python version other than the server's.
 	Version string `json:"version,omitempty"`
 	// Image to User are for containers; Port is where the image listens.

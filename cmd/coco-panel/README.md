@@ -548,15 +548,27 @@ A backup copies the files of containers while they run. A database in a containe
 - Rocket, Leptos and Dioxus find their address by themselves (`ROCKET_ADDRESS`, `ROCKET_PORT`, `LEPTOS_SITE_ADDR`, `IP`). Leptos also needs `LEPTOS_OUTPUT_NAME` in `env`, and `cargo leptos build --release` in `coco-build.sh`.
 - Loco: `args: ["start"]`, `LOCO_ENV=production` in `env`, and `port: {{ get_env(name="PORT", default="5150") }}` in `config/production.yaml`.
 
-**Laravel** (`kind: "laravel"`) answers a whole domain or subdomain from the project's `public` folder, through PHP-FPM with the domain's PHP version or the app's own `php`. There is no `startup`, and settings belong in the project's `.env`.
+**Laravel** (`kind: "laravel"`) answers a whole domain or subdomain from the project's `public` folder, through PHP-FPM with the domain's PHP version or the app's own `php`, or through Octane. There is no `startup`, and settings belong in the project's `.env`.
 
 - `install` runs `composer install`, makes `.env` and the key when they are missing (set up for production), links the storage folder, builds the assets when `package.json` has a `build` script, and caches settings and routes. In an empty folder it makes a new Laravel project first.
 - After a change in `.env`, run `["optimize"]` (or install again): Laravel reads its cached settings.
 - `migrate: true` runs database migrations on every install. Without it, use `run` with `["migrate", "--force"]`.
 - `scheduler: true` runs the scheduled tasks every minute; `workers` run the queue.
-- `stop` ends the workers, scheduler and WebSockets; the pages stay. As with every app, it lasts until the account's settings change, the panel is updated or the server restarts; `enabled: false` keeps an app off. `run` with `["down"]` puts the site in maintenance mode.
+- `stop` ends the workers, scheduler and WebSockets; the pages stay, except with Octane. As with every app, it lasts until the account's settings change, the panel is updated or the server restarts; `enabled: false` keeps an app off. `run` with `["down"]` puts the site in maintenance mode.
 - `websockets: true` runs Reverb (`laravel/reverb` must be installed) at `/app/` and `/apps/` of the domain; browsers and `.env` use the domain itself (`REVERB_HOST`, `REVERB_PORT=443`, `REVERB_SCHEME=https`).
 - `run` takes any artisan command: `["up"]`, `["queue:retry", "all"]`, `["migrate:status"]`.
+- `octane: true` keeps the project in memory between requests (Laravel Octane), so that it is not started anew for each one.
+- Horizon runs as a worker: `{name: "horizon", run: ["horizon"]}`. It needs `laravel/horizon` and a Redis of the account's own: a container app without a domain (`image: "redis:8"`, `port: 6379`), whose `address` goes into `REDIS_HOST` and `REDIS_PORT` in `.env`. The server's PHP has no Redis extension, so add `predis/predis` and set `REDIS_CLIENT=predis`. This has not been tried yet.
+
+**Laravel Octane** is served by [FrankenPHP](https://frankenphp.dev), PHP and a web server in one program. The administrator puts it on the server with `deploy/frankenphp/frankenphp.sh`; without it `octane: true` is refused.
+
+- The project needs `laravel/octane`: run `composer require laravel/octane` where you develop it. `install` adds it only to a project it has just made, and tries the project before the new version takes over. `octane:install` and `octane:start` are not needed; Octane's own `public/frankenphp-worker.php` is put there when it is missing.
+- A project that has `laravel/octane` already runs with Octane as soon as you save `octane: true`. Otherwise its pages answer 502 until `install` went well.
+- **The pages run on another PHP than the rest.** FrankenPHP brings its own, PHP 8.6.1 in the version used now, whatever `php` says. `artisan`, the queue and the scheduler stay on the server's. An extension that FrankenPHP does not have cannot be added.
+- The project must be written for it. Static variables, singletons and the like keep their values from one visitor to the next, so careless code can show one visitor what belongs to another. [Laravel's documentation](https://laravel.com/docs/octane) says what to look for.
+- A changed file or `.env` shows only after `restart` (after `.env` also `run` with `["optimize"]`); `install` restarts by itself. While it starts again, for a few seconds, pages answer 502; files in `public` stay. `octane:reload` and `octane:status` do not know this server.
+- It answers as many requests at once as the plan gives PHP, less when the app's `limits` leave no memory for them, and each of these workers starts again after 500 requests. Upload size, time limit and PHP settings are those of the domain. The time limit counts waiting too, for example for the database.
+- `stop` ends the pages as well.
 
 ## WordPress
 
