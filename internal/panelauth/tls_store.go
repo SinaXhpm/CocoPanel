@@ -131,7 +131,7 @@ type TLSCert struct {
 	LastError string   `json:"last_error,omitempty"`
 	// Wildcard certificates also cover *.<domain>; they are checked over
 	// DNS (DNS-01), so the domain's DNS zone must be hosted here, or at
-	// Cloudflare with the account's token.
+	// Cloudflare or DigitalOcean with the account's token.
 	Wildcard bool `json:"wildcard"`
 	Warned   bool `json:"-"`
 	// CertID identifies the certificate for the CA's renewal hints (RFC 9773).

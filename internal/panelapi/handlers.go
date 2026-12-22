@@ -392,7 +392,7 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 		}
 		// Before the account itself: a later account of the same name must
 		// never find this token.
-		_, _ = s.forgetCloudflare(ctx, acct.Account)
+		s.forgetDNSTokens(ctx, acct.Account)
 		_ = s.cfg.Auth.DeleteManagedAccount(ctx, acct.Account)
 		// Its mailbox and FTP logins go with it: a later account of the
 		// same name starts without them.

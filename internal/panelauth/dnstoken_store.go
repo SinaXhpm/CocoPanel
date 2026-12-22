@@ -4,13 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 )
 
-// CloudflareToken is an account's Cloudflare API token, used for DNS-01
-// checks of domains whose DNS is at Cloudflare. The token is stored sealed,
-// bound to the account, and never returned to the browser.
-type CloudflareToken struct {
+// DNSProviders are the DNS hosts outside this server whose API the panel
+// can use for DNS-01 checks, with an account's own token.
+var DNSProviders = []string{"cloudflare", "digitalocean"}
+
+// DNSToken is an account's API token at an outside DNS host, used for
+// DNS-01 checks of domains whose DNS is there. The token is stored sealed,
+// bound to the account and the host, and never returned to the browser.
+type DNSToken struct {
 	Token string `json:"-"`
 	// Zones the token could reach that hold the account's domains, and
 	// those domains, as found when the token was saved.
@@ -19,31 +24,44 @@ type CloudflareToken struct {
 	UpdatedAt int64    `json:"updated_at"`
 }
 
-type storedCloudflare struct {
-	CloudflareToken
+type storedDNSToken struct {
+	DNSToken
 	TokenSealed string `json:"token_sealed"`
 }
 
-func cloudflareKey(account string) string { return "cloudflare:" + account }
-func cloudflareAAD(account string) string { return "meta:cloudflare:" + account }
+// dnsTokenKey is the meta key of an account's token at a provider.
+// Cloudflare came first and keeps the key it had.
+func dnsTokenKey(provider, account string) (string, error) {
+	switch {
+	case !slices.Contains(DNSProviders, provider):
+		return "", errors.New("unknown DNS provider")
+	case provider == "cloudflare":
+		return "cloudflare:" + account, nil
+	}
+	return "dns_token:" + provider + ":" + account, nil
+}
 
-// GetCloudflareToken returns an account's token; ok is false when none is
-// saved.
-func (s *Store) GetCloudflareToken(ctx context.Context, account string) (CloudflareToken, bool, error) {
-	raw, err := s.GetMeta(ctx, cloudflareKey(account))
+// GetDNSToken returns an account's token at a provider; ok is false when
+// none is saved.
+func (s *Store) GetDNSToken(ctx context.Context, provider, account string) (DNSToken, bool, error) {
+	key, err := dnsTokenKey(provider, account)
+	if err != nil {
+		return DNSToken{}, false, err
+	}
+	raw, err := s.GetMeta(ctx, key)
 	if err != nil || raw == "" {
-		return CloudflareToken{}, false, err
+		return DNSToken{}, false, err
 	}
-	var st storedCloudflare
+	var st storedDNSToken
 	if err := json.Unmarshal([]byte(raw), &st); err != nil {
-		return CloudflareToken{}, false, err
+		return DNSToken{}, false, err
 	}
-	out := st.CloudflareToken
-	if out.Token, err = s.box.open(st.TokenSealed, cloudflareAAD(account)); err != nil {
-		return CloudflareToken{}, false, err
+	out := st.DNSToken
+	if out.Token, err = s.box.open(st.TokenSealed, "meta:"+key); err != nil {
+		return DNSToken{}, false, err
 	}
 	if out.Token == "" {
-		return CloudflareToken{}, false, nil
+		return DNSToken{}, false, nil
 	}
 	if out.Zones == nil {
 		out.Zones = []string{}
@@ -54,26 +72,34 @@ func (s *Store) GetCloudflareToken(ctx context.Context, account string) (Cloudfl
 	return out, true, nil
 }
 
-// SaveCloudflareToken stores an account's token, sealed.
-func (s *Store) SaveCloudflareToken(ctx context.Context, account string, c CloudflareToken) error {
-	if c.Token == "" {
-		return errors.New("no Cloudflare token to save")
+// SaveDNSToken stores an account's token at a provider, sealed.
+func (s *Store) SaveDNSToken(ctx context.Context, provider, account string, c DNSToken) error {
+	key, err := dnsTokenKey(provider, account)
+	if err != nil {
+		return err
 	}
-	sealed, err := s.box.seal(c.Token, cloudflareAAD(account))
+	if c.Token == "" {
+		return errors.New("no DNS token to save")
+	}
+	sealed, err := s.box.seal(c.Token, "meta:"+key)
 	if err != nil {
 		return err
 	}
 	c.UpdatedAt = time.Now().Unix()
-	raw, err := json.Marshal(storedCloudflare{CloudflareToken: c, TokenSealed: sealed})
+	raw, err := json.Marshal(storedDNSToken{DNSToken: c, TokenSealed: sealed})
 	if err != nil {
 		return err
 	}
-	return s.SetMeta(ctx, cloudflareKey(account), string(raw))
+	return s.SetMeta(ctx, key, string(raw))
 }
 
-// DeleteCloudflareToken forgets an account's token.
-func (s *Store) DeleteCloudflareToken(ctx context.Context, account string) error {
-	return s.DeleteMeta(ctx, cloudflareKey(account))
+// DeleteDNSToken forgets an account's token at a provider.
+func (s *Store) DeleteDNSToken(ctx context.Context, provider, account string) error {
+	key, err := dnsTokenKey(provider, account)
+	if err != nil {
+		return err
+	}
+	return s.DeleteMeta(ctx, key)
 }
 
 // ACMEDNSRecord is a DNS-01 check record the panel adds at a DNS host
@@ -82,8 +108,9 @@ func (s *Store) DeleteCloudflareToken(ctx context.Context, account string) error
 type ACMEDNSRecord struct {
 	ID       int64
 	Account  string
-	Provider string // cloudflare
-	ZoneID   string
+	Provider string // one of DNSProviders
+	// ZoneID is the zone's ID at the provider; at DigitalOcean, its name.
+	ZoneID string
 	// RecordID is "" until the DNS host confirmed the record.
 	RecordID string
 	Name     string
@@ -117,9 +144,14 @@ func (s *Store) DeleteACMEDNSRecord(ctx context.Context, id int64) error {
 	return err
 }
 
-// DeleteACMEDNSRecords forgets every noted record of an account.
-func (s *Store) DeleteACMEDNSRecords(ctx context.Context, account string) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM acme_dns_records WHERE account=?", account)
+// DeleteACMEDNSRecords forgets the noted records of an account at one
+// provider, or at every provider when provider is "".
+func (s *Store) DeleteACMEDNSRecords(ctx context.Context, account, provider string) error {
+	q, args := "DELETE FROM acme_dns_records WHERE account=?", []any{account}
+	if provider != "" {
+		q, args = q+" AND provider=?", append(args, provider)
+	}
+	_, err := s.db.ExecContext(ctx, q, args...)
 	return err
 }
 
