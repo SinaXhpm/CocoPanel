@@ -206,7 +206,8 @@ func TestHestiaArchiveLayout(t *testing.T) {
 			if ih.Uid != hestiaUID || ih.Gid != hestiaUID || ih.Uname != "alice" || ih.Gname != "alice" {
 				t.Fatalf("%s in %s: %d/%d %s/%s", ih.Name, h.Name, ih.Uid, ih.Gid, ih.Uname, ih.Gname)
 			}
-			if ih.Mode&^0o775 != 0 {
+			// A link's own mode is always 0777 and means nothing.
+			if ih.Typeflag != tar.TypeSymlink && ih.Mode&^0o775 != 0 {
 				t.Fatalf("%s in %s: mode %o", ih.Name, h.Name, ih.Mode)
 			}
 		}
