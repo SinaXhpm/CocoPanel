@@ -406,6 +406,7 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 		// and webhooks.
 		_ = s.cfg.Auth.DeleteMeta(ctx, gitMetaKey(acct.Account))
 		_ = s.cfg.Auth.DeleteMeta(ctx, appsMetaKey(acct.Account))
+		_ = s.cfg.Auth.DeleteMeta(ctx, wordpressDBKey(acct.Account))
 		s.forgetFiles(ctx, acct.Account)
 		// Its domains' web settings too, under-attack mode included.
 		s.webSettingsMu.Lock()

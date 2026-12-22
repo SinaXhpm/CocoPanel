@@ -222,6 +222,26 @@ var catalog = []Tool{
 			"not start or answers with errors.",
 	},
 	{
+		Name: "list_wordpress", Kind: Read, Roles: ForAll, Feature: "wordpress", Method: "GET", Path: "/api/v1/wordpress",
+		Account: NeedAccount,
+		Description: "An account's WordPress sites with their domain, folder, version and address, and whether a " +
+			"WordPress task runs.",
+	},
+	{
+		Name: "get_wordpress_site", Kind: Read, Roles: ForAll, Feature: "wordpress", Method: "GET", Path: "/api/v1/wordpress/site",
+		Account: NeedAccount, Params: []Param{
+			{Name: "domain", Type: "string", Max: 253, Required: true, Desc: "The site's domain from list_wordpress."},
+			{Name: "path", Type: "string", Max: 129, Desc: "Its folder from list_wordpress, if it has one."},
+		},
+		Description: "What one WordPress site says about itself: its plugins and themes with versions and waiting " +
+			"updates, automatic updates, maintenance mode, or the error that keeps it from starting.",
+	},
+	{
+		Name: "get_wordpress_task", Kind: Read, Roles: ForAll, Feature: "wordpress", Method: "GET", Path: "/api/v1/wordpress/task",
+		Account:     NeedAccount,
+		Description: "Whether an account's WordPress task runs, how the last one ended and the end of its log.",
+	},
+	{
 		Name: "list_backups", Kind: Read, Roles: ForAll, Feature: "backups", Method: "GET", Path: "/api/v1/backups",
 		Account:     NeedAccount,
 		Description: "An account's backups with their dates, formats, sizes and states.",

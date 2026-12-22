@@ -94,6 +94,7 @@ if [[ -x /usr/sbin/pure-ftpd ]]; then
   [[ ! -r /etc/coco/panel.env ]] || . /etc/coco/panel.env
   setup_ftp "${COCO_PUBLIC_IPS:-}"
 fi
+install_wp_cli
 # An earlier version gave containers units of their own; now they are apps.
 for unit in /etc/systemd/system/coco-ctr-*.service; do
   [[ -e "$unit" ]] || continue

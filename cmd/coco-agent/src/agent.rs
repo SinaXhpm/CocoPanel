@@ -4189,6 +4189,20 @@ pub fn run() -> Result<RunOutput> {
                     crate::apps::app_action(&policy, a.ok_or("unknown account")?, name, verb, args)
                         .map_err(shown)
                 })),
+                AgentRequest::WordpressAction {
+                    account,
+                    owner,
+                    verb,
+                    domain,
+                    path,
+                    task,
+                    user,
+                    ..
+                } => Some(host_scope(&Some(account.clone()), owner).and_then(|a| {
+                    let (rec, site) = (a.ok_or("unknown account")?, (&**domain, &**path));
+                    crate::wordpress::action(&policy, rec, verb, site, task.as_ref(), *user)
+                        .map_err(shown)
+                })),
                 AgentRequest::RegistryLogin {
                     account,
                     owner,

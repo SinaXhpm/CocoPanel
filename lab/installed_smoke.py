@@ -2,11 +2,12 @@
 
 Run as root on that server, which must be a disposable one:
 
-    python3 lab/installed_smoke.py ADMIN_PASSWORD [--keep]
+    python3 lab/installed_smoke.py ADMIN_PASSWORD [--keep] [--online]
 
 It signs in as the first admin, sets two-factor authentication up, makes one
 account with a domain, and uses every service the way its owner would: site,
-files, Web Disk, databases, FTP, mail, webmail, calendar and DNS. The account
+files, Web Disk, databases, FTP, mail, webmail, calendar and DNS, and with
+--online a WordPress, which needs GitHub and wordpress.org. The account
 is deleted afterwards; the admin's two-factor secret is printed.
 """
 
@@ -123,12 +124,124 @@ def services(me):
     check("a DNS record its owner adds", record)
 
 
+def wordpress(me):
+    """A site in a folder, from its install to its removal."""
+    where = {"account": NAME, "domain": DOMAIN, "path": "blog"}
+    title = "Tim's \"$HOME\" & co"
+
+    def databases():
+        return [d["name"] for d in me("GET", f"/api/v1/databases?account={NAME}")["databases"]]
+
+    def done():
+        for _ in range(300):
+            task = me("GET", f"/api/v1/wordpress/task?account={NAME}")
+            if not task["running"]:
+                return task
+            time.sleep(1)
+        raise AssertionError("still running after five minutes")
+
+    def task(op, **more):
+        me("POST", "/api/v1/wordpress/task", op=op, **where, **more)
+        end = done()
+        assert end["exit"] == 0, end["log"][-600:]
+        return end["log"]
+
+    def info():
+        found = me("GET", f"/api/v1/wordpress/site?account={NAME}&domain={DOMAIN}&path=blog")["site"]
+        assert "error" not in found, found
+        return found
+
+    def install():
+        assert me("GET", f"/api/v1/wordpress?account={NAME}")["available"], "WP-CLI is not installed; see deploy/wordpress/wp-cli.sh"
+        made = me("POST", "/api/v1/wordpress/install", title=title, admin_user="tim", admin_email=f"tim@{DOMAIN}", locale="de_DE", **where)
+        # Its secrets are in no process list while it runs.
+        assert "tim@" not in sh("ps", "-eo", "args").stdout, "the first login's address is in the process list"
+        end = done()
+        assert end["exit"] == 0, end["log"][-600:]
+        assert made["database"] in databases()
+        left = [p.name for p in HOME.glob(".coco-wordpress*")]
+        assert left == [".coco-wordpress.log"], left
+        config = HOME / "public_html/blog/wp-config.php"
+        assert config.stat().st_mode & 0o777 == 0o600 and config.owner() == NAME, oct(config.stat().st_mode)
+
+    def pages():
+        status, text = site("/blog/")
+        assert status == 200 and "co</title>" in text and "wp-content" in text, (status, text[:300])
+        status, text = site("/blog/index.php/wp-json/")
+        assert status == 200 and json.loads(text)["name"], (status, text[:300])
+
+    def reads():
+        sites = me("GET", f"/api/v1/wordpress?account={NAME}")["sites"]
+        assert [(s["domain"], s["path"], s["set_up"]) for s in sites] == [(DOMAIN, "blog", True)], sites
+        found = info()
+        assert found["title"] and found["locale"] == "de_DE" and found["themes"] and found["admins"][0]["login"] == "tim", found
+        return found
+
+    def password():
+        new = me("POST", "/api/v1/wordpress/password", user=info()["admins"][0]["id"], **where)["password"]
+        c = http.client.HTTPConnection("127.0.0.1", 80, timeout=30)
+        for given, right in (("no-" + new, False), (new, True)):
+            c.request("POST", "/blog/wp-login.php", f"log=tim&pwd={given}", {"Host": DOMAIN, "Content-Type": "application/x-www-form-urlencoded", "Cookie": "wordpress_test_cookie=WP+Cookie+check"})
+            r = c.getresponse()
+            r.read()
+            assert ("wordpress_logged_in" in r.getheader("Set-Cookie", "")) == right, (right, r.status)
+
+    def plugins():
+        task("plugins", verb="install", names=["classic-editor"], activate=True)
+        assert any(p["name"] == "classic-editor" and p["status"] == "active" for p in info()["plugins"])
+        # One that breaks the site can still be turned off.
+        broken = HOME / "public_html/blog/wp-content/plugins/classic-editor/classic-editor.php"
+        broken.write_text(broken.read_text() + "\nno_such_function();\n")
+        assert site("/blog/")[0] == 500
+        task("plugins", verb="deactivate", names=["classic-editor"])
+        assert site("/blog/")[0] == 200
+        task("plugins", verb="delete", names=["classic-editor"])
+
+    def maintenance():
+        task("maintenance", on=True)
+        assert site("/blog/")[0] == 503 and info()["maintenance"]
+        task("maintenance", on=False)
+        assert site("/blog/")[0] == 200
+
+    def updates():
+        task("auto-updates", core="all", plugins=True, themes=False)
+        assert info()["auto_core"] == "all"
+        task("update", core="latest", plugins=["*"], themes=["*"])
+
+    def verify():
+        task("verify")
+        core = HOME / "public_html/blog/wp-includes/version.php"
+        core.write_text(core.read_text() + "\n// changed\n")
+        me("POST", "/api/v1/wordpress/task", op="verify", **where)
+        end = done()
+        assert end["exit"] == 1 and "version.php" in end["log"], end
+
+    def refused():
+        before = databases()
+        why = me("POST", "/api/v1/wordpress/install", want=409, title="x", admin_user="tim", admin_email=f"tim@{DOMAIN}", **where)["error"]
+        # Files in the way: the install fails, and so its database goes.
+        me("POST", "/api/v1/wordpress/install", title="x", admin_user="tim", admin_email=f"tim@{DOMAIN}", account=NAME, domain=DOMAIN, path="")
+        end = done()
+        assert end["exit"] == 1 and "files in the site's folder" in end["log"] and databases() == before, (why, end, databases())
+
+    if check("WordPress: an install in a folder", lambda: install() or True):
+        check("WordPress: its pages and its API answer", pages)
+        check("WordPress: what the panel reads of it", reads)
+        check("WordPress: a new password signs in", password)
+        check("WordPress: plugins, also a broken one", plugins)
+        check("WordPress: maintenance mode", maintenance)
+        check("WordPress: automatic updates and updates", updates)
+        check("WordPress: changed files are found", verify)
+        check("WordPress: no second one in its place, or over files", refused)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("password")
     p.add_argument("--admin", default="admin")
     p.add_argument("--keep", action="store_true", help="leave the account in place")
     p.add_argument("--web-only", action="store_true", help="the server was installed with --profile web-only")
+    p.add_argument("--online", action="store_true", help="also install a WordPress, from GitHub and wordpress.org")
     args = p.parse_args()
     live.PANEL_PORT = 2083
     failed = sh("systemctl", "--failed", "--no-legend", "--plain").stdout.strip()
@@ -248,6 +361,8 @@ def main():
             check("what is not installed is refused with a reason", refused)
         else:
             services(me)
+            if args.online:
+                wordpress(me)
         check("a suspended site is closed", lambda: boss("POST", "/api/v1/accounts/action", account=NAME, action="suspend", reason="test") and site()[0] in (403, 503))
         check("and open again", lambda: boss("POST", "/api/v1/accounts/action", account=NAME, action="resume") and any(site()[0] == 200 or time.sleep(0.2) for _ in range(30)))
     finally:

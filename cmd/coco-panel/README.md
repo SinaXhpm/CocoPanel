@@ -293,6 +293,7 @@ Owners manage these parts of their account themselves; admins and resellers can 
 | [All settings of a site and of the account](#settings) | `/api/v1/settings` |
 | [Cron jobs](#cron-jobs) | `/api/v1/cron` |
 | [Databases](#databases) | `/api/v1/databases` |
+| [WordPress](#wordpress) | `/api/v1/wordpress` |
 | [FTP logins](#ftp-logins) | `/api/v1/ftp` |
 | [SSH keys](#ssh-keys) | `/api/v1/ssh-keys` |
 | [DNS records](#dns-records) | `/api/v1/dns/records` |
@@ -509,6 +510,34 @@ A backup copies the files of containers while they run. A database in a containe
 - `websockets: true` runs Reverb (`laravel/reverb` must be installed) at `/app/` and `/apps/` of the domain; browsers and `.env` use the domain itself (`REVERB_HOST`, `REVERB_PORT=443`, `REVERB_SCHEME=https`).
 - `run` takes any artisan command: `["up"]`, `["queue:retry", "all"]`, `["migrate:status"]`.
 
+## WordPress
+
+What cPanel's WordPress Toolkit does for a site, without a plugin in it. Nothing has to be registered: the panel finds every WordPress in the folders of the account's domains and up to two folders below them.
+
+| Endpoint | What |
+|---|---|
+| `GET /api/v1/wordpress?account=` | The `sites` (`domain`, `path`, `version`, `address`, `set_up`), whether a task is `running`, and whether this server has WP-CLI (`available`) |
+| `GET /api/v1/wordpress/site?account=&domain=&path=` | One `site`: version, language, waiting `updates`, `plugins` and `themes` with theirs, automatic updates, maintenance mode and `admins`; or the `error` that keeps it from starting |
+| `POST /api/v1/wordpress/install` | `{account, domain, path, title, admin_user, admin_email, locale}`: a new site with a database of its own |
+| `POST /api/v1/wordpress/task` | `{account, domain, path, op, ...}`, see below |
+| `GET /api/v1/wordpress/task?account=` | `running`, `exit` and the end of the log of the last install or task; `exit` is null when time or memory ran out |
+| `POST /api/v1/wordpress/password` | `{account, domain, path, user}`: a new random password for one of the site's users, by the `id` in `admins`. It is shown once |
+
+`path` is empty for the domain itself, or a folder such as `blog`. `op` is one of:
+
+- `update` with `core` (`minor` or `latest`), `plugins` and `themes` (lists of names, or `["*"]` for all). It brings the database and the translations up to date as well.
+- `plugins` or `themes` with `verb` (`install`, `activate`, `deactivate`, `delete`) and `names`. `install` takes names from wordpress.org, and `activate: true` turns on what was installed. A plugin that breaks the site can still be deactivated.
+- `maintenance` with `on`.
+- `auto-updates` with `core` (`off`, `minor`, `all`), `plugins` and `themes` (true or false). What is left out stays as it is. These are the site's own settings, so WordPress shows them too.
+- `verify`: compares WordPress and its plugins with the checksums wordpress.org publishes.
+- `address`: gives the site the address its domain has now, everywhere in its database: after its certificate came, or after it moved to another domain.
+
+An install wants an empty folder. The site is built where no visitor reaches it and moved into its folder when it is done, because whoever opens a WordPress that is not set up yet can make it theirs. Its database is named `alice_wp`, `alice_wp2` and so on, counts against the plan, and goes again when the install fails. Nobody knows the password of the first login: ask for one with `password`. Install after the certificate is there, or use `address` later: a new site gets the address its domain has at that moment.
+
+Everything runs with [WP-CLI](https://wp-cli.org/) as the account's user, inside its slice, one task at a time, and writes `.coco-wordpress.log` in the home. The installer puts one fixed release of WP-CLI there; [`deploy/wordpress/wp-cli.sh`](../../deploy/wordpress/wp-cli.sh) does it again, also from a file on a server that does not reach GitHub. Accounts with a shell have it as `wp`. The `wordpress` feature of a plan turns the manager off for the account's own login.
+
+What it does not do: copy a site for tests (staging, cloning), sign in to WordPress with one click, or make networks (multisite; an existing one is found, and says so). It makes no backup before an update: use [`/api/v1/backups`](#account-backups). In a folder, a new site's pages have `index.php` in their addresses (`/blog/index.php/hello/`), because the web server gives an address that is no file to the domain's own `index.php`; a site there that was set to shorter ones, also one that came from another server, shows its start page only.
+
 ## Git deployment
 
 `GET /api/v1/git?account=` lists an account's repositories (at most 20): `id`, `path`, `url`, `branch`, `target`, `auto_deploy`, `app`, `webhook`, `commit`, `subject`, `date`, `deployed`, `last_error`.
@@ -587,7 +616,7 @@ A site in under-attack mode shows every visitor the guard's browser check before
 | `POST /api/v1/plans/delete` | admin | `{name}`: only a plan no account uses, never the last |
 | `GET /api/v1/resellers/limits?reseller=` | admin, reseller | `{limits: {max_accounts, max_disk_mib, plans}, used: {accounts, disk_mib}}` |
 | `POST /api/v1/resellers/limits` | admin | `{reseller, max_accounts, max_disk_mib, plans}`; 0 or an empty list means no limit. Checked when the reseller (or its billing system) creates an account or changes a plan |
-| `GET /api/v1/plans/features` | anyone signed in | The features a plan can leave out: `files`, `web-disk`, `git`, `apps`, `backups`, `logs`, `web-settings`, `dns`, `processes`, `terminal`, `api-tokens`, `ai` |
+| `GET /api/v1/plans/features` | anyone signed in | The features a plan can leave out: `files`, `web-disk`, `git`, `apps`, `wordpress`, `backups`, `logs`, `web-settings`, `dns`, `processes`, `terminal`, `api-tokens`, `ai` |
 
 A plan's `DisabledFeatures` (cPanel's feature lists) keep its accounts' own logins from those parts of the panel; `api-tokens` also stops the account's existing tokens. Admins and resellers still manage them for the account. `GET /api/v1/auth/me` lists them as `disabled_features`. Mail, databases, cron jobs, domains and SSH have their own limits in the plan (`MaxMailboxes`, `MaxDatabases`, `MaxCronJobs`, `MaxDomains`, `MaxShell`).
 

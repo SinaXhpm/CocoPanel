@@ -74,6 +74,8 @@ sudo bash deploy/update.sh
 
 It installs the Debian packages a newer version needs, replaces the programs and the panel's own configuration, and leaves accounts, files, mail and settings alone. At the end it writes each account's web server files as the new version has them; what stays the same is not restarted. If the panel does not answer afterwards, the old version comes back by itself. Debian's own updates come every night ([upgrades](upgrades/README.md)).
 
+The WordPress manager needs WP-CLI from GitHub. Where the server cannot get it, the installer says so and goes on. Download the release named in [wp-cli.sh](wordpress/wp-cli.sh) elsewhere, copy it to the server and run `sudo bash deploy/wordpress/wp-cli.sh FILE`; its checksum is compared all the same.
+
 ## Checking an installation
 
 On a server without customers yet, this makes an account, uses every service with it, and deletes it again:
@@ -81,3 +83,5 @@ On a server without customers yet, this makes an account, uses every service wit
 ```sh
 sudo python3 lab/installed_smoke.py 'the admin password'
 ```
+
+With `--online` it also installs a WordPress from wordpress.org.

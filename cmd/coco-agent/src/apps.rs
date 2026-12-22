@@ -267,6 +267,33 @@ fn start_job(
     then_start: &[&str],
     then_restart: &[&str],
 ) -> Result<()> {
+    // Podman has a file of its own for them.
+    let settings = (app.kind != AppKind::Laravel && !job.podman).then(|| {
+        format!(
+            "{}/{}-{}.env",
+            ctx.policy.apps_env_dir, ctx.rec.account, app.name
+        )
+    });
+    start_account_job(
+        ctx,
+        settings.as_deref(),
+        unit,
+        job,
+        then_start,
+        then_restart,
+    )
+}
+
+/// The same for a job that need not be an app's. `settings` is a file with
+/// variables for it.
+pub fn start_account_job(
+    ctx: JobContext,
+    settings: Option<&str>,
+    unit: &str,
+    job: &AppJob,
+    then_start: &[&str],
+    then_restart: &[&str],
+) -> Result<()> {
     let JobContext {
         policy,
         plan,
@@ -322,12 +349,8 @@ fn start_job(
         args.push("--property=NoNewPrivileges=yes".into());
         args.push(paths.tenant_users.run_property().into());
     }
-    // Podman has a file of its own for them.
-    if app.kind != AppKind::Laravel && !job.podman {
-        args.push(format!(
-            "--property=EnvironmentFile=-{}/{}-{}.env",
-            policy.apps_env_dir, rec.account, app.name
-        ));
+    if let Some(file) = settings {
+        args.push(format!("--property=EnvironmentFile=-{file}"));
     }
     for (verb, units) in [("start", then_start), ("restart", then_restart)] {
         if !units.is_empty() {
@@ -356,14 +379,9 @@ fn start_job(
 }
 
 /// Whether a job runs, how it ended and the end of its log. `exit` is null
-/// when it was stopped before it could end (time or memory ran out).
-fn job_status(
-    rec: &AccountRecord,
-    paths: &AccountPaths,
-    app: &AppSpec,
-    unit: &str,
-    log: &str,
-) -> Value {
+/// when it was stopped before it could end (time or memory ran out). `log`
+/// is its place in the home.
+pub fn job_status(rec: &AccountRecord, paths: &AccountPaths, unit: &str, log: &str) -> Value {
     let running = is_running(unit);
     // The log is the account's file: read it as the account.
     let text = run_in_slice(
@@ -376,7 +394,7 @@ fn job_status(
             "-c".into(),
             "65536".into(),
             "--".into(),
-            format!("{}/{}/{log}", paths.home_dir, app.root),
+            format!("{}/{log}", paths.home_dir),
         ],
         b"",
     )
@@ -471,6 +489,8 @@ pub fn app_action(
     let (web, rest) = (names(&web), names(&rest));
     let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
     let [install_unit, run_unit] = job_units(&rec.account, name);
+    let last_job =
+        |unit: &str, log: &str| job_status(rec, &paths, unit, &format!("{}/{log}", app.root));
     match verb {
         "start" | "restart" => {
             if rec.status != AccountStatus::Active {
@@ -526,13 +546,13 @@ pub fn app_action(
             start_job(ctx, app, &install_unit, &job, &all, &[])?;
             Ok(json!({ "started": install_unit, "log": format!("{}/{INSTALL_LOG}", app.root) }))
         }
-        "install-status" => Ok(job_status(rec, &paths, app, &install_unit, INSTALL_LOG)),
+        "install-status" => Ok(last_job(&install_unit, INSTALL_LOG)),
         "run" => {
             let job = run_job(ctx, app, run)?;
             start_job(ctx, app, &run_unit, &job, &[], &[])?;
             Ok(json!({ "started": run_unit, "log": format!("{}/{RUN_LOG}", app.root) }))
         }
-        "run-status" => Ok(job_status(rec, &paths, app, &run_unit, RUN_LOG)),
+        "run-status" => Ok(last_job(&run_unit, RUN_LOG)),
         "fix-ownership" => {
             let job = ownership_job(ctx, app)?;
             start_job(ctx, app, &run_unit, &job, &[], &[])?;

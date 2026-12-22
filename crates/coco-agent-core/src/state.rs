@@ -1197,6 +1197,7 @@ pub fn plan_mutation(
     | AgentRequest::DnsZoneRecords { .. }
     | AgentRequest::GitOp { .. }
     | AgentRequest::AppAction { .. }
+    | AgentRequest::WordpressAction { .. }
     | AgentRequest::RegistryLogin { .. }
     | AgentRequest::TerminalKey { .. } = req
     {
@@ -2785,6 +2786,7 @@ pub fn plan_mutation(
         | AgentRequest::DnsZoneRecords { .. }
         | AgentRequest::GitOp { .. }
         | AgentRequest::AppAction { .. }
+        | AgentRequest::WordpressAction { .. }
         | AgentRequest::RegistryLogin { .. }
         | AgentRequest::TerminalKey { .. }
         | AgentRequest::TraceMail { .. }
@@ -3526,6 +3528,32 @@ mod tests {
             (action.op_name(), action.account()),
             ("app-action", "alice")
         );
+        // Answered by the agent itself: it changes no record.
+        assert!(plan_mutation(&policy, &store, &action).is_err());
+
+        let wordpress = AgentRequest::parse(
+            br#"{"Action":"wordpress-action","Account":"alice","Owner":"seller","Verb":"task","Domain":"shop.example.test","Path":"blog","Task":{"Op":"update","Core":"minor","Plugins":["*"]},"Generation":3}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                wordpress.op_name(),
+                wordpress.account(),
+                wordpress.owner(),
+                wordpress.generation()
+            ),
+            ("wordpress-action", "alice", "seller", 3)
+        );
+        assert!(plan_mutation(&policy, &store, &wordpress).is_err());
+        for bad in [
+            r#""Task":{"Op":"eval","Code":"1"}"#,
+            r#""Task":{"Op":"verify","Extra":1}"#,
+        ] {
+            let json = format!(
+                r#"{{"Action":"wordpress-action","Account":"alice","Owner":"seller","Verb":"task",{bad},"Generation":3}}"#
+            );
+            assert!(AgentRequest::parse(json.as_bytes()).is_err(), "{bad}");
+        }
 
         // Removing the domain takes its apps along.
         let remove = AgentRequest::parse(

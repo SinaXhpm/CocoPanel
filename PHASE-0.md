@@ -59,6 +59,17 @@ The customer listener served the preferred static index, executed a PHP script o
 
 The test uses a management health endpoint and synthetic files. Admin login, service controls in the UI, systemd recovery after reboot, per-account isolation and production tuning measurements still need independent tests. The GitHub workflow in `.github/workflows/web-lab.yml` defines a repeat run on a disposable VM. Its hosted execution is pending.
 
+### WP-CLI decision, December 21, 2026
+
+The WordPress manager works with WP-CLI, which Debian does not package. The owner approved it as a new source: one fixed release, downloaded from its makers' [releases at GitHub](https://github.com/wp-cli/wp-cli/releases) and used only when it matches a checksum in this repository.
+
+- **What:** `wp-cli-3.0.1.phar`, released on December 1, 2026, one file of 5.8 MB under the MIT license. It needs PHP 7.2.24 or later.
+- **Checksum:** the SHA-512 in [wp-cli.sh](deploy/wordpress/wp-cli.sh). The same value was published next to the download and computed from the file on December 21, 2026. The release also has a signature; it was not checked, and the checksum here is what counts from now on.
+- **Where:** `/usr/local/lib/coco/wp-cli.phar`, owned by root and writable by nobody else. The installer and `update.sh` put it there. When that fails the rest of the panel works without it.
+- **Who runs it:** only an account's own user, never root. The agent has a fixed list of tasks for it.
+- **Newer releases:** WP-CLI does not update itself here. A new release is a change of the two lines in `wp-cli.sh`, after reading its notes and trying it, and comes with the next `update.sh`. Somebody has to watch its releases for security fixes.
+- **Instead of:** a plugin of our own inside every site, which would have to be kept safe there, or our own code against WordPress's database, which would break with its versions.
+
 ### Storage decision, December 4, 2026
 
 Use ext4 project quotas for newly provisioned tenant storage on Debian 13. Both candidates enforced the tested limits. Ext4 returned a distinct quota error to the writer, which helps the panel distinguish an exceeded account allowance from a full host volume. The test guest also used ext4 for its root filesystem. This decision applies to a fresh account-data filesystem. An installer encountering an existing volume must inspect its capabilities and preserve its contents. [ext4 filesystem features](https://man7.org/linux/man-pages/man5/ext4.5.html)
