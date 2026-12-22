@@ -7,14 +7,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"strconv"
 	"time"
 )
 
 // The AI assistant's settings, conversations, approvals and usage. The
-// provider's API key is sealed and never returned. Conversations are sealed
-// too: they hold what the assistant read from accounts (files, logs, mail),
-// so a copied database or backup does not show them.
+// provider's API key and the proxy's password are sealed and never returned.
+// Conversations are sealed too: they hold what the assistant read from
+// accounts (files, logs, mail), so a copied database or backup does not show
+// them.
 
 // AISettings are the server's settings for the assistant.
 type AISettings struct {
@@ -23,10 +25,12 @@ type AISettings struct {
 	Effort  string `json:"effort"`
 	// BaseURL is the provider's API address; "" is Anthropic's.
 	BaseURL string `json:"base_url"`
-	// ProxyURL is an HTTP or SOCKS5 proxy for reaching the provider.
-	ProxyURL  string `json:"proxy_url"`
-	APIKey    string `json:"-"`
-	APIKeySet bool   `json:"api_key_set"`
+	// ProxyURL is an HTTP or SOCKS5 proxy for reaching the provider;
+	// ProxyShown is the same without its password (HidePassword).
+	ProxyURL   string `json:"-"`
+	ProxyShown string `json:"proxy_url"`
+	APIKey     string `json:"-"`
+	APIKeySet  bool   `json:"api_key_set"`
 	// Access is what each role may use: off, read or change.
 	Access map[string]string `json:"access"`
 	// MonthlyUnits limits each login of a role per calendar month (UTC), in
@@ -58,9 +62,31 @@ func DefaultAISettings() AISettings {
 type storedAISettings struct {
 	AISettings
 	KeySealed string `json:"key_sealed,omitempty"`
+	// ProxySealed is the proxy's whole address when it has a password.
+	ProxySealed string `json:"proxy_sealed,omitempty"`
 }
 
-const aiKeyAAD = "meta:ai_api_key"
+const (
+	aiKeyAAD   = "meta:ai_api_key"
+	aiProxyAAD = "meta:ai_proxy_url"
+)
+
+// HiddenPassword stands in for the password of an address that is shown.
+const HiddenPassword = "xxxxx"
+
+// HidePassword returns an address with HiddenPassword for its password, if
+// it has one.
+func HidePassword(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	if _, ok := u.User.Password(); !ok {
+		return raw
+	}
+	u.User = url.UserPassword(u.User.Username(), HiddenPassword)
+	return u.String()
+}
 
 // GetAISettings returns the saved settings, or the defaults.
 func (s *Store) GetAISettings(ctx context.Context) (AISettings, error) {
@@ -78,10 +104,19 @@ func (s *Store) GetAISettings(ctx context.Context) (AISettings, error) {
 		return out, err
 	}
 	out.APIKeySet = out.APIKey != ""
+	// An older release stored the address with its password.
+	out.ProxyURL = out.ProxyShown
+	if st.ProxySealed != "" {
+		if out.ProxyURL, err = s.box.open(st.ProxySealed, aiProxyAAD); err != nil {
+			return out, err
+		}
+	}
+	out.ProxyShown = HidePassword(out.ProxyURL)
 	return out, nil
 }
 
-// SaveAISettings stores the settings, sealing the key.
+// SaveAISettings stores the settings, sealing the key and the proxy's
+// password.
 func (s *Store) SaveAISettings(ctx context.Context, a AISettings) error {
 	st := storedAISettings{AISettings: a}
 	var err error
@@ -89,6 +124,12 @@ func (s *Store) SaveAISettings(ctx context.Context, a AISettings) error {
 		return err
 	}
 	st.APIKeySet = a.APIKey != ""
+	st.ProxyShown = HidePassword(a.ProxyURL)
+	if st.ProxyShown != a.ProxyURL {
+		if st.ProxySealed, err = s.box.seal(a.ProxyURL, aiProxyAAD); err != nil {
+			return err
+		}
+	}
 	st.UpdatedAt = time.Now().Unix()
 	raw, err := json.Marshal(st)
 	if err != nil {
