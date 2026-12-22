@@ -1,13 +1,18 @@
 package panelai
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 )
@@ -363,16 +368,107 @@ func TestRequestParams(t *testing.T) {
 	if !slices.Contains(p.Betas, anthropic.AnthropicBetaServerSideFallback2026_07_01) || len(p.Betas) != 3 {
 		t.Errorf("betas: %v", p.Betas)
 	}
-	// Another model gets neither thinking setting.
-	req.Model, req.Effort = "claude-haiku-5-5", ""
-	b, _ = json.Marshal(req.Params())
-	if strings.Contains(string(b), `"thinking"`) || strings.Contains(string(b), `"effort"`) {
-		t.Errorf("haiku request: %s", b)
+	// Each model gets the settings it takes. All that check whether earlier
+	// thinking still fits the conversation are told to drop it, not to fail.
+	for model, want := range map[string]struct{ updates, binding, effort bool }{
+		"claude-opus-5-6":           {true, true, true},
+		"claude-sonnet-5-6":         {true, true, true},
+		"claude-sonnet-5-5":         {true, true, true},
+		"claude-fable-5-2":          {true, true, true},
+		"claude-haiku-5-5":          {false, true, true},
+		"claude-opus-9":             {false, true, true}, // newer than this list
+		"claude-fable-5":            {true, false, true},
+		"claude-opus-5":             {false, false, true},
+		"claude-sonnet-5":           {false, false, true},
+		"claude-opus-4-8":           {false, false, true},
+		"claude-haiku-4-5":          {false, false, false},
+		"claude-haiku-4-5-20251001": {false, false, false},
+	} {
+		req.Model = model
+		p := req.Params()
+		b, _ := json.Marshal(p)
+		for part, want := range map[string]bool{`"display":"updates"`: want.updates, `"prefix_mismatch_behavior":"drop_block"`: want.binding,
+			`"type":"adaptive"`: want.updates || want.binding, `"effort":"medium"`: want.effort} {
+			if strings.Contains(string(b), part) != want {
+				t.Errorf("%s: %s is %t, want %t", model, part, !want, want)
+			}
+		}
+		if slices.Contains(p.Betas, anthropic.AnthropicBetaThinkingDisplayUpdates2026_08_18) != want.updates ||
+			slices.Contains(p.Betas, anthropic.AnthropicBetaThinkingBindingControls2026_08_01) != want.binding {
+			t.Errorf("%s: betas %v", model, p.Betas)
+		}
 	}
+	b, _ = json.Marshal(req.Params())
 	// The same input makes the same bytes, so the provider's cache hits.
 	b2, _ := json.Marshal(req.Params())
 	if string(b) != string(b2) {
 		t.Error("the request is not stable")
+	}
+}
+
+// With a proxy, nothing reaches the provider directly: a proxy that is down
+// fails the request, and the provider's name is not looked up here.
+func TestProxyIsNeverBypassed(t *testing.T) {
+	ask := func(base, proxy string) error {
+		c, err := NewClient(ClientConfig{APIKey: "test", BaseURL: base, ProxyURL: proxy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		return CheckKey(ctx, c, DefaultModel)
+	}
+	var direct atomic.Int64
+	provider := httptest.NewUnstartedServer(http.NotFoundHandler())
+	provider.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			direct.Add(1)
+		}
+	}
+	provider.Start()
+	defer provider.Close()
+	listen := func() net.Listener {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	for _, scheme := range []string{"http", "https", "socks5", "socks5h"} {
+		down := listen()
+		down.Close()
+		if err := ask(provider.URL, scheme+"://"+down.Addr().String()); err == nil || direct.Load() != 0 {
+			t.Errorf("%s proxy that is down: %v, %d direct connections", scheme, err, direct.Load())
+		}
+	}
+	for _, scheme := range []string{"http", "socks5", "socks5h"} {
+		l, asked := listen(), make(chan string, 8)
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				buf := make([]byte, 1024)
+				n, _ := c.Read(buf)
+				if buf[0] == 5 { // SOCKS5: no login needed, then the address
+					_, _ = c.Write([]byte{5, 0})
+					n, _ = c.Read(buf)
+				}
+				asked <- string(buf[:n])
+				c.Close()
+			}
+		}()
+		_ = ask("https://provider.invalid", scheme+"://"+l.Addr().String())
+		l.Close()
+		select {
+		case got := <-asked:
+			if !strings.Contains(got, "provider.invalid") {
+				t.Errorf("%s proxy was asked for %q", scheme, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s proxy was not asked", scheme)
+		}
 	}
 }
 
@@ -397,6 +493,21 @@ func TestCheckURL(t *testing.T) {
 	for _, ok := range []string{"socks5://127.0.0.1:1080", "http://user:pass@proxy:3128"} {
 		if err := CheckURL(ok, true); err != nil {
 			t.Errorf("proxy %s: %v", ok, err)
+		}
+	}
+	for _, c := range []struct {
+		base, proxy string
+		ok          bool
+	}{
+		{"", "http://proxy.example.com:3128", true},
+		{"https://127.0.0.1:8443", "http://proxy.example.com:3128", true},
+		{"http://127.0.0.1:4000", "", true},
+		{"http://127.0.0.1:4000", "socks5://[::1]:1080", true},
+		{"http://127.0.0.1:4000", "http://proxy.example.com:3128", false},
+	} {
+		_, err := NewClient(ClientConfig{APIKey: "test", BaseURL: c.base, ProxyURL: c.proxy})
+		if (CheckRoute(c.base, c.proxy) == nil) != c.ok || (err == nil) != c.ok {
+			t.Errorf("%s through %s: %v", c.base, c.proxy, err)
 		}
 	}
 	if !ValidModel("claude-opus-5-5") || ValidModel("gpt-5") || ValidModel("claude-x y") {

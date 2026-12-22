@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -101,7 +102,8 @@ func (s *Server) handleGetAISettings(w http.ResponseWriter, r *http.Request, ses
 var aiRoles = []string{panelauth.RoleAdmin, panelauth.RoleReseller, panelauth.RoleUser}
 
 // POST /api/v1/ai/settings (admin): changes the fields given. An empty
-// api_key keeps the saved one; clear_api_key removes it.
+// api_key keeps the saved one; clear_api_key removes it. A proxy_url as the
+// settings show it, with the password hidden, keeps the saved password.
 func (s *Server) handleSetAISettings(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
 	if sess.Role != panelauth.RoleAdmin {
 		writeErr(w, http.StatusForbidden, "admin role required")
@@ -129,6 +131,7 @@ func (s *Server) handleSetAISettings(w http.ResponseWriter, r *http.Request, ses
 		writeErr(w, http.StatusInternalServerError, "cannot read the AI settings")
 		return
 	}
+	old := st
 	bad := func(msg string) { writeErr(w, http.StatusBadRequest, msg) }
 	if body.Enabled != nil {
 		st.Enabled = *body.Enabled
@@ -162,7 +165,19 @@ func (s *Server) handleSetAISettings(w http.ResponseWriter, r *http.Request, ses
 			bad("proxy_url: " + err.Error())
 			return
 		}
-		st.ProxyURL = u
+		if u != st.ProxyShown {
+			if strings.Contains(u, ":"+panelauth.HiddenPassword+"@") {
+				bad("proxy_url: for another address, give the proxy's password again")
+				return
+			}
+			st.ProxyURL = u
+		}
+	}
+	if body.BaseURL != nil || body.ProxyURL != nil {
+		if err := panelai.CheckRoute(st.BaseURL, st.ProxyURL); err != nil {
+			bad("proxy_url: " + err.Error())
+			return
+		}
 	}
 	switch key := strings.TrimSpace(body.APIKey); {
 	case body.ClearAPIKey && key != "":
@@ -219,9 +234,19 @@ func (s *Server) handleSetAISettings(w http.ResponseWriter, r *http.Request, ses
 		writeErr(w, http.StatusInternalServerError, "cannot save the AI settings")
 		return
 	}
-	st.APIKeySet = st.APIKey != ""
-	target := fmt.Sprintf("enabled=%t model=%s access=%s/%s/%s key=%s", st.Enabled, st.Model, st.Access[panelauth.RoleAdmin],
-		st.Access[panelauth.RoleReseller], st.Access[panelauth.RoleUser], map[bool]string{true: "changed", false: "kept"}[body.APIKey != "" || body.ClearAPIKey])
+	if st.Enabled != old.Enabled || st.APIKey != old.APIKey || st.BaseURL != old.BaseURL || st.ProxyURL != old.ProxyURL {
+		s.ai.cutRequests()
+	}
+	st.APIKeySet, st.ProxyShown = st.APIKey != "", panelauth.HidePassword(st.ProxyURL)
+	host := func(raw, none string) string {
+		if u, err := url.Parse(raw); err == nil && u.Host != "" {
+			return u.Host
+		}
+		return none
+	}
+	target := fmt.Sprintf("enabled=%t model=%s access=%s/%s/%s key=%s address=%s proxy=%s", st.Enabled, st.Model, st.Access[panelauth.RoleAdmin],
+		st.Access[panelauth.RoleReseller], st.Access[panelauth.RoleUser], map[bool]string{true: "changed", false: "kept"}[body.APIKey != "" || body.ClearAPIKey],
+		host(st.BaseURL, "default"), host(st.ProxyURL, "none"))
 	_ = s.cfg.Auth.AppendAudit(r.Context(), sess.Username, sess.Role, "ai-settings", target, peerIP(r).String(), "ok")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": st})
 }
@@ -241,6 +266,7 @@ func (s *Server) handleCheckAISettings(w http.ResponseWriter, r *http.Request, s
 		writeErr(w, http.StatusForbidden, "admin role required")
 		return
 	}
+	link := s.ai.providerLink()
 	st, err := s.cfg.Auth.GetAISettings(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "cannot read the AI settings")
@@ -257,7 +283,12 @@ func (s *Server) handleCheckAISettings(w http.ResponseWriter, r *http.Request, s
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	defer context.AfterFunc(link, cancel)()
 	if err := panelai.CheckKey(ctx, client, st.Model); err != nil {
+		if link.Err() != nil {
+			writeErr(w, http.StatusConflict, "the settings changed during the check; check again")
+			return
+		}
 		writeErr(w, http.StatusBadGateway, panelai.ExplainError(err))
 		return
 	}

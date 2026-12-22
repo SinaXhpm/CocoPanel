@@ -53,6 +53,8 @@ type aiState struct {
 	running map[string]*aiRun      // by conversation
 	byLogin map[string]string      // login -> its running conversation
 	recent  map[string][]time.Time // login -> times of its last messages
+	link    context.Context        // of the requests to the provider: see cutRequests
+	cut     context.CancelFunc
 	wg      sync.WaitGroup
 	once    sync.Once
 	ends    map[string]bool // methods and paths the tools may reach
@@ -67,7 +69,29 @@ func (st *aiState) init() {
 	st.once.Do(func() {
 		st.running, st.byLogin, st.recent = map[string]*aiRun{}, map[string]string{}, map[string][]time.Time{}
 		st.ends = panelai.Endpoints()
+		st.link, st.cut = context.WithCancel(context.Background())
 	})
+}
+
+// providerLink ends when cutRequests is called. Whoever asks the provider
+// takes it before reading the settings, so as not to miss a change of them.
+func (st *aiState) providerLink() context.Context {
+	st.init()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.link
+}
+
+// cutRequests ends the requests to the provider that are under way, after
+// an admin changed the key, address or proxy, or turned the assistant off.
+// Their turns read the settings again and go on with those: nothing more
+// goes out the old way, such as past a new proxy.
+func (st *aiState) cutRequests() {
+	st.init()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.cut()
+	st.link, st.cut = context.WithCancel(context.Background())
 }
 
 // aiPrincipal is whom the assistant acts for: the session of the request
@@ -254,18 +278,10 @@ func (s *Server) aiStartLocked(p aiPrincipal, conv string, resume int64, extra [
 // (the person's next message) after their results. It returns the
 // conversation's new status and why it stopped early.
 func (s *Server) aiTurn(ctx context.Context, p aiPrincipal, conv string, resume int64, extra []anthropic.BetaContentBlockParamUnion) (string, string) {
-	st, err := s.cfg.Auth.GetAISettings(ctx)
-	if err != nil {
-		return "idle", "the AI settings cannot be read"
-	}
 	if resume > 0 {
 		if err := s.aiFinishChanges(ctx, p, conv, resume, extra); err != nil {
 			return "idle", err.Error()
 		}
-	}
-	client, err := panelai.NewClient(panelai.ClientConfig{APIKey: st.APIKey, BaseURL: st.BaseURL, ProxyURL: st.ProxyURL})
-	if err != nil {
-		return "idle", "the AI settings are not valid: " + err.Error()
 	}
 	c, err := s.cfg.Auth.GetAIConversation(ctx, conv)
 	if err != nil {
@@ -274,9 +290,18 @@ func (s *Server) aiTurn(ctx context.Context, p aiPrincipal, conv string, resume 
 	role := panelai.RoleBit(p.sess.Role)
 	started := time.Unix(c.CreatedAt, 0).UTC().Format("2 January 2006")
 	userID := s.aiUserID(ctx, p.sess.Username)
+	var client anthropic.Client
+	var conf panelai.ClientConfig
 	for step := 0; step < aiMaxSteps; step++ {
 		if ctx.Err() != nil {
 			return "idle", "stopped"
+		}
+		// The settings are read again for every answer, so what an admin
+		// changes counts for a turn at work too.
+		link := s.ai.providerLink()
+		st, err := s.cfg.Auth.GetAISettings(ctx)
+		if err != nil {
+			return "idle", "the AI settings cannot be read"
 		}
 		access, disabled, why := s.aiAvailable(ctx, p.sess, st)
 		if why != "" {
@@ -284,6 +309,12 @@ func (s *Server) aiTurn(ctx context.Context, p aiPrincipal, conv string, resume 
 		}
 		if why := s.aiBudgetLeft(ctx, st, p.sess); why != "" {
 			return "idle", why
+		}
+		if now := (panelai.ClientConfig{APIKey: st.APIKey, BaseURL: st.BaseURL, ProxyURL: st.ProxyURL}); now != conf {
+			if client, err = panelai.NewClient(now); err != nil {
+				return "idle", "the AI settings are not valid: " + err.Error()
+			}
+			conf = now
 		}
 		static, convText := panelai.SystemPrompt(role, access, started)
 		history, err := s.aiHistory(ctx, conv)
@@ -293,8 +324,13 @@ func (s *Server) aiTurn(ctx context.Context, p aiPrincipal, conv string, resume 
 		req := panelai.Request{Model: st.Model, Effort: st.Effort, Role: role, System: static, Context: convText,
 			Tools: panelai.ToolsFor(role, access, disabled), Messages: history, UserID: userID}
 		callCtx, cancel := context.WithTimeout(ctx, aiCallTimeout)
+		detach := context.AfterFunc(link, cancel)
 		msg, err := client.Beta.Messages.New(callCtx, req.Params())
+		detach()
 		cancel()
+		if err != nil && link.Err() != nil && ctx.Err() == nil {
+			continue // cut off by a change of the settings: ask again with those
+		}
 		if err != nil {
 			return "idle", panelai.ExplainError(err)
 		}

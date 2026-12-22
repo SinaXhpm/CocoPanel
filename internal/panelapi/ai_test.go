@@ -2,9 +2,11 @@ package panelapi
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"os"
 	"regexp"
 	"slices"
@@ -477,7 +479,9 @@ func TestAISettingsAndLimits(t *testing.T) {
 	}
 	for _, bad := range []map[string]any{{"model": "gpt-5"}, {"effort": "extreme"}, {"base_url": "http://api.example.com"},
 		{"access": map[string]any{"guest": "read"}}, {"access": map[string]any{"user": "all"}}, {"monthly_units": map[string]any{"user": -1}},
-		{"clear_api_key": true}, {"api_key": "short"}, {"retention_days": 0}, {"proxy_url": "ftp://x"}} {
+		{"clear_api_key": true}, {"api_key": "short"}, {"retention_days": 0}, {"proxy_url": "ftp://x"},
+		// The test's provider speaks plain HTTP on this machine.
+		{"proxy_url": "http://proxy.example.com:3128"}} {
 		if code, out := e.admin.do("POST", "/api/v1/ai/settings", bad); code != 400 {
 			t.Errorf("%v: %d %v", bad, code, out)
 		}
@@ -551,6 +555,126 @@ func TestAISettingsAndLimits(t *testing.T) {
 	if note, _ := conv["conversation"].(map[string]any)["note"].(string); !strings.Contains(note, "API key") {
 		t.Fatalf("a turn with a wrong key: %v", conv["conversation"])
 	}
+}
+
+// What an admin changes counts at once for a chat that is working: no
+// request goes past a proxy that was just set, or on with an old key.
+func TestAISettingsReachAWorkingChat(t *testing.T) {
+	e := newAIEnv(t)
+	set := func(body map[string]any) map[string]any {
+		code, out := e.admin.do("POST", "/api/v1/ai/settings", body)
+		if code != 200 {
+			t.Errorf("settings %v: %d %v", body, code, out)
+			return nil
+		}
+		return out["settings"].(map[string]any)
+	}
+	// The proxy passes requests on and says who asked.
+	proxy := httptest.NewServer(&httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) {
+		r.Out.Header.Set("X-Proxy-User", r.In.Header.Get("Proxy-Authorization"))
+	}})
+	defer proxy.Close()
+	addr := strings.TrimPrefix(proxy.URL, "http://")
+	proxied := func(r *http.Request) bool {
+		return r.Header.Get("X-Proxy-User") == "Basic "+base64.StdEncoding.EncodeToString([]byte("panel:pr0xy-pass"))
+	}
+	// during changes the settings while the provider works on a request, which
+	// must then be cut off.
+	during := func(direct bool, body map[string]any) func(*http.Request, map[string]any) (int, string) {
+		return func(r *http.Request, _ map[string]any) (int, string) {
+			if proxied(r) == direct {
+				t.Errorf("before %v: through the proxy is %t", body, !direct)
+			}
+			set(body)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+				t.Errorf("the request goes on after %v", body)
+			}
+			return http.StatusInternalServerError, `{}`
+		}
+	}
+	id, conv := "", map[string]any(nil)
+	note := func() string { s, _ := conv["conversation"].(map[string]any)["note"].(string); return s }
+
+	e.claude.then(during(true, map[string]any{"proxy_url": "http://panel:pr0xy-pass@" + addr}),
+		func(r *http.Request, _ map[string]any) (int, string) {
+			if !proxied(r) {
+				t.Error("a request went past the new proxy")
+			}
+			return http.StatusOK, claudeMessage("end_turn", textOut("Through the proxy."))
+		})
+	id, conv = e.talk(t, e.alice, "", "hello")
+	if items := conv["items"].([]any); note() != "" || len(items) != 2 || items[1].(map[string]any)["text"] != "Through the proxy." {
+		t.Fatalf("a chat while the proxy was set: %v", conv)
+	}
+
+	// The proxy's password is hidden and sealed; the address as shown keeps it.
+	shown := "http://panel:xxxxx@" + addr
+	if _, out := e.admin.do("GET", "/api/v1/ai/settings", nil); out["settings"].(map[string]any)["proxy_url"] != shown {
+		t.Errorf("the settings show %v", out["settings"])
+	}
+	if got := set(map[string]any{"proxy_url": shown}); got["proxy_url"] != shown {
+		t.Errorf("saved as shown: %v", got)
+	}
+	if code, _ := e.admin.do("POST", "/api/v1/ai/settings", map[string]any{"proxy_url": "http://panel:xxxxx@127.0.0.1:1"}); code != 400 {
+		t.Error("another proxy was taken with the hidden password")
+	}
+	if raw, _ := os.ReadFile(e.authFile(t)); strings.Contains(string(raw), "pr0xy-pass") {
+		t.Error("the proxy's password is readable in the database file")
+	}
+	if a := e.audits(t, "ai-settings"); !strings.Contains(a[0].Target, "proxy="+addr) && !strings.Contains(a[len(a)-1].Target, "proxy="+addr) {
+		t.Errorf("the audit log does not name the proxy: %+v", a)
+	}
+
+	// The next request of the same turn has the new model and access.
+	e.claude.then(func(r *http.Request, body map[string]any) (int, string) {
+		if !proxied(r) || !slices.Contains(toolNames(body), "edit_file") {
+			t.Error("the first request of the turn")
+		}
+		set(map[string]any{"model": "claude-sonnet-5-6", "access": map[string]any{"user": "read"}})
+		return http.StatusOK, claudeMessage("tool_use", thinkingOut("Looking."), toolOut("toolu_1", "no_such_tool", map[string]any{}))
+	}, answer(func(body map[string]any) {
+		thinking, _ := json.Marshal(body["thinking"])
+		if body["model"] != "claude-sonnet-5-6" || slices.Contains(toolNames(body), "edit_file") || !strings.Contains(string(thinking), `"drop_block"`) {
+			t.Errorf("after the change: %v %s %v", body["model"], thinking, toolNames(body))
+		}
+	}, "end_turn", textOut("ok")))
+	if _, conv = e.talk(t, e.alice, id, "go on"); note() != "" {
+		t.Fatalf("a chat while the model changed: %v", conv["conversation"])
+	}
+
+	// Another key: the provider does not know it.
+	e.claude.then(during(false, map[string]any{"api_key": "another-key-made-up-for-this-test"}))
+	if _, conv = e.talk(t, e.alice, id, "go on"); !strings.Contains(note(), "API key") {
+		t.Fatalf("a chat while the key changed: %v", conv["conversation"])
+	}
+
+	// Turned off.
+	set(map[string]any{"api_key": testAIKey})
+	e.claude.then(during(false, map[string]any{"enabled": false}))
+	if _, conv = e.talk(t, e.alice, id, "go on"); !strings.Contains(note(), "turned off") {
+		t.Fatalf("a chat while the assistant was turned off: %v", conv["conversation"])
+	}
+
+	// The check of the settings is cut off as well.
+	asked := make(chan bool, 9)
+	slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		asked <- true
+		<-r.Context().Done()
+	}))
+	defer slow.Close()
+	set(map[string]any{"base_url": slow.URL, "proxy_url": ""})
+	saved := make(chan bool)
+	go func() {
+		defer close(saved)
+		<-asked
+		set(map[string]any{"proxy_url": proxy.URL})
+	}()
+	if code, out := e.admin.do("POST", "/api/v1/ai/settings/check", nil); code != http.StatusConflict {
+		t.Errorf("a check while the proxy was set: %d %v", code, out)
+	}
+	<-saved
 }
 
 func TestAIPlanFeatureAndStop(t *testing.T) {

@@ -25,7 +25,12 @@ const DefaultBaseURL = "https://api.anthropic.com"
 // MaxTokens bounds one answer of the model, thinking included.
 const MaxTokens = 16000
 
-var modelRe = regexp.MustCompile(`^claude-[a-z0-9][a-z0-9.-]{0,62}$`)
+var (
+	modelRe = regexp.MustCompile(`^claude-[a-z0-9][a-z0-9.-]{0,62}$`)
+	// earlierModel matches the models that do not check whether earlier
+	// thinking still fits the conversation.
+	earlierModel = regexp.MustCompile(`^claude-([0-9]|[a-z]+-[34]([.-]|$)|[a-z]+-5(-20[0-9]{6})?$|mythos-preview)`)
+)
 
 // ValidModel accepts Claude model ids.
 func ValidModel(m string) bool { return modelRe.MatchString(m) }
@@ -57,7 +62,7 @@ func CheckURL(raw string, proxy bool) error {
 	schemes := []string{"https"}
 	if proxy {
 		schemes = []string{"http", "https", "socks5", "socks5h"}
-	} else if h := u.Hostname(); h == "localhost" || net.ParseIP(h) != nil && net.ParseIP(h).IsLoopback() {
+	} else if onThisMachine(u.Hostname()) {
 		// A gateway on this machine may speak plain HTTP.
 		schemes = append(schemes, "http")
 	}
@@ -70,6 +75,28 @@ func CheckURL(raw string, proxy bool) error {
 		}
 	}
 	return fmt.Errorf("the URL must start with %s://", strings.Join(schemes, ":// or "))
+}
+
+// CheckRoute refuses a proxy elsewhere in front of a gateway that speaks
+// plain HTTP: the key and the conversations would pass it unencrypted.
+func CheckRoute(base, proxy string) error {
+	b, err := url.Parse(base)
+	if err != nil {
+		return err
+	}
+	p, err := url.Parse(proxy)
+	if err != nil {
+		return err
+	}
+	if b.Scheme == "http" && proxy != "" && !onThisMachine(p.Hostname()) {
+		return errors.New("a gateway on this machine over plain HTTP cannot be reached through a proxy elsewhere; remove the proxy or use HTTPS")
+	}
+	return nil
+}
+
+func onThisMachine(host string) bool {
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
 }
 
 // NewClient makes a client that takes nothing from the environment except
@@ -89,6 +116,9 @@ func NewClient(cfg ClientConfig) (anthropic.Client, error) {
 		if cfg.ProxyURL != "" {
 			if err := CheckURL(cfg.ProxyURL, true); err != nil {
 				return anthropic.Client{}, fmt.Errorf("proxy URL: %w", err)
+			}
+			if err := CheckRoute(base, cfg.ProxyURL); err != nil {
+				return anthropic.Client{}, err
 			}
 			u, _ := url.Parse(cfg.ProxyURL)
 			proxy = http.ProxyURL(u)
@@ -123,16 +153,19 @@ func NewClient(cfg ClientConfig) (anthropic.Client, error) {
 
 // modelFeatures says which newer request features a model takes: short
 // progress notes between tool calls (display "updates"), and dropping old
-// thinking instead of failing when the prompt changed since it was made
-// (block binding). Unknown models get neither, which every model accepts.
+// thinking instead of failing when the prompt or the tools changed since it
+// was made (block binding). Claude has checked that since the 5.1 and 5.5
+// models and always fails since 5.6, so models this does not know yet get
+// block binding as well: without it, a plan, a role's access or an update of
+// the panel that changes the tools would end every open conversation.
 func modelFeatures(model string) (updates, binding bool) {
-	for _, p := range []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2",
-		"claude-mythos-5-1", "claude-mythos-5-2"} {
+	for _, p := range []string{"claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-sonnet-5-6",
+		"claude-fable-5", "claude-mythos-5"} {
 		if model == p || strings.HasPrefix(model, p+"-") {
-			return true, true
+			updates = true
 		}
 	}
-	return model == "claude-fable-5" || model == "claude-mythos-5", false
+	return updates, !earlierModel.MatchString(model)
 }
 
 // Request is one turn's call to the model.
@@ -180,15 +213,19 @@ func (r Request) Params() anthropic.BetaMessageNewParams {
 		Fallbacks:    anthropic.BetaFallbacksParamOfDefault(),
 		Betas:        []anthropic.AnthropicBeta{anthropic.AnthropicBetaServerSideFallback2026_07_01},
 	}
-	if r.Effort != "" {
+	// Claude Haiku 4.5 refuses an effort level.
+	if r.Effort != "" && !strings.HasPrefix(r.Model, "claude-haiku-4") {
 		p.OutputConfig = anthropic.BetaOutputConfigParam{Effort: anthropic.BetaOutputConfigEffort(r.Effort)}
 	}
 	if r.UserID != "" {
 		p.Metadata = anthropic.BetaMetadataParam{UserID: anthropic.String(r.UserID)}
 	}
-	if updates, binding := modelFeatures(r.Model); updates {
-		adaptive := anthropic.BetaThinkingConfigAdaptiveParam{Display: anthropic.BetaThinkingConfigAdaptiveDisplayUpdates}
-		p.Betas = append(p.Betas, anthropic.AnthropicBetaThinkingDisplayUpdates2026_08_18)
+	if updates, binding := modelFeatures(r.Model); updates || binding {
+		var adaptive anthropic.BetaThinkingConfigAdaptiveParam
+		if updates {
+			adaptive.Display = anthropic.BetaThinkingConfigAdaptiveDisplayUpdates
+			p.Betas = append(p.Betas, anthropic.AnthropicBetaThinkingDisplayUpdates2026_08_18)
+		}
 		if binding {
 			adaptive.BlockBinding = anthropic.BetaThinkingBlockBindingParam{
 				PrefixMismatchBehavior: anthropic.BetaThinkingPrefixMismatchBehaviorDropBlock,
