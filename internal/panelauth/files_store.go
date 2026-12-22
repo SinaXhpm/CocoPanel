@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base32"
 	"errors"
 	"strings"
@@ -153,6 +154,64 @@ func (s *Store) CheckWebDisk(ctx context.Context, username, password string) (We
 		return WebDisk{}, false
 	}
 	return d, true
+}
+
+// ExportWebDisks returns an account's logins with the digests of their
+// passwords, for its backups.
+func (s *Store) ExportWebDisks(ctx context.Context, account string) ([]WebDisk, [][]byte, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT username, account, name, folder, read_only, created_at, last_used, digest FROM web_disks WHERE account=? ORDER BY username", account)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var list []WebDisk
+	var digests [][]byte
+	for rows.Next() {
+		var d WebDisk
+		var digest []byte
+		if err := rows.Scan(&d.Username, &d.Account, &d.Name, &d.Folder, &d.ReadOnly, &d.CreatedAt, &d.LastUsed, &digest); err != nil {
+			return nil, nil, err
+		}
+		list, digests = append(list, d), append(digests, digest)
+	}
+	return list, digests, rows.Err()
+}
+
+// RestoreWebDisk puts back a login of a backup with its password's digest.
+// A login of the same name is changed; a new one counts against
+// MaxWebDisks. A name that is another account's is refused.
+func (s *Store) RestoreWebDisk(ctx context.Context, d WebDisk, digest []byte) error {
+	if len(digest) != 32 {
+		return errors.New("the login's password is not valid")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var owner string
+	err = tx.QueryRowContext(ctx, "SELECT account FROM web_disks WHERE username=?", d.Username).Scan(&owner)
+	switch {
+	case err == nil && owner != d.Account:
+		return errors.New("another account has a Web Disk login of this name")
+	case err == nil:
+		_, err = tx.ExecContext(ctx, "UPDATE web_disks SET name=?, digest=?, folder=?, read_only=? WHERE username=?",
+			d.Name, digest, d.Folder, boolToInt(d.ReadOnly), d.Username)
+	case errors.Is(err, sql.ErrNoRows):
+		var n int
+		if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM web_disks WHERE account=?", d.Account).Scan(&n); err != nil {
+			return err
+		}
+		if n >= MaxWebDisks {
+			return errors.New("this account has all the Web Disk logins it may have")
+		}
+		_, err = tx.ExecContext(ctx, "INSERT INTO web_disks(username, account, name, digest, folder, read_only, created_at) VALUES(?,?,?,?,?,?,?)",
+			d.Username, d.Account, d.Name, digest, d.Folder, boolToInt(d.ReadOnly), time.Now().Unix())
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // TouchWebDisk notes when a login was last used.

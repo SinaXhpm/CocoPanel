@@ -227,6 +227,26 @@ func (s *Store) UpsertAccountLogin(ctx context.Context, account, owner, password
 	return s.SetUserPassword(ctx, account, password, "")
 }
 
+// SetAccountLoginHash gives an account moved from another server its panel
+// login with the password it had there (its SHA-512 crypt hash, as in
+// /etc/shadow), as UpsertAccountLogin does with a password. The first
+// sign-in replaces the hash with the panel's own.
+func (s *Store) SetAccountLoginHash(ctx context.Context, account, owner, hash string) error {
+	if !IsSHA512Crypt(hash) {
+		return errors.New("the panel cannot check a password with this hash")
+	}
+	// A password nobody knows until the hash takes its place.
+	placeholder, err := RandomToken(32)
+	if err != nil {
+		return err
+	}
+	if err := s.UpsertAccountLogin(ctx, account, owner, placeholder); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, "UPDATE users SET password_hash=? WHERE username=? AND role=?", hash, account, RoleUser)
+	return err
+}
+
 // accountSuspended tells whether a user login's account is suspended.
 func accountSuspended(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row

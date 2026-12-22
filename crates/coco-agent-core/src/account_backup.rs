@@ -437,7 +437,7 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
         _ => Vec::new(),
     };
 
-    Ok(json!({
+    let mut bundle = json!({
         "format_version": 1,
         "source_product": "coco",
         "created_at": now,
@@ -464,8 +464,14 @@ pub fn render_bundle(rec: &AccountRecord, inp: &BackupInputs, now: i64) -> Resul
         "mail_block": rec.mail_policy.blocklist_senders,
         "mail_filters": from_panel("mail_filters"),
         "git_repos": from_panel("git_repos"),
+        "web_disks": from_panel("web_disks"),
         "warnings": warnings,
-    }))
+    });
+    // The file manager's preferences, when the account changed any.
+    if let Value::Object(_) = &inp.panel["file_settings"] {
+        bundle["file_settings"] = inp.panel["file_settings"].clone();
+    }
+    Ok(bundle)
 }
 
 /// Picks the account's /etc/shadow hash.
@@ -869,12 +875,24 @@ mod tests {
         assert_eq!(b["mail_block"][0], "@spam.example");
         assert_eq!(b["mail_filters"][0]["email"], "info@example.com");
         assert_eq!(b["git_repos"], json!([]), "only lists are taken over");
+        assert_eq!(b["web_disks"], json!([]));
         assert!(b.get("other").is_none());
+        assert!(b.get("file_settings").is_none(), "none changed");
         let said = b["warnings"].to_string();
         assert!(
             said.contains("example.com/admin: lost has no password"),
             "{said}"
         );
+
+        inp.panel = json!({"web_disks": [{"name": "laptop", "digest": "ab"}], "file_settings": {"show_hidden": true}});
+        let b = render_bundle(&r, &inp, 1).unwrap();
+        assert_eq!(b["web_disks"][0]["name"], "laptop");
+        assert_eq!(b["file_settings"], json!({"show_hidden": true}));
+        inp.panel = json!({"file_settings": "broken"});
+        assert!(render_bundle(&r, &inp, 1)
+            .unwrap()
+            .get("file_settings")
+            .is_none());
     }
 
     #[test]

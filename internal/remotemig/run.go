@@ -632,6 +632,7 @@ func (r *runner) create(ctx context.Context, user string, plan migration.PlanRes
 	if err := r.register(ctx, plan, last); err != nil {
 		return err
 	}
+	r.keepLogins(ctx, plan)
 	for _, d := range signed {
 		if opt.DNSSECSigned != nil {
 			opt.DNSSECSigned(ctx, plan.Report.Account, d)
@@ -658,6 +659,61 @@ func (r *runner) register(ctx context.Context, plan migration.PlanResult, gen in
 		Account: rep.Account, Owner: rep.Owner, Domain: rep.PrimaryDomain, Plan: rep.TargetPlan, Shell: shell,
 		Suspended: rep.Settings.Suspended, Domains: string(dj), Databases: "[]", DNSZones: string(zones), Gen: gen,
 	})
+}
+
+// loginKeeper is what the panel's store (*panelauth.Store) does with the
+// passwords of a new account.
+type loginKeeper interface {
+	SetAccountLoginHash(ctx context.Context, account, owner, hash string) error
+	UpsertMailbox(ctx context.Context, m panelauth.MailboxRecord) error
+	SetSubLoginHash(ctx context.Context, kind, name, account, hash string) error
+}
+
+var _ loginKeeper = (*panelauth.Store)(nil)
+
+// keepLogins gives a new account its panel login with the password it had
+// on the old server, as cPanel did, and lists its mailboxes in the panel.
+// Its mailboxes and FTP accounts keep their passwords too, so their own
+// panel logins can be turned on without new ones. A password the panel
+// cannot check (only SHA-512 crypt is) leaves that login to be set by hand.
+func (r *runner) keepLogins(ctx context.Context, plan migration.PlanResult) {
+	keep, ok := r.opt.Registry.(loginKeeper)
+	if !ok {
+		return
+	}
+	rep := plan.Report
+	for _, raw := range plan.Operations {
+		var op struct {
+			Action       string
+			PasswordHash string
+			Mailboxes    []agentclient.MailboxSpec
+			Accounts     []agentclient.FTPAccountSpec
+		}
+		if json.Unmarshal(raw, &op) != nil {
+			continue
+		}
+		switch op.Action {
+		case "create-account":
+			if err := keep.SetAccountLoginHash(ctx, rep.Account, rep.Owner, op.PasswordHash); err != nil {
+				r.opt.Log("%s: no panel login with the old password (%v); a reseller or admin sets one", rep.Account, err)
+			}
+		case "configure-mail":
+			for _, m := range op.Mailboxes {
+				email := strings.ToLower(m.Email)
+				_, domain, _ := strings.Cut(email, "@")
+				if err := keep.UpsertMailbox(ctx, panelauth.MailboxRecord{Email: email, Account: rep.Account, Owner: rep.Owner,
+					Domain: domain, QuotaMiB: m.QuotaMiB, Status: "active"}); err != nil {
+					r.opt.Log("%s: the mailbox %s is not listed in the panel: %v", rep.Account, email, err)
+					continue
+				}
+				_ = keep.SetSubLoginHash(ctx, panelauth.RoleMailbox, email, rep.Account, m.PasswordHash)
+			}
+		case "configure-ftp":
+			for _, f := range op.Accounts {
+				_ = keep.SetSubLoginHash(ctx, panelauth.RoleFTP, f.Username, rep.Account, f.PasswordHash)
+			}
+		}
+	}
 }
 
 // send applies a request at the account's next generation, the counter every

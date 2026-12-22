@@ -58,13 +58,28 @@ type SubLogin struct {
 // so does a name that now belongs to another account. The login's sessions
 // end, except keepToken's.
 func (s *Store) SetSubLoginPassword(ctx context.Context, kind, name, account, password, keepToken string) error {
-	name = strings.ToLower(name)
-	if !IsSubRole(kind) || name == "" || account == "" {
-		return errors.New("kind, name and account required")
-	}
 	hash := ""
 	if h, err := HashPanelPassword(password); err == nil {
 		hash = h
+	}
+	return s.setSubLoginHash(ctx, kind, name, account, hash, keepToken)
+}
+
+// SetSubLoginHash keeps the password of a mailbox or FTP account that came
+// from another server, as its SHA-512 crypt hash, so its login can be
+// turned on without setting the password again. Another hash is not kept,
+// as for a password the panel cannot use.
+func (s *Store) SetSubLoginHash(ctx context.Context, kind, name, account, hash string) error {
+	if !IsSHA512Crypt(hash) {
+		hash = ""
+	}
+	return s.setSubLoginHash(ctx, kind, name, account, hash, "")
+}
+
+func (s *Store) setSubLoginHash(ctx context.Context, kind, name, account, hash, keepToken string) error {
+	name = strings.ToLower(name)
+	if !IsSubRole(kind) || name == "" || account == "" {
+		return errors.New("kind, name and account required")
 	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO sub_logins(kind, name, account, password_hash, enabled, failed_attempts, locked_until, updated_at)

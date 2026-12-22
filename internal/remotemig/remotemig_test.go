@@ -24,6 +24,7 @@ import (
 
 	"github.com/coco-panel/cocopanel/internal/acctbackup"
 	"github.com/coco-panel/cocopanel/internal/agentclient"
+	"github.com/coco-panel/cocopanel/internal/migration"
 	"github.com/coco-panel/cocopanel/internal/panelauth"
 	"github.com/klauspost/compress/gzip"
 	"golang.org/x/crypto/ssh"
@@ -373,6 +374,60 @@ func (r *fakeRegistry) UpsertManagedAccount(_ context.Context, a panelauth.Manag
 	defer r.mu.Unlock()
 	r.accts[a.Account] = a
 	return nil
+}
+
+// keptLogins is a registry that also keeps passwords, as the panel's does.
+type keptLogins struct {
+	fakeRegistry
+	calls []string
+}
+
+func (k *keptLogins) SetAccountLoginHash(_ context.Context, account, owner, hash string) error {
+	k.calls = append(k.calls, "login "+account+" "+owner+" "+hash)
+	if hash == "" {
+		return errors.New("no hash")
+	}
+	return nil
+}
+
+func (k *keptLogins) UpsertMailbox(_ context.Context, m panelauth.MailboxRecord) error {
+	k.calls = append(k.calls, fmt.Sprintf("mailbox %s %s %s %s %d", m.Email, m.Account, m.Owner, m.Domain, m.QuotaMiB))
+	return nil
+}
+
+func (k *keptLogins) SetSubLoginHash(_ context.Context, kind, name, account, hash string) error {
+	k.calls = append(k.calls, kind+" "+name+" "+account+" "+hash)
+	return nil
+}
+
+// A new account keeps the passwords of its panel login, mailboxes and FTP
+// accounts, and its mailboxes are listed in the panel.
+func TestNewAccountsKeepTheirPasswords(t *testing.T) {
+	keep := &keptLogins{fakeRegistry: fakeRegistry{accts: map[string]panelauth.ManagedAccount{}}}
+	var logged []string
+	r := &runner{opt: &Options{Registry: keep, Log: func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) }}}
+	plan := migration.PlanResult{}
+	plan.Report.Account, plan.Report.Owner = "alice", "seller"
+	for _, op := range []any{
+		agentclient.CreateAccountRequest{Action: "create-account", Account: "alice", PasswordHash: "$6$a$b"},
+		agentclient.ConfigureFTPRequest{Action: "configure-ftp", Accounts: []agentclient.FTPAccountSpec{{Username: "deploy@alice.example", PasswordHash: "$6$f$g"}}},
+		agentclient.ConfigureMailRequest{Action: "configure-mail", Mailboxes: []agentclient.MailboxSpec{{Email: "Info@Alice.example", PasswordHash: "$6$m$n", QuotaMiB: 100}}},
+	} {
+		raw, _ := json.Marshal(op)
+		plan.Operations = append(plan.Operations, raw)
+	}
+	r.keepLogins(context.Background(), plan)
+	want := "login alice seller $6$a$b|ftp deploy@alice.example alice $6$f$g|mailbox info@alice.example alice seller alice.example 100|mailbox info@alice.example alice $6$m$n"
+	if got := strings.Join(keep.calls, "|"); got != want || len(logged) != 0 {
+		t.Fatalf("got  %s\nwant %s\n%v", got, want, logged)
+	}
+	// Without a password hash the panel login is left to a reseller or admin.
+	keep.calls, plan.Operations = nil, plan.Operations[:1]
+	plan.Operations[0], _ = json.Marshal(agentclient.CreateAccountRequest{Action: "create-account", Account: "alice"})
+	r.keepLogins(context.Background(), plan)
+	if len(logged) != 1 || !strings.Contains(logged[0], "a reseller or admin sets one") {
+		t.Fatal(logged)
+	}
 }
 
 func options(t *testing.T, agent *fakeAgent, reg *fakeRegistry) Options {

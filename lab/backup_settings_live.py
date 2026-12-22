@@ -145,7 +145,7 @@ def main():
         second = dora("POST", "/api/v1/backups", want=202, account=D, format="coco")["job"]["job"]
         said = " ".join(job(dora, second, "status").get("warnings", []))
         shutil.move(WORK / "away", WORK / "coco-panel")
-        ok("a panel that does not answer is a warning, not a failure", "mail filters and Git repositories are not in this backup" in said, said)
+        ok("a panel that does not answer is a warning, not a failure", "are not in this backup: the panel did not answer" in said, said)
         print(f"{len(base.passed)} checks passed")
     except SystemExit:
         print(sh("journalctl", "-u", "coco-labpanel.service", "-u", "coco-labagent@*", "-n", "30", "--no-pager", "-o", "cat", check=False).stdout)

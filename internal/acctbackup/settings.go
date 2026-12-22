@@ -1,7 +1,10 @@
 package acctbackup
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/coco-panel/cocopanel/internal/agentclient"
@@ -15,11 +18,28 @@ type Settings struct {
 	MailFilters []MailboxFilters `json:"mail_filters,omitempty"`
 	GitRepos    []GitRepo        `json:"git_repos,omitempty"`
 	Apps        []App            `json:"apps,omitempty"`
+	WebDisks    []WebDisk        `json:"web_disks,omitempty"`
+	// FileSettings are the file manager's preferences, as the panel keeps
+	// them (a JSON object); the panel checks them when it puts them back.
+	FileSettings json.RawMessage `json:"file_settings,omitempty"`
 }
 
 // Empty reports whether there is nothing to put back.
 func (s *Settings) Empty() bool {
-	return len(s.Sites) == 0 && len(s.MailFilters) == 0 && len(s.GitRepos) == 0 && len(s.Apps) == 0
+	return len(s.Sites) == 0 && len(s.MailFilters) == 0 && len(s.GitRepos) == 0 && len(s.Apps) == 0 &&
+		len(s.WebDisks) == 0 && len(s.FileSettings) == 0
+}
+
+// WebDisk is a login of the Web Disk (the files as a network drive): one
+// device or person, limited to a folder and, if wanted, to reading.
+type WebDisk struct {
+	// Name is the part after "<account>_" in the login.
+	Name     string `json:"name"`
+	Folder   string `json:"folder,omitempty"` // "" is the whole home
+	ReadOnly bool   `json:"read_only,omitempty"`
+	// Digest is the panel's SHA-256 of the password (hex), so that devices
+	// still sign in after a restore. The passwords are long and random.
+	Digest string `json:"digest"`
 }
 
 // Site holds one domain's settings. A domain that has only the defaults is
@@ -174,6 +194,14 @@ const (
 	maxSites       = 5000
 	maxMailFilters = 20000
 	maxGitRepos    = 100
+	maxWebDisks    = 100
+	// maxFileSettings is far more than the preferences take.
+	maxFileSettings = 64 << 10
+)
+
+var (
+	webDiskNameRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	webDiskDigestRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // keepValid drops what has no valid name of its own, so that one broken
@@ -208,6 +236,25 @@ func (b *Bundle) cleanSettings() {
 	b.GitRepos = keepValid(b, "a Git repository", b.GitRepos, maxGitRepos, func(r *GitRepo) (string, bool) {
 		return r.Path, r.Path != "" && safeRel(r.Path)
 	})
+	b.WebDisks = keepValid(b, "a Web Disk login", b.WebDisks, maxWebDisks, func(d *WebDisk) (string, bool) {
+		d.Digest = strings.ToLower(d.Digest)
+		return d.Name, webDiskNameRe.MatchString(d.Name) && webDiskDigestRe.MatchString(d.Digest) &&
+			(d.Folder == "" || safeRel(d.Folder))
+	})
+	if raw := bytes.TrimSpace(b.FileSettings); len(raw) > 0 {
+		var obj map[string]json.RawMessage
+		var flat bytes.Buffer
+		if len(raw) > maxFileSettings || json.Unmarshal(raw, &obj) != nil || obj == nil || json.Compact(&flat, raw) != nil {
+			if string(raw) != "null" {
+				b.warn("the file manager's preferences of this backup were left out: they are not valid")
+			}
+			flat.Reset()
+		}
+		b.FileSettings = nil
+		if flat.Len() > 0 {
+			b.FileSettings = flat.Bytes()
+		}
+	}
 }
 
 // Containers are the apps whose files may belong to users of their own (see
@@ -249,6 +296,14 @@ func (s *Settings) RepoPaths() []string {
 	return out
 }
 
+func (s *Settings) webDiskNames() []string {
+	var out []string
+	for _, x := range s.WebDisks {
+		out = append(out, x.Name)
+	}
+	return out
+}
+
 func (s *Settings) appNames() []string {
 	var out []string
 	for _, x := range s.Apps {
@@ -269,6 +324,7 @@ func (s *Settings) noPlaceIn(format string) []string {
 		{"the settings and folder passwords of sites", s.SiteNames()},
 		{"the filters and autoreplies of mailboxes", s.FilterAddresses()},
 		{"Git deployment", s.RepoPaths()},
+		{"Web Disk logins", s.webDiskNames()},
 	} {
 		if len(x.names) == 0 {
 			continue
@@ -278,6 +334,9 @@ func (s *Settings) noPlaceIn(format string) []string {
 			list += fmt.Sprintf(" and %d more", more)
 		}
 		out = append(out, fmt.Sprintf("the %s format has no place for %s: set these up again after a restore: %s", format, x.what, list))
+	}
+	if len(s.FileSettings) > 0 {
+		out = append(out, fmt.Sprintf("the %s format has no place for the file manager's preferences: set them again after a restore", format))
 	}
 	return out
 }
