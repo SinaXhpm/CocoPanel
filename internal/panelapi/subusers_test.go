@@ -168,7 +168,7 @@ func TestSubLoginsReachOnlyTheirRoutes(t *testing.T) {
 		"GET /api/v1/health", "POST /api/v1/auth/login", "GET /api/v1/auth/link",
 		"POST /api/v1/auth/passkey/start", "POST /api/v1/auth/passkey/login",
 		"POST /api/v1/auth/reset/request", "POST /api/v1/auth/reset",
-		"GET /api/v1/terminal/ws", "POST /api/v1/git/hook/{account}/{id}/{key}",
+		"GET /api/v1/terminal/ws", "POST /api/v1/git/hook/{account}/{id}/{key}", "GET /share/{id}/{key}",
 	}
 	wildcard := regexp.MustCompile(`\{[^}]*\}`)
 	if len(e.srv.routes) < 130 {

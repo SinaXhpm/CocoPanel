@@ -29,6 +29,9 @@ type fileScope struct {
 	folder string
 	// quota is the FTP login's own, in bytes; 0 is none.
 	quota int64
+	// public: for someone outside the account, such as a shared link's
+	// visitor. Refusals then say nothing about the home.
+	public bool
 }
 
 // header is what limits a transfer to the scope.

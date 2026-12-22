@@ -35,6 +35,8 @@ type fileState struct {
 	moving map[string]int
 	total  int
 	chores string // the day the trash was last looked after
+	// shares guards changes of shared links (fileshares.go).
+	shares sync.Mutex
 }
 
 const (
@@ -579,6 +581,10 @@ func (s *Server) sendFile(w http.ResponseWriter, r *http.Request, f fileScope, n
 	}
 	res, err := s.fileSend(r.Context(), f.acct, method, "/content?"+q.Encode(), h, nil, 0)
 	if err != nil {
+		if f.public {
+			writeErr(w, http.StatusServiceUnavailable, "this file cannot be sent now; try again later")
+			return
+		}
 		writeFileErr(w, err)
 		return
 	}
@@ -589,6 +595,10 @@ func (s *Server) sendFile(w http.ResponseWriter, r *http.Request, f fileScope, n
 	default:
 		if method == http.MethodHead {
 			w.WriteHeader(res.StatusCode)
+			return
+		}
+		if f.public {
+			writeErr(w, http.StatusNotFound, "this file is not there any more")
 			return
 		}
 		writeFileErr(w, fileclient.Refusal(res))
@@ -750,6 +760,7 @@ func (s *Server) fileChores(ctx context.Context, now time.Time) {
 	if done {
 		return
 	}
+	s.pruneShares(ctx, now)
 	using, err := s.cfg.Auth.MetaWithPrefix(ctx, "files_trash:")
 	if err != nil {
 		return
@@ -779,4 +790,5 @@ func (s *Server) forgetFiles(ctx context.Context, account string) {
 	_ = s.cfg.Auth.DeleteMeta(ctx, fileSettingsKey(account))
 	_ = s.cfg.Auth.DeleteMeta(ctx, fileTrashKey(account))
 	_ = s.cfg.Auth.DeleteWebDisk(ctx, account, "")
+	s.dropShares(ctx, account)
 }
