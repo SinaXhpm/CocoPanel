@@ -532,6 +532,17 @@ impl TenantTmp {
         }
     }
 
+    /// The line for `/tmp` and `/var/tmp` as `systemd-run` takes it, whose
+    /// name for a value that is not yes or no is another.
+    pub fn run_property(self) -> &'static str {
+        match self {
+            TenantTmp::Disconnected => "--property=PrivateTmpEx=disconnected",
+            TenantTmp::Tmpfs => {
+                "--property=TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev /var/tmp:mode=1777,nosuid,nodev"
+            }
+        }
+    }
+
     /// `/tmp`, `/var/tmp`, `/dev/shm` and IPC lines.
     pub fn unit_lines(self) -> &'static str {
         match self {
@@ -2420,6 +2431,13 @@ UMask=0000\n";
         ] {
             assert_eq!((users.unit_line(), users.run_property()), (line, property));
         }
+        assert_eq!(
+            [TenantTmp::Disconnected, TenantTmp::Tmpfs].map(TenantTmp::run_property),
+            [
+                "--property=PrivateTmpEx=disconnected",
+                "--property=TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev /var/tmp:mode=1777,nosuid,nodev",
+            ]
+        );
         let paths = AccountPaths::for_account(&debian_policy(), &platform_record("8.4", "8.3"));
         assert_eq!(
             (&*paths.user_manager_name, &*paths.user_manager_path),
@@ -2427,6 +2445,28 @@ UMask=0000\n";
                 "user@40001.service",
                 "/etc/systemd/system/user@40001.service"
             )
+        );
+    }
+
+    #[test]
+    fn jobs_keep_their_dollar_signs_on_every_systemd() {
+        let cmd = ["/bin/sh", "-c", "x=${1%/*}; echo $x $$"].map(String::from);
+        let job = |version: u32| {
+            let policy = platform_policy("debian-13", json!({"SystemdVersion": version}));
+            crate::apps::job_command(&policy, &cmd)
+        };
+        let kept = [
+            "--expand-environment=no",
+            "--",
+            "/bin/sh",
+            "-c",
+            "x=${1%/*}; echo $x $$",
+        ];
+        assert_eq!(job(257), kept);
+        assert_eq!(job(255), kept);
+        assert_eq!(
+            job(249),
+            ["--", "/bin/sh", "-c", "x=$${1%/*}; echo $$x $$$$"]
         );
     }
 

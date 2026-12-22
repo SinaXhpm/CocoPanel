@@ -872,6 +872,11 @@ impl AgentPolicy {
         self.systemd_version.is_none_or(|v| v >= 257)
     }
 
+    /// `systemd-run --expand-environment=` arrived in systemd 254.
+    pub fn systemd_run_expands_on_request(&self) -> bool {
+        self.systemd_version.is_none_or(|v| v >= 254)
+    }
+
     /// Replaces the plans with those of the panel's plans file.
     pub fn apply_plans_file(&mut self, data: &[u8]) -> Result<()> {
         let plans: HashMap<String, PlanPolicy> = serde_json::from_slice(data)?;

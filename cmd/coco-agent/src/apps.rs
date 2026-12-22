@@ -10,8 +10,8 @@ use coco_agent_core::appjobs::{
     images_job, install_job, ownership_job, run_job, AppJob, JobContext, INSTALL_LOG, RUN_LOG,
 };
 use coco_agent_core::apps::{
-    render_port_rules, render_ports_unit, run_command, AppKind, AppRole, AppSpec, RenderedApp,
-    PORTS_TABLE, PORTS_UNIT, PRIVATE_PORTS,
+    job_command, render_port_rules, render_ports_unit, run_command, AppKind, AppRole, AppSpec,
+    RenderedApp, PORTS_TABLE, PORTS_UNIT, PRIVATE_PORTS,
 };
 use coco_agent_core::containers::NOT_INSTALLED;
 use coco_agent_core::policy::{AgentPolicy, PlanPolicy};
@@ -283,10 +283,7 @@ fn start_job(
         "--no-block",
         "--collect",
         "--quiet",
-        // The owner's arguments reach the command as they are.
-        "--expand-environment=no",
-        // `PrivateTmp=disconnected` of a unit file, as systemd-run takes it.
-        "--property=PrivateTmpEx=disconnected",
+        paths.tenant_tmp.run_property(),
         "--property=ProtectSystem=strict",
         "--property=ProtectHome=tmpfs",
         // Under memory pressure a build ends before the running sites do,
@@ -346,8 +343,8 @@ fn start_job(
         }
     }
     args.extend(job.env.iter().map(|(k, v)| format!("--setenv={k}={v}")));
-    args.push("--".into());
-    args.extend(job.command.iter().cloned());
+    // The owner's arguments reach the command as they are.
+    args.extend(job_command(policy, &job.command));
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     run_timeout(
         Instant::now() + Duration::from_secs(20),

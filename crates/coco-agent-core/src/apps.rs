@@ -1085,6 +1085,20 @@ pub fn run_command(prefix: &str, cmd: &[String]) -> String {
     format!("{prefix}:{}", args.join(" "))
 }
 
+/// The last arguments of `systemd-run`: a command that its service gets as
+/// it is. Before systemd 254, which has an option for that, the service
+/// fills in `${NAMES}`, and only `$$` is a dollar sign.
+pub fn job_command(policy: &AgentPolicy, cmd: &[String]) -> Vec<String> {
+    if policy.systemd_run_expands_on_request() {
+        let mut args = vec!["--expand-environment=no".to_string(), "--".into()];
+        args.extend_from_slice(cmd);
+        return args;
+    }
+    let mut args = vec!["--".to_string()];
+    args.extend(cmd.iter().map(|a| a.replace('$', "$$")));
+    args
+}
+
 /// The server has one log for all its services. An app that writes without
 /// end must not push everybody else's entries out of it. systemd allows
 /// up to six times this where the disk has much room.

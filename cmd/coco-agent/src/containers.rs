@@ -4,7 +4,7 @@
 
 use crate::exec::{run_timeout, shown};
 use crate::tx::ConfigTransaction;
-use coco_agent_core::apps::{AppKind, AppSpec};
+use coco_agent_core::apps::{job_command, AppKind, AppSpec};
 use coco_agent_core::containers::{
     change_registry_auth, clean_unit, folders_overlap, full_image_name, holder_unit,
     missing_subids, podman_properties, render_containers_conf, render_registries_conf,
@@ -308,8 +308,7 @@ pub fn clean_up(
         "--collect",
         "--quiet",
         "--service-type=oneshot",
-        "--expand-environment=no",
-        "--property=PrivateTmpEx=disconnected",
+        paths.tenant_tmp.run_property(),
         "--property=ProtectSystem=strict",
         "--property=ProtectHome=tmpfs",
         "--property=PrivateNetwork=yes",
@@ -333,11 +332,14 @@ pub fn clean_up(
         args.push(format!("--property=After={}", holder_unit(&new.account)));
     }
     args.extend(podman_unit_args(policy, new, &paths, all));
-    args.extend(["--", "/bin/sh", "-c", CLEAN_UP, "coco-clean"].map(String::from));
-    args.push(if all { "all" } else { "some" }.into());
-    args.push(folders.len().to_string());
-    args.extend(folders);
-    args.extend(unused);
+    let mut cmd = ["/bin/sh", "-c", CLEAN_UP, "coco-clean"]
+        .map(String::from)
+        .to_vec();
+    cmd.push(if all { "all" } else { "some" }.into());
+    cmd.push(folders.len().to_string());
+    cmd.extend(folders);
+    cmd.extend(unused);
+    args.extend(job_command(policy, &cmd));
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     run_timeout(
         Instant::now() + Duration::from_secs(20),
