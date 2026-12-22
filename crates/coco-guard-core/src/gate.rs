@@ -308,9 +308,11 @@ x.onload=function(){if(x.status===204){location.reload();}else{document.getEleme
 x.send('token='+encodeURIComponent(t));},w*1000+250);})();\n";
 
 /// Login URLs routed through the gate: WordPress (`wp-login.php`, `xmlrpc.php`),
-/// Joomla administrator and Drupal. Subdirectory installs match too.
-pub const LOGIN_LOCATION: &str =
-    r"~ (?:^|/)(?:wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login)$";
+/// Joomla administrator and Drupal. Subdirectory installs match too, and so
+/// does anything after a script's name: the account's web server runs
+/// `/wp-login.php/x` as `wp-login.php`. `/administrator/` runs its
+/// `index.php`. [`crate::logparse::parse_web_login`] counts the same URLs.
+pub const LOGIN_LOCATION: &str = r"~ (?:^|/)(?:(?:wp-login|xmlrpc)\.php(?:/|$)|administrator/(?:index\.php(?:/|$)|$)|user/login/?$)";
 
 /// A gate socket path nginx can take in `proxy_pass http://unix:...`.
 pub fn check_socket(gate_socket: &str) -> crate::Result<()> {
@@ -325,15 +327,23 @@ pub fn check_socket(gate_socket: &str) -> crate::Result<()> {
     Ok(())
 }
 
-/// nginx refuses a path after the socket in named locations, so those
-/// change the address first (`rewrite ... break`).
-const COMMON_HEADERS: &str = "proxy_set_header X-Coco-IP $remote_addr;\n        proxy_set_header X-Coco-Host $host;\n        proxy_set_header X-Coco-Proto $scheme;";
+/// What every request to the gate carries. The visitor's own headers stay
+/// behind (`proxy_pass_request_headers off`): the gate needs none but the
+/// cookies, and a visitor who sent it more than it takes would get past the
+/// check, which opens when the gate does not answer.
+const COMMON: [&str; 4] = [
+    "proxy_pass_request_headers off;",
+    "proxy_set_header X-Coco-IP $remote_addr;",
+    "proxy_set_header X-Coco-Host $host;",
+    "proxy_set_header X-Coco-Proto $scheme;",
+];
 
 /// Server-block locations for the gate. `backend` is the `proxy_pass` block
-/// that serves the site normally.
+/// that serves the site normally. nginx refuses a path after the socket in
+/// named locations, so those change the address first (`rewrite ... break`).
 pub fn render_nginx_locations(gate_socket: &str, backend: &str) -> crate::Result<String> {
     check_socket(gate_socket)?;
-    let common = COMMON_HEADERS;
+    let common = COMMON.join("\n        ");
     Ok(format!(
         "    location = /__coco/challenge.js {{\n\
         proxy_pass http://unix:{gate_socket}:/challenge.js;\n\
@@ -412,14 +422,16 @@ pub fn valid_exempt_path(p: &str) -> bool {
     };
     let lower = p.to_ascii_lowercase();
     let first = lower[1..].split('/').next().unwrap_or("");
+    // As LOGIN_LOCATION has them, also with more path behind the script.
+    let slashed = format!("{lower}/");
     let login = [
-        "wp-login.php",
-        "xmlrpc.php",
-        "administrator/index.php",
-        "user/login",
+        "/wp-login.php/",
+        "/xmlrpc.php/",
+        "/administrator/index.php/",
     ]
     .iter()
-    .any(|l| lower.ends_with(&format!("/{l}")));
+    .any(|l| slashed.contains(l))
+        || slashed.ends_with("/user/login/");
     p.len() <= 200
         && !rest.is_empty()
         && first != ".well-known"
@@ -484,11 +496,7 @@ pub fn render_site_locations(
         return Err("too many exempt paths".into());
     }
     let sock = |path: &str| format!("proxy_pass http://unix:{gate_socket}:{path};");
-    let common = [
-        "proxy_set_header X-Coco-IP $remote_addr;".to_string(),
-        "proxy_set_header X-Coco-Host $host;".into(),
-        "proxy_set_header X-Coco-Proto $scheme;".into(),
-    ];
+    let common = COMMON.map(String::from);
     let without_body = [
         "proxy_pass_request_body off;".to_string(),
         "proxy_set_header Content-Length \"\";".into(),
@@ -675,7 +683,13 @@ mod tests {
             "        proxy_pass http://unix:/run/a.sock;\n",
         )
         .unwrap();
-        assert!(n.contains("location ~ (?:^|/)(?:wp-login\\.php|xmlrpc\\.php|administrator/index\\.php|user/login)$ {"));
+        assert!(n.contains("location ~ (?:^|/)(?:(?:wp-login|xmlrpc)\\.php(?:/|$)|administrator/(?:index\\.php(?:/|$)|$)|user/login/?$) {"));
+        // Every request to the gate leaves the visitor's headers behind.
+        assert_eq!(
+            n.matches("proxy_pass_request_headers off;").count(),
+            n.matches("proxy_set_header X-Coco-IP $remote_addr;")
+                .count()
+        );
         assert!(n.contains("auth_request /__coco_gate;"));
         assert!(n.contains("        proxy_pass http://unix:/run/a.sock;\n    }\n"));
         assert!(n.contains("error_page 500 502 503 504 = @coco_open;"));
@@ -851,7 +865,7 @@ mod tests {
         let n = render_site_locations(SOCK, BACKEND, &["/api".into(), "/hooks/pay".into()], true)
             .unwrap();
         assert!(n.contains(
-            "    location = /__coco_site_gate {\n        internal;\n        proxy_pass_request_body off;\n        proxy_set_header Content-Length \"\";\n        proxy_set_header Cookie $http_cookie;\n        proxy_set_header X-Coco-Site 1;\n        proxy_set_header X-Coco-IP $remote_addr;\n        proxy_set_header X-Coco-Host $host;\n        proxy_set_header X-Coco-Proto $scheme;\n        proxy_connect_timeout 1s;\n        proxy_read_timeout 3s;\n        proxy_pass http://unix:/run/coco-guard/gate.sock:/check;\n    }\n"
+            "    location = /__coco_site_gate {\n        internal;\n        proxy_pass_request_body off;\n        proxy_set_header Content-Length \"\";\n        proxy_set_header Cookie $http_cookie;\n        proxy_set_header X-Coco-Site 1;\n        proxy_pass_request_headers off;\n        proxy_set_header X-Coco-IP $remote_addr;\n        proxy_set_header X-Coco-Host $host;\n        proxy_set_header X-Coco-Proto $scheme;\n        proxy_connect_timeout 1s;\n        proxy_read_timeout 3s;\n        proxy_pass http://unix:/run/coco-guard/gate.sock:/check;\n    }\n"
         ));
         assert!(n.contains(
             "proxy_set_header X-Coco-Site 1;\n        proxy_set_header X-Coco-Login 1;\n"
@@ -891,6 +905,8 @@ mod tests {
             "/feed.xml",
             "/~user",
             "/a-b_c/D.1",
+            "/user/login/help",
+            "/wp-login.php5",
         ] {
             assert!(valid_exempt_path(good), "{good} was refused");
         }
@@ -928,6 +944,9 @@ mod tests {
             "/xmlrpc.php",
             "/user/login",
             "/site/administrator/index.php",
+            "/wp-login.php/api",
+            "/blog/XMLRPC.php/x/y",
+            "/administrator/index.php/x",
             &long,
         ];
         for p in bad {

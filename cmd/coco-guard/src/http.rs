@@ -5,7 +5,10 @@ use crate::shared::Shared;
 use coco_guard_core::gate::{self, Answer, VerifyError, TOKEN_BYTES};
 use std::net::IpAddr;
 
-pub const MAX_HEAD: usize = 8192;
+/// Room for every header a visitor can get past nginx (four buffers of
+/// 8 KiB) and what nginx adds. A login check that is not answered opens the
+/// login, so no request nginx passes on may be refused for its size.
+pub const MAX_HEAD: usize = 64 * 1024;
 pub const MAX_BODY: usize = 1024;
 
 #[derive(Debug, Default)]
@@ -26,9 +29,11 @@ impl Request {
 }
 
 /// Parses a request head (without the final blank line). Returns the request
-/// and its declared body length.
+/// and its declared body length. Only the headers the gate reads are kept,
+/// and bytes that are not UTF-8 are replaced: neither the number of a
+/// visitor's headers nor what is in them may leave a check unanswered.
 pub fn parse_head(head: &[u8]) -> Option<(Request, usize)> {
-    let text = std::str::from_utf8(head).ok()?;
+    let text = String::from_utf8_lossy(head);
     let mut lines = text.split("\r\n");
     let mut first = lines.next()?.split(' ');
     let method = first.next()?.to_string();
@@ -41,10 +46,9 @@ pub fn parse_head(head: &[u8]) -> Option<(Request, usize)> {
     let mut headers = Vec::new();
     let mut len = 0usize;
     for l in lines {
-        if l.is_empty() {
+        let Some((k, v)) = l.split_once(':') else {
             continue;
-        }
-        let (k, v) = l.split_once(':')?;
+        };
         let (k, v) = (k.trim(), v.trim());
         if k.eq_ignore_ascii_case("content-length") {
             len = v.parse().ok()?;
@@ -55,10 +59,12 @@ pub fn parse_head(head: &[u8]) -> Option<(Request, usize)> {
         if k.eq_ignore_ascii_case("transfer-encoding") {
             return None;
         }
-        if headers.len() >= 32 {
-            return None;
+        let read = k.eq_ignore_ascii_case("cookie")
+            || k.get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("x-coco-"));
+        if read {
+            headers.push((k.to_string(), v.to_string()));
         }
-        headers.push((k.to_string(), v.to_string()));
     }
     Some((
         Request {
@@ -297,6 +303,28 @@ mod tests {
         assert!(parse_head(b"GET /x HTTP/1.1\r\nTransfer-Encoding: chunked").is_none());
         assert!(parse_head(b"GET x HTTP/1.1").is_none());
         assert!(parse_head(b"\xff\xfe").is_none());
+    }
+
+    /// An unanswered check opens the login, so a visitor's headers must not
+    /// be able to cause one.
+    #[test]
+    fn a_visitors_headers_cannot_break_the_check() {
+        let mut head = b"GET /check HTTP/1.0\r\nX-Coco-IP: 203.0.113.5\r\nno colon".to_vec();
+        for i in 0..500 {
+            head.extend_from_slice(format!("\r\nX-Junk-{i}: {i}").as_bytes());
+        }
+        head.extend_from_slice(b"\r\nX-Bytes: \xff\xfe\r\nCookie: a=\xff; coco_pass=ab");
+        head.extend_from_slice(b"\r\nX-Coco-Host: blog.example\r\nX-Coco-Login: 1");
+        let (r, len) = parse_head(&head).unwrap();
+        assert_eq!((r.path.as_str(), len), ("/check", 0));
+        assert_eq!(r.header("X-Coco-Host"), Some("blog.example"));
+        assert_eq!(r.header("X-Coco-Login"), Some("1"));
+        assert_eq!(
+            gate::cookie_value(r.header("Cookie").unwrap(), gate::PASS_COOKIE),
+            Some("ab")
+        );
+        assert_eq!(r.headers.len(), 4, "only what the gate reads is kept");
+        const { assert!(MAX_HEAD > 4 * 8192 + 4096) };
     }
 
     #[test]

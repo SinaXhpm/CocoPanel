@@ -69,10 +69,14 @@ func validExemptPath(p string) bool {
 	if first == ".well-known" || strings.HasPrefix(first, "__coco") {
 		return false
 	}
-	for _, login := range []string{"wp-login.php", "xmlrpc.php", "administrator/index.php", "user/login"} {
-		if strings.HasSuffix(lower, "/"+login) {
+	// Also with more path behind the script, which still runs it.
+	for _, login := range []string{"/wp-login.php/", "/xmlrpc.php/", "/administrator/index.php/"} {
+		if strings.Contains(lower+"/", login) {
 			return false
 		}
+	}
+	if strings.HasSuffix(lower, "/user/login") {
+		return false
 	}
 	for _, seg := range strings.Split(rest, "/") {
 		if seg == "" || seg == "." || seg == ".." {

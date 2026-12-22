@@ -396,7 +396,18 @@ pub fn strip_nginx_syslog(datagram: &str) -> Option<&str> {
     Some(msg.trim_end_matches(['\n', '\0']))
 }
 
-/// Classifies a POST request from the front web server as a CMS login.
+/// The part of a path that names the PHP script the account's web server
+/// runs: `/wp-login.php/x` runs `/wp-login.php`.
+fn script(uri: &str) -> &str {
+    match uri.find(".php/") {
+        Some(i) => &uri[..i + 4],
+        None => uri,
+    }
+}
+
+/// Classifies a POST request from the front web server as a CMS login. The
+/// URLs that name a login by themselves are [`crate::gate::LOGIN_LOCATION`]'s.
+/// What a request says only in its body is not in the log.
 pub fn parse_web_login(line: &str) -> Option<AuthEvent<'_>> {
     let mut f = line.splitn(6, '\t');
     let ip: IpAddr = f.next()?.parse().ok()?;
@@ -419,20 +430,29 @@ pub fn parse_web_login(line: &str) -> Option<AuthEvent<'_>> {
         Outcome::Attempt
     };
 
-    let (service, outcome) = if uri.ends_with("/wp-login.php") {
-        if arg_value(args, "action").is_some_and(|a| a != "login") {
-            return None;
-        }
-        (Service::Wordpress, form_outcome)
-    } else if uri.ends_with("/xmlrpc.php") {
+    let php = script(uri);
+    let (service, outcome) = if php.ends_with("/wp-login.php") {
+        // WordPress takes an action it does not know for a login, and one in
+        // the body before the one in the address. So nothing after `action=`
+        // makes a request harmless, but its answer no longer tells a good
+        // password from a bad one (a lost password also redirects).
+        let named = arg_value(args, "action").is_some_and(|a| a != "login");
+        let outcome = if named {
+            Outcome::Attempt
+        } else {
+            form_outcome
+        };
+        (Service::Wordpress, outcome)
+    } else if php.ends_with("/xmlrpc.php") {
         (Service::WordpressXmlrpc, Outcome::Attempt)
-    } else if uri.ends_with("/administrator/index.php") && args.is_empty() {
-        // Joomla posts its admin login form without a query string; other
-        // admin forms carry option=... and are not logins.
+    } else if (php.ends_with("/administrator/index.php") || uri.ends_with("/administrator/"))
+        && arg_value(args, "option").is_none_or(|o| o == "com_login")
+    {
+        // Joomla's other admin forms name their component (option=...).
         (Service::Joomla, Outcome::Attempt)
     } else if arg_value(args, "task") == Some("user.login") {
         (Service::Joomla, Outcome::Attempt)
-    } else if uri == "/user/login" || uri.ends_with("/user/login") {
+    } else if uri.trim_end_matches('/').ends_with("/user/login") {
         (Service::Drupal, form_outcome)
     } else if uri.contains("/customer/account/loginPost") || uri.contains("/admin/index/index") {
         (Service::Magento, Outcome::Attempt)
@@ -666,10 +686,34 @@ mod tests {
         let e =
             parse_web_login("203.0.113.5\texample.com\tPOST\t/blog/wp-login.php\t\t302").unwrap();
         assert_eq!(e.outcome, Outcome::Success);
-        assert!(parse_web_login(
-            "203.0.113.5\texample.com\tPOST\t/wp-login.php\taction=lostpassword\t302"
-        )
-        .is_none());
+        // An action in the address proves nothing: WordPress takes one it
+        // does not know, or one the body overrules, for a login.
+        for action in ["zzz", "lostpassword"] {
+            for status in [200, 302] {
+                let line = format!(
+                    "203.0.113.5\texample.com\tPOST\t/wp-login.php\taction={action}\t{status}"
+                );
+                let e = parse_web_login(&line).unwrap();
+                assert_eq!(
+                    (e.service, e.outcome),
+                    (Service::Wordpress, Outcome::Attempt)
+                );
+            }
+        }
+        // The account's web server runs the script whatever follows its name.
+        for (uri, service) in [
+            ("/wp-login.php/x", Service::Wordpress),
+            ("/blog/wp-login.php/", Service::Wordpress),
+            ("/xmlrpc.php/a/b.php/c", Service::WordpressXmlrpc),
+            ("/administrator/index.php/x", Service::Joomla),
+            ("/administrator/", Service::Joomla),
+            ("/user/login/", Service::Drupal),
+            ("/index.php/user/login", Service::Drupal),
+        ] {
+            let line = format!("203.0.113.5\texample.com\tPOST\t{uri}\t\t200");
+            assert_eq!(parse_web_login(&line).unwrap().service, service, "{uri}");
+        }
+        assert!(parse_web_login("1.2.3.4\th\tPOST\t/index.php/wp-login.phpx\t\t200").is_none());
         let e = parse_web_login("203.0.113.5\texample.com\tPOST\t/xmlrpc.php\t\t200").unwrap();
         assert_eq!(
             (e.service, e.outcome),
@@ -685,6 +729,10 @@ mod tests {
             "1.2.3.4\th\tPOST\t/administrator/index.php\toption=com_content\t303"
         )
         .is_none());
+        for args in ["x=1", "option=com_login"] {
+            let line = format!("1.2.3.4\th\tPOST\t/administrator/index.php\t{args}\t303");
+            assert_eq!(parse_web_login(&line).unwrap().service, Service::Joomla);
+        }
         assert_eq!(
             parse_web_login("1.2.3.4\th\tPOST\t/user/login\t\t200")
                 .unwrap()

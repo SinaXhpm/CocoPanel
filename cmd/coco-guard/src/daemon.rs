@@ -177,8 +177,13 @@ fn gate_worker(l: UnixListener, s: SharedRef, wait: u64) {
     }
 }
 
+/// The longest log line nginx can send: a request line of 8 KiB with every
+/// byte escaped as `\xXX`, and the rest. A shorter buffer would cut the
+/// status off the end, and the login would not count.
+const WEBLOG_MAX: usize = 64 * 1024;
+
 fn weblog_loop(sock: UnixDatagram, s: SharedRef) {
-    let mut buf = [0u8; 8192];
+    let mut buf = vec![0u8; WEBLOG_MAX];
     loop {
         let Ok(n) = sock.recv(&mut buf) else {
             thread::sleep(Duration::from_millis(10));
