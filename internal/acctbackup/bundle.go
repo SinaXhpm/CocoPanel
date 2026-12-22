@@ -12,6 +12,11 @@
 package acctbackup
 
 import (
+	"crypto/hmac"
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"regexp"
 	"strings"
@@ -300,6 +305,57 @@ func (h *hasher) sha512(pw string) string {
 		return ""
 	}
 	return s
+}
+
+// PostgreSQL's defaults for a new SCRAM-SHA-256 secret: 4096 rounds
+// (scram_iterations) and a 16-byte salt. Its SASLprep refuses passwords
+// longer than 1024 bytes.
+const (
+	pgSCRAMIterations = 4096
+	pgSCRAMSaltLen    = 16
+	pgMaxPassword     = 1024
+)
+
+// scram turns a plain password into the SCRAM-SHA-256 secret PostgreSQL
+// stores for it, with a new salt. Only ASCII: PostgreSQL takes an ASCII
+// password as it is, but runs any other through SASLprep first, which is
+// not done here, so such a password gets no secret ("") rather than one
+// that would never match.
+func (h *hasher) scram(pw string) string {
+	if pw == "" || len(pw) > pgMaxPassword || h.n >= maxPlainHashes {
+		return ""
+	}
+	for i := 0; i < len(pw); i++ {
+		if pw[i] == 0 || pw[i] >= 0x80 {
+			return ""
+		}
+	}
+	salt := make([]byte, pgSCRAMSaltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return ""
+	}
+	h.n++
+	return pgSCRAMSecret(pw, salt, pgSCRAMIterations)
+}
+
+// pgSCRAMSecret writes a secret as PostgreSQL keeps it,
+// SCRAM-SHA-256$<rounds>:<salt>$<StoredKey>:<ServerKey> in Base64, from the
+// keys of RFC 5802 and RFC 7677: SaltedPassword is PBKDF2 with HMAC-SHA-256,
+// StoredKey is SHA-256 of HMAC(SaltedPassword, "Client Key") and ServerKey
+// is HMAC(SaltedPassword, "Server Key").
+func pgSCRAMSecret(pw string, salt []byte, rounds int) string {
+	salted, err := pbkdf2.Key(sha256.New, pw, salt, rounds, sha256.Size)
+	if err != nil {
+		return ""
+	}
+	mac := func(msg string) []byte {
+		m := hmac.New(sha256.New, salted)
+		m.Write([]byte(msg))
+		return m.Sum(nil)
+	}
+	stored := sha256.Sum256(mac("Client Key"))
+	enc := base64.StdEncoding.EncodeToString
+	return fmt.Sprintf("SCRAM-SHA-256$%d:%s$%s:%s", rounds, enc(salt), enc(stored[:]), enc(mac("Server Key")))
 }
 
 // mailHash turns a stored mail password into a crypt(3) hash: Dovecot's

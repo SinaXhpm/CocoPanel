@@ -156,6 +156,7 @@ fn classify_cpanel_member(top: &str, full_norm: &str) -> BackupCategory {
         "mysql"
         | "mysql.sql"
         | "psql"
+        | "psql_users.sql"
         | "psql_grants.sql"
         | "mysql_host_notes.json"
         | "mysql-timestamps"
@@ -543,6 +544,18 @@ mod tests {
                 path: "cpmove-alice/mysql/alice_app.sql".to_string(),
                 kind: EntryKind::Regular,
                 size: 4096,
+                link_target: None,
+            },
+            ArchiveEntryMeta {
+                path: "cpmove-alice/psql_users.sql".to_string(),
+                kind: EntryKind::Regular,
+                size: 0,
+                link_target: None,
+            },
+            ArchiveEntryMeta {
+                path: "cpmove-alice/psql_grants.sql".to_string(),
+                kind: EntryKind::Regular,
+                size: 0,
                 link_target: None,
             },
         ];

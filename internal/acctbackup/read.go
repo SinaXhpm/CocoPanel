@@ -608,6 +608,11 @@ func (rd *reader) route(p string, hdr *tar.Header) route {
 			if name, ok := strings.CutSuffix(parts[1], ".tar"); ok {
 				return route{kind: rDump, rel: "postgresql/" + parts[1], eng: "postgresql", db: name}
 			}
+			// cPanel's documentation puts the users and grants here, its
+			// archives at the top.
+			if parts[1] == "psql_users.sql" || parts[1] == "psql_grants.sql" {
+				return route{kind: rMeta, rel: parts[1]}
+			}
 		}
 		// dnssec_keys/<domain>/<keytag>_<type>.key: cPanel documents
 		// neither the keys' format nor their state, so they are not read.
@@ -625,7 +630,7 @@ func (rd *reader) route(p string, hdr *tar.Header) route {
 			if isFile {
 				return route{kind: rMeta, rel: p}
 			}
-		case "version", "shadow", "shell", "quota", "addons", "pds", "sds", "sds2", "mysql.sql", "proftpdpasswd":
+		case "version", "shadow", "shell", "quota", "addons", "pds", "sds", "sds2", "mysql.sql", "psql_users.sql", "psql_grants.sql", "proftpdpasswd":
 			if isFile && len(parts) == 1 {
 				return route{kind: rMeta, rel: p}
 			}

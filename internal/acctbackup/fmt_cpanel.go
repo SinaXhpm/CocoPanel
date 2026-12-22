@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -131,6 +132,55 @@ func parseMySQLGrants(text string) (map[string]DBUser, map[string][]string) {
 		}
 	}
 	return users, dbUsers
+}
+
+// cPanel's psql_users.sql and psql_grants.sql are SQL that psql runs as
+// they are: CREATE USER with the hash PostgreSQL keeps for the user (or
+// NULL), and GRANT of a database to a user. A cPanel database also has a
+// group role of its name whose members are its users, so the grant reads
+// GRANT <db> TO <user>; the ON DATABASE form is read too. Names are quoted
+// or plain identifiers, and the hash is a string constant, plain ('...')
+// or with escapes (E'...').
+const pgIdent = `("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)`
+
+var (
+	pgCreateUserRe = regexp.MustCompile(`(?i)^\s*CREATE\s+USER\s+` + pgIdent + `\s+(?:WITH\s+)?(?:ENCRYPTED\s+)?PASSWORD\s+(NULL|E?'[^'\\]*')\s*;?\s*$`)
+	pgGrantRe      = regexp.MustCompile(`(?i)^\s*GRANT\s+(?:ALL\s+(?:PRIVILEGES\s+)?ON\s+DATABASE\s+)?` + pgIdent + `\s+TO\s+` + pgIdent + `\s*;?\s*$`)
+)
+
+// pgName reads an identifier as PostgreSQL does: a quoted one as written,
+// a plain one in lower case.
+func pgName(s string) string {
+	if q, ok := strings.CutPrefix(s, `"`); ok {
+		return strings.ReplaceAll(strings.TrimSuffix(q, `"`), `""`, `"`)
+	}
+	return strings.ToLower(s)
+}
+
+// parsePGGrants reads cPanel's psql_users.sql and psql_grants.sql: each
+// user's password hash ("" for NULL) and, in their order, the users of each
+// database. Other lines are skipped.
+func parsePGGrants(usersSQL, grantsSQL string) (map[string]string, map[string][]string) {
+	hashes := map[string]string{}
+	for _, line := range strings.Split(usersSQL, "\n") {
+		if m := pgCreateUserRe.FindStringSubmatch(line); m != nil {
+			hash := ""
+			if _, q, ok := strings.Cut(m[2], "'"); ok {
+				hash = strings.TrimSuffix(q, "'")
+			}
+			hashes[pgName(m[1])] = hash
+		}
+	}
+	dbUsers := map[string][]string{}
+	for _, line := range strings.Split(grantsSQL, "\n") {
+		if m := pgGrantRe.FindStringSubmatch(line); m != nil {
+			db, user := pgName(m[1]), pgName(m[2])
+			if !slices.Contains(dbUsers[db], user) {
+				dbUsers[db] = append(dbUsers[db], user)
+			}
+		}
+	}
+	return hashes, dbUsers
 }
 
 // pemBlocks splits PEM text into certificates and private keys.
@@ -446,6 +496,35 @@ func buildCPanel(meta map[string]string, wrapper string) (*Bundle, error) {
 			}
 		}
 		b.Databases = append(b.Databases, db)
+	}
+
+	// PostgreSQL: psql_users.sql and psql_grants.sql; the dumps are
+	// psql/<db>.tar. A MySQL database may have the same name. The user named
+	// after the account is cPanel's own, which CocoPanel does not have: its
+	// database users are named <account>_<name>.
+	pgHashes, pgUsers := parsePGGrants(meta["psql_users.sql"], meta["psql_grants.sql"])
+	var pgNames []string
+	for name := range pgUsers {
+		pgNames = append(pgNames, name)
+	}
+	sort.Strings(pgNames)
+	ownUser := false
+	for _, name := range pgNames {
+		if !dbNameRe.MatchString(name) {
+			continue
+		}
+		db := Database{Engine: "postgresql", Name: name}
+		for _, u := range pgUsers[name] {
+			if u == acct {
+				ownUser = true
+				continue
+			}
+			db.Users = append(db.Users, DBUser{Name: u, Host: "localhost", PasswordHash: pgHashes[u]})
+		}
+		b.Databases = append(b.Databases, db)
+	}
+	if ownUser {
+		b.warn("the cPanel account's own PostgreSQL user %s is not carried over: sites that sign in to PostgreSQL as %s need one of the databases' users", acct, acct)
 	}
 
 	// TLS: sslkeys/, sslcerts/, ssl/ and apache_tls/.

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -447,7 +448,8 @@ func TestPleskCustomerLayout(t *testing.T) {
 	if byName["shop"].Dump != "plesk/0.sql" || byName["shop"].Users[0].PasswordHash != mysqlHash || byName["stats"].Engine != "postgresql" || byName["stats"].Dump != "plesk/1.sql" || len(byName) != 2 {
 		t.Fatalf("databases: %+v", g.Databases)
 	}
-	// Plesk keeps no password for PostgreSQL users.
+	// A sealed PostgreSQL password gives no hash and, unlike a sealed MySQL
+	// one, no hold: the planner reports the user it leaves out.
 	if len(g.Holds) != 1 || !has(g.Holds, `databases/"stray"`, "belongs to no database") || byName["stats"].Users[0].PasswordHash != "" {
 		t.Fatalf("holds: %q", g.Holds)
 	}
@@ -1131,14 +1133,19 @@ func TestNestedBombStopsEvenWhenInspecting(t *testing.T) {
 // ---------- the planner ----------
 
 // A Plesk subscription without anything to hold is ready to restore, with
-// its own document root for the main domain and its aliases.
+// its own document root for the main domain and its aliases. A PostgreSQL
+// user's plain password becomes a SCRAM-SHA-256 secret, and a stored MD5
+// hash is kept with a warning.
 func TestPleskCleanPlan(t *testing.T) {
 	cert, key := testCert(t, "example.com")
+	const pgMD5 = "md50123456789abcdef0123456789abcdef"
 	xml := `<migration-dump dump-version="18.0.65" content-included="true"><dump-info><os-description type="unix"/></dump-info>
 <domain name="example.com"><preferences><domain-alias name="example.org" mail="false" web="true"><status><enabled/></status></domain-alias></preferences>
 <properties><status><enabled/></status><dns-zone type="master"><status><enabled/></status><dnsrec type="A" src="example.com." dst="192.0.2.10"/></dns-zone></properties>
 <mailsystem><properties><status><enabled/></status></properties><mailusers><mailuser name="info" forwarding-enabled="false"><properties><password type="plain">mail-secret-3</password></properties><preferences><mailbox enabled="true" type="mdir"/></preferences></mailuser></mailusers></mailsystem>
-<databases><database name="exuser_wp" type="mysql"><dbuser name="exuser_wpu"><password type="plain">db-secret-3</password></dbuser></database></databases>
+<databases><database name="exuser_wp" type="mysql"><dbuser name="exuser_wpu"><password type="plain">db-secret-3</password></dbuser></database>
+<database name="exuser_stats" type="postgresql"><dbuser name="exuser_statsu"><password type="plain" encoding="base64">` + b64("pg-secret-3") + `</password><accesshost>localhost</accesshost><accesshost>%</accesshost></dbuser>
+<dbuser name="exuser_statsro"><password type="encrypted">` + pgMD5 + `</password></dbuser></database></databases>
 <certificates><certificate><certificate-data>` + cert + `</certificate-data><private-key>` + key + `</private-key></certificate></certificates>
 <phosting www-root="/var/www/vhosts/example.com/httpdocs"><preferences><sysuser name="exuser" home="/var/www/vhosts/example.com" shell="/bin/bash"><password type="plain">acct-secret-3</password></sysuser></preferences>
 <limits-and-permissions><scripting php_handler_id="plesk-php83-fpm"/></limits-and-permissions></phosting>
@@ -1146,6 +1153,7 @@ func TestPleskCleanPlan(t *testing.T) {
 	arc := mkTar(t,
 		pleskArc(t, "domains/example.com/backup_user-data_"+pleskTS+".tgz", file("httpdocs/index.php", "x")),
 		pleskArc(t, "domains/example.com/databases/exuser_wp_1/backup_sqldump_"+pleskTS+".tgz", file("dump.sql", "-- wp\n")),
+		pleskArc(t, "domains/example.com/databases/exuser_stats_1/backup_sqldump_"+pleskTS+".tgz", file("dump.sql", "-- stats\n")),
 		pleskArc(t, "domains/example.com/backup_domainmail_"+pleskTS+".tgz", file("info/Maildir/cur/1"+mdName, "m")),
 		file("domains/example.com/backup_info_"+pleskTS+".xml", xml),
 	)
@@ -1153,8 +1161,28 @@ func TestPleskCleanPlan(t *testing.T) {
 	if res.Bundle.Shell != "jailed" || len(res.Bundle.Holds) != 0 {
 		t.Fatalf("bundle: %+v", res.Bundle)
 	}
+	// PostgreSQL roles have no client host, so each is listed once.
+	var pg []DBUser
+	for _, d := range res.Bundle.Databases {
+		if d.Name == "exuser_stats" {
+			pg = d.Users
+		}
+	}
+	if len(pg) != 2 || pg[0].Name != "exuser_statsu" || pg[0].Host != "localhost" || !scramOf(t, pg[0].PasswordHash, "pg-secret-3") ||
+		pg[1] != (DBUser{Name: "exuser_statsro", Host: "localhost", PasswordHash: pgMD5}) {
+		t.Fatalf("PostgreSQL users: %+v", pg)
+	}
 	r := dryRun(t, res)
-	if !r.ReadyToExecute || r.Account != "exuser" || !r.Settings.AccountHashPreserved || r.MailboxesPreserved != 1 || r.TLSCertsCount != 1 || len(r.DNSZones) != 1 || len(r.Databases) != 1 || !r.Databases[0].HashPreserved {
+	dbs := map[string]string{}
+	for _, d := range r.Databases {
+		dbs[d.DbUser] = fmt.Sprintf("%s %s %v %v", d.Engine, d.DbName, d.Compatible, d.HashPreserved)
+	}
+	if !r.ReadyToExecute || r.Account != "exuser" || !r.Settings.AccountHashPreserved || r.MailboxesPreserved != 1 || r.TLSCertsCount != 1 || len(r.DNSZones) != 1 ||
+		!reflect.DeepEqual(dbs, map[string]string{
+			"exuser_wpu":     "mariadb exuser_wp true true",
+			"exuser_statsu":  "postgresql exuser_stats true true",
+			"exuser_statsro": "postgresql exuser_stats false true",
+		}) || !has(r.Warnings, "exuser_statsro", "MD5") {
 		t.Fatalf("plan: %+v", r)
 	}
 	for _, d := range r.Domains {
@@ -1162,7 +1190,7 @@ func TestPleskCleanPlan(t *testing.T) {
 			t.Fatalf("domain %+v: the main site's folder and PHP", d)
 		}
 	}
-	noSecrets(t, res, "mail-secret-3", "db-secret-3", "acct-secret-3")
+	noSecrets(t, res, "mail-secret-3", "db-secret-3", "acct-secret-3", "pg-secret-3", b64("pg-secret-3"))
 }
 
 func TestNewFormatNames(t *testing.T) {
