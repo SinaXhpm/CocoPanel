@@ -22,8 +22,8 @@ echo "==> Building the Rust programs..."
 cargo build --workspace --release --locked
 for p in "${coco_sbin[@]}"; do install -m 0755 "${CARGO_TARGET_DIR:-target}/release/$p" "$out/$p"; done
 echo "==> Building the Go programs..."
-# go.mod asks for a newer Go than Debian 13 has; Go then fetches that version
-# itself and checks it.
+# go.mod asks for a newer Go than Debian 13 has; Go then fetches exactly that
+# version itself and checks it, so go.mod must name one with the security fixes.
 export GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" CGO_ENABLED=0
 for p in "${coco_bin[@]}"; do go build -trimpath -o "$out/$p" "./cmd/$p"; done
 echo "The programs are in $out/"
