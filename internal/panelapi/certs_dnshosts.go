@@ -168,7 +168,26 @@ func (d *apiDNS) CleanUp(ctx context.Context, domain string) error {
 }
 
 func (d *apiDNS) wait(ctx context.Context, domain string, values []string) error {
-	return d.s.waitPublicTXT(ctx, domain, values, true, "the domain's name servers must be "+d.p.name+"'s")
+	return d.s.waitZoneTXT(ctx, d.zone.Name, domain, values, d.p.publishWait(), "the domain's name servers must be "+d.p.name+"'s")
+}
+
+// certJobTime is how long a certificate job for account may take: longer
+// when the account has a token at a DNS host that is slow to publish.
+func (s *Server) certJobTime(account string) time.Duration {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	d := certJobTimeout
+	for i := range dnsProviders {
+		p := &dnsProviders[i]
+		longer := certJobTimeout + p.publishWait() - dnsPublishWait
+		if longer <= d {
+			continue
+		}
+		if _, ok, err := s.cfg.Auth.GetDNSToken(ctx, p.id, account); err == nil && ok {
+			d = longer
+		}
+	}
+	return d
 }
 
 func (s *Server) noteDNSRecord(ctx context.Context, r panelauth.ACMEDNSRecord) (int64, error) {
