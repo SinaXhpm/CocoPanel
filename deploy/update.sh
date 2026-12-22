@@ -103,7 +103,8 @@ for unit in /etc/systemd/system/coco-ctr-*.service; do
 done
 # Only now: it runs the new coco-agent at every SSH login of an account, once
 # the files below name it.
-install_account_pam deploy/pam/coco-account
+# deploy/platform.sh names the file of a distribution that has its own.
+install_account_pam "deploy/pam/${coco_account_pam:-coco-account}"
 echo "==> Bringing the accounts' files up to date..."
 # The web server and service files this version writes for each account.
 # What stays the same is not restarted.
