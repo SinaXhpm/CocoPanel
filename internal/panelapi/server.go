@@ -34,6 +34,9 @@ type Config struct {
 	StaticFS    http.FileSystem
 	ApplyAgent  func(context.Context, string, any) (agentclient.Response, error)
 	ReserveID   func(context.Context, string, string, string) (uint32, uint32, error)
+	// RetireID frees a deleted account's name in the identity registry
+	// (agentclient.RetireIdentity by default).
+	RetireID func(context.Context, string, string, string) error
 	// SettingsRestoreWait is how long a request waits for settings to be put
 	// back before it answers that this goes on; 20 seconds by default.
 	SettingsRestoreWait time.Duration
@@ -132,6 +135,9 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.ReserveID == nil {
 		cfg.ReserveID = agentclient.ReserveIdentity
+	}
+	if cfg.RetireID == nil {
+		cfg.RetireID = agentclient.RetireIdentity
 	}
 	if cfg.GuardCall == nil {
 		cfg.GuardCall = guardclient.Call

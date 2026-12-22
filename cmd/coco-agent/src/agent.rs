@@ -2192,6 +2192,15 @@ fn execute_mutation(
     match &planned.kind {
         MutationKind::Create { ssh_keys, .. } => {
             let dev = verify_ext4_prjquota(deadline, &policy.volume_uuid, &policy.home_base)?;
+            // The name of a deleted account, used again: its backups stay the
+            // deleted account's.
+            if let Some(old) = snapshot
+                .accounts
+                .get(&rec.account)
+                .filter(|r| r.status == AccountStatus::Terminated)
+            {
+                crate::backupjob::set_aside(policy, old)?;
+            }
             // What the account may reach on this server, before it runs
             // anything.
             if policy.manage_services {

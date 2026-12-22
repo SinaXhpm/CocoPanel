@@ -6,9 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
+
+	"github.com/coco-panel/cocopanel/internal/agentclient"
 )
 
 func testDSN(t *testing.T) string {
@@ -113,5 +118,68 @@ func TestOwnershipPersistenceAndExhaustion(t *testing.T) {
 	var n int
 	if err = db.QueryRow("SELECT count(*) FROM identities").Scan(&n); err != nil || n != 1 {
 		t.Fatal(n, err)
+	}
+}
+
+func TestRetiredNamesGetNewIDs(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t, testDSN(t))
+	if err := initRegistry(ctx, db, ranges{idRange{41000, 41009}, idRange{90, 99}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"alice", "bob"} {
+		if _, err := getIdentity(ctx, db, "first", name, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := retireIdentity(ctx, db, "another", "bob"); err == nil {
+		t.Fatal("another owner retired bob")
+	}
+	old, err := retireIdentity(ctx, db, "first", "bob")
+	if err != nil || old != (identity{"first", "bob", 41001, 91}) {
+		t.Fatal(old, err)
+	}
+	if _, err = retireIdentity(ctx, db, "first", "bob"); err == nil {
+		t.Fatal("retired twice")
+	}
+	if _, err = getIdentity(ctx, db, "first", "bob", false); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	// The highest pair was bob's; it is not given out again.
+	id, err := getIdentity(ctx, db, "another", "bob", true)
+	if err != nil || id != (identity{"another", "bob", 41002, 92}) {
+		t.Fatal(id, err)
+	}
+	if retiredSchema != agentclient.RetiredIdentitySchema || nextIdentitySQL != agentclient.NextIdentitySQL {
+		t.Fatal("the panel's registry SQL differs from coco-account-id's")
+	}
+}
+
+func TestRetireCommand(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reservations need a Linux host")
+	}
+	ctx := context.Background()
+	state := t.TempDir()
+	if err := os.Chmod(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	for _, args := range [][]string{
+		{"init", "-state", state, "-uid-range", "41000-41009", "-project-range", "90-99"},
+		{"reserve", "-state", state, "-owner", "first", "-account", "alice"},
+		{"retire", "-state", state, "-owner", "first", "-account", "alice"},
+		{"reserve", "-state", state, "-owner", "another", "-account", "alice"},
+	} {
+		if err := run(ctx, args, &out); err != nil {
+			t.Fatal(args, err)
+		}
+	}
+	want := `{"owner":"first","account":"alice","uid":41000,"project":90}
+{"owner":"first","account":"alice","uid":41000,"project":90}
+{"owner":"another","account":"alice","uid":41001,"project":91}
+`
+	if out.String() != want {
+		t.Fatal(out.String())
 	}
 }

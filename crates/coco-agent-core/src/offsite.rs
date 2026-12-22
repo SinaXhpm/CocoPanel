@@ -21,6 +21,13 @@ pub fn account_tag(account: &str) -> String {
     format!("coco-account:{account}")
 }
 
+/// Extra tag of the snapshots of an account whose name an earlier, deleted
+/// account had on this server. Only such accounts get it, so the tags, and
+/// with them the retention groups, of all other accounts stay as they were.
+pub fn uid_tag(uid: u32) -> String {
+    format!("coco-uid:{uid}")
+}
+
 /// Name of the backup stream inside a snapshot (`restic dump <id> /<name>`).
 pub fn stdin_file(account: &str) -> String {
     format!("{account}-backup.tar")
@@ -454,19 +461,31 @@ pub fn validate_snapshot_id(id: &str) -> Result<()> {
 
 /// An account's snapshots from `restic snapshots --json`, newest first.
 /// Only snapshots of this server with the account's tag are kept, even if
-/// restic was asked for exactly those.
-pub fn parse_snapshots(raw: &[u8], account: &str, server: &str) -> Result<Vec<Value>> {
+/// restic was asked for exactly those. With `uid` (an account whose name was
+/// used before on this server), only snapshots with its [`uid_tag`] are kept:
+/// the others belong to the deleted accounts of that name.
+pub fn parse_snapshots(
+    raw: &[u8],
+    account: &str,
+    uid: Option<u32>,
+    server: &str,
+) -> Result<Vec<Value>> {
     let all: Vec<Value> =
         serde_json::from_slice(raw).map_err(|_| "restic returned invalid JSON")?;
     let tag = account_tag(account);
+    let own = uid.map(uid_tag);
     let path = format!("/{}", stdin_file(account));
+    let has = |s: &Value, want: &str| {
+        s["tags"]
+            .as_array()
+            .is_some_and(|t| t.iter().any(|x| x == want))
+    };
     let mut out: Vec<Value> = all
         .iter()
         .filter(|s| {
             s["hostname"] == server
-                && s["tags"]
-                    .as_array()
-                    .is_some_and(|t| t.iter().any(|x| x == tag.as_str()))
+                && has(s, &tag)
+                && own.as_deref().is_none_or(|own| has(s, own))
                 && s["paths"]
                     .as_array()
                     .is_some_and(|p| p.iter().any(|x| x == path.as_str()))
@@ -778,10 +797,26 @@ mod tests {
           {"time":"2026-12-16T02:32:00Z","hostname":"web1","tags":["coco-account:alicia"],"paths":["/alicia-backup.tar"],
            "id":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","short_id":"dddddddd"}
         ]"#;
-        let s = parse_snapshots(raw, "alice", "web1").unwrap();
+        let s = parse_snapshots(raw, "alice", None, "web1").unwrap();
         assert_eq!(s.len(), 2, "other servers and other accounts are left out");
         assert_eq!(s[0]["short_id"], "bbbbbbbb", "newest first");
         assert_eq!(s[1]["bytes"], 1048576);
+
+        // A later account named alice sees only its own snapshots.
+        let reused = br#"[
+          {"time":"2026-12-15T02:30:05Z","hostname":"web1","tags":["coco-account:alice"],"paths":["/alice-backup.tar"],
+           "id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","short_id":"aaaaaaaa"},
+          {"time":"2026-12-16T02:30:05Z","hostname":"web1","tags":["coco-account:alice","coco-uid:40000"],"paths":["/alice-backup.tar"],
+           "id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","short_id":"bbbbbbbb"},
+          {"time":"2026-12-17T02:30:05Z","hostname":"web1","tags":["coco-account:alice","coco-uid:40007"],"paths":["/alice-backup.tar"],
+           "id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","short_id":"cccccccc"},
+          {"time":"2026-12-18T02:30:05Z","hostname":"web1","tags":["coco-account:bob","coco-uid:40007"],"paths":["/bob-backup.tar"],
+           "id":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","short_id":"dddddddd"}
+        ]"#;
+        let s = parse_snapshots(reused, "alice", Some(40007), "web1").unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0]["short_id"], "cccccccc");
+        assert_eq!(uid_tag(40007), "coco-uid:40007");
 
         let out = "{\"message_type\":\"verbose_status\"}\n{\"message_type\":\"summary\",\"snapshot_id\":\"abc\",\"total_bytes_processed\":10,\"data_added_packed\":3,\"total_duration\":1.5}\n";
         let sum = parse_backup_summary(out).unwrap();

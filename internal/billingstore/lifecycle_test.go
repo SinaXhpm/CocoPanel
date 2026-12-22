@@ -2,6 +2,7 @@ package billingstore
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -28,11 +29,33 @@ func TestFullLifecycleThroughAgentBridgeAndIdempotency(t *testing.T) {
 	store.IdentityDir = "/var/lib/coco-account-id"
 
 	var dispatched []any
+	// The registry: alice's IDs until they are retired. The first retire
+	// fails, as for an account deleted before names could be used again.
+	var retires []string
+	retired := false
+	store.RetireID = func(_ context.Context, _ string, owner, account string) error {
+		retires = append(retires, owner+"/"+account)
+		if len(retires) == 1 {
+			return errors.New("registry busy")
+		}
+		retired = true
+		return nil
+	}
 	store.ReserveID = func(_ context.Context, _ string, owner, account string) (uint32, uint32, error) {
+		if retired {
+			return 40002, 100002, nil
+		}
 		return 40001, 100001, nil
 	}
+	terminated := false
 	store.ApplyAgent = func(_ context.Context, _ string, req any) (agentclient.Response, error) {
 		dispatched = append(dispatched, req)
+		if c, ok := req.(agentclient.CreateAccountRequest); ok && terminated && c.UID == 40001 {
+			return agentclient.Response{}, &agentclient.Rejected{Reason: agentclient.RetiredIdentity}
+		}
+		if _, ok := req.(agentclient.TerminateAccountRequest); ok {
+			terminated = true
+		}
 		return agentclient.Response{OK: true}, nil
 	}
 
@@ -124,5 +147,23 @@ func TestFullLifecycleThroughAgentBridgeAndIdempotency(t *testing.T) {
 	}
 	if len(dispatched) != 6 {
 		t.Fatalf("expected 6 dispatched requests, got %d", len(dispatched))
+	}
+
+	// The name again: the agent refuses the deleted account's IDs, which
+	// the failed retire left in the registry, and the create goes on with
+	// new ones.
+	again := apply("createacct", billing.Change{
+		Operation: "create", User: "alice", Domain: "alice.example.test",
+		Plan: "starter", Password: "StrongPass123!",
+	})
+	if again.User != "alice" || len(dispatched) != 8 {
+		t.Fatalf("unexpected second create: %+v, %d requests", again, len(dispatched))
+	}
+	first, second := dispatched[6].(agentclient.CreateAccountRequest), dispatched[7].(agentclient.CreateAccountRequest)
+	if first.UID != 40001 || second.UID != 40002 || second.Project != 100002 || second.Generation != first.Generation {
+		t.Fatalf("unexpected creates: %+v then %+v", first, second)
+	}
+	if strings.Join(retires, " ") != "seller/alice seller/alice" {
+		t.Fatalf("retired: %v", retires)
 	}
 }

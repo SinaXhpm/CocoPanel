@@ -28,6 +28,13 @@ func (s *Store) reserveIDFn() func(context.Context, string, string, string) (uin
 	return agentclient.ReserveIdentity
 }
 
+func (s *Store) retireIDFn() func(context.Context, string, string, string) error {
+	if s.RetireID != nil {
+		return s.RetireID
+	}
+	return agentclient.RetireIdentity
+}
+
 func commandAllowsOp(command, operation string) bool {
 	switch operation {
 	case "create":
@@ -277,8 +284,22 @@ func (s scoped) applyAgentLifecycle(ctx context.Context, change billing.Change) 
 		}
 	}
 
-	if _, err = s.store.applyAgentFn()(ctx, s.store.AgentSocket, agentReq); err != nil {
+	_, err = s.store.applyAgentFn()(ctx, s.store.AgentSocket, agentReq)
+	if create, ok := agentReq.(agentclient.CreateAccountRequest); ok && agentclient.IsRetiredIdentity(err) {
+		// The registry still had the IDs of a deleted account of this name.
+		if err = s.store.retireIDFn()(ctx, s.store.IdentityDir, s.owner, change.User); err == nil {
+			if create.UID, create.Project, err = s.store.reserveIDFn()(ctx, s.store.IdentityDir, s.owner, change.User); err == nil {
+				_, err = s.store.applyAgentFn()(ctx, s.store.AgentSocket, create)
+			}
+		}
+	}
+	if err != nil {
 		return billing.Account{}, err
+	}
+	if change.Operation == "terminate" {
+		// The name is free again: the next account of it gets new IDs. On
+		// failure the next create of the name retires them instead.
+		_ = s.store.retireIDFn()(ctx, s.store.IdentityDir, s.owner, change.User)
 	}
 
 	tx, err = s.store.db.BeginTx(ctx, nil)

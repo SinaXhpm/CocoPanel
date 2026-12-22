@@ -30,6 +30,7 @@ type Store struct {
 	IdentityDir string
 	ApplyAgent  func(context.Context, string, any) (agentclient.Response, error)
 	ReserveID   func(context.Context, string, string, string) (uint32, uint32, error)
+	RetireID    func(context.Context, string, string, string) error
 }
 
 // Open uses a private directory owned by the service operator. A fixed database
