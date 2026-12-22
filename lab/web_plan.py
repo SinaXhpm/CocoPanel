@@ -283,7 +283,11 @@ def inventory(root):
                             elif is_control:
                                 with open(pinned, "rb") as control:
                                     data = control.read(65537)
-                                if stamp(info) != stamp(os.fstat(fd)):
+                                # By name: a file swapped in has another number
+                                # while this one is held. File times alone move
+                                # in steps, and a quick swap can leave them equal.
+                                now = os.stat(entry.name, dir_fd=directory, follow_symlinks=False)
+                                if stamp(info) != stamp(now):
                                     finding(path, "file changed during inventory")
                                 else:
                                     try:

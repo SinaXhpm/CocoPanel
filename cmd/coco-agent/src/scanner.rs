@@ -54,6 +54,13 @@ fn stamp(meta: &Metadata) -> (u64, u64, i64, i64, i64, i64) {
     )
 }
 
+/// Whether the name still leads to the file that was opened and is held. One
+/// swapped in has another number; file times alone move in steps of some
+/// milliseconds, and a quick swap can leave them equal.
+fn unchanged(path: &str, opened: &Metadata) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|now| stamp(&now) == stamp(opened))
+}
+
 struct ScanState {
     report: InventoryReport,
     visited: HashSet<(u64, u64)>,
@@ -205,16 +212,12 @@ fn scan_dir(dir: &File, parent: &str, depth: usize, state: &mut ScanState) {
                             .add_finding(rel_path, "cannot read .htaccess", true);
                         continue;
                     }
-                    let changed = entry_fd
-                        .metadata()
-                        .map(|now| stamp(&now) != stamp(&info))
-                        .unwrap_or(true);
-                    if changed {
+                    if unchanged(&pinned_path, &info) {
+                        state.report.evaluate_htaccess(&rel_path, false, &buf);
+                    } else {
                         state
                             .report
                             .add_finding(rel_path, "file changed during inventory", true);
-                    } else {
-                        state.report.evaluate_htaccess(&rel_path, false, &buf);
                     }
                 }
             }
@@ -280,4 +283,36 @@ pub fn scan_document_root(root: &str) -> InventoryReport {
     }
     state.report.finalize();
     state.report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_swapped_file_shows_however_quick_the_swap_was() {
+        let dir = std::env::temp_dir().join(format!("coco-scan-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".htaccess").to_str().unwrap().to_owned();
+        for round in 0..50 {
+            fs::write(&path, "").unwrap();
+            let held = OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_PATH | nix::libc::O_NOFOLLOW)
+                .open(&path)
+                .unwrap();
+            let opened = held.metadata().unwrap();
+            assert!(unchanged(&path, &opened));
+            fs::remove_file(&path).unwrap();
+            assert!(!unchanged(&path, &opened));
+            if round % 2 == 0 {
+                fs::write(&path, "").unwrap();
+            } else {
+                std::os::unix::fs::symlink("/etc/passwd", &path).unwrap();
+            }
+            assert!(!unchanged(&path, &opened), "round {round}");
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
