@@ -18,7 +18,7 @@ The source server of a migration can run any distribution. cPanel and DirectAdmi
 
 Two files hold everything that differs per distribution:
 
-- [platform.sh](platform.sh) is sourced by the installer, the update, the build, the maintenance setup and the lab scripts. One `case` per platform sets its packages, service and file names, host checks and maintenance files. A few functions do the work that differs, such as `coco_preflight`, `coco_after_packages`, `coco_configure_jail`, `coco_configure_host` and `coco_kernel_package`. Debian 13's values are what the installer used before the other platforms existed.
+- [platform.sh](platform.sh) is sourced by the installer, the update, the build, the maintenance setup and the lab scripts. One `case` per platform sets its packages, service and file names, host checks and maintenance files. A few functions do the work that differs, such as `coco_preflight`, `coco_after_packages`, `coco_configure_jail`, `coco_configure_host` and `coco_kernel_package`. [lib.sh](lib.sh) has what the installer shares with the update. Debian 13's values are what the installer used before the other platforms existed.
 - [platform-policy.json](platform-policy.json) holds the settings the installer adds to `/etc/coco/agent.json` and `/etc/coco/guard.json`. Debian 13 has none.
 
 The agent does not look at the distribution. Policy fields describe the host instead:
@@ -50,6 +50,9 @@ To build the programs, a server needs Rust 1.85 or later and Go 1.21 or later, w
 | AlmaLinux 10, Rocky Linux 10 | `cargo` 1.97 in 10.3 (10.0 had 1.84) | `golang` 1.27 in 10.3 |
 
 The update installs them when it has to build, as on Debian. The installer builds on the candidates only with tools that are there already, and names the packages when they are not. Programs built elsewhere need a C library at least as new as the one of the computer that built them. Build them on the same distribution and release and pass them with `--bin-dir`; the installer and the update both take it.
+
+
+Accounts' SSH logins run in the accounts' own slices where sshd can use a PAM service of their own for them ([how it works](../cmd/coco-agent/README.md#ssh-logins)). `install_account_pam` in lib.sh installs that service from [pam](pam) if `ssh -V` shows OpenSSH 9.8 or later, other than 10.4 and 10.5. That is so on Debian 13 (10.0) and EL 10 (9.9). Ubuntu 22.04 (8.9) and 24.04 (9.6) keep logins in logind's `user-<uid>.slice`, with the plan's limits separately; on 26.04 the installer finds out. The file differs on EL, whose `password-auth` includes pam_systemd.
 
 The panel's forms suggest the server's PHP instead of 8.4: the installer sets `COCO_DEFAULT_PHP` for the panel in `/etc/systemd/system/coco-panel.service.d/50-coco-platform.conf`, and restores use it too. `coco-panel migrate` still assumes 8.4 when the old server names no version, so pass `-php` with the server's version.
 

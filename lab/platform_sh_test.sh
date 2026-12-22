@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Offline checks of deploy/platform.sh: detection, each platform's settings,
-# installed packages, the jail and nginx rewrites, kernel package selection,
-# the host checks and the version reading, with the system commands they call
-# replaced by stubs. lab/update_sh_test.sh runs a whole update. Writes only to
-# a temporary folder; needs bash and GNU sed (Git Bash on Windows works).
-# Run: bash lab/platform_sh_test.sh
+# installed packages, the jail and nginx rewrites, the PAM service of accounts'
+# SSH logins, kernel package selection, the host checks and the version reading,
+# with the system commands they call replaced by stubs. lab/update_sh_test.sh
+# runs a whole update. Writes only to a temporary folder; needs bash and GNU sed
+# (Git Bash on Windows works). Run: bash lab/platform_sh_test.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
 . deploy/platform.sh
+. deploy/lib.sh
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fails=0
@@ -31,6 +32,7 @@ systemctl() {
     "is-active --quiet firewalld.service") return "${FIREWALLD_STUB:-3}" ;;
   esac
 }
+ssh() { echo "${SSH_STUB-OpenSSH_10.0p2 Debian-7, OpenSSL 3.5.1 1 Jul 2025}" >&2; }
 dpkg-query() {
   if [[ "${*: -1}" == 'linux-image-*' ]]; then printf '%b' "$DPKG_TABLE"; else echo "${DPKG_STATUS:-}"; fi
 }
@@ -124,6 +126,32 @@ for c in "1.18.0 1.19.4 0" "1.19.4 1.19.4 1" "1.24.0 1.19.4 1" "1.9.15 1.19.4 0"
   coco_version_lt "$a" "$b"
   eq "$?" "$want" "$a older than $b: $([[ $want == 0 ]] && echo yes || echo no)"
 done
+
+echo "== PAM service of accounts' SSH logins"
+for c in "8.9p1 no" "9.6p1 no" "9.7p1 no" "9.8p1 yes" "9.9p1 yes" "10.0p2 yes" "10.3p1 yes" "10.4p1 no" "10.5p1 no" "10.6p1 yes" "10.10p1 yes" "11.0p1 yes"; do
+  read -r v want <<<"$c"
+  eq "$(SSH_STUB="OpenSSH_$v Lab-1, OpenSSL 3.5.1 1 Jul 2025"; ssh_names_pam_service && echo yes || echo no)" "$want" "OpenSSH $v can name it: $want"
+done
+eq "$(SSH_STUB="command not found"; ssh_names_pam_service && echo yes || echo no)" no "an unreadable version counts as no"
+coco_platform_load debian-13
+for p in debian-13 ubuntu-22.04 ubuntu-24.04 ubuntu-26.04; do coco_platform_load "$p"; eq "$coco_account_pam" coco-account "$p PAM file"; done
+coco_platform_load el-10
+eq "$coco_account_pam" coco-account-el "EL PAM file"
+for f in coco-account coco-account-el; do
+  ( set -e; install_account_pam "deploy/pam/$f" "$work/pam" ) && cmp -s "deploy/pam/$f" "$work/pam" && pass "$f is installed" || fail "$f is installed"
+  rules=$'\n'"$(tr -d '\r' < "deploy/pam/$f" | grep -v '^#')"
+  for t in auth account password; do has "$(tr -s ' ' <<<"$rules")" $'\n'"$t substack sshd" "$f: $t is sshd's" ; done
+  lacks "$rules" "pam_systemd" "$f leaves logind out"
+  lacks "$rules" "common-session"$'\n' "$f does not include the interactive session"
+  lacks "$rules" "password-auth" "$f does not include EL's session"
+  # The step that places the login must be able to refuse it, and must run
+  # before the user's SELinux context is set.
+  has "$(tr -s ' ' <<<"$rules")" $'\nsession required pam_exec.so quiet type=open_session /usr/local/sbin/coco-agent -pam-session\n' "$f places the login, or refuses it"
+  eq "$(grep -n 'pam_exec.so\|pam_selinux.so open' <<<"$rules" | sed 's/.*pam_\([a-z]*\).so.*/\1/' | tr '\n' ' ')" "exec selinux " "$f places the login before the user's context"
+done
+( set -e; SSH_STUB="OpenSSH_9.6p1 Ubuntu-3ubuntu13" install_account_pam deploy/pam/coco-account "$work/pam" ) > "$work/out"
+[[ ! -e "$work/pam" ]] && pass "an OpenSSH that cannot name it has no file" || fail "an OpenSSH that cannot name it has no file"
+has "$(cat "$work/out")" "9.8 or later" "and the installer says so"
 
 echo "== account jail"
 jail="$(tr -d '\r' < deploy/jail/coco-jail)"

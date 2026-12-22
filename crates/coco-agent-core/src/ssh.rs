@@ -42,10 +42,14 @@ pub fn render_terminal_key(public_key: &str, expires: &str) -> Result<String> {
 
 /// Renders a deterministic OpenSSH `Match User <account>` drop-in enforcing shell confinement,
 /// forwarding bans, optional key-only authentication, and SFTP/jail restrictions.
+/// `pam_service`, when given, is the PAM service sshd uses for the account's
+/// logins (`PAMServiceName`, OpenSSH 9.8 and later): the one that puts them
+/// in the account's slice (see `sshscope`).
 pub fn render_sshd_account_dropin(
     account: &str,
     shell: ShellMode,
     keys_only: bool,
+    pam_service: Option<&str>,
 ) -> Result<String> {
     validate_account_name(account)?;
 
@@ -56,6 +60,16 @@ pub fn render_sshd_account_dropin(
         "    X11Forwarding no".to_string(),
         "    PermitTunnel no".to_string(),
     ];
+    if let Some(service) = pam_service {
+        if service.is_empty()
+            || !service
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err("invalid PAM service name".into());
+        }
+        lines.push(format!("    PAMServiceName {service}"));
+    }
     if keys_only {
         lines.push("    PasswordAuthentication no".to_string());
         lines.push("    KbdInteractiveAuthentication no".to_string());
@@ -109,21 +123,48 @@ mod tests {
 
     #[test]
     fn renders_sshd_dropin_for_all_shell_modes() {
-        let sftp = render_sshd_account_dropin("alice", ShellMode::Sftp, true).unwrap();
+        let sftp = render_sshd_account_dropin("alice", ShellMode::Sftp, true, None).unwrap();
         assert!(sftp.contains("Match User alice"));
         assert!(sftp.contains("ForceCommand /usr/local/bin/coco-sftp-shell"));
         assert!(!sftp.contains("internal-sftp"));
         assert!(sftp.contains("PasswordAuthentication no"));
+        assert!(!sftp.contains("PAMServiceName"));
 
-        let none = render_sshd_account_dropin("bob", ShellMode::None, false).unwrap();
+        let none = render_sshd_account_dropin("bob", ShellMode::None, false, None).unwrap();
         assert!(none.contains("ForceCommand /usr/sbin/nologin"));
         assert!(!none.contains("PasswordAuthentication no"));
 
-        let jailed = render_sshd_account_dropin("carol", ShellMode::Jailed, true).unwrap();
+        let jailed = render_sshd_account_dropin("carol", ShellMode::Jailed, true, None).unwrap();
         assert!(jailed.contains("ForceCommand /usr/local/bin/coco-jail-shell"));
         assert!(jailed
             .contains("    AuthorizedKeysFile .ssh/authorized_keys /etc/coco/terminal-keys/%u\n"));
         assert!(!sftp.contains("terminal-keys"));
+    }
+
+    #[test]
+    fn names_the_account_pam_service_in_every_shell_mode() {
+        for shell in [ShellMode::None, ShellMode::Sftp, ShellMode::Jailed] {
+            let out =
+                render_sshd_account_dropin("alice", shell, false, Some("coco-account")).unwrap();
+            // Inside the account's own Match block.
+            assert!(
+                out.starts_with("Match User alice\n")
+                    && out.contains("\n    PAMServiceName coco-account\n"),
+                "{out}"
+            );
+            assert_eq!(out.matches("Match ").count(), 1);
+        }
+        for bad in [
+            "",
+            "coco account",
+            "coco-account\n    ForceCommand /bin/sh",
+            "../x",
+        ] {
+            assert!(
+                render_sshd_account_dropin("alice", ShellMode::Sftp, false, Some(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

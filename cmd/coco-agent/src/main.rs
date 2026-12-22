@@ -42,6 +42,8 @@ mod nullroute;
 #[cfg(unix)]
 mod offsite;
 #[cfg(unix)]
+mod pamsession;
+#[cfg(unix)]
 mod pdns;
 #[cfg(unix)]
 mod scanner;

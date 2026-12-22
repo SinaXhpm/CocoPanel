@@ -271,6 +271,7 @@ if $build; then bash deploy/build.sh bin; fi
 install_programs "$binary_dir"
 # The jail's SFTP server and /etc names on this distribution.
 coco_configure_jail /usr/local/lib/coco/coco-jail
+install_account_pam "deploy/pam/$coco_account_pam"
 install_commands
 install_wp_cli
 
