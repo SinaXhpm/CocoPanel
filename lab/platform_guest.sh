@@ -29,7 +29,7 @@ else
 fi
 echo "PASS package resolution: ${coco_base_pkgs[*]}"
 
-# The host checks; an FQDN and an ext4 home volume with prjquota are the
+# The host checks; an FQDN and a home volume with prjquota are the
 # VM's business, so a failure here is reported, not fatal.
 if bash deploy/install.sh --check --profile web-only --bin-dir "$bin_dir"; then
   echo "PASS installer preflight"

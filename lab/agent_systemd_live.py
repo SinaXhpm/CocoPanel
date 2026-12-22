@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from quota_smoke import command
+from quota_smoke import command, format_volume
 
 
 def send_request(sock_path, req, panel):
@@ -71,8 +71,8 @@ def check(executable):
         mount.mkdir()
         image = work / "disk.img"
         with image.open("xb") as disk:
-            disk.truncate(256 << 20)
-        command("mkfs.ext4", "-q", "-O", "quota,project", "-E", "quotatype=prjquota", image)
+            disk.truncate(512 << 20)
+        format_volume(image)
         command("mount", "-o", "loop,prjquota", image, mount)
 
         created = set()

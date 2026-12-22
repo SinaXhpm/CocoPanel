@@ -2,10 +2,10 @@ use crate::backupjob::random_hex;
 use crate::cli::{parse_args, CliMode};
 use crate::exec::{probe_nss, run_timeout, shown};
 use crate::fs_ops::{
-    ensure_owned_dir, ensure_run_base, load_etc_file, load_root_file, prepare_account_storage,
-    read_optional_regular_bounded, remove_account_storage, remove_domain_tls_dir,
-    remove_web_access_state, verify_ext4_prjquota, write_authorized_keys_body, write_sieve_script,
-    write_web_access_state,
+    ensure_owned_dir, ensure_run_base, explain_full, is_full, load_etc_file, load_root_file,
+    prepare_account_storage, read_optional_regular_bounded, remove_account_storage,
+    remove_domain_tls_dir, remove_web_access_state, verify_quota_volume,
+    write_authorized_keys_body, write_sieve_script, write_web_access_state,
 };
 use crate::scanner::scan_document_root;
 use crate::store::{
@@ -1113,7 +1113,7 @@ fn cleanup_terminated_account(
     rec: &AccountRecord,
     paths: &AccountPaths,
 ) -> Result<()> {
-    let dev = verify_ext4_prjquota(deadline, &policy.volume_uuid, &policy.home_base)?;
+    let dev = verify_quota_volume(deadline, &policy.volume_uuid, &policy.home_base)?.dev;
     stop_account_services(deadline, policy, paths)?;
 
     let mut tx = ConfigTransaction::default();
@@ -2191,7 +2191,7 @@ fn execute_mutation(
 
     match &planned.kind {
         MutationKind::Create { ssh_keys, .. } => {
-            let dev = verify_ext4_prjquota(deadline, &policy.volume_uuid, &policy.home_base)?;
+            let dev = verify_quota_volume(deadline, &policy.volume_uuid, &policy.home_base)?.dev;
             // What the account may reach on this server, before it runs
             // anything.
             if policy.manage_services {
@@ -2251,7 +2251,7 @@ fn execute_mutation(
         }
 
         MutationKind::Resume => {
-            let dev = verify_ext4_prjquota(deadline, &policy.volume_uuid, &policy.home_base)?;
+            let dev = verify_quota_volume(deadline, &policy.volume_uuid, &policy.home_base)?.dev;
             run_timeout(
                 deadline,
                 "/usr/sbin/usermod",
@@ -2288,7 +2288,7 @@ fn execute_mutation(
         }
 
         MutationKind::ChangePlan { db_limits } => {
-            let dev = verify_ext4_prjquota(deadline, &policy.volume_uuid, &policy.home_base)?;
+            let dev = verify_quota_volume(deadline, &policy.volume_uuid, &policy.home_base)?.dev;
             set_project_quota(
                 deadline,
                 &dev,
@@ -2325,7 +2325,8 @@ fn execute_mutation(
         }
 
         MutationKind::ConfigureWeb | MutationKind::ConfigureSite | MutationKind::AddDomain => {
-            prepare_docroots_for_record(deadline, policy, &paths, rec, &[])?;
+            prepare_docroots_for_record(deadline, policy, &paths, rec, &[])
+                .map_err(explain_full)?;
             let configs = planned
                 .configs
                 .as_ref()
@@ -2411,7 +2412,7 @@ fn execute_mutation(
             authorized_keys_body,
         } => {
             if let Some(keys) = authorized_keys_body {
-                write_authorized_keys_body(&paths, rec.uid, keys)?;
+                write_authorized_keys_body(&paths, rec.uid, keys).map_err(explain_full)?;
             }
             if rec.status == AccountStatus::Active {
                 run_timeout(
@@ -2559,7 +2560,8 @@ fn execute_mutation(
 
         MutationKind::ConfigureMailFilters { email, script } => {
             if policy.manage_mail {
-                write_sieve_script(&paths.home_dir, rec.uid, email, script.as_deref())?;
+                write_sieve_script(&paths.home_dir, rec.uid, email, script.as_deref())
+                    .map_err(explain_full)?;
             }
         }
 
@@ -2966,7 +2968,7 @@ fn reconcile_one(policy: &AgentPolicy, rec: &AccountRecord) -> Result<()> {
         return cleanup_terminated_account(deadline, policy, rec, &paths);
     }
 
-    let dev = verify_ext4_prjquota(deadline, &policy.volume_uuid, &policy.home_base)?;
+    let dev = verify_quota_volume(deadline, &policy.volume_uuid, &policy.home_base)?.dev;
     ensure_os_identity(deadline, rec, &paths)?;
 
     let active = rec.status == AccountStatus::Active;
@@ -2993,13 +2995,13 @@ fn reconcile_one(policy: &AgentPolicy, rec: &AccountRecord) -> Result<()> {
         )?;
     }
 
-    prepare_docroots_for_record(deadline, policy, &paths, rec, &[])?;
-
     let plan_policy = policy
         .plans
         .get(&rec.plan)
         .ok_or("persisted account plan missing from policy")?;
     let configs = render_configs(policy, rec, plan_policy)?;
+    // The limits first: XFS holds root to them too, so in a full home a
+    // missing folder may need the space of the account's new plan.
     set_project_quota(
         deadline,
         &dev,
@@ -3007,6 +3009,11 @@ fn reconcile_one(policy: &AgentPolicy, rec: &AccountRecord) -> Result<()> {
         plan_policy.disk_mib,
         plan_policy.inodes,
     )?;
+    // A home that is still full does not hold up the account's settings.
+    let folders = prepare_docroots_for_record(deadline, policy, &paths, rec, &[]);
+    if folders.as_ref().is_err_and(|e| !is_full(e.as_ref())) {
+        return folders;
+    }
 
     write_web_access_state(
         &policy.web_access_dir,
@@ -3019,7 +3026,7 @@ fn reconcile_one(policy: &AgentPolicy, rec: &AccountRecord) -> Result<()> {
     if !active {
         stop_account_services(deadline, policy, &paths)?;
     }
-    Ok(())
+    folders.map_err(explain_full)
 }
 
 struct HostTuningFiles<'a> {
@@ -3338,7 +3345,7 @@ fn collect_usage(
             .unwrap_or(0),
     );
 
-    let _dev = verify_ext4_prjquota(deadline, &policy.volume_uuid, &policy.home_base)?;
+    let volume = verify_quota_volume(deadline, &policy.volume_uuid, &policy.home_base)?;
     let target = run_timeout(
         deadline,
         "/usr/bin/findmnt",
@@ -3350,7 +3357,7 @@ fn collect_usage(
             "--source",
             &format!("UUID={}", policy.volume_uuid),
             "--types",
-            "ext4",
+            volume.fs_type,
             "--output",
             "TARGET",
         ],

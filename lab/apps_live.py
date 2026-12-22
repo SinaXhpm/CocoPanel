@@ -23,7 +23,7 @@ import tempfile
 import time
 
 from agent_systemd_live import http_get, send_request
-from quota_smoke import command
+from quota_smoke import command, format_volume
 
 ALICE, BOB = 45000, 45001
 PORTS = range(12000, 15000)
@@ -165,7 +165,7 @@ class Lab:
         if not self.device:
             with image.open("xb") as disk:
                 disk.truncate(self.disk_gib << 30)
-        command("mkfs.ext4", "-q", "-F", "-O", "quota,project", "-E", "quotatype=prjquota", image)
+        format_volume(image)
         command("mount", "-o", "prjquota" if self.device else "loop,prjquota", image, mount)
         volume = subprocess.check_output(["findmnt", "-n", "-o", "UUID", "--target", mount], text=True).strip()
         link = Path("/dev/disk/by-uuid") / volume

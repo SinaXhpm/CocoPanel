@@ -146,7 +146,7 @@ def setup(agent_bin, files_bin, plan=None, **extra):
         raise SystemExit(f"put {files_bin.name} somewhere else, such as /usr/local/bin: its service cannot see /{files_bin.parts[1]}")
     WORK.mkdir(mode=0o711)
     home = sh("findmnt", "-no", "FSTYPE,OPTIONS,UUID", "-T", "/home").stdout.split()
-    if home[0] != "ext4" or "prjquota" not in home[1]:
+    if home[0] not in ("ext4", "xfs") or "prjquota" not in home[1].split(","):
         image = WORK / "home.img"
         with image.open("xb") as f:
             f.truncate(512 << 20)

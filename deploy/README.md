@@ -14,7 +14,7 @@ bash deploy/build.sh
 
 ## 2. Prepare /home
 
-Each account gets a share of the disk, which needs ext4 with project quotas. One command sets that up, if `/home` is still empty:
+Each account gets a share of the disk, which needs a file system with project quotas: ext4 or XFS. One command sets that up, if `/home` is still empty:
 
 ```sh
 sudo bash deploy/home-volume.sh disk /dev/sdb    # an empty disk or partition: the better choice
@@ -22,6 +22,14 @@ sudo bash deploy/home-volume.sh image 50         # or 50 GiB of the system disk
 ```
 
 It refuses a disk that is not blank. Debian's *cloud* kernels have no project quotas; the command then says which kernel to install.
+
+If `/home` is an XFS file system of its own already, as AlmaLinux and Rocky Linux often make it, this turns its quotas on and keeps its files:
+
+```sh
+sudo bash deploy/home-volume.sh xfs
+```
+
+While somebody is logged in from `/home`, that takes a restart; the command says so. Where XFS is the system disk itself and `/home` a folder on it, the quotas need the kernel option `rootflags=prjquota` ([how](PLATFORMS.md#almalinux-10-and-rocky-linux-10)); the accounts can then fill the system disk together, so a disk of their own is the better choice.
 
 ## 3. Install
 

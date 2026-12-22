@@ -1,4 +1,7 @@
-"""Verify project quotas on fresh ext4 and XFS images inside a disposable guest."""
+"""Verify project quotas on fresh ext4 and XFS images inside a disposable guest,
+with the commands the agents use. The live tests of the agents take their
+volume from here: COCO_LAB_FS=xfs runs them on XFS instead of ext4.
+"""
 
 import errno
 import os
@@ -8,13 +11,32 @@ import sys
 import tempfile
 
 
+# What a write past the limits answers.
+QUOTA_ERROR = {"ext4": errno.EDQUOT, "xfs": errno.ENOSPC}
+FS = os.environ.get("COCO_LAB_FS", "ext4")
+if FS not in QUOTA_ERROR:
+    sys.exit("COCO_LAB_FS must be ext4 or xfs")
+
+
 def command(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
+
+
+def format_volume(target, fs=FS):
+    """Makes a file system with room for project quotas; mkfs.xfs wants 300 MiB."""
+    if fs == "ext4":
+        command("mkfs.ext4", "-q", "-F", "-O", "quota,project", "-E", "quotatype=prjquota", target)
+    else:
+        command("mkfs.xfs", "-q", "-f", target)
 
 
 def probe(action, path):
     if action == "inode":
         path.touch(exist_ok=False)
+    elif action == "fill":
+        with path.open("wb", buffering=0) as output:
+            while True:
+                output.write(bytes(4096))
     else:
         with path.open("r+b") as output:
             if action == "space":
@@ -35,15 +57,18 @@ def as_user(uid, action, path, *, expected=0):
         raise RuntimeError(f"{path.name} {action}: expected {expected}, got {result.returncode}")
 
 
-def assign(fs, mount, directory, project):
-    if fs == "ext4":
-        command("chattr", "-p", str(project), "+P", directory)
-    else:
-        command("xfs_quota", "-x", "-c", f"project -s -p {directory} {project}", mount)
+def report(mount, project):
+    """The used files, and the limits in KiB and files, as the agent reads them."""
+    table = subprocess.check_output(["repquota", "-P", "-O", "csv", mount], text=True)
+    for line in table.splitlines():
+        cols = line.split(",")
+        if cols[0] == f"#{project}":
+            return int(cols[7]), int(cols[5]), int(cols[9])
+    raise RuntimeError(f"project {project} is missing from:\n{table}")
 
 
 def check(fs):
-    quota_error = errno.EDQUOT if fs == "ext4" else errno.ENOSPC
+    quota_error = QUOTA_ERROR[fs]
     with tempfile.TemporaryDirectory(prefix="coco-quota-") as work:
         root = Path(work)
         root.chmod(0o711)
@@ -51,13 +76,13 @@ def check(fs):
         mount.mkdir()
         with image.open("xb") as disk:
             disk.truncate(512 * 1024 * 1024)
-        if fs == "ext4":
-            command("mkfs.ext4", "-q", "-O", "quota,project", "-E", "quotatype=prjquota", image)
-        else:
-            command("mkfs.xfs", "-q", image)
+        format_volume(image, fs)
 
         def attach():
             command("mount", "-t", fs, "-o", "loop,prjquota", image, mount)
+            options = subprocess.check_output(["findmnt", "-no", "OPTIONS", mount], text=True)
+            if "prjquota" not in options.strip().split(","):
+                raise RuntimeError(f"{fs} is mounted without project quotas: {options}")
 
         home, mail, neighbor = (mount / name for name in ("home", "mail", "neighbor"))
         attach()
@@ -66,11 +91,8 @@ def check(fs):
                                        (neighbor, 10002, 702)):
                 path.mkdir(mode=0o700)
                 os.chown(path, uid, uid)
-                assign(fs, mount, path, project)
-            if fs == "ext4":
-                command("setquota", "-P", "701", "0", "4096", "0", "8", mount)
-            else:
-                command("xfs_quota", "-x", "-c", "limit -p bhard=4m ihard=8 701", mount)
+                command("chattr", "-p", str(project), "+P", path)
+            command("setquota", "-P", "701", "0", "4096", "0", "8", mount)
 
             as_user(10001, "inode", home / "site")
             as_user(10001, "write", home / "site")
@@ -79,6 +101,8 @@ def check(fs):
             for number in range(5):
                 as_user(10003, "inode", mail / str(number))
             as_user(10001, "inode", home / "extra", expected=quota_error)
+            if report(mount, 701) != (8, 4096, 8):
+                raise RuntimeError(f"{fs}: repquota says {report(mount, 701)}")
             as_user(10002, "inode", neighbor / "site")
             as_user(10002, "space", neighbor / "site")
             as_user(10002, "write", neighbor / "site")
