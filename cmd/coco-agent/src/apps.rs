@@ -6,6 +6,7 @@ use crate::agent::read_cgroup_slice_usage;
 use crate::exec::run_timeout;
 use crate::files::run_in_slice;
 use crate::tx::ConfigTransaction;
+use crate::units;
 use coco_agent_core::appjobs::{
     images_job, install_job, ownership_job, run_job, AppJob, JobContext, INSTALL_LOG, RUN_LOG,
 };
@@ -25,13 +26,12 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(30)
+}
+
 fn systemctl(args: &[&str]) -> Result<String> {
-    run_timeout(
-        Instant::now() + Duration::from_secs(30),
-        "/usr/bin/systemctl",
-        args,
-        None,
-    )
+    run_timeout(soon(), "/usr/bin/systemctl", args, None)
 }
 
 /// One `systemctl` call for several units; nothing when there are none.
@@ -67,15 +67,16 @@ pub fn check_octane(rec: Option<&AccountRecord>, apps: &[AppSpec]) -> Result<()>
 /// files were written. An app that fails to start does not stop the change:
 /// its status and log tell the owner why. With `new_namespace`, the unit
 /// that holds the account's container namespace makes a new one, and every
-/// container starts again in it.
-pub fn switch_units(apps: &[RenderedApp], changed: &[String], new_namespace: Option<&str>) {
+/// container starts again in it. True when systemd has to reload to know
+/// which of them start with the server.
+pub fn switch_units(apps: &[RenderedApp], changed: &[String], new_namespace: Option<&str>) -> bool {
     let (mut on, mut start, mut restart, mut off) = (vec![], vec![], vec![], vec![]);
     restart.extend(new_namespace);
     for app in apps {
         for unit in &app.units {
             let name = unit.paths.control_name();
             if !app.enabled {
-                off.push(name);
+                off.push(unit.paths.control());
                 continue;
             }
             on.push(name);
@@ -89,10 +90,11 @@ pub fn switch_units(apps: &[RenderedApp], changed: &[String], new_namespace: Opt
     }
     // How earlier versions ended, and how often, no longer matters.
     let _ = queue(&["reset-failed"], &restart);
-    let _ = queue(&["enable"], &on);
+    let linked = units::enable(soon(), &on).unwrap_or(false);
     let _ = queue(&["start"], &start);
     let _ = queue(&["restart"], &restart);
-    stop_units(&off);
+    let unlinked = stop_units(&off);
+    linked || unlinked
 }
 
 /// Starts units again that something had to stop for a while.
@@ -101,31 +103,30 @@ pub fn start_units(units: &[String]) {
     let _ = queue(&["start"], &units);
 }
 
-/// Stops units and keeps them from starting at the next boot.
-pub fn stop_units(units: &[&str]) {
-    let _ = queue(&["disable", "--now"], units);
+/// Stops units, given with their files, and keeps them from starting at the
+/// next boot. True when systemd has to reload to know the latter.
+pub fn stop_units(units: &[(&str, &str)]) -> bool {
+    units::switch_off(soon(), units).unwrap_or(false)
 }
 
 /// Ends every app of a suspended or terminated account: ten seconds to
 /// finish, then whatever is left is killed. A worker may otherwise take
-/// longer to end its job than the request has.
-pub fn halt_apps(paths: &AccountPaths) {
+/// longer to end its job than the request has. True when systemd has to
+/// reload to know that they no longer start with the server.
+pub fn halt_apps(paths: &AccountPaths) -> Result<bool> {
     let units = &paths.app_units;
     if units.is_empty() {
-        return;
+        return Ok(false);
     }
     let limit = || Instant::now() + Duration::from_secs(10);
-    let run = |verb: &[&str], names: Vec<&str>| {
-        let args = [verb, &names].concat();
-        let _ = run_timeout(limit(), "/usr/bin/systemctl", &args, None);
-    };
-    run(
-        &["disable", "--now"],
-        units.iter().map(|u| u.control_name()).collect(),
-    );
+    let control: Vec<(&str, &str)> = units.iter().map(|u| u.control()).collect();
+    let unlinked = units::switch_off(limit(), &control);
+    let names: Vec<&str> = control.iter().map(|(name, _)| *name).collect();
+    units::wait_stopped(limit(), &names);
     let services: Vec<&str> = units.iter().map(|u| u.service_name.as_str()).collect();
-    run(&["kill", "--signal=KILL"], services.clone());
-    run(&["reset-failed"], services);
+    let _ = units::call(limit(), &["kill", "--signal=KILL"], &services);
+    let _ = units::call(limit(), &["reset-failed"], &services);
+    unlinked
 }
 
 /// Gives the running parts of an account's apps the files a restore just put
@@ -608,8 +609,9 @@ pub fn refresh_port_rules(
     let unit = render_ports_unit(&policy.app_ports_file);
     let unit_path = format!("{}/{PORTS_UNIT}", policy.systemd_unit_dir);
     let same = |p: &Path, want: &str| fs::read_to_string(p).is_ok_and(|have| have == want);
+    let unit_same = same(Path::new(&unit_path), &unit);
     if same(rules_path, &rules)
-        && same(Path::new(&unit_path), &unit)
+        && unit_same
         && (!policy.manage_services || nft(&["-t", "list", "table", "inet", PORTS_TABLE]).is_ok())
     {
         return Ok(());
@@ -617,11 +619,14 @@ pub fn refresh_port_rules(
     let mut tx = ConfigTransaction::default();
     let result = (|| -> Result<()> {
         tx.write_atomic(rules_path, rules.as_bytes(), 0o600)?;
-        tx.write_atomic(&unit_path, unit.as_bytes(), 0o644)?;
+        if !unit_same {
+            tx.write_atomic(&unit_path, unit.as_bytes(), 0o644)?;
+        }
         if policy.manage_services {
             nft(&["-c", "-f", &policy.app_ports_file])?;
-            systemctl(&["daemon-reload"])?;
-            systemctl(&["enable", PORTS_UNIT])?;
+            if units::enable(deadline, &[PORTS_UNIT])? || !unit_same {
+                units::reload(deadline)?;
+            }
             // Loaded here rather than by a reload of the unit, which systemd
             // makes wait for every app that is stopping at the moment.
             if systemctl(&["is-active", "--quiet", PORTS_UNIT]).is_ok() {

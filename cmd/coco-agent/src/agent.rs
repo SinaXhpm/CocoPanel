@@ -13,6 +13,7 @@ use crate::store::{
     record_failed, record_planned, save_traffic_ledger,
 };
 use crate::tx::ConfigTransaction;
+use crate::units;
 use coco_agent_core::account_backup::RestoreMode;
 use coco_agent_core::db::{
     overdue_statements, parse_db_sizes_tsv, parse_running_statements, render_db_usage_query_sql,
@@ -28,7 +29,7 @@ use coco_agent_core::policy::{AgentPolicy, PlanPolicy, TrafficOver};
 use coco_agent_core::protocol::{
     AgentRequest, AgentResponse, DomainKind, MailControlAction, MalwareFileOp, MAX_REQUEST_BYTES,
 };
-use coco_agent_core::render::{traffic_snippet, AccountPaths, CronUnitPaths};
+use coco_agent_core::render::{traffic_snippet, AccountPaths, CronUnitPaths, PhpPoolPaths};
 use coco_agent_core::snapshot::{plan_snapshot_paths, PreMigrationSnapshotManifest, SnapshotScope};
 use coco_agent_core::spamfilter::RenderedSpamFilter;
 use coco_agent_core::sshscope::ACCOUNT_PAM_FILE;
@@ -772,15 +773,11 @@ fn apply_configs_tx(
                 }
             }
         }
+        if policy.manage_services {
+            let timers: Vec<_> = removed_cron.iter().map(cron_timer).collect();
+            let _ = units::switch_off(deadline, &timers);
+        }
         for old in removed_cron {
-            if policy.manage_services {
-                let _ = run_timeout(
-                    deadline,
-                    "/usr/bin/systemctl",
-                    &["disable", "--now", &old.timer_name],
-                    None,
-                );
-            }
             tx.remove_if_exists(&old.timer_path)?;
             tx.remove_if_exists(&old.service_path)?;
         }
@@ -792,7 +789,7 @@ fn apply_configs_tx(
                 &["-t", "-c", &policy.customer_nginx_conf],
                 None,
             )?;
-            run_timeout(deadline, "/usr/bin/systemctl", &["daemon-reload"], None)?;
+            units::reload(deadline)?;
             stop_user_manager(deadline, &cfg.paths.user_manager_name);
             if policy.manage_ssh {
                 let _ = run_timeout(
@@ -825,9 +822,9 @@ fn apply_configs_tx(
                 )?;
                 // Enabled, so the site starts again after a reboot without a
                 // manual reconcile. Suspension disables them again.
-                let mut enable: Vec<&str> = vec!["enable", &cfg.paths.web_service_name];
-                enable.extend(cfg.php_pools.iter().map(|p| p.paths.service_name.as_str()));
-                run_timeout(deadline, "/usr/bin/systemctl", &enable, None)?;
+                let mut on: Vec<&str> = vec![&cfg.paths.web_service_name];
+                on.extend(cfg.php_pools.iter().map(|p| p.paths.service_name.as_str()));
+                let mut linked = units::enable(deadline, &on)?;
                 run_timeout(
                     deadline,
                     "/usr/bin/systemctl",
@@ -841,25 +838,28 @@ fn apply_configs_tx(
                     ],
                     None,
                 )?;
-                for (unit_paths, _, _) in &cfg.cron_units {
-                    run_timeout(
-                        deadline,
-                        "/usr/bin/systemctl",
-                        &["enable", "--now", &unit_paths.timer_name],
-                        None,
-                    )?;
-                }
+                let timers: Vec<&str> = cfg
+                    .cron_units
+                    .iter()
+                    .map(|(paths, _, _)| paths.timer_name.as_str())
+                    .collect();
+                linked |= units::enable(deadline, &timers)?;
+                units::call(deadline, &["start"], &timers)?;
                 // The panel asks again (`open-files`) when the file manager
                 // does not answer, so a site's change does not fail with it.
-                if let Err(e) = crate::files::open(deadline, &cfg.paths, files_changed) {
-                    eprintln!("{}: file manager: {e}", rec.account);
+                match crate::files::open(deadline, &cfg.paths, files_changed) {
+                    Ok(new) => linked |= new,
+                    Err(e) => eprintln!("{}: file manager: {e}", rec.account),
                 }
                 let holder = cfg.paths.containers_unit.as_ref();
-                crate::apps::switch_units(
+                linked |= crate::apps::switch_units(
                     &cfg.apps,
                     &changed_apps,
                     holder.filter(|_| new_namespace).map(|(name, _)| &**name),
                 );
+                if linked {
+                    learn_links(deadline, rec);
+                }
             }
         }
         Ok(())
@@ -878,6 +878,23 @@ fn apply_configs_tx(
         return Err(err);
     }
     Ok(())
+}
+
+/// Name and path of the unit that runs a cron job.
+fn cron_timer(job: &CronUnitPaths) -> (&str, &str) {
+    (&job.timer_name, &job.timer_path)
+}
+
+fn pool_service(pool: &PhpPoolPaths) -> (&str, &str) {
+    (&pool.service_name, &pool.service_path)
+}
+
+/// Tells the running systemd which units now start with the server. They run
+/// or are stopped already, so the change does not fail over it.
+fn learn_links(deadline: Instant, rec: &AccountRecord) {
+    if let Err(e) = units::reload(deadline) {
+        eprintln!("{}: {e}", rec.account);
+    }
 }
 
 /// Stops an account's own systemd that ran before it was masked, as
@@ -929,12 +946,13 @@ fn remove_stale_apps(
     let holder = before
         .containers_unit
         .filter(|_| now.containers_unit.is_none());
-    let mut names: Vec<&str> = stale.iter().map(|a| a.control_name()).collect();
-    names.extend(slices.iter().map(|s| s.name.as_str()));
-    names.extend(holder.iter().map(|(name, _)| name.as_str()));
+    let mut units: Vec<(&str, &str)> = stale.iter().map(|a| a.control()).collect();
+    units.extend(slices.iter().map(|s| (&*s.name, &*s.path)));
+    units.extend(holder.iter().map(|(name, path)| (&**name, &**path)));
+    let mut names: Vec<&str> = units.iter().map(|(name, _)| *name).collect();
     let mut jobs = Vec::new();
     if policy.manage_services {
-        crate::apps::stop_units(&names);
+        crate::apps::stop_units(&units);
         jobs = crate::apps::stop_jobs(old, rec);
     }
     names.extend(jobs.iter().map(String::as_str));
@@ -989,16 +1007,14 @@ fn remove_stale_php_pools(
     if stale.is_empty() {
         return Ok(());
     }
+    if policy.manage_services {
+        let services: Vec<_> = stale.iter().map(pool_service).collect();
+        let _ = units::switch_off(deadline, &services);
+        let names: Vec<&str> = services.iter().map(|(name, _)| *name).collect();
+        units::wait_stopped(deadline, &names);
+    }
     let mut tx = ConfigTransaction::default();
     for pool in &stale {
-        if policy.manage_services {
-            let _ = run_timeout(
-                deadline,
-                "/usr/bin/systemctl",
-                &["disable", "--now", &pool.service_name],
-                None,
-            );
-        }
         tx.remove_if_exists(&pool.service_path)?;
         tx.remove_if_exists(&pool.conf_path)?;
     }
@@ -1010,37 +1026,30 @@ fn remove_stale_php_pools(
 
 /// Stops every unit of the account and disables it, so nothing (cron jobs and
 /// containers included) starts again at the next boot while it is suspended.
+/// True when systemd has to `reload` to know. An error when systemd did not
+/// take it on: an account that runs on must not count as suspended.
 fn stop_account_services(
     deadline: Instant,
     policy: &AgentPolicy,
     paths: &AccountPaths,
-) -> Result<()> {
+) -> Result<bool> {
     if !policy.manage_services {
-        return Ok(());
+        return Ok(false);
     }
-    let mut units: Vec<&str> = Vec::new();
-    units.extend(paths.cron_units.iter().map(|c| c.timer_name.as_str()));
-    units.push(&paths.web_service_name);
-    units.extend(paths.php_pools.iter().map(|p| p.service_name.as_str()));
-    crate::apps::halt_apps(paths);
+    let apps = crate::apps::halt_apps(paths);
+    let mut units: Vec<(&str, &str)> = paths.cron_units.iter().map(cron_timer).collect();
+    units.push((&paths.web_service_name, &paths.web_service_path));
+    units.extend(paths.php_pools.iter().map(pool_service));
     // The socket first, or a request would start the service again.
-    units.push(&paths.files_socket_name);
-    units.push(&paths.files_service_name);
-    for unit in units {
-        let _ = run_timeout(
-            deadline,
-            "/usr/bin/systemctl",
-            &["disable", "--now", unit],
-            None,
-        );
-    }
-    let _ = run_timeout(
-        deadline,
-        "/usr/bin/systemctl",
-        &["stop", &paths.slice_name],
-        None,
-    );
-    Ok(())
+    units.push((&paths.files_socket_name, &paths.files_socket_path));
+    units.push((&paths.files_service_name, &paths.files_service_path));
+    let rest = units::switch_off(deadline, &units);
+    // With the slice goes whatever else the account runs. Some time is left
+    // for ending its logins.
+    let patience = Instant::now() + Duration::from_secs(15);
+    units::wait_stopped(deadline.min(patience), &[&paths.slice_name]);
+    let (apps, rest) = (apps?, rest?);
+    Ok(apps || rest)
 }
 
 /// Ends everything still running as the account outside its slice: FTP
@@ -1150,14 +1159,6 @@ fn cleanup_terminated_account(
         }
         tx.remove_if_exists(crate::weblogs::history_path(policy, &rec.account))?;
         for cron in &paths.cron_units {
-            if policy.manage_services {
-                let _ = run_timeout(
-                    deadline,
-                    "/usr/bin/systemctl",
-                    &["disable", "--now", &cron.timer_name],
-                    None,
-                );
-            }
             tx.remove_if_exists(&cron.timer_path)?;
             tx.remove_if_exists(&cron.service_path)?;
         }
@@ -2291,11 +2292,14 @@ fn execute_mutation(
                 None,
             )?;
             refresh_ftp_logins(deadline, policy, rec, None)?;
-            stop_account_services(deadline, policy, &paths)?;
+            let stopped = stop_account_services(deadline, policy, &paths);
             // FTP sessions, and SSH logins on a server without the accounts'
             // PAM service, run outside the account slice and would otherwise
             // keep working while suspended.
             end_account_sessions(deadline, rec);
+            if stopped? {
+                learn_links(deadline, rec);
+            }
         }
 
         MutationKind::Resume => {
@@ -3122,8 +3126,8 @@ fn reconcile_one(policy: &AgentPolicy, rec: &AccountRecord) -> Result<()> {
         policy.panel_uid,
     )?;
     apply_configs_tx(deadline, policy, rec, &configs, active, None, &[])?;
-    if !active {
-        stop_account_services(deadline, policy, &paths)?;
+    if !active && stop_account_services(deadline, policy, &paths)? {
+        learn_links(deadline, rec);
     }
     folders.map_err(explain_full)
 }

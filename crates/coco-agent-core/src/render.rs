@@ -47,11 +47,17 @@ pub struct AppUnitPaths {
 }
 
 impl AppUnitPaths {
-    /// The unit to start, stop and enable: the timer when there is one.
+    /// Name and path of the unit to start, stop and enable: the timer when
+    /// there is one.
+    pub fn control(&self) -> (&str, &str) {
+        match &self.timer {
+            Some((name, path)) => (name, path),
+            None => (&self.service_name, &self.service_path),
+        }
+    }
+
     pub fn control_name(&self) -> &str {
-        self.timer
-            .as_ref()
-            .map_or(&self.service_name, |(name, _)| name)
+        self.control().0
     }
 }
 

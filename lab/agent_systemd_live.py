@@ -36,6 +36,19 @@ def send_request(sock_path, req, panel):
     return proc
 
 
+def reloads():
+    """How often the agent has made systemd read all units of the server."""
+    command("journalctl", "--sync")
+    log = subprocess.check_output(["journalctl", "-b", "-o", "cat", "_PID=1"], text=True)
+    return sum(line.startswith("Reload") and "requested from client" in line and "coco-lab-agent@" in line
+               for line in log.splitlines())
+
+
+def each(verb, units):
+    out = subprocess.run(["systemctl", verb, *units], capture_output=True, text=True).stdout
+    return out.split()
+
+
 def http_get(host_header, port, path, tls=None, retry=True):
     deadline = time.monotonic() + 10
     while True:
@@ -224,6 +237,7 @@ def check(executable):
                 ("alice", 45000, 105000, "alice.example.test"),
                 ("bob", 45001, 105001, "bob.example.test"),
             ):
+                before = reloads()
                 submit(
                     {
                         "Action": "create-account",
@@ -238,6 +252,9 @@ def check(executable):
                     }
                 )
                 created.add(name)
+                # For the new units, and for the links that start them at boot.
+                # The first account brings the server's port rules too.
+                assert reloads() - before == (3 if name == "alice" else 2), reloads() - before
                 slice_name = f"coco-acct-{name}.slice"
                 cg = subprocess.check_output(
                     ["systemctl", "show", "-p", "ControlGroup", "--value", slice_name], text=True
@@ -308,6 +325,24 @@ def check(executable):
                     command("loginctl", "disable-linger", "alice")
             print("PASS: the account's own systemd is masked", flush=True)
 
+            # However many timed jobs change at once, systemd reads its units for
+            # the new files and, when jobs are new, again for their links.
+            timers = [f"coco-cron-alice-job{n}.timer" for n in range(10)]
+            def set_jobs(minute, generation):
+                before = reloads()
+                submit({"Action": "configure-cron", "Account": "alice", "Owner": "seller", "Generation": generation,
+                        "Jobs": [{"Name": f"job{n}", "Schedule": f"{minute} 3 * * *", "Command": "/usr/bin/true"}
+                                 for n in range(10)]})
+                assert each("is-active", timers) == ["active"] * 10, each("is-active", timers)
+                assert each("is-enabled", timers) == ["enabled"] * 10, each("is-enabled", timers)
+                runs = subprocess.check_output(["systemctl", "show", "-p", "NextElapseUSecRealtime", "--value", *timers],
+                                               text=True)
+                assert runs.count(f" 03:{minute}:00 ") == 10, runs
+                return reloads() - before
+            counts = set_jobs(10, 2), set_jobs(20, 3)
+            assert counts == (2, 1), counts
+            print("PASS: ten timed jobs of an account cost systemd two reloads, and their change one", flush=True)
+
             # Place the neighboring nginx workers and CPU-bound process on the same core.
             cpu = min(os.sched_getaffinity(0))
             nginx_cg = subprocess.check_output(["systemctl", "show", "-p", "ControlGroup", "--value",
@@ -364,21 +399,33 @@ def check(executable):
                 subprocess.run(["systemctl", "stop", memory_unit], stderr=subprocess.DEVNULL, check=False)
 
             # Suspend alice: her services stop and site returns 403, while bob and management stay 200.
-            submit({"Action": "suspend-account", "Account": "alice", "Owner": "seller", "Reason": "test", "Generation": 2})
+            # systemd still runs a job whose file has gone missing: that one has to end too.
+            Path("/etc/systemd/system", timers[3]).unlink()
+            before = reloads()
+            submit({"Action": "suspend-account", "Account": "alice", "Owner": "seller", "Reason": "test", "Generation": 4})
+            assert reloads() - before == 1, reloads() - before
+            services = ["coco-web-alice.service", "coco-fpm-alice-84.service", "coco-files-alice.socket"]
+            assert each("is-active", timers + services) == ["inactive"] * 13, each("is-active", timers + services)
+            left = [unit for unit in timers + services if unit != timers[3]]
+            assert each("is-enabled", left) == ["disabled"] * 12, each("is-enabled", left)
             assert http_get("alice.example.test", 18080, "/probe.php")[0] == 403
             assert http_get("bob.example.test", 18080, "/ok.txt") == (200, "bob-ok")
             tls = ssl.create_default_context(cafile=str(cert))
             assert http_get("localhost", 2087, "/health", tls=tls) == (200, "management")
 
             # Resume alice -> HTTP 200 returns.
-            submit({"Action": "resume-account", "Account": "alice", "Owner": "seller", "Generation": 3})
+            submit({"Action": "resume-account", "Account": "alice", "Owner": "seller", "Generation": 5})
             assert http_get("alice.example.test", 18080, "/probe.php")[0] == 200
+            assert each("is-active", timers + services) == ["active"] * 13, each("is-active", timers + services)
+            assert each("is-enabled", timers + services) == ["enabled"] * 13, each("is-enabled", timers + services)
 
             # Terminate both accounts cleanly.
             for name in ("alice", "bob"):
-                submit({"Action": "terminate-account", "Account": name, "Owner": "seller", "Generation": 4})
+                submit({"Action": "terminate-account", "Account": name, "Owner": "seller", "Generation": 6})
                 created.discard(name)
             assert not list(Path("/etc/systemd/system").glob("user@4500[01].service"))
+            left = [path for path in Path("/etc/systemd/system").rglob("coco-*") if "-alice" in path.name or "-bob" in path.name]
+            assert not left, left
             print("PASS: live systemd slice, cgroup, ProtectHome/ProtectProc isolation, suspend/resume and cleanup")
         finally:
             subprocess.run(

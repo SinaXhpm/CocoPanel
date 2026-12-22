@@ -3,6 +3,7 @@
 
 use crate::exec::run_timeout;
 use crate::tx::ConfigTransaction;
+use crate::units;
 use coco_agent_core::filesvc::{render_files_service, render_files_socket};
 use coco_agent_core::policy::AgentPolicy;
 use coco_agent_core::render::AccountPaths;
@@ -35,10 +36,11 @@ fn systemctl(deadline: Instant, args: &[&str]) -> Result<()> {
     run_timeout(deadline, "/usr/bin/systemctl", args, None).map(|_| ())
 }
 
-/// Opens the account's file manager socket, now and after every reboot.
-/// With `fresh`, it is closed first: a changed unit, or one that failed,
-/// only counts for a new start.
-pub fn open(deadline: Instant, paths: &AccountPaths, fresh: bool) -> Result<()> {
+/// Opens the account's file manager socket, now and after every reboot. True
+/// when the latter is new, and systemd has to reload to know. With `fresh`,
+/// it is closed first: a changed unit, or one that failed, only counts for a
+/// new start.
+pub fn open(deadline: Instant, paths: &AccountPaths, fresh: bool) -> Result<bool> {
     let (socket, service) = (
         paths.files_socket_name.as_str(),
         paths.files_service_name.as_str(),
@@ -47,7 +49,9 @@ pub fn open(deadline: Instant, paths: &AccountPaths, fresh: bool) -> Result<()> 
         let _ = systemctl(deadline, &["stop", socket, service]);
         let _ = systemctl(deadline, &["reset-failed", socket, service]);
     }
-    systemctl(deadline, &["enable", "--now", socket])
+    let linked = units::enable(deadline, &[socket])?;
+    systemctl(deadline, &["start", socket])?;
+    Ok(linked)
 }
 
 /// Makes the file manager answer again, when the panel cannot reach it:
@@ -75,8 +79,10 @@ pub fn reopen(policy: &AgentPolicy, rec: &AccountRecord) -> Result<Value> {
     }
     if policy.manage_services {
         let deadline = Instant::now() + Duration::from_secs(30);
-        systemctl(deadline, &["daemon-reload"])?;
-        open(deadline, &paths, true)?;
+        units::reload(deadline)?;
+        if open(deadline, &paths, true)? {
+            units::reload(deadline)?;
+        }
     }
     Ok(serde_json::json!({ "socket": paths.files_socket }))
 }
