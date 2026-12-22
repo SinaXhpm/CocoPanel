@@ -1031,6 +1031,19 @@
         <h2 id="subFtpTitle">Your FTP folder</h2>
         <p id="subFtpInfo" class="msg"></p>
         <p id="subFtpConnect" class="msg"></p>
+        <div class="row">
+          <button type="button" id="subFilesUp" class="secondary">Up</button>
+          <span id="subFilesPath" class="mono">/</span>
+        </div>
+        <div id="subFilesList" class="card-stack"></div>
+        <div class="row">
+          <input id="subNewFolder" placeholder="New folder name" autocomplete="off">
+          <button type="button" id="subMkdirBtn" class="secondary">Make folder</button>
+        </div>
+        <div class="row">
+          <input type="file" id="subUploadFile" aria-label="File to upload">
+          <button type="button" id="subUploadBtn" class="secondary">Upload</button>
+        </div>
       </section>
       <form id="subPasswordForm" class="card grid">
         <h3>Your password</h3>

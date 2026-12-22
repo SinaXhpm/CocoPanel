@@ -19,16 +19,12 @@ import (
 // account's owner turns it on, a mailbox signs in with its address and
 // password and manages its own password, forwarding and filters, sees its
 // quota use and the account's spam settings, and opens webmail; an FTP
-// account signs in with its login and password, sees its own FTP account
-// and changes its password. Everything else answers 403: subLoginRoutes is
-// the whole list, checked before any handler runs. Each request also checks
+// account signs in with its login and password, sees its own FTP account,
+// changes its password and has a file manager of its own, inside its
+// folder (subfiles.go). Everything else answers 403: subLoginRoutes is the
+// whole list, checked before any handler runs. Each request also checks
 // that the login, its mailbox or FTP account, and its account still allow
 // it, and ends the login's sessions when they do not.
-//
-// The file manager is not on the list for FTP logins: it is a service of
-// the account's user that sees the whole home, and it does not yet take a
-// folder as the root of a request, which is what would keep an FTP login
-// inside its own.
 
 // subLoginRoutes are the only endpoints mailbox and FTP logins may use.
 var subLoginRoutes = map[string][]string{
@@ -42,6 +38,10 @@ var subLoginRoutes = map[string][]string{
 	"GET /api/v1/sub/mailbox/calendars":   {panelauth.RoleMailbox},
 	"POST /api/v1/sub/mailbox/calendars":  {panelauth.RoleMailbox},
 	"GET /api/v1/sub/ftp":                 {panelauth.RoleFTP},
+	"GET /api/v1/sub/files":               {panelauth.RoleFTP},
+	"GET /api/v1/sub/files/download":      {panelauth.RoleFTP},
+	"PUT /api/v1/sub/files/content":       {panelauth.RoleFTP},
+	"POST /api/v1/sub/files/action":       {panelauth.RoleFTP},
 }
 
 const errSubRoute = "a mailbox or FTP login cannot do this"
@@ -291,27 +291,16 @@ func (s *Server) handleSubFTP(w http.ResponseWriter, r *http.Request, sess panel
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	acct, ok := s.subAccount(w, r, sess)
+	_, login, ok := s.subFTPLogin(w, r, sess)
 	if !ok {
 		return
 	}
-	d, err := s.accountDetails(r.Context(), acct)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, "could not read the FTP accounts")
-		return
-	}
-	// The account's own login is no sub-login: it has the account's password.
-	i := slices.IndexFunc(d.FTP, func(f ftpLogin) bool { return f.Login == sess.Username && !f.Own })
-	if i < 0 {
-		writeErr(w, http.StatusNotFound, "no such FTP account")
-		return
-	}
-	folder := d.FTP[i].Folder
+	folder := login.Folder
 	if folder == "." {
 		folder = ""
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "login": d.FTP[i].Login,
-		"folder": folder, "quota_mib": d.FTP[i].QuotaMiB, "connect": s.ftpConnect(r)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "login": login.Login,
+		"folder": folder, "quota_mib": login.QuotaMiB, "connect": s.ftpConnect(r)})
 }
 
 // POST /api/v1/sub/password {current_password, new_password}: a mailbox or
