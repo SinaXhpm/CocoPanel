@@ -458,12 +458,15 @@ func (s *Store) FinishAIAction(ctx context.Context, id, status, result string, i
 	return err
 }
 
+// addAIUsage adds to what a login already used in a month.
+const addAIUsage = `ON CONFLICT(username, month) DO UPDATE SET requests=requests+excluded.requests,
+		input=input+excluded.input, output=output+excluded.output, cache_write=cache_write+excluded.cache_write,
+		cache_read=cache_read+excluded.cache_read, units=units+excluded.units`
+
 // AddAIUsage counts one answer of the provider.
 func (s *Store) AddAIUsage(ctx context.Context, username, month string, u AIUsage) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO ai_usage(username, month, requests, input, output, cache_write, cache_read, units)
-		VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(username, month) DO UPDATE SET requests=requests+excluded.requests,
-		input=input+excluded.input, output=output+excluded.output, cache_write=cache_write+excluded.cache_write,
-		cache_read=cache_read+excluded.cache_read, units=units+excluded.units`,
+		VALUES(?,?,?,?,?,?,?,?) `+addAIUsage,
 		username, month, u.Requests, u.Input, u.Output, u.CacheWrite, u.CacheRead, u.Units)
 	return err
 }

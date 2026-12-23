@@ -23,7 +23,9 @@ type UsageSample struct {
 // usageKeep is how long samples are kept.
 const usageKeep = 31 * 24 * time.Hour
 
-// AddUsageSamples stores samples and forgets those older than a month.
+// AddUsageSamples stores samples and forgets those older than a month. A
+// report made just before an account was deleted still has it: such samples
+// are left out, or a later account of the same name would get them.
 func (s *Store) AddUsageSamples(ctx context.Context, samples []UsageSample, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -32,8 +34,9 @@ func (s *Store) AddUsageSamples(ctx context.Context, samples []UsageSample, now 
 	defer tx.Rollback()
 	for _, u := range samples {
 		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO usage_samples
-			(account, ts, cpu_usec, mem_bytes, io_read, io_write, pids, disk_bytes, traffic_bytes) VALUES(?,?,?,?,?,?,?,?,?)`,
-			u.Account, u.TS, u.CPUUsec, u.MemBytes, u.IORead, u.IOWrite, u.Pids, u.DiskBytes, u.TrafficBytes); err != nil {
+			(account, ts, cpu_usec, mem_bytes, io_read, io_write, pids, disk_bytes, traffic_bytes)
+			SELECT account,?,?,?,?,?,?,?,? FROM managed_accounts WHERE account=?`,
+			u.TS, u.CPUUsec, u.MemBytes, u.IORead, u.IOWrite, u.Pids, u.DiskBytes, u.TrafficBytes, u.Account); err != nil {
 			return err
 		}
 	}

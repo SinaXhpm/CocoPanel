@@ -136,9 +136,15 @@ func (s *Store) RevokeSessions(ctx context.Context, username, keepToken string) 
 	return err
 }
 
+// deletedLogins has the AI use of logins that are gone, so that it still
+// counts for the server but not for a later login of the same name. No login
+// can have this name.
+const deletedLogins = "(deleted)"
+
 // DeleteUser removes a login with its sessions, passkeys, API tokens, login
-// links, the networks it signed in from, and what it was told about alerts.
-// A reseller's branding goes with their last login.
+// links, password resets, conversations with the assistant, the networks it
+// signed in from, and what it was told about alerts. A reseller's branding
+// goes with their last login.
 func (s *Store) DeleteUser(ctx context.Context, username string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -157,6 +163,12 @@ func (s *Store) DeleteUser(ctx context.Context, username string) error {
 		"DELETE FROM passkeys WHERE username=?",
 		"DELETE FROM api_tokens WHERE username=?",
 		"DELETE FROM login_links WHERE username=?",
+		"DELETE FROM password_resets WHERE username=?",
+		"DELETE FROM ai_conversations WHERE username=?",
+		`INSERT INTO ai_usage(username, month, requests, input, output, cache_write, cache_read, units)
+			SELECT '` + deletedLogins + `', month, requests, input, output, cache_write, cache_read, units
+			FROM ai_usage WHERE username=? ` + addAIUsage,
+		"DELETE FROM ai_usage WHERE username=?",
 		"DELETE FROM login_networks WHERE username=?",
 		"DELETE FROM alert_notices WHERE username=?",
 		"DELETE FROM alert_mails WHERE username=?",

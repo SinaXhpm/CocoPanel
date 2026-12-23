@@ -135,6 +135,16 @@ func (s *Server) removeUpload(ctx context.Context, u panelauth.BackupUpload) {
 	_ = s.cfg.Auth.DeleteBackupUpload(ctx, u.ID)
 }
 
+// forgetUploads removes the uploads of an account that is gone: a later
+// account of the same name could restore from them. It does not wait for a
+// chunk still arriving, which then finds its upload gone.
+func (s *Server) forgetUploads(ctx context.Context, account string) {
+	list, _ := s.cfg.Auth.ListBackupUploads(ctx, account)
+	for _, u := range list {
+		s.removeUpload(ctx, u)
+	}
+}
+
 // sweepUploads removes uploads nobody touched for two days.
 func (s *Server) sweepUploads(ctx context.Context) {
 	list, err := s.cfg.Auth.ListBackupUploads(ctx, "")

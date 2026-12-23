@@ -309,6 +309,9 @@ func run(args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+		if err := store.ForgetDeletedAccounts(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, "forgetting deleted accounts:", err)
+		}
 		if challengeDir != "" {
 			go apiSrv.RunCertRenewals(ctx)
 		}

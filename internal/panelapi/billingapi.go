@@ -269,6 +269,13 @@ func (s *Server) agentUsage(ctx context.Context) ([]byte, error) {
 	return raw, nil
 }
 
+// dropUsage forgets the last usage report. It waits for one being read.
+func (s *Server) dropUsage() {
+	s.usage.mu.Lock()
+	defer s.usage.mu.Unlock()
+	s.usage.raw = nil
+}
+
 // usageRow is one account in the agent's usage report.
 type usageRow struct {
 	User                  string `json:"user"`
