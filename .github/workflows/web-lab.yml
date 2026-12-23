@@ -3,6 +3,7 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 env:
+  MARIADB_IMAGE: mariadb:11.8.10@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8
   DEBIAN_IMAGE: https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-amd64-20261130-2678.qcow2
   DEBIAN_SHA512: f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407
 jobs:
@@ -19,6 +20,13 @@ jobs:
           cargo build --workspace --release --locked
           install -m 0755 target/release/coco-quota-agent "$RUNNER_TEMP/coco-quota-agent"
           install -m 0755 target/release/coco-agent "$RUNNER_TEMP/coco-agent"
+      - name: Test the rights on databases with a real MariaDB
+        run: |
+          docker run --detach --name coco-mariadb --network none --env MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1 "$MARIADB_IMAGE"
+          timeout 90 sh -c 'until docker exec coco-mariadb healthcheck.sh --connect --innodb_initialized; do sleep 1; done' || { docker logs --tail 40 coco-mariadb; exit 1; }
+          COCO_MARIADB="docker exec --interactive coco-mariadb mariadb -uroot" cargo test --release --locked -p coco-agent-core --lib -- --ignored --exact db::tests::rights_on_a_real_mariadb | tee mariadb-test.log
+          grep -q "1 passed" mariadb-test.log
+          docker rm --force coco-mariadb
       - name: Test billing API request and response contracts
         run: |
           go test ./...
