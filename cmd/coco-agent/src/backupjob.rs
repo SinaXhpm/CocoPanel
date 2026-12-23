@@ -19,7 +19,7 @@ use coco_agent_core::account_backup::{
     archive_suffix, backup_id_at, render_bundle, shadow_hash, strip_definer, validate_backup_id,
     validate_incoming_name, BackupFormat, BackupInputs, ARCHIVE_SUFFIXES,
 };
-use coco_agent_core::db::DbEngine;
+use coco_agent_core::db::{grant_name, DbEngine};
 use coco_agent_core::policy::AgentPolicy;
 use coco_agent_core::render::AccountPaths;
 use coco_agent_core::state::AccountRecord;
@@ -924,7 +924,8 @@ fn import_mysql(db: &str, dump: File) -> Result<()> {
     let pass = random_hex(16)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     run_timeout(deadline, "/usr/bin/mariadb", &[], Some(format!(
-        "CREATE USER '{user}'@'localhost' IDENTIFIED BY '{pass}';\nGRANT ALL PRIVILEGES ON `{db}`.* TO '{user}'@'localhost';\n"
+        "CREATE USER '{user}'@'localhost' IDENTIFIED BY '{pass}';\nGRANT ALL PRIVILEGES ON `{}`.* TO '{user}'@'localhost';\n",
+        grant_name(db)
     ).as_bytes()))?;
     let cnf = PathBuf::from(format!("/run/coco-import-{user}.cnf"));
     let result = (|| -> Result<()> {

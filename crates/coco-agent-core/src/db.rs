@@ -69,6 +69,48 @@ pub fn validate_db_identifier(account: &str, ident: &str) -> Result<()> {
     Ok(())
 }
 
+/// A database's name as a GRANT or REVOKE of MariaDB takes it. In those `_`
+/// stands for any character: rights on web_hop_main would open webshop_main,
+/// which is another account's.
+pub fn grant_name(db_name: &str) -> String {
+    db_name.replace('_', "\\_")
+}
+
+/// SQL that gives the rights on these databases, and those of their users,
+/// the exact names: earlier versions granted them on the plain ones. What the
+/// rights allow stays as it is, and so do patterns with `%`, which only an
+/// administrator can have made. Empty when there is nothing to look at.
+pub fn render_exact_grants_sql<'a>(names: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let word = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let names: Vec<(&str, &str)> = names
+        .into_iter()
+        .filter(|(db, user)| word(db) && word(user))
+        .collect();
+    let list = |of: Vec<&str>| {
+        let mut of: Vec<String> = of.iter().map(|s| format!("'{s}'")).collect();
+        of.sort();
+        of.dedup();
+        of.join(",")
+    };
+    let mut sql = String::new();
+    for some in names.chunks(500) {
+        // CHAR(92) is a backslash, whatever the SQL mode takes `\` for.
+        let which = format!(
+            "INSTR(Db, '_') > 0 AND INSTR(Db, CHAR(92)) = 0 AND INSTR(Db, '%') = 0 AND (Db IN ({}) OR User IN ({}))",
+            list(some.iter().map(|n| n.0).collect()),
+            list(some.iter().map(|n| n.1).collect())
+        );
+        // Those that have the exact name too go by what that says.
+        sql.push_str(&format!(
+            "UPDATE IGNORE mysql.db SET Db = REPLACE(Db, '_', CONCAT(CHAR(92), '_')) WHERE {which};\nDELETE FROM mysql.db WHERE {which};\n"
+        ));
+    }
+    if !sql.is_empty() {
+        sql.push_str("FLUSH PRIVILEGES;\n");
+    }
+    sql
+}
+
 /// Validates allowed DB client host specification.
 pub fn validate_db_host(engine: DbEngine, host: &str) -> Result<String> {
     if host == "localhost" || host == "127.0.0.1" {
@@ -215,6 +257,7 @@ pub fn render_provision_sql_with_options(
 
     let sql = match engine {
         DbEngine::MariaDb => {
+            let exact = grant_name(db_name);
             let mut with_parts = vec![format!("MAX_USER_CONNECTIONS {}", limits.max_connections)];
             if limits.max_queries_per_hour > 0 {
                 with_parts.push(format!(
@@ -241,7 +284,7 @@ pub fn render_provision_sql_with_options(
                 "CREATE DATABASE IF NOT EXISTS `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n\
 CREATE USER IF NOT EXISTS '{db_user}'@'{host}' {auth_clause_maria}{tls_clause};\n\
 ALTER USER '{db_user}'@'{host}' {auth_clause_maria}{tls_clause} WITH {with_clause};\n\
-GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{db_user}'@'{host}';\n\
+GRANT ALL PRIVILEGES ON `{exact}`.* TO '{db_user}'@'{host}';\n\
 FLUSH PRIVILEGES;\n"
             )
         }
@@ -321,13 +364,36 @@ DROP ROLE IF EXISTS \"{db_user}\";\n"
     Ok(sql)
 }
 
-/// Renders SQL dropping only a database, for a user still bound to another database.
-pub fn render_drop_database_sql(engine: DbEngine, account: &str, db_name: &str) -> Result<String> {
+/// Renders SQL dropping only a database, for a user still bound to another
+/// database. Its rights go too: with them it could make the database again,
+/// where nobody sees it.
+pub fn render_drop_database_sql(
+    engine: DbEngine,
+    account: &str,
+    db_name: &str,
+    db_user: &str,
+    host: &str,
+) -> Result<String> {
     validate_db_identifier(account, db_name)?;
+    validate_db_identifier(account, db_user)?;
+    let host = validate_db_host(engine, host)?;
     Ok(match engine {
-        DbEngine::MariaDb => format!("DROP DATABASE IF EXISTS `{db_name}`;\n"),
+        DbEngine::MariaDb => format!(
+            "DROP DATABASE IF EXISTS `{db_name}`;\n{}",
+            render_no_rights_sql(db_name, db_user, &host)
+        ),
         DbEngine::PostgreSql => format!("DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE);\n"),
     })
+}
+
+/// MariaDB refuses a REVOKE for a user without a right on the database, so
+/// it gets one first.
+fn render_no_rights_sql(db_name: &str, db_user: &str, host: &str) -> String {
+    let exact = grant_name(db_name);
+    format!(
+        "GRANT SELECT ON `{exact}`.* TO '{db_user}'@'{host}';\n\
+REVOKE ALL PRIVILEGES ON `{exact}`.* FROM '{db_user}'@'{host}';\n"
+    )
 }
 
 /// Returns read-only SQL yielding `<database>\t<bytes>` rows for per-account storage accounting.
@@ -368,15 +434,6 @@ pub fn parse_db_sizes_tsv(bytes: &[u8]) -> Result<BTreeMap<String, u64>> {
     Ok(map)
 }
 
-/// Sums total database storage bytes belonging strictly to `<account>_*` schemas/databases.
-pub fn sum_account_db_bytes(account: &str, sizes: &BTreeMap<String, u64>) -> u64 {
-    let prefix = format!("{}_", account.to_ascii_lowercase().replace('-', "_"));
-    sizes
-        .iter()
-        .filter(|(name, _)| name.starts_with(&prefix))
-        .fold(0u64, |acc, (_, &sz)| acc.saturating_add(sz))
-}
-
 /// Renders SQL that locks or unlocks writes when an account exceeds its database storage cap.
 ///
 /// MariaDB keeps reads and DELETE, so sites still load and data can be pruned.
@@ -400,14 +457,16 @@ pub fn render_db_write_lock_sql(
     validate_db_identifier(account, db_name)?;
     validate_db_identifier(account, db_user)?;
     let host = validate_db_host(engine, host)?;
+    let exact = grant_name(db_name);
     let sql = match (engine, read_only) {
         (DbEngine::MariaDb, true) => format!(
-            "REVOKE ALL PRIVILEGES ON `{db_name}`.* FROM '{db_user}'@'{host}';\n\
-GRANT SELECT, DELETE, LOCK TABLES, SHOW VIEW ON `{db_name}`.* TO '{db_user}'@'{host}';\n\
-FLUSH PRIVILEGES;\n"
+            "{}\
+GRANT SELECT, DELETE, LOCK TABLES, SHOW VIEW ON `{exact}`.* TO '{db_user}'@'{host}';\n\
+FLUSH PRIVILEGES;\n",
+            render_no_rights_sql(db_name, db_user, &host)
         ),
         (DbEngine::MariaDb, false) => format!(
-            "GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{db_user}'@'{host}';\n\
+            "GRANT ALL PRIVILEGES ON `{exact}`.* TO '{db_user}'@'{host}';\n\
 FLUSH PRIVILEGES;\n"
         ),
         (DbEngine::PostgreSql, true) => format!(
@@ -782,7 +841,8 @@ CREATE DEFINER=`root`@`localhost` VIEW v AS SELECT 1;\n";
 
         let tsv = b"alice_app\t2097152\nalice_logs\t1048576\nbob_app\t9999999\n";
         let map = parse_db_sizes_tsv(tsv).unwrap();
-        assert_eq!(sum_account_db_bytes("alice", &map), 3 * 1024 * 1024);
+        assert_eq!(map["alice_app"], 2 << 20);
+        assert_eq!(map.len(), 3);
 
         let lock_maria = render_db_write_lock_sql(
             DbEngine::MariaDb,
@@ -795,8 +855,9 @@ CREATE DEFINER=`root`@`localhost` VIEW v AS SELECT 1;\n";
         .unwrap();
         // Everything but reads and DELETE goes, including INDEX.
         assert!(lock_maria
-            .contains("REVOKE ALL PRIVILEGES ON `alice_app`.* FROM 'alice_u'@'localhost';"));
-        assert!(lock_maria.contains("GRANT SELECT, DELETE, LOCK TABLES, SHOW VIEW ON"));
+            .contains("REVOKE ALL PRIVILEGES ON `alice\\_app`.* FROM 'alice_u'@'localhost';"));
+        assert!(lock_maria
+            .contains("GRANT SELECT, DELETE, LOCK TABLES, SHOW VIEW ON `alice\\_app`.* TO"));
 
         // A role default would be undone with SET; the lock refuses logins instead.
         let lock_pg = render_db_write_lock_sql(
@@ -822,6 +883,41 @@ CREATE DEFINER=`root`@`localhost` VIEW v AS SELECT 1;\n";
         )
         .unwrap();
         assert!(unlock_pg.contains("ALTER ROLE \"alice_u\" LOGIN;"));
+    }
+
+    #[test]
+    fn rights_are_on_exact_names() {
+        let maria = DbEngine::MariaDb;
+        let limits = DbResourceLimits::default();
+        let pass = DbAuth::Secret("StrongTokenValue1234");
+        let args = ("web", "web_hop_main", "web_u", "localhost");
+        let all = [
+            render_provision_sql_with_options(maria, args.0, args.1, args.2, args.3, pass, limits),
+            render_drop_database_sql(maria, args.0, args.1, args.2, args.3),
+            render_db_write_lock_sql(maria, args.0, args.1, args.2, args.3, true),
+            render_db_write_lock_sql(maria, args.0, args.1, args.2, args.3, false),
+        ];
+        for sql in all {
+            let sql = sql.unwrap();
+            let rights: Vec<&str> = sql
+                .lines()
+                .filter(|l| l.starts_with("GRANT") || l.starts_with("REVOKE"))
+                .collect();
+            assert!(!rights.is_empty(), "{sql}");
+            for l in rights {
+                assert!(l.contains(" ON `web\\_hop\\_main`.* "), "{l}");
+            }
+        }
+
+        assert_eq!(render_exact_grants_sql([]), "");
+        let sql = render_exact_grants_sql([
+            ("web_main", "web_u"),
+            ("web_hop_main", "web_u"),
+            ("a'b_c", "web_u"),
+        ]);
+        assert!(sql.contains("(Db IN ('web_hop_main','web_main') OR User IN ('web_u'));\nDELETE"));
+        assert!(!sql.contains("a'b"));
+        assert!(sql.ends_with("FLUSH PRIVILEGES;\n"));
     }
 
     #[test]
