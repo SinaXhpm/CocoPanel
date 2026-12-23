@@ -55,7 +55,7 @@ use coco_guard_core::waf::{
     WafPaths,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -258,6 +258,64 @@ impl StoreSnapshot {
             .filter(|r| r.status != AccountStatus::Terminated)
             .flat_map(|r| r.app_ports.values().map(|port| (*port, r.uid)))
             .collect()
+    }
+
+    /// The databases of a deleted account that no other account has: the
+    /// name of a_b_shop may be one of a and one of a_b.
+    pub fn abandoned_databases<'a>(
+        &'a self,
+        deleted: &'a AccountRecord,
+    ) -> impl Iterator<Item = &'a DatabaseBinding> {
+        deleted.databases.iter().filter(|gone| {
+            !self
+                .accounts
+                .values()
+                .filter(|r| r.account != deleted.account && r.status != AccountStatus::Terminated)
+                .flat_map(|r| &r.databases)
+                .any(|d| {
+                    d.engine == gone.engine
+                        && (d.db_name == gone.db_name || d.db_user == gone.db_user)
+                })
+        })
+    }
+
+    /// Whether another account has a database or a database user of this
+    /// name: that of a_b_shop may be one of the account a and one of a_b.
+    fn database_taken(&self, account: &str, db_name: &str, db_user: &str) -> bool {
+        self.accounts
+            .values()
+            .filter(|r| r.account != account && r.status != AccountStatus::Terminated)
+            .flat_map(|r| &r.databases)
+            .any(|d| {
+                d.db_name.eq_ignore_ascii_case(db_name) || d.db_user.eq_ignore_ascii_case(db_user)
+            })
+    }
+
+    /// How much each account's databases take, of these sizes by name. One
+    /// that no account has, such as one made by hand, counts for the account
+    /// with the longest name that begins it: a_b_shop for a_b and not for a.
+    pub fn database_bytes(&self, sizes: &BTreeMap<String, u64>) -> HashMap<&str, u64> {
+        let mut whose: HashMap<&str, &str> = HashMap::new();
+        let mut names: HashMap<String, &str> = HashMap::new();
+        for r in self.accounts.values() {
+            if r.status == AccountStatus::Terminated {
+                continue;
+            }
+            names.insert(r.account.to_ascii_lowercase(), &r.account);
+            whose.extend(r.databases.iter().map(|d| (&*d.db_name, &*r.account)));
+        }
+        let mut bytes: HashMap<&str, u64> = HashMap::new();
+        for (db, size) in sizes {
+            let account = whose.get(&**db).copied().or_else(|| {
+                db.rmatch_indices('_')
+                    .find_map(|(i, _)| names.get(&db[..i]).copied())
+            });
+            if let Some(a) = account {
+                let sum = bytes.entry(a).or_default();
+                *sum = sum.saturating_add(*size);
+            }
+        }
+        bytes
     }
 }
 
@@ -2368,6 +2426,12 @@ pub fn plan_mutation(
                 .ok_or("account plan missing from policy")?;
             validate_db_identifier(account, db_name)?;
             validate_db_identifier(account, db_user)?;
+            if store.database_taken(account, db_name, db_user) {
+                return Err(format!(
+                    "another account has a database or a database user of this name: {db_name}, {db_user}"
+                )
+                .into());
+            }
             let norm_host = validate_db_host(*engine, host)?;
             let mode = if password_hash.is_some() {
                 "hash"
@@ -2409,6 +2473,12 @@ pub fn plan_mutation(
             let mut sql = render_provision_sql_with_options(
                 *engine, account, db_name, db_user, &norm_host, auth, limits,
             )?;
+            // A new password does not open databases that are over their limit.
+            if existing.db_read_only {
+                sql.push_str(&render_db_write_lock_sql(
+                    *engine, account, db_name, db_user, &norm_host, true,
+                )?);
+            }
             for (user, user_host) in &users {
                 if !same_db_principal(*engine, user, user_host, db_user, &norm_host) {
                     sql.push_str(&render_connection_limit_sql(
@@ -2470,8 +2540,11 @@ pub fn plan_mutation(
             let user_still_used = users
                 .iter()
                 .any(|(u, h)| same_db_principal(*engine, u, h, db_user, &norm_host));
-            let mut sql = if user_still_used {
-                render_drop_database_sql(*engine, account, db_name)?
+            let mut sql = if store.database_taken(account, db_name, db_user) {
+                // It stays for the other account that has one of this name.
+                String::new()
+            } else if user_still_used {
+                render_drop_database_sql(*engine, account, db_name, db_user, &norm_host)?
             } else {
                 render_drop_sql(*engine, account, db_name, db_user, &norm_host)?
             };
@@ -3692,6 +3765,125 @@ mod tests {
         assert!(planned.next_record.apps.is_empty());
     }
 
+    /// The accounts alice and bob of the seller.
+    fn two_accounts() -> (AgentPolicy, StoreSnapshot) {
+        let policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
+        let mut store = StoreSnapshot::default();
+        for (name, uid, project) in [("alice", 40000, 100000), ("bob", 40001, 100001)] {
+            let create = format!(
+                r#"{{"Action":"create-account","Account":"{name}","Owner":"seller","UID":{uid},"Project":{project},"Domain":"{name}.example.test","Plan":"starter","Generation":1}}"#
+            );
+            let planned = plan_mutation(
+                &policy,
+                &store,
+                &AgentRequest::parse(create.as_bytes()).unwrap(),
+            )
+            .unwrap();
+            apply_to_snapshot(&mut store, &planned);
+        }
+        (policy, store)
+    }
+
+    #[test]
+    fn a_databases_name_is_one_accounts() {
+        let (policy, mut store) = two_accounts();
+        // The databases of an account alice_b begin with alice_ too.
+        let mut other = store.accounts["bob"].clone();
+        other.account = "alice_b".into();
+        store.accounts.remove("bob");
+        store.accounts.insert("alice_b".into(), other);
+        let ask = |store: &StoreSnapshot,
+                   action: &str,
+                   account: &str,
+                   name: &str,
+                   user: &str,
+                   engine: &str| {
+            let secret = if action == "drop-database" {
+                ""
+            } else {
+                r#""Secret":"StrongTokenValue1234","#
+            };
+            let req = AgentRequest::parse(format!(
+                r#"{{"Action":"{action}","Account":"{account}","Owner":"seller","Engine":"{engine}","DbName":"{name}","DbUser":"{user}","Host":"localhost",{secret}"Generation":7}}"#
+            ).as_bytes())
+            .unwrap();
+            plan_mutation(&policy, store, &req)
+        };
+        let provision = "provision-database";
+        let theirs = ask(
+            &store,
+            provision,
+            "alice_b",
+            "alice_b_shop",
+            "alice_b_shop",
+            "mariadb",
+        )
+        .unwrap();
+        apply_to_snapshot(&mut store, &theirs);
+        for (name, user, engine) in [
+            ("alice_b_shop", "alice_b_shop", "mariadb"),
+            ("alice_wiki", "alice_b_shop", "mariadb"),
+            ("alice_b_shop", "alice_wiki", "mariadb"),
+            ("alice_b_shop", "alice_wiki", "postgresql"),
+        ] {
+            let e = ask(&store, provision, "alice", name, user, engine).unwrap_err();
+            assert!(
+                e.to_string().starts_with("another account has a database"),
+                "{e}"
+            );
+        }
+        // Their own account gives them another password.
+        ask(
+            &store,
+            provision,
+            "alice_b",
+            "alice_b_shop",
+            "alice_b_shop",
+            "mariadb",
+        )
+        .unwrap();
+        ask(
+            &store,
+            provision,
+            "alice",
+            "alice_b_wiki",
+            "alice_b_wiki",
+            "mariadb",
+        )
+        .unwrap();
+
+        // Two that got one name before this rule: neither drops the other's.
+        let mine = store.accounts["alice_b"].databases.clone();
+        store.accounts.get_mut("alice").unwrap().databases = mine;
+        let p = ask(
+            &store,
+            "drop-database",
+            "alice",
+            "alice_b_shop",
+            "alice_b_shop",
+            "mariadb",
+        )
+        .unwrap();
+        assert!(p.next_record.databases.is_empty());
+        match p.kind {
+            MutationKind::DropDatabase { sql, .. } => assert!(!sql.contains("DROP"), "{sql}"),
+            _ => panic!("expected DropDatabase"),
+        }
+        store.accounts.get_mut("alice").unwrap().databases.clear();
+
+        let sizes: BTreeMap<String, u64> = [
+            ("alice_b_shop", 1),
+            ("alice_b_by_hand", 10),
+            ("alice_by_hand", 100),
+            ("alicex_main", 1000),
+            ("mysql", 10000),
+        ]
+        .map(|(n, s)| (n.to_string(), s))
+        .into();
+        let used = store.database_bytes(&sizes);
+        assert_eq!((used["alice"], used["alice_b"], used.len()), (100, 11, 2));
+    }
+
     #[test]
     fn imports_dnssec_keys_only_into_the_accounts_own_zones() {
         let policy = AgentPolicy::from_json_bytes(&sample_policy_json()).unwrap();
@@ -4506,6 +4698,20 @@ mod tests {
         .unwrap();
         let p_lock = plan_mutation(&policy, &store, &lock_req).unwrap();
         assert!(p_lock.next_record.db_read_only);
+        // A new password for one of them does not open it again.
+        let mut locked = StoreSnapshot::default();
+        apply_to_snapshot(&mut locked, &p_lock);
+        let mut again = db_hash_req.clone();
+        if let AgentRequest::ProvisionDatabase { generation, .. } = &mut again {
+            *generation = 9;
+        }
+        match plan_mutation(&policy, &locked, &again).unwrap().kind {
+            MutationKind::ProvisionDatabase { sql, .. } => {
+                let (_, after) = sql.split_once("GRANT ALL PRIVILEGES ON").unwrap();
+                assert!(after.contains("REVOKE ALL PRIVILEGES ON `alice\\_migrated`.*"));
+            }
+            _ => panic!("expected ProvisionDatabase"),
+        }
         match &p_lock.kind {
             MutationKind::EnforceDbQuota { sql_ops } => {
                 assert_eq!(sql_ops.len(), 1);

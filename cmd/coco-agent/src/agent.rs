@@ -17,8 +17,8 @@ use crate::units;
 use coco_agent_core::account_backup::RestoreMode;
 use coco_agent_core::db::{
     overdue_statements, parse_db_sizes_tsv, parse_running_statements, render_db_usage_query_sql,
-    render_drop_sql, render_running_statements_sql, render_sessions_sql,
-    render_stop_statements_sql, sum_account_db_bytes, DbEngine,
+    render_drop_sql, render_exact_grants_sql, render_running_statements_sql, render_sessions_sql,
+    render_stop_statements_sql, DbEngine,
 };
 use coco_agent_core::mail::{
     diagnose_mail_deliverability, parse_postqueue_json_lines, render_combined_postfix_maps,
@@ -1121,6 +1121,7 @@ fn ensure_os_identity(deadline: Instant, rec: &AccountRecord, paths: &AccountPat
 fn cleanup_terminated_account(
     deadline: Instant,
     policy: &AgentPolicy,
+    snapshot: &StoreSnapshot,
     rec: &AccountRecord,
     paths: &AccountPaths,
 ) -> Result<()> {
@@ -1253,7 +1254,7 @@ fn cleanup_terminated_account(
         let _ = apply_postfix_sender_hold_tx(deadline, policy, &rec.account, "");
     }
     if policy.manage_databases {
-        for db_binding in &rec.databases {
+        for db_binding in snapshot.abandoned_databases(rec) {
             if let Ok(sql) = render_drop_sql(
                 db_binding.engine,
                 &rec.account,
@@ -3055,7 +3056,7 @@ fn execute_mutation(
         }
 
         MutationKind::Terminate => {
-            cleanup_terminated_account(deadline, policy, rec, &paths)?;
+            cleanup_terminated_account(deadline, policy, snapshot, rec, &paths)?;
             let _ = fs::remove_file(&paths.php_guard_rules_path);
             crate::apps::refresh_port_rules(policy, snapshot, Some(rec))?;
         }
@@ -3063,12 +3064,16 @@ fn execute_mutation(
     Ok(None)
 }
 
-fn reconcile_one(policy: &AgentPolicy, rec: &AccountRecord) -> Result<()> {
+fn reconcile_one(
+    policy: &AgentPolicy,
+    snapshot: &StoreSnapshot,
+    rec: &AccountRecord,
+) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let paths = AccountPaths::for_account(policy, rec);
 
     if rec.status == AccountStatus::Terminated {
-        return cleanup_terminated_account(deadline, policy, rec, &paths);
+        return cleanup_terminated_account(deadline, policy, snapshot, rec, &paths);
     }
 
     let dev = verify_quota_volume(deadline, &policy.volume_uuid, &policy.home_base)?.dev;
@@ -3130,6 +3135,30 @@ fn reconcile_one(policy: &AgentPolicy, rec: &AccountRecord) -> Result<()> {
         learn_links(deadline, rec);
     }
     folders.map_err(explain_full)
+}
+
+/// Corrects the rights that earlier versions gave on databases.
+fn exact_grants(policy: &AgentPolicy, snapshot: &StoreSnapshot) -> Result<()> {
+    if !policy.manage_databases {
+        return Ok(());
+    }
+    let sql = render_exact_grants_sql(
+        snapshot
+            .accounts
+            .values()
+            .filter(|r| r.status != AccountStatus::Terminated)
+            .flat_map(|r| &r.databases)
+            .filter(|d| d.engine == DbEngine::MariaDb)
+            .map(|d| (&*d.db_name, &*d.db_user)),
+    );
+    if sql.is_empty() {
+        return Ok(());
+    }
+    run_db_sql(
+        Instant::now() + Duration::from_secs(60),
+        DbEngine::MariaDb,
+        &sql,
+    )
 }
 
 struct HostTuningFiles<'a> {
@@ -3474,6 +3503,7 @@ fn collect_usage(
     )?;
     let quotas = parse_repquota_csv(csv.as_bytes())?;
     let db_sizes = collect_db_sizes(deadline, policy);
+    let db_bytes = snapshot.database_bytes(&db_sizes);
 
     let mut accounts: Vec<_> = snapshot
         .accounts
@@ -3494,7 +3524,7 @@ fn collect_usage(
             .accounts
             .get(&rec.account)
             .map_or(0, |m| m.bytes_in_month(now_month));
-        let db_used_bytes = sum_account_db_bytes(&rec.account, &db_sizes);
+        let db_used_bytes = db_bytes.get(&*rec.account).copied().unwrap_or(0);
         let cgroup = read_cgroup_slice_usage(&paths.slice_name);
         let container_storage_bytes = measure_dir_bytes_bounded(
             &Path::new(&paths.home_dir).join(".local/share/containers"),
@@ -3780,7 +3810,7 @@ pub fn run() -> Result<RunOutput> {
                 .get(name)
                 .filter(|r| &r.plan == plan && r.status != AccountStatus::Terminated)
             {
-                if let Err(e) = reconcile_one(&policy, rec) {
+                if let Err(e) = reconcile_one(&policy, &snapshot, rec) {
                     eprintln!("{name}: {e}");
                     failed.push(name.clone());
                 }
@@ -4548,7 +4578,7 @@ pub fn run() -> Result<RunOutput> {
     accounts.sort_by(|a, b| a.account.cmp(&b.account));
     let mut failed = false;
     for rec in accounts {
-        if let Err(e) = reconcile_one(&policy, rec) {
+        if let Err(e) = reconcile_one(&policy, &snapshot, rec) {
             eprintln!("{}: {e}", rec.account);
             failed = true;
         }
@@ -4579,6 +4609,10 @@ pub fn run() -> Result<RunOutput> {
     }
     if let Err(e) = crate::firewall::reconcile(&cfg.state_dir, &db, &policy) {
         eprintln!("firewall: {e}");
+        failed = true;
+    }
+    if let Err(e) = exact_grants(&policy, &snapshot) {
+        eprintln!("rights on databases: {e}");
         failed = true;
     }
     if failed {

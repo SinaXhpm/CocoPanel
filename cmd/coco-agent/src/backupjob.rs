@@ -21,7 +21,7 @@ use coco_agent_core::account_backup::{
     CheckSummary, JobTimes, RestoreBlock, ARCHIVE_SUFFIXES,
 };
 use coco_agent_core::apps::run_command;
-use coco_agent_core::db::DbEngine;
+use coco_agent_core::db::{grant_name, DbEngine};
 use coco_agent_core::pg_import::{
     bounded_lines, dump_kind, import_login, owner_query, pump_script, DumpKind, ImportTarget,
     PsqlLog,
@@ -1163,7 +1163,8 @@ fn import_mysql(db: &str, dump: File) -> Result<()> {
     let pass = random_hex(16)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     run_timeout(deadline, "/usr/bin/mariadb", &[], Some(format!(
-        "CREATE USER '{user}'@'localhost' IDENTIFIED BY '{pass}';\nGRANT ALL PRIVILEGES ON `{db}`.* TO '{user}'@'localhost';\n"
+        "CREATE USER '{user}'@'localhost' IDENTIFIED BY '{pass}';\nGRANT ALL PRIVILEGES ON `{}`.* TO '{user}'@'localhost';\n",
+        grant_name(db)
     ).as_bytes()))?;
     let cnf = PathBuf::from(format!("/run/{user}.cnf"));
     let result = (|| -> Result<()> {
