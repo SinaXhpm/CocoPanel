@@ -1,5 +1,6 @@
 """End-to-end systemd + cgroup v2 + multi-tenant nginx/PHP-FPM isolation test on Debian 13."""
 
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
@@ -106,13 +107,20 @@ def check(executable):
             # Installation provisions these root-owned, tenant-readable config directories.
             for directory in ("account-nginx", "php-fpm"):
                 (work / directory).mkdir(mode=0o755)
+            web_logs = work / "web-logs"
+            web_logs.mkdir(mode=0o755)
             customer_conf = work / "customer.conf"
             customer_conf.write_text(
                 f"user www-data;\n"
                 f"pid {work}/customer-nginx.pid;\n"
                 f"error_log {work}/customer-error.log warn;\n"
                 f"events {{}}\n"
-                f"http {{ access_log off; include {customer_sites}/*.conf; }}\n"
+                # As in deploy/nginx/coco-customer-routes.conf.
+                f"http {{\n"
+                f"  log_format coco_traffic '$msec $upstream_addr $request_length $bytes_sent $status';\n"
+                f"  access_log {web_logs}/traffic.log coco_traffic;\n"
+                f"  include {customer_sites}/*.conf;\n"
+                f"}}\n"
             )
 
             cert, key = work / "mgmt.crt", work / "mgmt.key"
@@ -174,6 +182,7 @@ def check(executable):
                         "AccountNginxDir": str(work / "account-nginx"),
                         "PhpFpmDir": str(work / "php-fpm"),
                         "WebAccessDir": str(web_access),
+                        "WebLogDir": str(web_logs),
                         "TlsDir": str(work / "tls"),
                         "FirewallPath": str(work / "coco.nft"),
                         "SshdDropinDir": str(work / "sshd.d"),
@@ -397,6 +406,37 @@ def check(executable):
                 print(f"PASS: {high_events() - before_high} tenant memory.high events; neighbor and management responded", flush=True)
             finally:
                 subprocess.run(["systemctl", "stop", memory_unit], stderr=subprocess.DEVNULL, check=False)
+
+            # More processes than the plan's 64, and more requests at once than
+            # its 8: the usage report counts each limit, for alice only.
+            subprocess.run(["systemd-run", "--quiet", "--wait", "--collect", "--slice=coco-acct-alice.slice",
+                            "-p", "User=alice", "-p", "RuntimeMaxSec=20", "/bin/sh", "-c",
+                            "for i in $(seq 80); do sleep 3 & done; wait"], stderr=subprocess.DEVNULL, check=False)
+            (public / "slow.php").write_text("<?php sleep(1);\n")
+            os.chown(public / "slow.php", 45000, 45000)
+            def slow(_):
+                conn = http.client.HTTPConnection("127.0.0.1", 18080, timeout=30)
+                try:
+                    conn.request("GET", "/slow.php", headers={"Host": "alice.example.test"})
+                    return conn.getresponse().status
+                finally:
+                    conn.close()
+            with ThreadPoolExecutor(16) as pool:
+                refused = list(pool.map(slow, range(16))).count(508)
+            assert refused > 0, refused
+            usage = {row["user"]: row for row in json.loads(subprocess.check_output(
+                [executable, "-policy", str(policy), "-state", str(state), "-usage"], text=True))}
+            assert usage["alice"]["limited_requests"] == refused, (usage["alice"], refused)
+            assert usage["bob"]["limited_requests"] == 0, usage["bob"]
+            limits = usage["alice"]["cgroup"]
+            assert limits["cpu_nr_throttled"] > 0, limits
+            if Path("/proc/pressure/memory").exists():
+                assert limits["memory_stalled_usec"] > 0, limits
+            if tuple(map(int, os.uname().release.split(".")[:2])) >= (6, 11):
+                assert limits["pids_max_count"] > 0 and usage["bob"]["cgroup"]["pids_max_count"] == 0, usage
+            else:
+                assert "pids_max_count" not in limits, limits
+            print(f"PASS: the usage report counts the limits alice reached: {refused} refused requests, {limits}", flush=True)
 
             # Suspend alice: her services stop and site returns 403, while bob and management stay 200.
             # systemd still runs a job whose file has gone missing: that one has to end too.

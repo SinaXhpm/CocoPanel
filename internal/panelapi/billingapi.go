@@ -192,7 +192,8 @@ func (s *Server) primaryIP(ctx context.Context) string {
 	return ""
 }
 
-// planLimits are the plan fields billing systems show.
+// planLimits are the plan fields billing systems and the resource history
+// show.
 type planLimits struct {
 	DiskMiB           uint32 `json:"DiskMiB"`
 	MaxDomains        uint32 `json:"MaxDomains"`
@@ -200,6 +201,13 @@ type planLimits struct {
 	MaxFtpAccounts    uint32 `json:"MaxFtpAccounts"`
 	MaxMailboxes      uint32 `json:"MaxMailboxes"`
 	MonthlyTrafficMiB uint32 `json:"MonthlyTrafficMiB"`
+	// What an account is held to while it runs.
+	CPUQuotaPercent   uint32 `json:"CPUQuotaPercent"`
+	MemoryMaxMiB      uint32 `json:"MemoryMaxMiB"`
+	MemoryHighMiB     uint32 `json:"MemoryHighMiB"`
+	TasksMax          uint32 `json:"TasksMax"`
+	MaxEntryProcesses uint32 `json:"MaxEntryProcesses"`
+	PhpConcurrencyCap uint32 `json:"PhpConcurrencyCap"`
 	// DisabledFeatures are the panel features the plan leaves out.
 	DisabledFeatures []string `json:"DisabledFeatures"`
 }

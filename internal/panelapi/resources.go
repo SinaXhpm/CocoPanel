@@ -11,19 +11,26 @@ import (
 
 // Resource history (cPanel/CloudLinux's Resource Usage): every account's
 // CPU, memory, disk IO, processes, disk space and traffic, sampled with the
-// alert checks and kept for a month.
+// alert checks and kept for a month. limits.go says when an account was at
+// one of its plan's limits.
 
 // usageReport is the part of the agent's usage report the history keeps.
 type usageReport struct {
 	User                  string `json:"user"`
 	DiskUsedBytes         int64  `json:"disk_used_bytes"`
 	MonthlyBandwidthBytes int64  `json:"monthly_bandwidth_bytes"`
+	LimitedRequests       *int64 `json:"limited_requests"`
 	Cgroup                *struct {
 		CPUUsageUsec       int64 `json:"cpu_usage_usec"`
 		MemoryCurrentBytes int64 `json:"memory_current_bytes"`
 		IOReadBytes        int64 `json:"io_read_bytes"`
 		IOWriteBytes       int64 `json:"io_write_bytes"`
 		PidsCurrent        int64 `json:"pids_current"`
+		// Left out by an older agent, or by a kernel that does not count it.
+		CPUThrottled *int64 `json:"cpu_nr_throttled"`
+		MemStalled   *int64 `json:"memory_stalled_usec"`
+		OOMKills     *int64 `json:"oom_kill_count"`
+		PidsRefused  *int64 `json:"pids_max_count"`
 	} `json:"cgroup"`
 }
 
@@ -36,12 +43,23 @@ func (s *Server) recordUsage(ctx context.Context, raw []byte, now time.Time) err
 	samples := make([]panelauth.UsageSample, 0, len(rows))
 	for _, r := range rows {
 		u := panelauth.UsageSample{Account: r.User, TS: now.Unix(), DiskBytes: r.DiskUsedBytes, TrafficBytes: r.MonthlyBandwidthBytes}
+		u.Limits[panelauth.LimitRequests] = counted(r.LimitedRequests)
 		if c := r.Cgroup; c != nil {
 			u.CPUUsec, u.MemBytes, u.IORead, u.IOWrite, u.Pids = c.CPUUsageUsec, c.MemoryCurrentBytes, c.IOReadBytes, c.IOWriteBytes, c.PidsCurrent
+			u.Limits[panelauth.LimitCPU], u.Limits[panelauth.LimitMemory] = counted(c.CPUThrottled), counted(c.MemStalled)
+			u.Limits[panelauth.LimitKilled], u.Limits[panelauth.LimitProcesses] = counted(c.OOMKills), counted(c.PidsRefused)
 		}
 		samples = append(samples, u)
 	}
 	return s.cfg.Auth.AddUsageSamples(ctx, samples, now)
+}
+
+// counted is a counter of the report, or -1 when the report has none.
+func counted(v *int64) int64 {
+	if v == nil {
+		return -1
+	}
+	return *v
 }
 
 // resourcePoint is one bucket of the history.
@@ -54,52 +72,82 @@ type resourcePoint struct {
 	Pids         int64   `json:"pids"` // highest
 	DiskBytes    int64   `json:"disk_bytes"`
 	TrafficBytes int64   `json:"traffic_bytes"`
+	// Limits has the limits the account was at, with their amount.
+	Limits map[string]float64 `json:"limits,omitempty"`
 }
 
-// resourceHistory turns samples into buckets of `step`: CPU and IO as rates
+// usageSpan sums an account's samples over a time: CPU and IO as rates
 // between samples (a counter that went down, after a restart, is skipped),
-// memory and processes at their highest, disk and traffic at their last.
+// memory and processes at their highest, disk space at its last.
+type usageSpan struct {
+	cpu, ior, iow, secs float64
+	mem, pids, disk     int64
+	month               int64 // the month's traffic so far
+	traffic             int64 // the traffic in this time
+	limits              [panelauth.LimitKinds]limitHits
+}
+
+// add takes the next sample, and the one before it, if there is one.
+func (u *usageSpan) add(prev *panelauth.UsageSample, s panelauth.UsageSample) {
+	u.mem, u.pids = max(u.mem, s.MemBytes), max(u.pids, s.Pids)
+	u.disk, u.month = s.DiskBytes, s.TrafficBytes
+	if prev == nil || s.TS <= prev.TS {
+		return
+	}
+	dt := float64(s.TS - prev.TS)
+	u.traffic += since(prev.TrafficBytes, s.TrafficBytes)
+	for kind := range u.limits {
+		u.limits[kind].add(kind, since(prev.Limits[kind], s.Limits[kind]), dt, s.TS)
+	}
+	if s.CPUUsec < prev.CPUUsec || s.IORead < prev.IORead || s.IOWrite < prev.IOWrite {
+		return
+	}
+	u.cpu += float64(s.CPUUsec - prev.CPUUsec)
+	u.ior += float64(s.IORead - prev.IORead)
+	u.iow += float64(s.IOWrite - prev.IOWrite)
+	u.secs += dt
+}
+
+// rates are the CPU use in percent of one core, and the bytes read and
+// written a second.
+func (u *usageSpan) rates() (cpu, read, write float64) {
+	if u.secs == 0 {
+		return 0, 0, 0
+	}
+	return u.cpu / u.secs / 1e6 * 100, u.ior / u.secs, u.iow / u.secs
+}
+
+// since is what a running total grew by. One that went down began again,
+// after a restart or a new month; one of -1 was not counted.
+func since(prev, cur int64) int64 {
+	switch {
+	case prev < 0 || cur < 0:
+		return 0
+	case cur < prev:
+		return cur
+	}
+	return cur - prev
+}
+
+// resourceHistory turns samples into buckets of `step`.
 func resourceHistory(samples []panelauth.UsageSample, step time.Duration) []resourcePoint {
 	out := []resourcePoint{}
-	type acc struct {
-		p                   resourcePoint
-		cpu, ior, iow, secs float64
-	}
-	var cur *acc
-	flush := func() {
-		if cur == nil {
-			return
-		}
-		if cur.secs > 0 {
-			cur.p.CPUPercent = cur.cpu / cur.secs / 1e6 * 100
-			cur.p.IOReadBps = cur.ior / cur.secs
-			cur.p.IOWriteBps = cur.iow / cur.secs
-		}
-		out = append(out, cur.p)
-	}
-	for i, s := range samples {
+	var cur usageSpan
+	var prev *panelauth.UsageSample
+	for i := range samples {
+		s := samples[i]
 		bucket := s.TS - s.TS%int64(step.Seconds())
-		if cur == nil || cur.p.TS != bucket {
-			flush()
-			cur = &acc{p: resourcePoint{TS: bucket}}
+		if len(out) == 0 || out[len(out)-1].TS != bucket {
+			cur = usageSpan{}
+			out = append(out, resourcePoint{TS: bucket})
 		}
-		cur.p.MemBytes = max(cur.p.MemBytes, s.MemBytes)
-		cur.p.Pids = max(cur.p.Pids, s.Pids)
-		cur.p.DiskBytes, cur.p.TrafficBytes = s.DiskBytes, s.TrafficBytes
-		if i == 0 {
-			continue
-		}
-		prev := samples[i-1]
-		dt := float64(s.TS - prev.TS)
-		if dt <= 0 || s.CPUUsec < prev.CPUUsec || s.IORead < prev.IORead || s.IOWrite < prev.IOWrite {
-			continue
-		}
-		cur.cpu += float64(s.CPUUsec - prev.CPUUsec)
-		cur.ior += float64(s.IORead - prev.IORead)
-		cur.iow += float64(s.IOWrite - prev.IOWrite)
-		cur.secs += dt
+		cur.add(prev, s)
+		p := &out[len(out)-1]
+		p.CPUPercent, p.IOReadBps, p.IOWriteBps = cur.rates()
+		p.MemBytes, p.Pids, p.DiskBytes, p.TrafficBytes = cur.mem, cur.pids, cur.disk, cur.month
+		p.Limits = limitAmounts(cur.limits)
+		prev = &samples[i]
 	}
-	flush()
 	return out
 }
 
@@ -119,8 +167,10 @@ func (s *Server) handleResourceHistory(w http.ResponseWriter, r *http.Request, s
 		writeErr(w, http.StatusInternalServerError, "could not read the history")
 		return
 	}
+	hits, uncounted := s.limitReport(r.Context(), sess, acct.Plan, samples)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": acct.Account,
-		"step_seconds": int(step.Seconds()), "points": resourceHistory(samples, step)})
+		"step_seconds": int(step.Seconds()), "points": resourceHistory(samples, step),
+		"limit_hits": hits, "limits_not_counted": uncounted})
 }
 
 // hostReport is the part of the agent's host health the server history keeps.

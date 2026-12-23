@@ -33,7 +33,8 @@ var catalog = []Tool{
 			{Name: "range", Type: "string", Enum: []string{"day", "week", "month"}, Desc: "How far back; day if left out."},
 		},
 		Description: "An account's CPU, memory, disk IO, processes, disk space and traffic over the last day, " +
-			"week or month. Use it to see when a slowdown or a spike started.",
+			"week or month, and which of its plan's limits it reached, when, what that means and what helps. " +
+			"Use it to see when a slowdown or a spike started, and for 'resource limit reached' (error 508).",
 	},
 	{
 		Name: "get_server_history", Kind: Read, Roles: ForAdmin, Method: "GET", Path: "/api/v1/stats/server",

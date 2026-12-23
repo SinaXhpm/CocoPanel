@@ -483,14 +483,17 @@ def check(executable):
                 usage_rows = {row["user"]: row for row in json.loads(usage_out)}
                 assert usage_rows["alice"]["monthly_bandwidth_bytes"] == 2048
                 assert usage_rows["alice"]["disk_used_bytes"] > 0
-                # A second run counts only what was appended since the first.
+                assert usage_rows["alice"]["limited_requests"] == 0
+                # A second run counts only what was appended since the first,
+                # here with the status, as the front server writes it now.
                 with (web_log_dir / "traffic.log").open("a") as log:
-                    log.write(f"{now:.3f} {sock} 2 100\n")
+                    log.write(f"{now:.3f} {sock} 1 50 200\n{now:.3f} {sock} 1 50 508\n")
                 usage_rows = {
                     row["user"]: row
                     for row in json.loads(subprocess.check_output([*agent_args, "-usage"], text=True))
                 }
                 assert usage_rows["alice"]["monthly_bandwidth_bytes"] == 2150
+                assert usage_rows["alice"]["limited_requests"] == 1
                 (alice_home / "logs" / "nginx-access.log").unlink()
 
                 # Simulate lost kernel quota and deleted vhost, then reconcile.

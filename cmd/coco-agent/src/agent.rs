@@ -38,9 +38,10 @@ use coco_agent_core::state::{
     RenderedConfigs, StoreSnapshot,
 };
 use coco_agent_core::usage::{
-    accumulate_traffic, build_account_usage, parse_cgroup_cpu_stat, parse_cgroup_io_stat,
-    parse_cgroup_memory_events, parse_cgroup_u64, parse_repquota_csv, slice_cgroup_relpath,
-    utc_year_month, AccountUsageInput, AccountUsageReport, CgroupSliceUsage, TrafficLedger,
+    accumulate_traffic, build_account_usage, parse_cgroup_cpu_stat, parse_cgroup_events,
+    parse_cgroup_io_stat, parse_cgroup_pressure, parse_cgroup_u64, parse_repquota_csv,
+    slice_cgroup_relpath, utc_year_month, AccountUsageInput, AccountUsageReport, CgroupSliceUsage,
+    TrafficLedger,
 };
 use coco_agent_core::Result;
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
@@ -3281,11 +3282,15 @@ fn measure_dir_bytes_bounded(root: &Path, max_entries: usize) -> u64 {
 
 pub(crate) fn read_cgroup_slice_usage(slice_name: &str) -> Option<CgroupSliceUsage> {
     // systemd nests `coco-acct-<a>.slice` under `coco.slice/coco-acct.slice/`.
-    let base = Path::new("/sys/fs/cgroup").join(slice_cgroup_relpath(slice_name)?);
+    read_cgroup_usage(&Path::new("/sys/fs/cgroup").join(slice_cgroup_relpath(slice_name)?))
+}
+
+fn read_cgroup_usage(base: &Path) -> Option<CgroupSliceUsage> {
     if !base.is_dir() {
         return None;
     }
 
+    // A file this kernel does not have reads as empty.
     let read_opt = |name: &str| read_optional_regular_bounded(&base.join(name), 64 << 10).ok();
     let (cpu_usage_usec, cpu_nr_throttled) = read_opt("cpu.stat")
         .and_then(|b| parse_cgroup_cpu_stat(&b).ok())
@@ -3297,8 +3302,16 @@ pub(crate) fn read_cgroup_slice_usage(slice_name: &str) -> Option<CgroupSliceUsa
         .and_then(|b| parse_cgroup_u64(&b).ok())
         .unwrap_or(0);
     let oom_kill_count = read_opt("memory.events")
-        .and_then(|b| parse_cgroup_memory_events(&b).ok())
+        .and_then(|b| parse_cgroup_events(&b, "oom_kill").ok())
         .unwrap_or(0);
+    let memory_stalled_usec =
+        read_opt("memory.pressure").and_then(|b| parse_cgroup_pressure(&b).ok());
+    // The kernels that count a slice's refused processes in `pids.events`
+    // also have the `local` file; before, only the service that asked did.
+    let pids_max_count = read_opt("pids.events.local")
+        .filter(|local| !local.is_empty())
+        .and_then(|_| read_opt("pids.events"))
+        .and_then(|b| parse_cgroup_events(&b, "max").ok());
     let (io_read_bytes, io_write_bytes) = read_opt("io.stat")
         .and_then(|b| parse_cgroup_io_stat(&b).ok())
         .unwrap_or((0, 0));
@@ -3315,6 +3328,8 @@ pub(crate) fn read_cgroup_slice_usage(slice_name: &str) -> Option<CgroupSliceUsa
         io_read_bytes,
         io_write_bytes,
         pids_current,
+        memory_stalled_usec,
+        pids_max_count,
     })
 }
 
@@ -3520,10 +3535,11 @@ fn collect_usage(
             .get(&rec.plan)
             .ok_or("persisted account plan missing from policy")?;
         let quota = quotas.get(&rec.project).copied().unwrap_or_default();
-        let bw = ledger
+        let traffic = ledger
             .accounts
             .get(&rec.account)
-            .map_or(0, |m| m.bytes_in_month(now_month));
+            .copied()
+            .unwrap_or_default();
         let db_used_bytes = db_bytes.get(&*rec.account).copied().unwrap_or(0);
         let cgroup = read_cgroup_slice_usage(&paths.slice_name);
         let container_storage_bytes = measure_dir_bytes_bounded(
@@ -3541,8 +3557,9 @@ fn collect_usage(
             inodes_limit: plan_policy.inodes,
             db_used_bytes,
             db_limit_mib: plan_policy.max_database_mib,
-            monthly_bandwidth_bytes: bw,
+            monthly_bandwidth_bytes: traffic.bytes_in_month(now_month),
             traffic_limit_mib: plan_policy.monthly_traffic_mib,
+            limited_requests: traffic.limited,
             cgroup,
             container_count: rec.apps.iter().map(|a| a.container_count() as u32).sum(),
             container_storage_bytes,
@@ -4658,6 +4675,36 @@ mod traffic_tests {
             .unwrap()
             .as_secs();
         format!("{now}.000 unix:/run/coco-accounts/{account}/web.sock {req} {sent}\n")
+    }
+
+    #[test]
+    fn a_kernel_that_does_not_count_a_limit_says_so() {
+        let dir = std::env::temp_dir().join(format!("coco-cgroup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(read_cgroup_usage(&dir).is_none());
+        fs::create_dir_all(&dir).unwrap();
+        // Before Linux 6.11, without PSI: no `local` file and no pressure.
+        fs::write(dir.join("cpu.stat"), "usage_usec 5\nnr_throttled 3\n").unwrap();
+        fs::write(dir.join("memory.events"), "high 9\noom_kill 2\n").unwrap();
+        fs::write(dir.join("pids.events"), "max 0\n").unwrap();
+        let u = read_cgroup_usage(&dir).unwrap();
+        assert_eq!((u.cpu_nr_throttled, u.oom_kill_count), (3, 2));
+        assert_eq!((u.memory_stalled_usec, u.pids_max_count), (None, None));
+
+        fs::write(dir.join("pids.events"), "max 4\n").unwrap();
+        fs::write(dir.join("pids.events.local"), "max 0\n").unwrap();
+        fs::write(
+            dir.join("memory.pressure"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=70\n\
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=60\n",
+        )
+        .unwrap();
+        let u = read_cgroup_usage(&dir).unwrap();
+        assert_eq!(
+            (u.memory_stalled_usec, u.pids_max_count),
+            (Some(70), Some(4))
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

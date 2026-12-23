@@ -296,6 +296,7 @@ func (s *Server) registerRoutes() {
 	s.route("GET /api/v1/logs", s.withSession(false, s.handleAccountLogs))
 	s.route("GET /api/v1/stats", s.withSession(false, s.handleAccountStats))
 	s.route("GET /api/v1/stats/resources", s.withSession(false, s.handleResourceHistory))
+	s.route("GET /api/v1/stats/top", s.withSession(false, s.handleTopAccounts))
 	s.route("GET /api/v1/stats/server", s.withSession(false, s.handleServerHistory))
 	s.route("GET /api/v1/web/settings", s.withSession(false, s.handleGetWebSettings))
 	s.route("POST /api/v1/web/settings", s.withSession(true, s.handleSetWebSettings))

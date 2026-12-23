@@ -21,6 +21,15 @@ pub struct CgroupSliceUsage {
     pub io_read_bytes: u64,
     pub io_write_bytes: u64,
     pub pids_current: u64,
+    /// Time in which something in the account waited because its memory was
+    /// used up. None where the kernel does not measure it (PSI is off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_stalled_usec: Option<u64>,
+    /// New processes refused because the account, or one of its apps, had as
+    /// many as it may have. None before Linux 6.11, which did not count them
+    /// for a slice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_max_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +59,10 @@ pub struct AccountUsageReport {
     pub traffic_percent: u8,
     #[serde(default)]
     pub traffic_exceeded: bool,
+    /// Requests answered with the 508 page so far: the account had too many
+    /// at once. It only ever goes up, whatever the month.
+    #[serde(default)]
+    pub limited_requests: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup: Option<CgroupSliceUsage>,
     #[serde(default)]
@@ -154,6 +167,9 @@ pub struct MonthBytes {
     pub month: u32,
     /// Bytes received plus bytes sent in `month`.
     pub bytes: u64,
+    /// Requests answered with status 508, in all months together.
+    #[serde(default)]
+    pub limited: u64,
 }
 
 impl MonthBytes {
@@ -182,10 +198,11 @@ impl MonthBytes {
 ///
 /// The front web server, which accounts cannot touch, writes one line per
 /// proxied request to a root-owned log (`deploy/nginx/coco-customer-routes.conf`):
-/// `<unix time with ms> <upstream> <request bytes> <response bytes>`. The
-/// upstream is the account's own socket, so a client cannot attribute traffic
-/// to another account. Each run reads only what was appended since `offset`,
-/// so the size of the log does not matter.
+/// `<unix time with ms> <upstream> <request bytes> <response bytes> <status>`
+/// (no status in lines from before December 2026). The upstream is the
+/// account's own socket, so a client cannot attribute traffic to another
+/// account. Each run reads only what was appended since `offset`, so the size
+/// of the log does not matter.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TrafficLedger {
     /// Device and inode of the log file that `offset` belongs to.
@@ -221,7 +238,8 @@ pub fn accumulate_traffic(ledger: &mut TrafficLedger, chunk: &[u8], run_base: &s
             continue;
         };
         let mut fields = text.split_ascii_whitespace();
-        let (Some(ts), Some(upstream), Some(req), Some(sent), None) = (
+        let (Some(ts), Some(upstream), Some(req), Some(sent), status, None) = (
+            fields.next(),
             fields.next(),
             fields.next(),
             fields.next(),
@@ -239,11 +257,11 @@ pub fn accumulate_traffic(ledger: &mut TrafficLedger, chunk: &[u8], run_base: &s
         else {
             continue;
         };
-        ledger
-            .accounts
-            .entry(account.to_string())
-            .or_default()
-            .add(utc_year_month(secs), req.saturating_add(sent));
+        let counts = ledger.accounts.entry(account.to_string()).or_default();
+        counts.add(utc_year_month(secs), req.saturating_add(sent));
+        if status == Some("508") {
+            counts.limited = counts.limited.saturating_add(1);
+        }
     }
     complete.len()
 }
@@ -307,16 +325,34 @@ pub fn parse_cgroup_cpu_stat(bytes: &[u8]) -> Result<(u64, u64)> {
     Ok((usage_usec, nr_throttled))
 }
 
-/// Parses Linux cgroup v2 `memory.events` (`oom_kill`).
-pub fn parse_cgroup_memory_events(bytes: &[u8]) -> Result<u64> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "memory.events is not UTF-8")?;
+/// One counter of a cgroup v2 `*.events` file: `oom_kill` of `memory.events`,
+/// `max` of `pids.events`. 0 when the file does not have it.
+pub fn parse_cgroup_events(bytes: &[u8], key: &str) -> Result<u64> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "cgroup events are not UTF-8")?;
     for line in text.lines() {
         let mut parts = line.split_ascii_whitespace();
-        if let (Some("oom_kill"), Some(v)) = (parts.next(), parts.next()) {
-            return Ok(v.parse().unwrap_or(0));
+        if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+            if k == key {
+                return Ok(v.parse().unwrap_or(0));
+            }
         }
     }
     Ok(0)
+}
+
+/// Total microseconds in which at least one task waited, from a cgroup v2
+/// pressure file (`some avg10=0.00 avg60=0.00 avg300=0.00 total=1234`).
+pub fn parse_cgroup_pressure(bytes: &[u8]) -> Result<u64> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "cgroup pressure is not UTF-8")?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("some "))
+        .and_then(|fields| {
+            fields
+                .split_ascii_whitespace()
+                .find_map(|f| f.strip_prefix("total="))
+        })
+        .and_then(|total| total.parse().ok())
+        .ok_or_else(|| "cgroup pressure has no total".into())
 }
 
 /// Sums `rbytes=` and `wbytes=` across all block devices in cgroup v2 `io.stat`.
@@ -351,6 +387,7 @@ pub struct AccountUsageInput<'a> {
     pub db_limit_mib: u32,
     pub monthly_bandwidth_bytes: u64,
     pub traffic_limit_mib: u32,
+    pub limited_requests: u64,
     pub cgroup: Option<CgroupSliceUsage>,
     pub container_count: u32,
     pub container_storage_bytes: u64,
@@ -406,6 +443,7 @@ pub fn build_account_usage(input: AccountUsageInput<'_>) -> AccountUsageReport {
         traffic_exceeded: input.traffic_limit_mib > 0
             && input.monthly_bandwidth_bytes
                 >= u64::from(input.traffic_limit_mib).saturating_mul(1024 * 1024),
+        limited_requests: input.limited_requests,
         cgroup: input.cgroup,
         container_count: input.container_count,
         container_storage_bytes: input.container_storage_bytes,
@@ -431,6 +469,7 @@ mod tests {
             db_limit_mib: 0,
             monthly_bandwidth_bytes: 900 << 20,
             traffic_limit_mib: 1000,
+            limited_requests: 0,
             cgroup: None,
             container_count: 0,
             container_storage_bytes: 0,
@@ -475,6 +514,7 @@ mod tests {
             db_limit_mib: 0,
             monthly_bandwidth_bytes: 2048,
             traffic_limit_mib: 0,
+            limited_requests: 0,
             cgroup: None,
             container_count: 0,
             container_storage_bytes: 0,
@@ -493,9 +533,21 @@ mod tests {
         assert_eq!(usec, 1_250_000);
         assert_eq!(throttled, 3);
         assert_eq!(
-            parse_cgroup_memory_events(b"low 0\nhigh 4\nmax 1\noom 0\noom_kill 2\n").unwrap(),
+            parse_cgroup_events(b"low 0\nhigh 4\nmax 1\noom 0\noom_kill 2\n", "oom_kill").unwrap(),
             2
         );
+        assert_eq!(parse_cgroup_events(b"max 7\n", "max").unwrap(), 7);
+        assert_eq!(parse_cgroup_events(b"", "max").unwrap(), 0);
+        // "some", not "full", which comes second.
+        assert_eq!(
+            parse_cgroup_pressure(
+                b"some avg10=0.12 avg60=0.03 avg300=0.00 total=45678\n\
+full avg10=0.00 avg60=0.00 avg300=0.00 total=99\n"
+            )
+            .unwrap(),
+            45_678
+        );
+        assert!(parse_cgroup_pressure(b"").is_err());
         assert_eq!(
             parse_cgroup_io_stat(b"8:0 rbytes=4096 wbytes=8192 rios=1 wios=2\n").unwrap(),
             (4096, 8192)
@@ -521,6 +573,7 @@ mod tests {
             db_limit_mib: 2,
             monthly_bandwidth_bytes: 0,
             traffic_limit_mib: 0,
+            limited_requests: 12,
             cgroup: Some(CgroupSliceUsage {
                 cpu_usage_usec: usec,
                 cpu_nr_throttled: throttled,
@@ -530,6 +583,8 @@ mod tests {
                 io_read_bytes: 4096,
                 io_write_bytes: 8192,
                 pids_current: 4,
+                memory_stalled_usec: Some(45_678),
+                pids_max_count: None,
             }),
             container_count: 1,
             container_storage_bytes: 32 * 1024 * 1024,
@@ -537,6 +592,11 @@ mod tests {
         assert!(report.db_exceeded);
         assert!(report.exceeded_100);
         assert_eq!(report.container_count, 1);
+        // What the kernel does not count is left out, not 0.
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["cgroup"]["memory_stalled_usec"], 45_678);
+        assert!(json["cgroup"].get("pids_max_count").is_none());
+        assert_eq!(json["limited_requests"], 12);
     }
 
     #[test]
@@ -587,7 +647,8 @@ malformed line ignored\n";
             led.accounts["alice"],
             MonthBytes {
                 month: 202412,
-                bytes: 2000
+                bytes: 2000,
+                limited: 0
             }
         );
         assert_eq!(led.accounts["bob"].bytes, 10);
@@ -604,7 +665,8 @@ malformed line ignored\n";
             led.accounts["alice"],
             MonthBytes {
                 month: 202501,
-                bytes: 100
+                bytes: 100,
+                limited: 0
             }
         );
         assert_eq!(led.accounts["bob"].month, 202412);
@@ -619,5 +681,29 @@ malformed line ignored\n";
         assert_eq!(led.accounts["alice"].bytes_in_month(202501), 100);
         assert_eq!(led.accounts["alice"].bytes_in_month(202502), 0);
         assert_eq!(accumulate_traffic(&mut led, b"no newline yet", run), 0);
+
+        // With the status: traffic counts as before, and the 508 pages are
+        // counted in every month. Another field too many is no line of ours.
+        accumulate_traffic(
+            &mut led,
+            b"1735689700.000 unix:/run/coco-accounts/alice/web.sock 1 9 200\n\
+1735689700.000 unix:/run/coco-accounts/alice/web.sock 1 9 508\n\
+1735600009.000 unix:/run/coco-accounts/alice/web.sock 1 9 508\n\
+1735689700.000 - 1 9 508\n\
+1735689700.000 unix:/run/coco-accounts/alice/web.sock 1 508 200 508\n",
+            run,
+        );
+        assert_eq!(
+            led.accounts["alice"],
+            MonthBytes {
+                month: 202501,
+                bytes: 120,
+                limited: 2
+            }
+        );
+        assert_eq!(led.accounts["bob"].limited, 0);
+        // A ledger saved by an older agent has no such count.
+        let old: MonthBytes = serde_json::from_str(r#"{"month":202501,"bytes":5}"#).unwrap();
+        assert_eq!((old.bytes, old.limited), (5, 0));
     }
 }

@@ -49,13 +49,18 @@ func featureForPath(p string) (planFeature, bool) {
 	return planFeature{}, false
 }
 
-// disabledFeatures lists what an account's plan leaves out. When the agent
-// cannot answer, the plans it gave last still count.
+// disabledFeatures lists what an account's plan leaves out.
 func (s *Server) disabledFeatures(ctx context.Context, account string) []string {
 	acct, err := s.cfg.Auth.GetManagedAccount(ctx, account)
 	if err != nil {
 		return nil
 	}
+	return s.knownPlans(ctx)[acct.Plan].DisabledFeatures
+}
+
+// knownPlans returns the hosting plans. When the agent cannot answer, the
+// plans it gave last still count.
+func (s *Server) knownPlans(ctx context.Context) map[string]planLimits {
 	s.plans.mu.Lock()
 	plans, recentFailure := s.plans.plans, time.Since(s.plans.failedAt) < 15*time.Second
 	s.plans.mu.Unlock()
@@ -68,7 +73,7 @@ func (s *Server) disabledFeatures(ctx context.Context, account string) []string 
 			s.plans.mu.Unlock()
 		}
 	}
-	return plans[acct.Plan].DisabledFeatures
+	return plans
 }
 
 // featureGate keeps an account's own login, and its API tokens, from what

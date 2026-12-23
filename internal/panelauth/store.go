@@ -336,6 +336,13 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	for _, limit := range []string{"cpu", "memory", "killed", "processes", "requests"} {
+		// -1: an older release did not count it.
+		if err = addColumnIfMissing(db, "usage_samples", "limit_"+limit, "INTEGER NOT NULL DEFAULT -1"); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
 	if err = migratePasskeys(db); err != nil {
 		db.Close()
 		return nil, err

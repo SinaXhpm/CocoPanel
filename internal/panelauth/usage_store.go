@@ -18,7 +18,23 @@ type UsageSample struct {
 	Pids         int64
 	DiskBytes    int64
 	TrafficBytes int64
+	// Limits are running totals of how often, or how long, the account was
+	// at each of its plan's limits; -1 when it was not counted.
+	Limits [LimitKinds]int64
 }
+
+// The plan's limits that are counted, in the order of UsageSample.Limits.
+const (
+	LimitCPU       = iota // 100 ms periods in which its CPU time ran out
+	LimitMemory           // microseconds spent waiting for memory
+	LimitKilled           // programs ended because memory ran out
+	LimitProcesses        // new processes refused
+	LimitRequests         // requests answered with the 508 page
+	LimitKinds
+)
+
+const usageSampleColumns = `account, ts, cpu_usec, mem_bytes, io_read, io_write, pids, disk_bytes, traffic_bytes,
+	limit_cpu, limit_memory, limit_killed, limit_processes, limit_requests`
 
 // usageKeep is how long samples are kept.
 const usageKeep = 31 * 24 * time.Hour
@@ -34,9 +50,11 @@ func (s *Store) AddUsageSamples(ctx context.Context, samples []UsageSample, now 
 	defer tx.Rollback()
 	for _, u := range samples {
 		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO usage_samples
-			(account, ts, cpu_usec, mem_bytes, io_read, io_write, pids, disk_bytes, traffic_bytes)
-			SELECT account,?,?,?,?,?,?,?,? FROM managed_accounts WHERE account=?`,
-			u.TS, u.CPUUsec, u.MemBytes, u.IORead, u.IOWrite, u.Pids, u.DiskBytes, u.TrafficBytes, u.Account); err != nil {
+			(`+usageSampleColumns+`)
+			SELECT account,?,?,?,?,?,?,?,?,?,?,?,?,? FROM managed_accounts WHERE account=?`,
+			u.TS, u.CPUUsec, u.MemBytes, u.IORead, u.IOWrite, u.Pids, u.DiskBytes, u.TrafficBytes,
+			u.Limits[LimitCPU], u.Limits[LimitMemory], u.Limits[LimitKilled], u.Limits[LimitProcesses], u.Limits[LimitRequests],
+			u.Account); err != nil {
 			return err
 		}
 	}
@@ -48,35 +66,50 @@ func (s *Store) AddUsageSamples(ctx context.Context, samples []UsageSample, now 
 
 // UsageSamplesSince returns an account's samples from a moment on, oldest first.
 func (s *Store) UsageSamplesSince(ctx context.Context, account string, since time.Time) ([]UsageSample, error) {
-	return s.queryUsageSamples(ctx, `SELECT account, ts, cpu_usec, mem_bytes, io_read, io_write, pids, disk_bytes, traffic_bytes
-		FROM usage_samples WHERE account=? AND ts>=? ORDER BY ts`, account, since.Unix())
+	return s.queryUsageSamples(ctx, "SELECT "+usageSampleColumns+" FROM usage_samples WHERE account=? AND ts>=? ORDER BY ts",
+		account, since.Unix())
 }
 
 // RecentUsageSamples returns the samples of every panel account from a
-// moment on, by account and oldest first. CROSS JOIN keeps the accounts as
-// the outer loop, so each account's samples are read through the (account,
-// ts) key instead of scanning the whole table.
+// moment on, by account and oldest first.
 func (s *Store) RecentUsageSamples(ctx context.Context, since time.Time) ([]UsageSample, error) {
-	return s.queryUsageSamples(ctx, `SELECT u.account, u.ts, u.cpu_usec, u.mem_bytes, u.io_read, u.io_write, u.pids, u.disk_bytes, u.traffic_bytes
-		FROM managed_accounts m CROSS JOIN usage_samples u ON u.account = m.account
-		WHERE u.ts>=? ORDER BY u.account, u.ts`, since.Unix())
+	var out []UsageSample
+	err := s.EachUsageSample(ctx, RoleAdmin, "", since, func(u UsageSample) { out = append(out, u) })
+	return out, err
+}
+
+// EachUsageSample hands over the samples of the accounts a login manages
+// from a moment on, by account and oldest first, without keeping them all.
+// CROSS JOIN keeps the accounts as the outer loop, so each account's samples
+// are read through the (account, ts) key instead of scanning the whole table.
+func (s *Store) EachUsageSample(ctx context.Context, role, filter string, since time.Time, each func(UsageSample)) error {
+	where, args := scopeFilterClause(role, filter)
+	return s.eachUsageSample(ctx, each, `SELECT u.* FROM (SELECT account AS name FROM managed_accounts WHERE `+where+`) m
+		CROSS JOIN (SELECT `+usageSampleColumns+` FROM usage_samples) u ON u.account = m.name
+		WHERE u.ts>=? ORDER BY u.account, u.ts`, append(args, since.Unix())...)
 }
 
 func (s *Store) queryUsageSamples(ctx context.Context, query string, args ...any) ([]UsageSample, error) {
+	var out []UsageSample
+	err := s.eachUsageSample(ctx, func(u UsageSample) { out = append(out, u) }, query, args...)
+	return out, err
+}
+
+func (s *Store) eachUsageSample(ctx context.Context, each func(UsageSample), query string, args ...any) error {
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	var out []UsageSample
 	for rows.Next() {
 		var u UsageSample
-		if err := rows.Scan(&u.Account, &u.TS, &u.CPUUsec, &u.MemBytes, &u.IORead, &u.IOWrite, &u.Pids, &u.DiskBytes, &u.TrafficBytes); err != nil {
-			return nil, err
+		if err := rows.Scan(&u.Account, &u.TS, &u.CPUUsec, &u.MemBytes, &u.IORead, &u.IOWrite, &u.Pids, &u.DiskBytes, &u.TrafficBytes,
+			&u.Limits[LimitCPU], &u.Limits[LimitMemory], &u.Limits[LimitKilled], &u.Limits[LimitProcesses], &u.Limits[LimitRequests]); err != nil {
+			return err
 		}
-		out = append(out, u)
+		each(u)
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
 
 // HostSample is the server's state at one moment. CPU ticks and network
