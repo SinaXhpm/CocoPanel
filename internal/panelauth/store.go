@@ -301,7 +301,7 @@ func Open(dir string) (*Store, error) {
 	CREATE TABLE IF NOT EXISTS firewall_profiles (
 	  name TEXT PRIMARY KEY, spec_json TEXT NOT NULL,
 	  updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL
-	);`)
+	);` + brandTables)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -527,8 +527,9 @@ func (s *Store) EnableTOTP(ctx context.Context, username, code string) error {
 	return s.AppendAudit(ctx, username, RoleUser, "enable-totp", username, "local", "ok")
 }
 
-// SetupTOTP rotates a pending TOTP secret and returns its otpauth:// URI when 2FA is not yet active.
-func (s *Store) SetupTOTP(ctx context.Context, username string) (string, error) {
+// SetupTOTP rotates a pending TOTP secret and returns its otpauth:// URI when
+// 2FA is not yet active. The app shows the code under issuer.
+func (s *Store) SetupTOTP(ctx context.Context, username, issuer string) (string, error) {
 	var enabled int
 	if err := s.db.QueryRowContext(ctx, "SELECT totp_enabled FROM users WHERE username=?", username).Scan(&enabled); err != nil {
 		return "", err
@@ -547,7 +548,7 @@ func (s *Store) SetupTOTP(ctx context.Context, username string) (string, error) 
 	if _, err := s.db.ExecContext(ctx, "UPDATE users SET totp_secret=? WHERE username=? AND totp_enabled=0", sealed, username); err != nil {
 		return "", err
 	}
-	return TOTPURI("CocoPanel", username, secret), nil
+	return TOTPURI(issuer, username, secret), nil
 }
 
 // lockoutSeconds is how long a login stays locked after this many failed

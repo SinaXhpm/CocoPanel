@@ -4039,10 +4039,14 @@ pub fn run() -> Result<RunOutput> {
             });
         }
         if let AgentRequest::SendAlertMail {
-            to, subject, body, ..
+            to,
+            subject,
+            body,
+            from_name,
+            ..
         } = &req
         {
-            let details = crate::health::send_alert_mail(to, subject, body)?;
+            let details = crate::health::send_alert_mail(from_name, to, subject, body)?;
             let resp = AgentResponse::ok_with_details(None, details);
             return Ok(RunOutput {
                 exit_code: 0,

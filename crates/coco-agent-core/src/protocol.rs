@@ -583,6 +583,9 @@ pub enum AgentRequest {
         to: Vec<String>,
         subject: String,
         body: String,
+        /// The sender's name: a hosting company's own. Empty for CocoPanel.
+        #[serde(default)]
+        from_name: String,
         generation: i64,
     },
     /// Runs the administrator's null-route script ([`crate::nullroute`]) for
@@ -1746,6 +1749,11 @@ mod tests {
             ),
             (
                 r#"{"Action":"send-alert-mail","Owner":"root","To":["ops@example.com"],"Subject":"CocoPanel web1: 1 new problem","Body":"Disk / is 91% full.","Generation":1}"#,
+                "send-alert-mail",
+                "__host_health__",
+            ),
+            (
+                r#"{"Action":"send-alert-mail","Owner":"root","To":["ops@example.com"],"Subject":"Reset your panel password","Body":"x","FromName":"Müller Hosting","Generation":1}"#,
                 "send-alert-mail",
                 "__host_health__",
             ),

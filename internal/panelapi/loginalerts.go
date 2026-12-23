@@ -1,6 +1,7 @@
 package panelapi
 
 import (
+	"cmp"
 	"context"
 	"net/netip"
 	"sync"
@@ -41,20 +42,23 @@ func (s *Server) noteSignIn(ctx context.Context, username, with string, ip netip
 	if err != nil || u.Email == "" {
 		return
 	}
-	subject, text := loginAlertText(u.Username, s.alerts.serverName(), with, ip, now)
 	ctx = context.WithoutCancel(ctx)
 	s.notices.wg.Go(func() {
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
+		b := s.brandFor(ctx, s.brandOwner(ctx, u.Role, u.Username, u.Owner))
+		server := cmp.Or(s.brandPanelHost(ctx, b), s.alerts.serverName())
+		subject, text := loginAlertText(u.Username, server, with, ip, now)
 		result := "sent"
-		if err := s.sendMailTo(ctx, []string{u.Email}, subject, text); err != nil {
+		if err := s.sendMailTo(ctx, u, subject, text); err != nil {
 			result = "failed"
 		}
 		_ = s.cfg.Auth.AppendAudit(ctx, u.Username, u.Role, "login-alert", u.Username, ip.String(), result)
 	})
 }
 
-// loginAlertText says when and from where, and what to do. It has no link:
+// loginAlertText says when and from where, and what to do. It has no link to
+// the panel:
 // a mail with a sign-in link is what phishing looks like.
 func loginAlertText(username, server, with string, ip netip.Addr, at time.Time) (string, string) {
 	subject := "New sign-in to your panel login " + username
@@ -70,6 +74,6 @@ func loginAlertText(username, server, with string, ip netip.Addr, at time.Time) 
 		"     password and end the login's sessions.\n" +
 		"  3. Turn on two-factor authentication, and remove the passkeys and API\n" +
 		"     tokens you do not know: a new password leaves them as they are.\n\n" +
-		"This message has no links on purpose: open the panel the way you always do."
+		"This message has no link to the panel on purpose: open it the way you always do."
 	return subject, text
 }

@@ -218,7 +218,9 @@ func GenerateTOTPSecret() (string, error) {
 }
 
 // TOTPURI builds an otpauth:// URI for authenticator apps.
+// A colon would end the issuer early, and some apps show a + for a space.
 func TOTPURI(issuer, account, secret string) string {
+	issuer = strings.Join(strings.Fields(strings.ReplaceAll(issuer, ":", " ")), " ")
 	label := url.PathEscape(issuer + ":" + account)
 	q := url.Values{}
 	q.Set("secret", secret)
@@ -226,7 +228,7 @@ func TOTPURI(issuer, account, secret string) string {
 	q.Set("algorithm", "SHA1")
 	q.Set("digits", "6")
 	q.Set("period", "30")
-	return "otpauth://totp/" + label + "?" + q.Encode()
+	return "otpauth://totp/" + label + "?" + strings.ReplaceAll(q.Encode(), "+", "%20")
 }
 
 // ComputeTOTP computes a 6-digit RFC 6238 code at `at`.

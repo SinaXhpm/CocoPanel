@@ -15,6 +15,7 @@ import (
 	"mime/quotedprintable"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/netip"
 	"net/smtp"
 	"net/url"
@@ -63,7 +64,7 @@ func errText(err error) string {
 func (s *Server) deliver(ctx context.Context, st panelauth.AlertSettings, subject, text string, payload map[string]any, telegram func(text string) error) map[string]string {
 	results := map[string]string{}
 	if len(st.Emails) > 0 {
-		results["email"] = errText(s.sendAlertEmail(ctx, st, subject, text))
+		results["email"] = errText(s.sendAlertEmail(ctx, st, productName, subject, text))
 	}
 	if telegramOn(st) {
 		results["telegram"] = errText(telegram(subject + "\n\n" + text))
@@ -83,16 +84,21 @@ func (s *Server) deliver(ctx context.Context, st panelauth.AlertSettings, subjec
 	return results
 }
 
-func (s *Server) sendAlertEmail(ctx context.Context, st panelauth.AlertSettings, subject, text string) error {
+// sendAlertEmail mails st.Emails under the name of name.
+func (s *Server) sendAlertEmail(ctx context.Context, st panelauth.AlertSettings, name, subject, text string) error {
 	if st.MailVia == "smtp" {
-		return s.sendSMTP(ctx, st, subject, text)
+		return s.sendSMTP(ctx, st, name, subject, text)
 	}
 	apply := s.agentApply()
 	if apply == nil {
 		return errors.New("the agent is not available to send mail")
 	}
-	_, err := apply(ctx, agentclient.SendAlertMailRequest{Action: "send-alert-mail", Owner: "root",
-		To: st.Emails, Subject: subject, Body: text, Generation: 1})
+	req := agentclient.SendAlertMailRequest{Action: "send-alert-mail", Owner: "root",
+		To: st.Emails, Subject: subject, Body: text, Generation: 1}
+	if name != productName {
+		req.FromName = name
+	}
+	_, err := apply(ctx, req)
 	return err
 }
 
@@ -102,9 +108,9 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// buildMail is an alert as a mail message. The subject is made by the
+// buildMail is a message to admins or customers. The subject is made by the
 // panel; anything outside plain ASCII is replaced, so it stays one header.
-func buildMail(from string, to []string, subject, text, server string) []byte {
+func buildMail(from mail.Address, to []string, subject, text, server string) []byte {
 	clean := strings.Map(func(r rune) rune {
 		if r < 0x20 || r > 0x7e {
 			return '?'
@@ -112,10 +118,10 @@ func buildMail(from string, to []string, subject, text, server string) []byte {
 		return r
 	}, subject)
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "From: CocoPanel <%s>\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: <%d.%s@%s>\r\n"+
+	fmt.Fprintf(&b, "From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: <%d.%s@%s>\r\n"+
 		"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n"+
 		"Auto-Submitted: auto-generated\r\n\r\n",
-		from, strings.Join(to, ", "), clean, time.Now().UTC().Format(time.RFC1123Z), time.Now().Unix(), randomHex(6), server)
+		from.String(), strings.Join(to, ", "), clean, time.Now().UTC().Format(time.RFC1123Z), time.Now().Unix(), randomHex(6), server)
 	qp := quotedprintable.NewWriter(&b)
 	_, _ = qp.Write([]byte(strings.ReplaceAll(text, "\n", "\r\n")))
 	_ = qp.Close()
@@ -125,7 +131,7 @@ func buildMail(from string, to []string, subject, text, server string) []byte {
 // sendSMTP sends through the admin's mail server: TLS from the start, or
 // STARTTLS (required when offered as the setting), and a login only over
 // TLS.
-func (s *Server) sendSMTP(ctx context.Context, st panelauth.AlertSettings, subject, text string) error {
+func (s *Server) sendSMTP(ctx context.Context, st panelauth.AlertSettings, name, subject, text string) error {
 	port := st.SMTPPort
 	if port == 0 {
 		port = 587
@@ -187,7 +193,7 @@ func (s *Server) sendSMTP(ctx context.Context, st panelauth.AlertSettings, subje
 	if err != nil {
 		return err
 	}
-	if _, err := w.Write(buildMail(from, st.Emails, subject, text, hello)); err != nil {
+	if _, err := w.Write(buildMail(mail.Address{Name: name, Address: from}, st.Emails, subject, text, hello)); err != nil {
 		return err
 	}
 	if err := w.Close(); err != nil {

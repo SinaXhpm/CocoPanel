@@ -280,7 +280,7 @@ func (s *Server) sendAccountAlerts(ctx context.Context, st panelauth.AlertSettin
 		}
 		sent++
 		result := "sent"
-		if err := s.sendMailTo(ctx, []string{l.u.Email}, subject, text); err != nil {
+		if err := s.sendMailTo(ctx, l.u, subject, text); err != nil {
 			result = "failed"
 		}
 		_ = auth.AppendAudit(ctx, "system", "system", "alert-mail", l.u.Username, "", result)

@@ -43,12 +43,14 @@ type HostRequest struct {
 
 // SendAlertMailRequest hands one alert message to the server's mail system.
 type SendAlertMailRequest struct {
-	Action     string   `json:"Action"` // send-alert-mail
-	Owner      string   `json:"Owner"`
-	To         []string `json:"To"`
-	Subject    string   `json:"Subject"`
-	Body       string   `json:"Body"`
-	Generation int64    `json:"Generation"`
+	Action  string   `json:"Action"` // send-alert-mail
+	Owner   string   `json:"Owner"`
+	To      []string `json:"To"`
+	Subject string   `json:"Subject"`
+	Body    string   `json:"Body"`
+	// FromName is the sender's name; empty for CocoPanel.
+	FromName   string `json:"FromName,omitempty"`
+	Generation int64  `json:"Generation"`
 }
 
 // ListOffsiteSnapshotsRequest is list-offsite-snapshots.

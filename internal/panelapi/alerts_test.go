@@ -410,7 +410,7 @@ func TestSMTPDelivery(t *testing.T) {
 	st.SMTPPort, _ = strconv.Atoi(port)
 	s, _ := NewServer(Config{Auth: &panelauth.Store{}})
 	s.alerts.setServer("web1.example.net")
-	if err := s.sendAlertEmail(context.Background(), st, "CocoPanel web1: 1 new problem\r\nBcc: x@evil.example", "Disk / is 91% full — ünïcode\nsecond line"); err != nil {
+	if err := s.sendAlertEmail(context.Background(), st, productName, "CocoPanel web1: 1 new problem\r\nBcc: x@evil.example", "Disk / is 91% full — ünïcode\nsecond line"); err != nil {
 		t.Fatal(err)
 	}
 	g := <-done
@@ -432,6 +432,12 @@ func TestSendAlertMailWireFormat(t *testing.T) {
 	got, _ := json.Marshal(agentclient.SendAlertMailRequest{Action: "send-alert-mail", Owner: "root",
 		To: []string{"ops@example.com"}, Subject: "CocoPanel web1: 1 new problem", Body: "Disk / is 91% full.", Generation: 1})
 	want := `{"Action":"send-alert-mail","Owner":"root","To":["ops@example.com"],"Subject":"CocoPanel web1: 1 new problem","Body":"Disk / is 91% full.","Generation":1}`
+	if string(got) != want {
+		t.Fatalf("wire format changed:\n got %s\nwant %s", got, want)
+	}
+	got, _ = json.Marshal(agentclient.SendAlertMailRequest{Action: "send-alert-mail", Owner: "root",
+		To: []string{"ops@example.com"}, Subject: "Reset your panel password", Body: "x", FromName: "Müller Hosting", Generation: 1})
+	want = `{"Action":"send-alert-mail","Owner":"root","To":["ops@example.com"],"Subject":"Reset your panel password","Body":"x","FromName":"Müller Hosting","Generation":1}`
 	if string(got) != want {
 		t.Fatalf("wire format changed:\n got %s\nwant %s", got, want)
 	}

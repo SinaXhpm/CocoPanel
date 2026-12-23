@@ -138,6 +138,7 @@ func (s *Store) RevokeSessions(ctx context.Context, username, keepToken string) 
 
 // DeleteUser removes a login with its sessions, passkeys, API tokens, login
 // links, the networks it signed in from, and what it was told about alerts.
+// A reseller's branding goes with their last login.
 func (s *Store) DeleteUser(ctx context.Context, username string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -161,6 +162,15 @@ func (s *Store) DeleteUser(ctx context.Context, username string) error {
 		"DELETE FROM alert_mails WHERE username=?",
 	} {
 		if _, err := tx.ExecContext(ctx, q, username); err != nil {
+			return err
+		}
+	}
+	var left int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM users WHERE role=? AND owner=?", RoleReseller, username).Scan(&left); err != nil {
+		return err
+	}
+	if left == 0 {
+		if err := deleteBrand(ctx, tx, username); err != nil {
 			return err
 		}
 	}

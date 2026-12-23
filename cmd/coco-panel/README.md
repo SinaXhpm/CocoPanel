@@ -680,6 +680,31 @@ A site in under-attack mode shows every visitor the guard's browser check before
 
 A plan's `DisabledFeatures` (cPanel's feature lists) keep its accounts' own logins from those parts of the panel; `api-tokens` also stops the account's existing tokens. Admins and resellers still manage them for the account. `GET /api/v1/auth/me` lists them as `disabled_features`. Mail, databases, cron jobs, domains and SSH have their own limits in the plan (`MaxMailboxes`, `MaxDatabases`, `MaxCronJobs`, `MaxDomains`, `MaxShell`).
 
+## Branding
+
+The panel under a hosting company's own name. The server has one, set by the admins, and each reseller may have one of their own for their customers. Without any, everything says CocoPanel, as before. The panel's pages do not use it yet; only the API is here.
+
+| Endpoint | Who | What |
+|---|---|---|
+| `GET /api/v1/branding` | public | `{branding}` for the sign-in page, by the host name it was opened under |
+| `GET /api/v1/branding/images/{digest}` | public | A picture. A new picture has a new address, so browsers keep it |
+| `GET /api/v1/branding/settings?reseller=` | admin, reseller | `branding` as set (`null` without any), and `shown`: what the customers see |
+| `POST /api/v1/branding/settings` | admin, reseller | `{name, color, color_dark, support_url, support_email, panel_host}` replaces everything but the pictures; only `name` is needed |
+| `DELETE /api/v1/branding/settings?reseller=` | admin, reseller | Removes it with its pictures |
+| `PUT /api/v1/branding/images/{logo or icon}?reseller=` | admin, reseller | The file itself as the body: PNG, JPEG or GIF, at most 512 KiB, 2000 pixels a side and about a million in all |
+| `DELETE /api/v1/branding/images/{logo or icon}?reseller=` | admin, reseller | Removes the picture |
+
+Resellers reach only their own. Admins name a reseller with `reseller` (in the query, or in the body of `POST`); without it they mean the server's.
+
+- **Who sees which.** `GET /api/v1/auth/me` has the `branding` of the login: `name`, `color`, `color_dark` (for a dark page), `support_url`, `support_email`, `logo` and `icon` (addresses, or empty). An account's logins, mailboxes and FTP logins included, see their reseller's, else the server's. A reseller sees their own, admins the server's.
+- **Used whole.** Next to a reseller's name there is never the server's logo or support address, even when the reseller set none.
+- **Also in** the mail to customers and resellers (password resets, login alerts, problems, attacks: the sender's name, and the support address and page at the end), the name in authenticator apps, and the name a browser shows when it adds a passkey. The sender's address stays the one of the [alert settings](#alerts). Alerts to admins keep the name CocoPanel. An app or passkey added earlier keeps the name it has.
+- **`panel_host`** is the address a reseller's customers open the panel under, such as `panel.example.com`. The sign-in page there shows the reseller's branding, and password reset links and login alerts use it instead of the server's name. A reseller can take a name in a domain of one of their own accounts, an admin any; not the server's own name, nor one another reseller has. It has to lead to this server, and an admin adds it to the server certificate's extra names ([Certificates](#certificates)). Until both are so, links keep the server's name and `panel_host_problem` says what is missing.
+- **On other addresses** the sign-in page shows the server's branding. It does not go by customers' domains, or anyone could ask the panel which reseller a domain belongs to.
+- SVG is refused because it can hold scripts. The type of a picture is read from its contents.
+- Deleting a reseller's last login deletes their branding. Changes are in the audit log as `branding`.
+- `/cpanel`, `/whm` and `/webmail` on customers' sites still open the server's own name, and webmail has its own look.
+
 ## Services and processes
 
 | Endpoint | Who | What |

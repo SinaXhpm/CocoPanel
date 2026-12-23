@@ -461,7 +461,10 @@ func (s *Server) sendGuardNotices(ctx context.Context, now time.Time) {
 	keys := slices.SortedFunc(maps.Keys(w.Pending), func(a, b string) int {
 		return cmp.Or(cmp.Compare(w.Pending[a].First, w.Pending[b].First), strings.Compare(a, b))
 	})
-	type notice struct{ to, subject, text string }
+	type notice struct {
+		to            panelauth.UserInfo
+		subject, text string
+	}
 	var batch []notice
 	for _, key := range keys {
 		if len(batch) == maxGuardNotices {
@@ -476,14 +479,14 @@ func (s *Server) sendGuardNotices(ctx context.Context, now time.Time) {
 			continue
 		}
 		title, text := guardNoticeText(account, kind, p)
-		batch = append(batch, notice{u.Email, "Your hosting account " + account + ": " + title, text})
+		batch = append(batch, notice{u, "Your hosting account " + account + ": " + title, text})
 	}
 	// Saved first: a notice may get lost, but none goes out twice.
 	if s.saveGuardWatch(ctx, w) != nil {
 		return
 	}
 	for _, n := range batch {
-		_ = s.sendMailTo(ctx, []string{n.to}, n.subject, n.text)
+		_ = s.sendMailTo(ctx, n.to, n.subject, n.text)
 	}
 }
 

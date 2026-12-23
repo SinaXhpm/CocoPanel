@@ -2,7 +2,8 @@
 
 use crate::fs_ops::read_optional_regular_bounded;
 use coco_agent_core::health::{
-    count_queue, parse_failed_units, percent, render_alert_mail, validate_alert_mail, HostStats,
+    count_queue, from_header, parse_failed_units, percent, render_alert_mail, validate_alert_mail,
+    HostStats,
 };
 use coco_agent_core::policy::AgentPolicy;
 use coco_agent_core::Result;
@@ -173,8 +174,8 @@ fn host_stats() -> HostStats {
 }
 
 /// Hands one alert message to the local mail system.
-pub fn send_alert_mail(to: &[String], subject: &str, body: &str) -> Result<Value> {
-    validate_alert_mail(to, subject, body)?;
+pub fn send_alert_mail(from_name: &str, to: &[String], subject: &str, body: &str) -> Result<Value> {
+    validate_alert_mail(from_name, to, subject, body)?;
     let sendmail = "/usr/sbin/sendmail";
     if !Path::new(sendmail).exists() {
         return Err("this server has no mail system; use an SMTP server for alerts".into());
@@ -192,7 +193,14 @@ pub fn send_alert_mail(to: &[String], subject: &str, body: &str) -> Result<Value
     let mut rnd = [0u8; 8];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut rnd)?;
     let id: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
-    let message = render_alert_mail(&from, to, subject, body, now, &format!("{now}.{id}@{host}"));
+    let message = render_alert_mail(
+        &from_header(from_name, &from),
+        to,
+        subject,
+        body,
+        now,
+        &format!("{now}.{id}@{host}"),
+    );
     let mut child = Command::new("/usr/bin/timeout")
         .args(["--signal=KILL", "30", sendmail, "-i", "-f", &from, "--"])
         .args(to)
@@ -248,6 +256,6 @@ mod tests {
             st["mem_available_bytes"].as_u64().unwrap() > 0 && st["tasks"].as_u64().unwrap() > 0
         );
         // A message that could add headers is refused before sendmail runs.
-        assert!(send_alert_mail(&["a@b.example".into()], "x\nBcc: c@d.example", "y").is_err());
+        assert!(send_alert_mail("", &["a@b.example".into()], "x\nBcc: c@d.example", "y").is_err());
     }
 }

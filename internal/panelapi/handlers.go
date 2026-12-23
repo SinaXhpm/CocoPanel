@@ -110,11 +110,12 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, sess panelauth
 		"via":                sess.Via,
 		// The parts of the panel this login's plan leaves out.
 		"disabled_features": off,
+		"branding":          brandView(s.sessionBrand(r.Context(), sess)),
 	}))
 }
 
 func (s *Server) handleSetupTOTP(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
-	uri, err := s.cfg.Auth.SetupTOTP(r.Context(), sess.Username)
+	uri, err := s.cfg.Auth.SetupTOTP(r.Context(), sess.Username, s.sessionBrand(r.Context(), sess).Name)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

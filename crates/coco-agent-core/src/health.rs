@@ -173,8 +173,17 @@ pub fn validate_address(a: &str) -> Result<()> {
     }
 }
 
-/// Checks an alert mail: a few recipients, a one-line subject, a bounded body.
-pub fn validate_alert_mail(to: &[String], subject: &str, body: &str) -> Result<()> {
+/// Checks an alert mail: a sender's name on one line, a few recipients, a
+/// one-line subject, a bounded body.
+pub fn validate_alert_mail(
+    from_name: &str,
+    to: &[String],
+    subject: &str,
+    body: &str,
+) -> Result<()> {
+    if from_name.chars().count() > 60 || from_name.chars().any(char::is_control) {
+        return Err("the sender's name is one line of at most 60 characters".into());
+    }
     if to.is_empty() || to.len() > 10 {
         return Err("an alert goes to 1 to 10 addresses".into());
     }
@@ -213,8 +222,34 @@ pub fn mail_date(unix: i64) -> String {
     )
 }
 
-/// The whole message for `sendmail -i`. Headers come only from checked
-/// values; the body is plain UTF-8 text with long lines wrapped.
+/// The sender for the `From` header: a name in quotes, or RFC 2047 encoded
+/// words when it is not plain ASCII. Encoded lines stay within 76 characters.
+pub fn from_header(name: &str, address: &str) -> String {
+    if name.is_empty() {
+        return format!("CocoPanel <{address}>");
+    }
+    if name.is_ascii() {
+        let quoted = name.replace('\\', "\\\\").replace('"', "\\\"");
+        return format!("\"{quoted}\" <{address}>");
+    }
+    let mut words = vec![String::new()];
+    for c in name.chars() {
+        if words[words.len() - 1].len() + c.len_utf8() > 39 {
+            words.push(String::new());
+        }
+        let last = words.len() - 1;
+        words[last].push(c);
+    }
+    let words: Vec<String> = words
+        .iter()
+        .map(|w| format!("=?UTF-8?B?{}?=", crate::containers::base64(w.as_bytes())))
+        .collect();
+    format!("{}\n <{address}>", words.join("\n "))
+}
+
+/// The whole message for `sendmail -i`; `from` is [`from_header`]'s. Headers
+/// come only from checked values; the body is plain UTF-8 text with long lines
+/// wrapped.
 pub fn render_alert_mail(
     from: &str,
     to: &[String],
@@ -224,7 +259,7 @@ pub fn render_alert_mail(
     message_id: &str,
 ) -> String {
     let mut out = format!(
-        "From: CocoPanel <{from}>\nTo: {}\nSubject: {subject}\nDate: {}\nMessage-ID: <{message_id}>\n\
+        "From: {from}\nTo: {}\nSubject: {subject}\nDate: {}\nMessage-ID: <{message_id}>\n\
 MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\
 Auto-Submitted: auto-generated\nX-Auto-Response-Suppress: All\n\n",
         to.join(", "),
@@ -304,13 +339,45 @@ mod tests {
     }
 
     #[test]
+    fn sender_names() {
+        let at = "a@b.example";
+        assert_eq!(from_header("", at), "CocoPanel <a@b.example>");
+        assert_eq!(
+            from_header("Seller, Inc. <x@y.example>", at),
+            "\"Seller, Inc. <x@y.example>\" <a@b.example>"
+        );
+        assert_eq!(from_header(r#"a"b\"#, at), r#""a\"b\\" <a@b.example>"#);
+        assert_eq!(
+            from_header("Müller", at),
+            "=?UTF-8?B?TcO8bGxlcg==?=\n <a@b.example>"
+        );
+        // Long names take several words, each of whole characters.
+        let long = from_header(&"長".repeat(60), at);
+        let lines: Vec<&str> = long.split('\n').collect();
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[5], " <a@b.example>");
+        for (i, line) in lines[..5].iter().enumerate() {
+            assert!("From: ".len() + line.len() <= 76, "{line}");
+            assert_eq!(i > 0, line.starts_with(' '));
+            assert_eq!(
+                line.trim(),
+                format!("=?UTF-8?B?{}?=", "6ZW3".repeat(if i < 4 { 13 } else { 8 }))
+            );
+        }
+    }
+
+    #[test]
     fn alert_mail_is_safe() {
         let to = vec!["ops@example.com".to_string()];
-        assert!(validate_alert_mail(&to, "Disk full", "x").is_ok());
-        assert!(validate_alert_mail(&to, "Disk\nBcc: x@y.example", "x").is_err());
-        assert!(validate_alert_mail(&["a@b\nBcc: c@d.example".to_string()], "s", "x").is_err());
-        assert!(validate_alert_mail(&[], "s", "x").is_err());
-        assert!(validate_alert_mail(&to, "s", &"x".repeat(70 << 10)).is_err());
+        assert!(validate_alert_mail("", &to, "Disk full", "x").is_ok());
+        assert!(validate_alert_mail(&"ü".repeat(60), &to, "Disk full", "x").is_ok());
+        for bad in ["Seller\nBcc: x@y.example", "a\rb", &"x".repeat(61)] {
+            assert!(validate_alert_mail(bad, &to, "s", "x").is_err(), "{bad}");
+        }
+        assert!(validate_alert_mail("", &to, "Disk\nBcc: x@y.example", "x").is_err());
+        assert!(validate_alert_mail("", &["a@b\nBcc: c@d.example".to_string()], "s", "x").is_err());
+        assert!(validate_alert_mail("", &[], "s", "x").is_err());
+        assert!(validate_alert_mail("", &to, "s", &"x".repeat(70 << 10)).is_err());
         for bad in [
             "",
             "a",
@@ -326,7 +393,7 @@ mod tests {
         assert_eq!(mail_date(1_797_724_800), "Sun, 20 Dec 2026 00:00:00 +0000");
         let long = "é".repeat(600);
         let m = render_alert_mail(
-            "coco-alerts@web1.example",
+            &from_header("", "coco-alerts@web1.example"),
             &to,
             "Disk full",
             &format!("line one\r\n{long}"),

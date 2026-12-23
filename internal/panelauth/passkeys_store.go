@@ -2,6 +2,7 @@ package panelauth
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -58,6 +59,9 @@ type PasskeySite struct {
 	// Origins are the addresses the panel answers at under that name, such
 	// as https://server.example.com:2083.
 	Origins []string
+	// Name is what the browser calls the panel when it adds a passkey.
+	// Empty: CocoPanel.
+	Name string
 }
 
 // Passkey describes one passkey of a login.
@@ -93,7 +97,7 @@ func migratePasskeys(db *sql.DB) error {
 
 func (p PasskeySite) relyingParty() (*webauthn.WebAuthn, error) {
 	w, err := webauthn.New(&webauthn.Config{
-		RPID: p.Host, RPDisplayName: "CocoPanel", RPOrigins: p.Origins,
+		RPID: p.Host, RPDisplayName: cmp.Or(p.Name, "CocoPanel"), RPOrigins: p.Origins,
 		// The make of the device does not matter here, so do not ask for it.
 		AttestationPreference: protocol.PreferNoAttestation,
 		AuthenticatorSelection: protocol.AuthenticatorSelection{

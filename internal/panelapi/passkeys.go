@@ -128,7 +128,9 @@ func (s *Server) handleStartAddPasskey(w http.ResponseWriter, r *http.Request, s
 		writeErr(w, http.StatusForbidden, "the current password is wrong")
 		return
 	}
-	made, ceremony, err := s.cfg.Auth.StartAddPasskey(ctx, sess.Username, passkeySite(r), time.Now())
+	site := passkeySite(r)
+	site.Name = s.sessionBrand(ctx, sess).Name
+	made, ceremony, err := s.cfg.Auth.StartAddPasskey(ctx, sess.Username, site, time.Now())
 	if err != nil {
 		writePasskeyErr(w, err)
 		return

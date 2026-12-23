@@ -29,15 +29,17 @@ func validEmail(e string) bool {
 	return at > 0 && strings.Contains(e[at+1:], ".")
 }
 
-// sendMailTo sends a message through the alert mail settings (this
-// server's mail system or the admin's SMTP server) to other recipients.
-func (s *Server) sendMailTo(ctx context.Context, to []string, subject, text string) error {
+// sendMailTo sends a message to a login's address through the alert mail
+// settings (this server's mail system or the admin's SMTP server), in the
+// name of the branding the login sees.
+func (s *Server) sendMailTo(ctx context.Context, u panelauth.UserInfo, subject, text string) error {
 	st, err := s.cfg.Auth.GetAlertSettings(ctx)
 	if err != nil {
 		return err
 	}
-	st.Emails = to
-	return s.sendAlertEmail(ctx, st, subject, text)
+	st.Emails = []string{u.Email}
+	b := s.brandFor(ctx, s.brandOwner(ctx, u.Role, u.Username, u.Owner))
+	return s.sendAlertEmail(ctx, st, b.Name, subject, text+brandSignature(b))
 }
 
 // POST /api/v1/users/email {username, email, current_password}: your own
@@ -140,16 +142,19 @@ func (s *Server) handleResetRequest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, ok)
 		return
 	}
-	host := s.alerts.serverName()
-	if fqdn, err := s.serverFQDN(ctx); err == nil {
-		host = fqdn
+	host := s.brandPanelHost(ctx, s.brandFor(ctx, s.brandOwner(ctx, u.Role, u.Username, u.Owner)))
+	if host == "" {
+		host = s.alerts.serverName()
+		if fqdn, err := s.serverFQDN(ctx); err == nil {
+			host = fqdn
+		}
 	}
 	text := "Someone asked to reset the password of the panel login " + u.Username + ".\n\n" +
 		"To choose a new password, open this link within 30 minutes:\n\n" +
 		"https://" + host + ":2083/?reset=" + raw + "\n\n" +
 		"If you did not ask for this, ignore this message: the password stays as it is."
 	result := "sent"
-	if err := s.sendMailTo(ctx, []string{u.Email}, "Reset your panel password", text); err != nil {
+	if err := s.sendMailTo(ctx, u, "Reset your panel password", text); err != nil {
 		result = "failed"
 	}
 	_ = s.cfg.Auth.AppendAudit(ctx, u.Username, u.Role, "password-reset-request", u.Username, ip.String(), result)
