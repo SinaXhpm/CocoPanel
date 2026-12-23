@@ -4,7 +4,7 @@ use crate::account_backup::{
 use crate::addresses::{check_addresses_free, AccountAddresses};
 use crate::cron::{validate_cron_jobs, CronJobSpec};
 use crate::db::{
-    connection_share, render_connection_limit_sql, render_db_write_lock_sql,
+    connection_share, grant_name_fits, render_connection_limit_sql, render_db_write_lock_sql,
     render_drop_database_sql, render_drop_sql, render_mariadb_tuning_cnf,
     render_postgres_tuning_conf, render_provision_sql_with_options, validate_db_host,
     validate_db_identifier, DbAuth, DbEngine, DbResourceLimits,
@@ -2432,6 +2432,16 @@ pub fn plan_mutation(
                 )
                 .into());
             }
+            let is_new = !existing
+                .databases
+                .iter()
+                .any(|d| d.engine == *engine && d.db_name == *db_name);
+            if is_new && *engine == DbEngine::MariaDb && !grant_name_fits(db_name) {
+                return Err(format!(
+                    "the name {db_name} is too long: a MariaDB database may have 64 characters, and each _ counts as two"
+                )
+                .into());
+            }
             let norm_host = validate_db_host(*engine, host)?;
             let mode = if password_hash.is_some() {
                 "hash"
@@ -3851,6 +3861,20 @@ mod tests {
             "mariadb",
         )
         .unwrap();
+
+        // MariaDB has no room for the exact name of some. One from before
+        // keeps working, with a new password too.
+        let long = format!("alice_{}", "a_".repeat(25));
+        let e = ask(&store, provision, "alice", &long, &long, "mariadb").unwrap_err();
+        assert!(e.to_string().ends_with("each _ counts as two"), "{e}");
+        ask(&store, provision, "alice", &long, &long, "postgresql").unwrap();
+        store.accounts.get_mut("alice").unwrap().databases = vec![DatabaseBinding {
+            engine: DbEngine::MariaDb,
+            db_name: long.clone(),
+            db_user: long.clone(),
+            host: "localhost".into(),
+        }];
+        ask(&store, provision, "alice", &long, &long, "mariadb").unwrap();
 
         // Two that got one name before this rule: neither drops the other's.
         let mine = store.accounts["alice_b"].databases.clone();
