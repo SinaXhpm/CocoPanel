@@ -529,11 +529,13 @@ pub struct RunningStatement {
 ///
 /// Both engines let a session raise its own statement time limit
 /// (`SET max_statement_time` / `SET statement_timeout`), so the agent's
-/// watchdog enforces the plan limit from outside the session.
+/// watchdog enforces the plan limit from outside the session. MariaDB calls
+/// only some of them queries: PHP's own prepared statements are `Execute`,
+/// and events, which no limit of a user holds, are `Connect`.
 pub fn render_running_statements_sql(engine: DbEngine) -> &'static str {
     match engine {
         DbEngine::MariaDb => {
-            "SELECT ID, USER, TIME FROM information_schema.PROCESSLIST WHERE COMMAND = 'Query';"
+            "SELECT ID, USER, TIME FROM information_schema.PROCESSLIST WHERE INFO IS NOT NULL;"
         }
         DbEngine::PostgreSql => {
             "SELECT pid, usename, COALESCE(EXTRACT(EPOCH FROM (now() - query_start))::bigint, 0) \
@@ -945,6 +947,8 @@ CREATE DEFINER=`root`@`localhost` VIEW v AS SELECT 1;\n";
 
     #[test]
     fn finds_overdue_statements_of_tenant_users_only() {
+        // Not only those that MariaDB calls queries.
+        assert!(!render_running_statements_sql(DbEngine::MariaDb).contains("COMMAND"));
         let rows = parse_running_statements(
             b"11\talice_u\t75\n12\talice_u\t5\n13\troot\t9999\n14\tbob_u\t61\nbad row\n15\tbob_u\t-3\n",
         );
