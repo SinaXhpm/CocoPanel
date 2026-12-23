@@ -398,7 +398,10 @@ func (s *Server) accountAction(ctx context.Context, sess panelauth.Session, in a
 		// Before the account itself: a later account of the same name must
 		// never find this token.
 		s.forgetDNSTokens(ctx, acct.Account)
+		// With its mailbox list, mail log, certificates and usage history.
 		_ = s.cfg.Auth.DeleteManagedAccount(ctx, acct.Account)
+		s.dropUsage()
+		s.forgetUploads(ctx, acct.Account)
 		_ = s.cfg.Auth.DeleteAccountAddress(ctx, acct.Account) // free for the next
 		// Its mailbox and FTP logins go with it: a later account of the
 		// same name starts without them.

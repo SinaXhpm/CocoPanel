@@ -86,6 +86,8 @@ Every account is a login with the account's name and password (also its SSH, SFT
 
 Tokens cannot call `/api/v1/auth/*`, `/api/v1/tokens*` or `/api/v1/users/password`. Read-only tokens may only use `GET`.
 
+**Deleted accounts.** The name of a deleted account can be used again, also by another customer. So the panel deletes what it kept under the name together with the account: mailboxes, forwarders, filters, sender lists, mail log, DMARC reports, certificates, usage history and unfinished uploads, and with the login its sessions, passkeys, tokens, reset links and conversations with the AI assistant. The audit log stays whole, and the admins keep the alerts. What a deleted login used of the assistant still counts for the server, as `(deleted)`.
+
 **Login alerts.** After a sign-in with the password (`POST /api/v1/auth/login`) or a passkey (`POST /api/v1/auth/passkey/login`) from a network the login has not used in the last 90 days (an IPv4 /24 or an IPv6 /64), the panel mails the login's contact address, also when alerts are off. The mail says when (UTC) and from which address, and what to do if it was not them: change the password, which ends every other session, or ask the hosting provider, and remove unknown passkeys and API tokens, which a new password leaves alone. It has no links. A login's first sign-in only records its network; logins that signed in before this version start fresh the same way. Each login keeps its 50 most recent networks, and at most 3 notices go out per login per hour (more new networks are only recorded). Login links ("log in as", billing single sign-on) and API tokens neither send a notice nor record a network. Each notice is in the audit log as `login-alert` (`sent` or `failed`).
 
 ## Passkeys

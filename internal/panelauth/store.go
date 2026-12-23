@@ -113,7 +113,13 @@ func Open(dir string) (*Store, error) {
 		dbPath = "/" + filepath.ToSlash(dbPath)
 	}
 	u := url.URL{Scheme: "file", Path: dbPath}
-	db, err := sql.Open("sqlite", u.String()+"?_pragma=busy_timeout(5000)&_txlock=immediate")
+	// In the address, so that every connection of the pool has them: Exec
+	// would set them on one.
+	settings := url.Values{"_txlock": {"immediate"}, "_pragma": {
+		"busy_timeout(5000)", "synchronous(FULL)", "foreign_keys(ON)", "secure_delete(ON)",
+		"temp_store(MEMORY)", "cache_size(-2048)", // 8 MiB for all four
+	}}
+	db, err := sql.Open("sqlite", u.String()+"?"+settings.Encode())
 	if err != nil {
 		return nil, err
 	}
@@ -122,18 +128,6 @@ func Open(dir string) (*Store, error) {
 	if err = db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil || mode != "wal" {
 		db.Close()
 		return nil, fmt.Errorf("cannot enable SQLite WAL mode (%s)", mode)
-	}
-	for _, p := range []string{
-		"PRAGMA synchronous=FULL",
-		"PRAGMA temp_store=MEMORY",
-		"PRAGMA cache_size=-8192",
-		"PRAGMA foreign_keys=ON",
-		"PRAGMA secure_delete=ON",
-	} {
-		if _, err = db.Exec(p); err != nil {
-			db.Close()
-			return nil, err
-		}
 	}
 	_, err = db.Exec(`
 	CREATE TABLE IF NOT EXISTS users (
@@ -883,9 +877,61 @@ func (s *Store) CountManagedAccounts(ctx context.Context) (total, suspended int,
 	return total, suspended, err
 }
 
+// accountTables keep things under an account's name that nobody needs once
+// the account is gone. The name can then be used again, by another customer,
+// who must find none of them.
+var accountTables = []string{
+	"mailboxes", "mail_forwarders", "mail_filters", "mail_policies", "mail_events", "dmarc_reports",
+	"mail_routes", "tls_certs", "dnssec_rollovers", "usage_samples",
+}
+
+// DeleteManagedAccount removes an account and what is in accountTables under
+// its name. What needs more than a deletion (sessions, files, rules at a DNS
+// host) is the caller's: see TestDeletedAccountLeavesNothing for the list.
 func (s *Store) DeleteManagedAccount(ctx context.Context, account string) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM managed_accounts WHERE account=?", account)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, table := range append([]string{"managed_accounts"}, accountTables...) {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE account=?", account); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ForgetDeletedAccounts removes, once per database, what accounts and logins
+// deleted by an older release left behind.
+func (s *Store) ForgetDeletedAccounts(ctx context.Context) error {
+	const done = "deleted_accounts_forgotten"
+	if v, err := s.GetMeta(ctx, done); err != nil || v != "" {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var queries []string
+	for _, table := range accountTables {
+		queries = append(queries, "DELETE FROM "+table+" WHERE account NOT IN (SELECT account FROM managed_accounts)")
+	}
+	for _, q := range append(queries,
+		"DELETE FROM password_resets WHERE username NOT IN (SELECT username FROM users)",
+		"DELETE FROM ai_conversations WHERE username NOT IN (SELECT username FROM users)",
+		"DELETE FROM ai_messages WHERE conversation NOT IN (SELECT id FROM ai_conversations)",
+		"DELETE FROM ai_actions WHERE conversation NOT IN (SELECT id FROM ai_conversations)",
+	) {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return s.SetMeta(ctx, done, "1")
 }
 
 func (s *Store) SaveMigrationRun(ctx context.Context, runID, actor, account, product, status, snapshotID, reportJSON string) error {
