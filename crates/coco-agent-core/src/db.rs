@@ -69,11 +69,32 @@ pub fn validate_db_identifier(account: &str, ident: &str) -> Result<()> {
     Ok(())
 }
 
+/// How much of a database's name MariaDB keeps with the rights on it.
+const GRANT_NAME_CHARS: usize = 64;
+
 /// A database's name as a GRANT or REVOKE of MariaDB takes it. In those `_`
 /// stands for any character: rights on web_hop_main would open webshop_main,
 /// which is another account's.
+///
+/// `\_` is two characters, and MariaDB refuses a name that gets too long that
+/// way. No new database may have such a name (`grant_name_fits`). For one from
+/// before, as many `_` as fit are exact, from the left.
 pub fn grant_name(db_name: &str) -> String {
-    db_name.replace('_', "\\_")
+    let mut room = GRANT_NAME_CHARS.saturating_sub(db_name.len());
+    let mut exact = String::with_capacity(GRANT_NAME_CHARS);
+    for c in db_name.chars() {
+        if c == '_' && room > 0 {
+            exact.push('\\');
+            room -= 1;
+        }
+        exact.push(c);
+    }
+    exact
+}
+
+/// Whether MariaDB has room for the exact name of this database.
+pub fn grant_name_fits(db_name: &str) -> bool {
+    db_name.len() + db_name.matches('_').count() <= GRANT_NAME_CHARS
 }
 
 /// SQL that gives the rights on these databases, and those of their users,
@@ -93,16 +114,28 @@ pub fn render_exact_grants_sql<'a>(names: impl IntoIterator<Item = (&'a str, &'a
         of.join(",")
     };
     let mut sql = String::new();
+    // CHAR(92) is a backslash, whatever the SQL mode takes `\` for.
     for some in names.chunks(500) {
-        // CHAR(92) is a backslash, whatever the SQL mode takes `\` for.
+        // MariaDB would cut a name that gets too long, and its user would
+        // lose the database.
         let which = format!(
-            "INSTR(Db, '_') > 0 AND INSTR(Db, CHAR(92)) = 0 AND INSTR(Db, '%') = 0 AND (Db IN ({}) OR User IN ({}))",
+            "INSTR(Db, '_') > 0 AND INSTR(Db, CHAR(92)) = 0 AND INSTR(Db, '%') = 0 AND CHAR_LENGTH(REPLACE(Db, '_', '__')) <= {GRANT_NAME_CHARS} AND (Db IN ({}) OR User IN ({}))",
             list(some.iter().map(|n| n.0).collect()),
             list(some.iter().map(|n| n.1).collect())
         );
         // Those that have the exact name too go by what that says.
         sql.push_str(&format!(
             "UPDATE IGNORE mysql.db SET Db = REPLACE(Db, '_', CONCAT(CHAR(92), '_')) WHERE {which};\nDELETE FROM mysql.db WHERE {which};\n"
+        ));
+    }
+    let mut long: Vec<&str> = names.iter().map(|n| n.0).collect();
+    long.retain(|db| !grant_name_fits(db));
+    long.sort();
+    long.dedup();
+    for db in long {
+        let exact = grant_name(db).replace('\\', "|");
+        sql.push_str(&format!(
+            "UPDATE IGNORE mysql.db SET Db = REPLACE('{exact}', '|', CHAR(92)) WHERE Db = '{db}';\nDELETE FROM mysql.db WHERE Db = '{db}';\n"
         ));
     }
     if !sql.is_empty() {
@@ -920,6 +953,134 @@ CREATE DEFINER=`root`@`localhost` VIEW v AS SELECT 1;\n";
         assert!(sql.contains("(Db IN ('web_hop_main','web_main') OR User IN ('web_u'));\nDELETE"));
         assert!(!sql.contains("a'b"));
         assert!(sql.ends_with("FLUSH PRIVILEGES;\n"));
+    }
+
+    #[test]
+    fn a_long_name_keeps_its_rights() {
+        assert!(grant_name_fits(&"a_".repeat(21)));
+        assert!(!grant_name_fits(&"a_".repeat(22)));
+
+        // 62 characters: MariaDB has room for two more.
+        let long = "long_account_name_of_32_letters_shop_a_b_c_d_e_f_g_h_i_j_k_l_m";
+        let exact = grant_name(long);
+        assert_eq!(exact, long.replacen('_', "\\_", 2));
+        assert_eq!(exact.len(), GRANT_NAME_CHARS);
+
+        let sql = render_exact_grants_sql([
+            (long, "long_u"),
+            ("Web_WordPress", "web_u"),
+            (long, "long_ro"),
+        ]);
+        let own: Vec<&str> = sql
+            .lines()
+            .filter(|l| l.contains(&format!("WHERE Db = '{long}';")))
+            .collect();
+        assert_eq!(own.len(), 2, "{sql}");
+        assert!(own[0].contains(" SET Db = REPLACE('long|_account|_name_of_32_letters_shop_a_b"));
+        assert!(own[1].starts_with("DELETE FROM mysql.db WHERE "));
+        // The rule for all names leaves it out.
+        assert!(sql.contains("CHAR_LENGTH(REPLACE(Db, '_', '__')) <= 64 AND (Db IN ("));
+        assert!(!sql.contains("WHERE Db = 'Web_WordPress'"));
+    }
+
+    /// Tries the rights on a real server. `COCO_MARIADB` is the command that
+    /// opens its client as the administrator, such as `mariadb -uroot`.
+    #[test]
+    #[ignore = "needs a MariaDB server"]
+    fn rights_on_a_real_mariadb() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let client = std::env::var("COCO_MARIADB").expect("COCO_MARIADB is not set");
+        let secret = "StrongTokenValue1234";
+        let run = |user: &str, sql: &str| -> std::result::Result<String, String> {
+            let mut cmd = Command::new(client.split_whitespace().next().unwrap());
+            cmd.args(client.split_whitespace().skip(1))
+                .args(["-N", "-B"]);
+            if !user.is_empty() {
+                cmd.args([format!("-u{user}"), format!("-p{secret}")]);
+            }
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // A client that was refused no longer reads.
+            let _ = child.stdin.take().unwrap().write_all(sql.as_bytes());
+            let out = child.wait_with_output().unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+            match out.status.success() {
+                true => Ok(text(&out.stdout)),
+                false => Err(text(&out.stderr)),
+            }
+        };
+        let admin = |sql: &str| run("", sql).unwrap_or_else(|e| panic!("{sql}{e}"));
+        let maria = DbEngine::MariaDb;
+        let limits = DbResourceLimits::default();
+        let provision = |account: &str, db: &str, user: &str| {
+            let auth = DbAuth::Secret(secret);
+            render_provision_sql_with_options(maria, account, db, user, "localhost", auth, limits)
+                .unwrap()
+        };
+        let lock = |db: &str, on: bool| {
+            render_db_write_lock_sql(maria, "web", db, "web_u", "localhost", on).unwrap()
+        };
+        let old = |sql: String| sql.replace("\\_", "_");
+        let long = "web_shop_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u_v_w_x_y_z";
+        assert!(!grant_name_fits(long));
+
+        let all = ["webshop_main", "web_hop_main", "web_new", long];
+        for db in all {
+            admin(&format!("DROP DATABASE IF EXISTS `{db}`;"));
+        }
+        admin("DROP USER IF EXISTS 'webshop_u'@'localhost', 'web_u'@'localhost', 'web_admin'@'localhost';");
+
+        // As earlier versions left it: web reads what webshop has.
+        admin(&provision("webshop", "webshop_main", "webshop_u"));
+        admin(&old(provision("web", "web_hop_main", "web_u")));
+        admin(&old(provision("web", long, "web_u")));
+        for db in ["webshop_main", "web_hop_main", long] {
+            admin(&format!(
+                "CREATE TABLE `{db}`.t(a INT); INSERT INTO `{db}`.t VALUES(42);"
+            ));
+        }
+        admin("CREATE USER 'web_admin'@'localhost'; GRANT SELECT ON `web%`.* TO 'web_admin'@'localhost';");
+        let theirs = "SELECT a FROM webshop_main.t;";
+        assert_eq!(run("web_u", theirs).as_deref(), Ok("42"));
+
+        let write = |db: &str| run("web_u", &format!("INSERT INTO `{db}`.t VALUES(1);"));
+        let correct = render_exact_grants_sql([("web_hop_main", "web_u"), (long, "web_u")]);
+        let rights =
+            "SELECT User, HEX(Db), Insert_priv FROM mysql.db WHERE User LIKE 'web%' ORDER BY 1, 2;";
+        admin(&correct);
+        let after = admin(rights);
+        admin(&correct);
+        assert_eq!(admin(rights), after, "a second time changes nothing");
+        assert!(after.contains("web_admin\t77656225\tN"), "{after}");
+        admin(&provision("web", "web_new", "web_u"));
+        admin("CREATE TABLE web_new.t(a INT);");
+        assert!(run("web_u", theirs).unwrap_err().contains("denied"));
+        for db in ["web_hop_main", "web_new", long] {
+            write(db).unwrap();
+            // Over its limit: reading and deleting only, and the
+            // correction leaves it so.
+            admin(&lock(db, true));
+            admin(&correct);
+            assert!(write(db).unwrap_err().contains("denied"), "{db}");
+            run(
+                "web_u",
+                &format!("SELECT a FROM `{db}`.t; DELETE FROM `{db}`.t;"),
+            )
+            .unwrap();
+            admin(&lock(db, false));
+            write(db).unwrap();
+        }
+        for db in ["web_new", long] {
+            admin(&render_drop_database_sql(maria, "web", db, "web_u", "localhost").unwrap());
+            let again = run("web_u", &format!("CREATE DATABASE `{db}`;"));
+            assert!(again.unwrap_err().contains("denied"), "{db}");
+        }
+        write("web_hop_main").unwrap();
     }
 
     #[test]
