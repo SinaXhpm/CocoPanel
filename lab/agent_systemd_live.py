@@ -322,14 +322,14 @@ def check(executable):
 
             # The account's own systemd never starts, not even when logind is asked to.
             manager = "user@45000.service"
-            def state(prop):
+            def unit_state(prop):
                 return subprocess.check_output(["systemctl", "show", "-p", prop, "--value", manager], text=True).strip()
-            assert state("LoadState") == "masked", state("LoadState")
+            assert unit_state("LoadState") == "masked", unit_state("LoadState")
             if shutil.which("loginctl"):
                 command("loginctl", "enable-linger", "alice")
                 try:
                     time.sleep(2)
-                    assert state("ActiveState") == "inactive", state("ActiveState")
+                    assert unit_state("ActiveState") == "inactive", unit_state("ActiveState")
                 finally:
                     command("loginctl", "disable-linger", "alice")
             print("PASS: the account's own systemd is masked", flush=True)
