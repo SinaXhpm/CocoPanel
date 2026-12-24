@@ -18,6 +18,7 @@ type UsageSample struct {
 	Pids         int64
 	DiskBytes    int64
 	TrafficBytes int64
+	MailSent     int64 // messages so far, a running total; -1 when they were not counted
 	// Limits are running totals of how often, or how long, the account was
 	// at each of its plan's limits; -1 when it was not counted.
 	Limits [LimitKinds]int64
@@ -34,7 +35,7 @@ const (
 )
 
 const usageSampleColumns = `account, ts, cpu_usec, mem_bytes, io_read, io_write, pids, disk_bytes, traffic_bytes,
-	limit_cpu, limit_memory, limit_killed, limit_processes, limit_requests`
+	mail_sent, limit_cpu, limit_memory, limit_killed, limit_processes, limit_requests`
 
 // usageKeep is how long samples are kept.
 const usageKeep = 31 * 24 * time.Hour
@@ -51,8 +52,8 @@ func (s *Store) AddUsageSamples(ctx context.Context, samples []UsageSample, now 
 	for _, u := range samples {
 		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO usage_samples
 			(`+usageSampleColumns+`)
-			SELECT account,?,?,?,?,?,?,?,?,?,?,?,?,? FROM managed_accounts WHERE account=?`,
-			u.TS, u.CPUUsec, u.MemBytes, u.IORead, u.IOWrite, u.Pids, u.DiskBytes, u.TrafficBytes,
+			SELECT account,?,?,?,?,?,?,?,?,?,?,?,?,?,? FROM managed_accounts WHERE account=?`,
+			u.TS, u.CPUUsec, u.MemBytes, u.IORead, u.IOWrite, u.Pids, u.DiskBytes, u.TrafficBytes, u.MailSent,
 			u.Limits[LimitCPU], u.Limits[LimitMemory], u.Limits[LimitKilled], u.Limits[LimitProcesses], u.Limits[LimitRequests],
 			u.Account); err != nil {
 			return err
@@ -103,7 +104,7 @@ func (s *Store) eachUsageSample(ctx context.Context, each func(UsageSample), que
 	defer rows.Close()
 	for rows.Next() {
 		var u UsageSample
-		if err := rows.Scan(&u.Account, &u.TS, &u.CPUUsec, &u.MemBytes, &u.IORead, &u.IOWrite, &u.Pids, &u.DiskBytes, &u.TrafficBytes,
+		if err := rows.Scan(&u.Account, &u.TS, &u.CPUUsec, &u.MemBytes, &u.IORead, &u.IOWrite, &u.Pids, &u.DiskBytes, &u.TrafficBytes, &u.MailSent,
 			&u.Limits[LimitCPU], &u.Limits[LimitMemory], &u.Limits[LimitKilled], &u.Limits[LimitProcesses], &u.Limits[LimitRequests]); err != nil {
 			return err
 		}

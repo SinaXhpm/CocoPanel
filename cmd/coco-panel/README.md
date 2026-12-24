@@ -628,7 +628,7 @@ The webhook address (`POST /api/v1/git/hook/<account>/<id>/<key>`) answers at on
 
 Each night, just before an account's logs are rotated, the agent sums the day's access log per domain and day into a history kept by root (`/var/lib/coco/web-stats`, 400 days). It reads the log as the account's user. Visitors are distinct addresses per day's log.
 
-`GET /api/v1/stats/resources?account=&range=day|week|month` gives the account's history in 5-minute, 1-hour or 6-hour points: `cpu_percent` (of one core), `mem_bytes`, `io_read_bps`, `io_write_bps`, `pids`, `disk_bytes`, `traffic_bytes`, and `limits` when the account was at one of its plan's limits.
+`GET /api/v1/stats/resources?account=&range=day|week|month` gives the account's history in 5-minute, 1-hour or 6-hour points: `cpu_percent` (of one core), `mem_bytes`, `io_read_bps`, `io_write_bps`, `pids`, `disk_bytes`, `traffic_bytes` (the month's so far), `mail_sent` (messages in this time), and `limits` when the account was at one of its plan's limits. `mail_sent` counts what mail apps, webmail and websites handed to the mail server; a message to many recipients counts once, and forwarded mail does not count. It is missing for times without a count, such as on a server without Postfix.
 
 The answer also explains those limits. `limit_hits` has one entry per kind: `kind`, `title`, `times` (checks, 5 minutes apart, that found it), `amount` and its `unit`, `first` and `last`, `meaning` and `fixes`. The words are for the one who asks: an account's owner is told to ask the provider for a larger plan, an admin or reseller which plan field to raise.
 
@@ -642,7 +642,7 @@ The answer also explains those limits. `limit_hits` has one entry per kind: `kin
 
 `memory`, `killed` and `processes` include the limits of the account's own apps. `limits_not_counted` names the kinds this server cannot count, so that no entry does not read as "never": `processes` needs Linux 6.11, `memory` a kernel with pressure information (PSI), and all of them an agent of this release. History from before the update has no limits. The 508 page also has a second, wider cap in the front server; requests stopped there never reach the account's web server and are not counted.
 
-`GET /api/v1/stats/top?by=cpu|memory|io|disk|traffic|limits&range=hour|day&count=` (admins; resellers for their own accounts) lists the busiest accounts, at most `count` (20, up to 200) of `total`: `account`, `cpu_percent` and `io_bps` (averages), `mem_bytes` and `pids` (highest), `disk_bytes`, `traffic_bytes` (in this time) and `limits`. `by=limits` lists only accounts that were at a limit, those with the most checks first.
+`GET /api/v1/stats/top?by=cpu|memory|io|disk|traffic|mail|limits&range=hour|day&count=` (admins; resellers for their own accounts) lists the busiest accounts, at most `count` (20, up to 200) of `total`: `account`, `cpu_percent` and `io_bps` (averages), `mem_bytes` and `pids` (highest), `disk_bytes`, `traffic_bytes` and `mail_sent` (in this time) and `limits`. `by=limits` lists only accounts that were at a limit, those with the most checks first; `by=mail` leaves out accounts whose mail is not counted.
 
 `GET /api/v1/stats/server?range=day|week|month` (admin) gives the server's own: `load1`, `cpu_percent` (of all `cpus`), `mem_used_bytes` and `mem_total_bytes`, `swap_used_bytes`, `net_rx_bps` and `net_tx_bps` (real interfaces only), `tasks`, `mail_queue` and `disk_percent` (the fullest filesystem). Both histories are kept for a month.
 

@@ -194,7 +194,8 @@ type topAccount struct {
 	IOBps        float64            `json:"io_bps"`      // read and written, averaged
 	Pids         int64              `json:"pids"`        // highest
 	DiskBytes    int64              `json:"disk_bytes"`
-	TrafficBytes int64              `json:"traffic_bytes"` // in this time
+	TrafficBytes int64              `json:"traffic_bytes"`       // in this time
+	MailSent     *int64             `json:"mail_sent,omitempty"` // in this time; none when it is not counted
 	Limits       map[string]float64 `json:"limits,omitempty"`
 	hits         int
 }
@@ -206,12 +207,14 @@ var topOrders = map[string]func(a, b topAccount) int{
 	"io":      func(a, b topAccount) int { return cmp.Compare(b.IOBps, a.IOBps) },
 	"disk":    func(a, b topAccount) int { return cmp.Compare(b.DiskBytes, a.DiskBytes) },
 	"traffic": func(a, b topAccount) int { return cmp.Compare(b.TrafficBytes, a.TrafficBytes) },
+	"mail":    func(a, b topAccount) int { return cmp.Compare(*b.MailSent, *a.MailSent) },
 	"limits":  func(a, b topAccount) int { return cmp.Compare(b.hits, a.hits) },
 }
 
-// GET /api/v1/stats/top?by=cpu|memory|io|disk|traffic|limits&range=hour|day&count=
+// GET /api/v1/stats/top?by=cpu|memory|io|disk|traffic|mail|limits&range=hour|day&count=
 // (admins and resellers): the busiest of the accounts the caller manages.
-// by=limits lists only those that were at a limit.
+// by=limits lists only those that were at a limit, by=mail only those whose
+// mail is counted.
 func (s *Server) handleTopAccounts(w http.ResponseWriter, r *http.Request, sess panelauth.Session, _ string) {
 	if sess.Role != panelauth.RoleAdmin && sess.Role != panelauth.RoleReseller {
 		writeErr(w, http.StatusForbidden, "reseller or admin role required")
@@ -221,7 +224,7 @@ func (s *Server) handleTopAccounts(w http.ResponseWriter, r *http.Request, sess 
 	by := cmp.Or(q.Get("by"), "cpu")
 	order, ok := topOrders[by]
 	if !ok {
-		writeErr(w, http.StatusBadRequest, "by must be cpu, memory, io, disk, traffic or limits")
+		writeErr(w, http.StatusBadRequest, "by must be cpu, memory, io, disk, traffic, mail or limits")
 		return
 	}
 	spans := map[string]time.Duration{"": 24 * time.Hour, "day": 24 * time.Hour, "hour": time.Hour}
@@ -243,15 +246,16 @@ func (s *Server) handleTopAccounts(w http.ResponseWriter, r *http.Request, sess 
 			return
 		}
 		t := topAccount{Account: prev.Account, MemBytes: cur.mem, Pids: cur.pids, DiskBytes: cur.disk, TrafficBytes: cur.traffic,
-			Limits: limitAmounts(cur.limits)}
+			MailSent: cur.mail, Limits: limitAmounts(cur.limits)}
 		cpu, read, write := cur.rates()
 		t.CPUPercent, t.IOBps = round1(cpu), math.Round(read+write)
 		for _, h := range cur.limits {
 			t.hits += h.times
 		}
-		if by != "limits" || t.hits > 0 {
-			top = append(top, t)
+		if by == "limits" && t.hits == 0 || by == "mail" && t.MailSent == nil {
+			return
 		}
+		top = append(top, t)
 	}
 	err = s.cfg.Auth.EachUsageSample(r.Context(), sess.Role, scopeFilterForSession(sess), time.Now().Add(-span), func(u panelauth.UsageSample) {
 		if prev != nil && prev.Account != u.Account {

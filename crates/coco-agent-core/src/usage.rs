@@ -63,6 +63,10 @@ pub struct AccountUsageReport {
     /// at once. It only ever goes up, whatever the month.
     #[serde(default)]
     pub limited_requests: u64,
+    /// Messages handed to the mail server so far, by mail apps, webmail and
+    /// websites. It only ever goes up. None on a server without Postfix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_sent: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup: Option<CgroupSliceUsage>,
     #[serde(default)]
@@ -388,6 +392,7 @@ pub struct AccountUsageInput<'a> {
     pub monthly_bandwidth_bytes: u64,
     pub traffic_limit_mib: u32,
     pub limited_requests: u64,
+    pub mail_sent: Option<u64>,
     pub cgroup: Option<CgroupSliceUsage>,
     pub container_count: u32,
     pub container_storage_bytes: u64,
@@ -444,6 +449,7 @@ pub fn build_account_usage(input: AccountUsageInput<'_>) -> AccountUsageReport {
             && input.monthly_bandwidth_bytes
                 >= u64::from(input.traffic_limit_mib).saturating_mul(1024 * 1024),
         limited_requests: input.limited_requests,
+        mail_sent: input.mail_sent,
         cgroup: input.cgroup,
         container_count: input.container_count,
         container_storage_bytes: input.container_storage_bytes,
@@ -470,6 +476,7 @@ mod tests {
             monthly_bandwidth_bytes: 900 << 20,
             traffic_limit_mib: 1000,
             limited_requests: 0,
+            mail_sent: None,
             cgroup: None,
             container_count: 0,
             container_storage_bytes: 0,
@@ -515,6 +522,7 @@ mod tests {
             monthly_bandwidth_bytes: 2048,
             traffic_limit_mib: 0,
             limited_requests: 0,
+            mail_sent: None,
             cgroup: None,
             container_count: 0,
             container_storage_bytes: 0,
@@ -574,6 +582,7 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=99\n"
             monthly_bandwidth_bytes: 0,
             traffic_limit_mib: 0,
             limited_requests: 12,
+            mail_sent: Some(7),
             cgroup: Some(CgroupSliceUsage {
                 cpu_usage_usec: usec,
                 cpu_nr_throttled: throttled,
@@ -597,6 +606,13 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=99\n"
         assert_eq!(json["cgroup"]["memory_stalled_usec"], 45_678);
         assert!(json["cgroup"].get("pids_max_count").is_none());
         assert_eq!(json["limited_requests"], 12);
+        assert_eq!(json["mail_sent"], 7);
+        let json = serde_json::to_value(AccountUsageReport {
+            mail_sent: None,
+            ..report
+        })
+        .unwrap();
+        assert!(json.get("mail_sent").is_none());
     }
 
     #[test]

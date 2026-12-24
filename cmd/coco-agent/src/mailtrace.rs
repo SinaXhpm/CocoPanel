@@ -1,7 +1,10 @@
 //! Mail Doctor: collects the mail logs for a time window and hands them to
-//! the pure parser in coco-agent-core. Read-only; output is bounded.
+//! the pure parser in coco-agent-core. Read-only; output is bounded. The
+//! usage report's count of sent mail reads the same journal.
 
+use coco_agent_core::mailcount::{accumulate_mail, MailLedger, MAIL_IDENTS};
 use coco_agent_core::mailtrace::{build_report, parse_journal_json, parse_rspamd_log};
+use coco_agent_core::state::StoreSnapshot;
 use coco_agent_core::Result;
 use serde_json::Value;
 use std::fs::File;
@@ -11,6 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Most journal text read for one trace.
 const JOURNAL_CAP: usize = 48 << 20;
+/// Most journal text read for one count of sent mail.
+const COUNT_CAP: usize = 32 << 20;
 /// Most of Rspamd's log read, from its end.
 const RSPAMD_TAIL: u64 = 16 << 20;
 const RSPAMD_LOG: &str = "/var/log/rspamd/rspamd.log";
@@ -94,6 +99,51 @@ pub fn trace(address: &str, peer: Option<&str>, hours: u32) -> Result<Value> {
     let mut report = build_report(&lines, &spam, address, peer, MAX_MESSAGES);
     report.truncated = truncated;
     Ok(serde_json::to_value(report)?)
+}
+
+/// Adds the mail handed to Postfix since the last run to the ledger; the
+/// first run only starts the count. Accounts can write to the journal too,
+/// under any name, so only entries that the kernel says are from Postfix's
+/// own user are read.
+pub fn count_sent(
+    ledger: &mut MailLedger,
+    postfix_uid: u32,
+    snapshot: &StoreSnapshot,
+) -> Result<()> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    if ledger.since == 0 {
+        ledger.since = now;
+    }
+    let from = if ledger.cursor.is_empty() {
+        format!("--since=@{}", ledger.since)
+    } else {
+        format!("--after-cursor={}", ledger.cursor)
+    };
+    let user = format!("_UID={postfix_uid}");
+    let idents = MAIL_IDENTS.map(|i| format!("SYSLOG_IDENTIFIER={i}"));
+    let mut args = vec![
+        "--no-pager",
+        "--quiet",
+        "-o",
+        "json",
+        "--output-fields=MESSAGE",
+        &from,
+        &user,
+    ];
+    args.extend(idents.iter().map(String::as_str));
+    match bounded_output("/usr/bin/journalctl", &args, COUNT_CAP, 10) {
+        // What is over the cap is read next time.
+        Ok((raw, _)) => {
+            accumulate_mail(ledger, &raw, snapshot);
+            Ok(())
+        }
+        Err(e) => {
+            // A position the journal refuses would be refused every time.
+            ledger.cursor.clear();
+            ledger.since = now;
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -27,6 +27,7 @@ pub mod health;
 pub mod htaccess;
 pub mod inventory;
 pub mod mail;
+pub mod mailcount;
 pub mod mailhost;
 pub mod mailimport;
 pub mod mailsso;

@@ -77,6 +77,7 @@ def check(executable):
                         "WebLogDir": str(web_log_dir),
                         "AppPortsFile": str(work / "app-ports.nft"),
                         "ManageServices": False,
+                        "PostfixUID": 10005,
                         "UIDRange": {"First": 44000, "Last": 44099},
                         "ProjectRange": {"First": 104000, "Last": 104099},
                         "PhpVersions": ["8.4"],
@@ -484,6 +485,19 @@ def check(executable):
                 assert usage_rows["alice"]["monthly_bandwidth_bytes"] == 2048
                 assert usage_rows["alice"]["disk_used_bytes"] > 0
                 assert usage_rows["alice"]["limited_requests"] == 0
+                assert usage_rows["alice"]["mail_sent"] == 0
+                # Mail is counted from the journal's entries of Postfix's own user
+                # (here 10005). An account can write the same lines: they do not count.
+                def mail_log(uid, ident, line):
+                    subprocess.run(["logger", "-p", "mail.info", "-t", ident, "--", line],
+                                   user=uid, group=uid, extra_groups=[], check=True)
+
+                login = "7D4E5F6A7B: client=unknown[192.0.2.50], sasl_method=PLAIN, sasl_username=info@alice.example.test"
+                mail_log(10005, "postfix/submission/smtpd", login)
+                mail_log(10005, "postfix/pickup", "8E5F6A7B8C: uid=44000 from=<info@alice.example.test>")
+                mail_log(10005, "postfix/pickup", "8E5F6A7B8D: uid=0 from=<info@alice.example.test>")
+                mail_log(44000, "postfix/submission/smtpd", login)
+                command("journalctl", "--sync")
                 # A second run counts only what was appended since the first,
                 # here with the status, as the front server writes it now.
                 with (web_log_dir / "traffic.log").open("a") as log:
@@ -494,6 +508,11 @@ def check(executable):
                 }
                 assert usage_rows["alice"]["monthly_bandwidth_bytes"] == 2150
                 assert usage_rows["alice"]["limited_requests"] == 1
+                assert usage_rows["alice"]["mail_sent"] == 2, usage_rows["alice"]
+                mail_log(10005, "postfix/smtps/smtpd", login)
+                command("journalctl", "--sync")
+                usage_out = subprocess.check_output([*agent_args, "-usage"], text=True)
+                assert {row["user"]: row["mail_sent"] for row in json.loads(usage_out)}["alice"] == 3, usage_out
                 (alice_home / "logs" / "nginx-access.log").unlink()
 
                 # Simulate lost kernel quota and deleted vhost, then reconcile.

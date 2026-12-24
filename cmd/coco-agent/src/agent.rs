@@ -9,8 +9,8 @@ use crate::fs_ops::{
 };
 use crate::scanner::scan_document_root;
 use crate::store::{
-    backup_agent_db_to, load_snapshot, load_traffic_ledger, open_state, record_applied,
-    record_failed, record_planned, save_traffic_ledger,
+    backup_agent_db_to, load_mail_ledger, load_snapshot, load_traffic_ledger, open_state,
+    record_applied, record_failed, record_planned, save_mail_ledger, save_traffic_ledger,
 };
 use crate::tx::ConfigTransaction;
 use crate::units;
@@ -3471,6 +3471,26 @@ fn collect_usage(
     snapshot: &StoreSnapshot,
     db: &Connection,
 ) -> Result<Vec<AccountUsageReport>> {
+    let live = |name: &str| {
+        snapshot
+            .accounts
+            .get(name)
+            .is_some_and(|r| r.status != AccountStatus::Terminated)
+    };
+    // Sent mail, on a server with Postfix. As with traffic below, a failure
+    // must not hide the rest.
+    let mail = match policy.postfix_uid {
+        Some(uid) => {
+            let mut mail = load_mail_ledger(db)?;
+            if let Err(e) = crate::mailtrace::count_sent(&mut mail, uid, snapshot) {
+                eprintln!("sent mail: {e}");
+            }
+            mail.accounts.retain(|name, _| live(name));
+            save_mail_ledger(db, &mail)?;
+            Some(mail.accounts)
+        }
+        None => None,
+    };
     let deadline = Instant::now() + Duration::from_secs(15);
     // Traffic: a failure here must not hide disk and cgroup usage, and no
     // account can influence it (the log is written by the front server).
@@ -3478,12 +3498,7 @@ fn collect_usage(
     if let Err(e) = update_traffic_ledger(policy, &mut ledger) {
         eprintln!("traffic log: {e}");
     }
-    ledger.accounts.retain(|name, _| {
-        snapshot
-            .accounts
-            .get(name)
-            .is_some_and(|r| r.status != AccountStatus::Terminated)
-    });
+    ledger.accounts.retain(|name, _| live(name));
     save_traffic_ledger(db, &ledger)?;
     let now_month = utc_year_month(
         std::time::SystemTime::now()
@@ -3560,6 +3575,9 @@ fn collect_usage(
             monthly_bandwidth_bytes: traffic.bytes_in_month(now_month),
             traffic_limit_mib: plan_policy.monthly_traffic_mib,
             limited_requests: traffic.limited,
+            mail_sent: mail
+                .as_ref()
+                .map(|sent| sent.get(&rec.account).copied().unwrap_or(0)),
             cgroup,
             container_count: rec.apps.iter().map(|a| a.container_count() as u32).sum(),
             container_storage_bytes,

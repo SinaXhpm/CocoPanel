@@ -99,7 +99,7 @@ func usageOf(t *testing.T, accounts map[string]map[string]int64) []byte {
 		cgroup := map[string]int64{}
 		for k, v := range accounts[name] {
 			switch k {
-			case "disk_used_bytes", "monthly_bandwidth_bytes", "limited_requests":
+			case "disk_used_bytes", "monthly_bandwidth_bytes", "limited_requests", "mail_sent":
 				row[k] = v
 			default:
 				cgroup[k] = v
@@ -239,21 +239,21 @@ func TestTopAccounts(t *testing.T) {
 		}
 	}
 	at(3*time.Hour, map[string]map[string]int64{
-		"alice": {"cpu_usage_usec": 0, "memory_current_bytes": 900, "monthly_bandwidth_bytes": 100, "limited_requests": 0},
+		"alice": {"cpu_usage_usec": 0, "memory_current_bytes": 900, "monthly_bandwidth_bytes": 100, "limited_requests": 0, "mail_sent": 10},
 	})
 	at(10*time.Minute, map[string]map[string]int64{
-		"alice": {"cpu_usage_usec": 0, "memory_current_bytes": 300, "io_read_bytes": 0, "disk_used_bytes": 10, "monthly_bandwidth_bytes": 5000, "limited_requests": 0},
-		"bob":   {"cpu_usage_usec": 0, "memory_current_bytes": 100, "io_read_bytes": 0, "disk_used_bytes": 30, "monthly_bandwidth_bytes": 90_000, "limited_requests": 0},
+		"alice": {"cpu_usage_usec": 0, "memory_current_bytes": 300, "io_read_bytes": 0, "disk_used_bytes": 10, "monthly_bandwidth_bytes": 5000, "limited_requests": 0, "mail_sent": 60},
+		"bob":   {"cpu_usage_usec": 0, "memory_current_bytes": 100, "io_read_bytes": 0, "disk_used_bytes": 30, "monthly_bandwidth_bytes": 90_000, "limited_requests": 0, "mail_sent": 5000},
 		"carol": {"cpu_usage_usec": 0, "memory_current_bytes": 200, "io_read_bytes": 0, "disk_used_bytes": 20, "monthly_bandwidth_bytes": 7, "limited_requests": 0},
 	})
 	at(5*time.Minute, map[string]map[string]int64{
-		"alice": {"cpu_usage_usec": 30_000_000, "memory_current_bytes": 1, "io_read_bytes": 300, "io_write_bytes": 300, "disk_used_bytes": 10, "monthly_bandwidth_bytes": 5100, "limited_requests": 0},
-		"bob":   {"cpu_usage_usec": 90_000_000, "memory_current_bytes": 1, "io_read_bytes": 900, "disk_used_bytes": 30, "monthly_bandwidth_bytes": 90_001, "limited_requests": 4},
+		"alice": {"cpu_usage_usec": 30_000_000, "memory_current_bytes": 1, "io_read_bytes": 300, "io_write_bytes": 300, "disk_used_bytes": 10, "monthly_bandwidth_bytes": 5100, "limited_requests": 0, "mail_sent": 63},
+		"bob":   {"cpu_usage_usec": 90_000_000, "memory_current_bytes": 1, "io_read_bytes": 900, "disk_used_bytes": 30, "monthly_bandwidth_bytes": 90_001, "limited_requests": 4, "mail_sent": 5040},
 		"carol": {"cpu_usage_usec": 60_000_000, "memory_current_bytes": 1, "io_read_bytes": 0, "disk_used_bytes": 20, "monthly_bandwidth_bytes": 7, "limited_requests": 0},
 	})
 	// Dave has one sample, newer than the last of the account before.
 	at(0, map[string]map[string]int64{
-		"dave": {"cpu_usage_usec": 600_000_000, "io_read_bytes": 9000, "monthly_bandwidth_bytes": 9000, "limited_requests": 50},
+		"dave": {"cpu_usage_usec": 600_000_000, "io_read_bytes": 9000, "monthly_bandwidth_bytes": 9000, "limited_requests": 50, "mail_sent": 700},
 	})
 	root, seller := e.root(t), login(t, e.srv.Handler(), "seller1", "Password-1234!", next)
 	top := func(c *testClient, query string) ([]string, map[string]any) {
@@ -276,6 +276,8 @@ func TestTopAccounts(t *testing.T) {
 		"by=disk&range=hour":            "bob carol alice dave",
 		"by=traffic&range=hour":         "alice bob carol dave",
 		"by=limits&range=hour":          "bob",
+		"by=mail&range=hour":            "bob alice dave", // Carol's is not counted
+		"by=mail&range=day":             "alice bob dave",
 		"by=cpu&range=hour&count=1":     "bob",
 		"by=memory&range=day&count=200": "alice carol bob dave",
 	} {
@@ -297,6 +299,21 @@ func TestTopAccounts(t *testing.T) {
 	}
 	if _, out := top(root, "by=limits"); !reflect.DeepEqual(out["accounts"].([]any)[0].(map[string]any)["limits"], map[string]any{"requests": 4.0}) {
 		t.Errorf("limits: %v", out)
+	}
+	// Sent mail is what was sent in this time, and missing when not counted.
+	sent := func(query string) map[string]any {
+		_, out := top(root, query)
+		mail := map[string]any{}
+		for _, a := range out["accounts"].([]any) {
+			mail[a.(map[string]any)["account"].(string)] = a.(map[string]any)["mail_sent"]
+		}
+		return mail
+	}
+	if got := sent("range=hour"); !reflect.DeepEqual(got, map[string]any{"alice": 3.0, "bob": 40.0, "carol": nil, "dave": 0.0}) {
+		t.Errorf("mail in an hour: %v", got)
+	}
+	if got := sent("range=day"); got["alice"] != 53.0 {
+		t.Errorf("mail in a day: %v", got)
 	}
 	// A reseller sees its own accounts only; bob is another's.
 	if names, out := top(seller, "range=hour"); strings.Join(names, " ") != "carol alice dave" || out["total"] != 3.0 {

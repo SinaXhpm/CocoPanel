@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -29,6 +30,34 @@ func TestResourceHistoryMath(t *testing.T) {
 	h := resourceHistory(s, time.Hour)
 	if len(h) != 1 || math.Abs(h[0].CPUPercent-10) > 0.001 || h[0].MemBytes != 300 || h[0].Pids != 5 {
 		t.Fatalf("hour: %+v", h)
+	}
+}
+
+// Mail is counted per bucket: a bucket's first sample adds what was sent since
+// the one before it, a time without a count stays empty, and a count that
+// began again (a new agent database) starts from zero.
+func TestResourceHistoryMail(t *testing.T) {
+	base := int64(1_797_552_000)
+	s := []panelauth.UsageSample{}
+	for i, mail := range []int64{-1, 100, 104, 104, 2, -1, 9, 10} {
+		s = append(s, panelauth.UsageSample{TS: base + int64(i)*300, MailSent: mail})
+	}
+	read := func(step time.Duration) []int64 {
+		out := []int64{}
+		for _, p := range resourceHistory(s, step) {
+			if p.MailSent == nil {
+				out = append(out, -1)
+				continue
+			}
+			out = append(out, *p.MailSent)
+		}
+		return out
+	}
+	if got := read(5 * time.Minute); !slices.Equal(got, []int64{-1, 0, 4, 0, 2, -1, 0, 1}) {
+		t.Errorf("5 minutes: %v", got)
+	}
+	if got := read(10 * time.Minute); !slices.Equal(got, []int64{0, 4, 2, 1}) {
+		t.Errorf("10 minutes: %v", got)
 	}
 }
 

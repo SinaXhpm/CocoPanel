@@ -1,4 +1,5 @@
 use crate::fs_ops::open_root_dir_locked;
+use coco_agent_core::mailcount::MailLedger;
 use coco_agent_core::state::{
     is_host_key, AccountRecord, AccountStatus, MutationKind, PlannedMutation, RecordedOp,
     RetiredIdentity, StoreSnapshot, HOST_KEY_PREFIX,
@@ -7,6 +8,7 @@ use coco_agent_core::usage::TrafficLedger;
 use coco_agent_core::Result;
 use nix::fcntl::Flock;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{de::DeserializeOwned, Serialize};
 use std::fs::File;
 use std::path::Path;
 
@@ -145,28 +147,43 @@ pub fn load_snapshot(db: &Connection) -> Result<StoreSnapshot> {
     Ok(snap)
 }
 
-/// Monthly traffic counters and the read position in the front server's log.
-pub fn load_traffic_ledger(db: &Connection) -> Result<TrafficLedger> {
+fn load_ledger<T: DeserializeOwned + Default>(db: &Connection, key: &str) -> Result<T> {
     let raw = db
-        .query_row(
-            "SELECT value FROM host_config WHERE key='traffic'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
+        .query_row("SELECT value FROM host_config WHERE key=?", [key], |r| {
+            r.get::<_, String>(0)
+        })
         .optional()?;
     match raw {
         Some(json) => Ok(serde_json::from_str(&json)?),
-        None => Ok(TrafficLedger::default()),
+        None => Ok(T::default()),
     }
 }
 
-pub fn save_traffic_ledger(db: &Connection, ledger: &TrafficLedger) -> Result<()> {
+fn save_ledger<T: Serialize>(db: &Connection, key: &str, ledger: &T) -> Result<()> {
     db.execute(
-        "INSERT INTO host_config(key,generation,value) VALUES('traffic',0,?)
+        "INSERT INTO host_config(key,generation,value) VALUES(?,0,?)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![serde_json::to_string(ledger)?],
+        params![key, serde_json::to_string(ledger)?],
     )?;
     Ok(())
+}
+
+/// Monthly traffic counters and the read position in the front server's log.
+pub fn load_traffic_ledger(db: &Connection) -> Result<TrafficLedger> {
+    load_ledger(db, "traffic")
+}
+
+pub fn save_traffic_ledger(db: &Connection, ledger: &TrafficLedger) -> Result<()> {
+    save_ledger(db, "traffic", ledger)
+}
+
+/// Counters of sent mail and the read position in the journal.
+pub fn load_mail_ledger(db: &Connection) -> Result<MailLedger> {
+    load_ledger(db, "mail-sent")
+}
+
+pub fn save_mail_ledger(db: &Connection, ledger: &MailLedger) -> Result<()> {
+    save_ledger(db, "mail-sent", ledger)
 }
 
 /// The firewall rules releases before trials saved (no spec with them).

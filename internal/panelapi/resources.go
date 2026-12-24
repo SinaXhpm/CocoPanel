@@ -10,9 +10,9 @@ import (
 )
 
 // Resource history (cPanel/CloudLinux's Resource Usage): every account's
-// CPU, memory, disk IO, processes, disk space and traffic, sampled with the
-// alert checks and kept for a month. limits.go says when an account was at
-// one of its plan's limits.
+// CPU, memory, disk IO, processes, disk space, traffic and sent mail, sampled
+// with the alert checks and kept for a month. limits.go says when an account
+// was at one of its plan's limits.
 
 // usageReport is the part of the agent's usage report the history keeps.
 type usageReport struct {
@@ -20,6 +20,7 @@ type usageReport struct {
 	DiskUsedBytes         int64  `json:"disk_used_bytes"`
 	MonthlyBandwidthBytes int64  `json:"monthly_bandwidth_bytes"`
 	LimitedRequests       *int64 `json:"limited_requests"`
+	MailSent              *int64 `json:"mail_sent"` // none on a server without Postfix
 	Cgroup                *struct {
 		CPUUsageUsec       int64 `json:"cpu_usage_usec"`
 		MemoryCurrentBytes int64 `json:"memory_current_bytes"`
@@ -42,7 +43,8 @@ func (s *Server) recordUsage(ctx context.Context, raw []byte, now time.Time) err
 	}
 	samples := make([]panelauth.UsageSample, 0, len(rows))
 	for _, r := range rows {
-		u := panelauth.UsageSample{Account: r.User, TS: now.Unix(), DiskBytes: r.DiskUsedBytes, TrafficBytes: r.MonthlyBandwidthBytes}
+		u := panelauth.UsageSample{Account: r.User, TS: now.Unix(), DiskBytes: r.DiskUsedBytes, TrafficBytes: r.MonthlyBandwidthBytes,
+			MailSent: counted(r.MailSent)}
 		u.Limits[panelauth.LimitRequests] = counted(r.LimitedRequests)
 		if c := r.Cgroup; c != nil {
 			u.CPUUsec, u.MemBytes, u.IORead, u.IOWrite, u.Pids = c.CPUUsageUsec, c.MemoryCurrentBytes, c.IOReadBytes, c.IOWriteBytes, c.PidsCurrent
@@ -72,6 +74,7 @@ type resourcePoint struct {
 	Pids         int64   `json:"pids"` // highest
 	DiskBytes    int64   `json:"disk_bytes"`
 	TrafficBytes int64   `json:"traffic_bytes"`
+	MailSent     *int64  `json:"mail_sent,omitempty"` // in this time; none when it is not counted
 	// Limits has the limits the account was at, with their amount.
 	Limits map[string]float64 `json:"limits,omitempty"`
 }
@@ -82,8 +85,9 @@ type resourcePoint struct {
 type usageSpan struct {
 	cpu, ior, iow, secs float64
 	mem, pids, disk     int64
-	month               int64 // the month's traffic so far
-	traffic             int64 // the traffic in this time
+	month               int64  // the month's traffic so far
+	traffic             int64  // the traffic in this time
+	mail                *int64 // messages sent in this time, nil when not counted
 	limits              [panelauth.LimitKinds]limitHits
 }
 
@@ -91,11 +95,17 @@ type usageSpan struct {
 func (u *usageSpan) add(prev *panelauth.UsageSample, s panelauth.UsageSample) {
 	u.mem, u.pids = max(u.mem, s.MemBytes), max(u.pids, s.Pids)
 	u.disk, u.month = s.DiskBytes, s.TrafficBytes
+	if u.mail == nil && s.MailSent >= 0 {
+		u.mail = new(int64)
+	}
 	if prev == nil || s.TS <= prev.TS {
 		return
 	}
 	dt := float64(s.TS - prev.TS)
 	u.traffic += since(prev.TrafficBytes, s.TrafficBytes)
+	if u.mail != nil {
+		*u.mail += since(prev.MailSent, s.MailSent)
+	}
 	for kind := range u.limits {
 		u.limits[kind].add(kind, since(prev.Limits[kind], s.Limits[kind]), dt, s.TS)
 	}
@@ -145,6 +155,7 @@ func resourceHistory(samples []panelauth.UsageSample, step time.Duration) []reso
 		p := &out[len(out)-1]
 		p.CPUPercent, p.IOReadBps, p.IOWriteBps = cur.rates()
 		p.MemBytes, p.Pids, p.DiskBytes, p.TrafficBytes = cur.mem, cur.pids, cur.disk, cur.month
+		p.MailSent = cur.mail
 		p.Limits = limitAmounts(cur.limits)
 		prev = &samples[i]
 	}

@@ -210,7 +210,7 @@ fn app_port(ident: &str) -> bool {
 }
 
 /// "ABC123DEF: rest" for a Postfix queue ID; not for "warning:" and friends.
-fn split_qid(msg: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_qid(msg: &str) -> Option<(&str, &str)> {
     let (id, rest) = msg.split_once(": ")?;
     let ok_len = (6..=24).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric());
     let looks = id.bytes().any(|b| b.is_ascii_digit())

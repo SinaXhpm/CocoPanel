@@ -336,9 +336,9 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	for _, limit := range []string{"cpu", "memory", "killed", "processes", "requests"} {
+	for _, counter := range []string{"limit_cpu", "limit_memory", "limit_killed", "limit_processes", "limit_requests", "mail_sent"} {
 		// -1: an older release did not count it.
-		if err = addColumnIfMissing(db, "usage_samples", "limit_"+limit, "INTEGER NOT NULL DEFAULT -1"); err != nil {
+		if err = addColumnIfMissing(db, "usage_samples", counter, "INTEGER NOT NULL DEFAULT -1"); err != nil {
 			db.Close()
 			return nil, err
 		}
